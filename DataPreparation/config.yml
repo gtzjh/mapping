@@ -1,0 +1,15 @@
+# The following parameters are for `utils/EmailNotice.py`
+email:
+  mail_host: 'smtp.qq.com'
+  mail_user: 'tydfae86@qq.com'
+  mail_pass: 'odozyfgemdpqbcda'
+  sender: 'tydfae86@qq.com'
+  receiver: 'tydfae86@qq.com'
+  subject: 'GBIF crawler'
+
+# The following parameters are for `utils/Proxy.py`
+proxy:
+  host: 'http-dynamic-S02.xiaoxiangdaili.com'
+  port: 10030
+  username: '1316732510428090368'
+  password: '6xirxWnw'
