@@ -1,0 +1,41 @@
+model:
+  test:
+    F1 (Class Alnus glutinosa): 0.4388888888888889
+    F1 (Class Ambrosia artemisiifolia): 0.5134474327628362
+    F1 (Class Artemisia vulgaris): 0.44625
+    F1 (Class Betula pendula): 0.28192371475953565
+    F1 (Class Castanea sativa): 0.36988377968671043
+    F1 (Class Corylus avellana): 0.4448034464189553
+    F1 (Class Cynodon dactylon): 0.5284552845528455
+    F1 (Class Dactylis glomerata): 0.18945868945868946
+    F1 (Class Holcus lanatus): 0.3301931229392369
+    F1 (Class Lolium perenne): 0.18724921979491752
+    F1 (Class Phleum pratense): 0.19209914794732766
+    F1 (Class Plantago lanceolata): 0.23956326268464997
+    F1 (Class Poa pratensis): 0.25754680932365304
+    F1 (Class Quercus ilex): 0.6065340909090909
+    F1 (Macro): 0.3590212064376669
+    Kappa: 0.28450833523759667
+    Overall Accuracy: 0.3403041825095057
+    Precision (Macro): 0.34502766561478376
+    Recall (Macro): 0.4263411263339031
+  train:
+    F1 (Class Alnus glutinosa): 0.5752227265086569
+    F1 (Class Ambrosia artemisiifolia): 0.7242647058823529
+    F1 (Class Artemisia vulgaris): 0.6440071556350626
+    F1 (Class Betula pendula): 0.513049612038561
+    F1 (Class Castanea sativa): 0.5829124579124579
+    F1 (Class Corylus avellana): 0.5997177798682972
+    F1 (Class Cynodon dactylon): 0.6804942630185349
+    F1 (Class Dactylis glomerata): 0.30483158055174514
+    F1 (Class Holcus lanatus): 0.4603207236842105
+    F1 (Class Lolium perenne): 0.38445654214379577
+    F1 (Class Phleum pratense): 0.4867141931302657
+    F1 (Class Plantago lanceolata): 0.33911368015414256
+    F1 (Class Poa pratensis): 0.43231727302523765
+    F1 (Class Quercus ilex): 0.7413632119514473
+    F1 (Macro): 0.5334847075360548
+    Kappa: 0.46103514290328473
+    Overall Accuracy: 0.5026887561108093
+    Precision (Macro): 0.5126128257171652
+    Recall (Macro): 0.6355423547276153

@@ -1,0 +1,15 @@
+boosting_type: gbdt
+class_weight: balanced
+colsample_bytree: 0.7844281269877821
+learning_rate: 0.028466420683991685
+max_depth: 5
+min_child_samples: 21
+min_split_gain: 0.26216436934942333
+n_estimators: 1500
+n_jobs: 8
+num_leaves: 40
+reg_alpha: 0.27924678598035346
+reg_lambda: 1.7533651538047106
+subsample: 0.6654149488066843
+subsample_freq: 1
+verbose: -1

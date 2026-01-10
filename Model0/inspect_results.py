@@ -58,7 +58,7 @@ def load_results_as_dataframe(yml_path: str | Path, year: str) -> pd.DataFrame:
     # 创建DataFrame，列名包含年份
     df = pd.DataFrame({
         f"{year}_test": test_data,
-        # f"{year}_train": train_data
+        f"{year}_train": train_data
     })
     
     return df
