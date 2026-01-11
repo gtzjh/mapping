@@ -2,6 +2,7 @@
 import json
 import pandas as pd
 from sklearn.pipeline import Pipeline
+from pathlib import Path
 
 from mymodels._data_loader import MyDataLoader
 from mymodels._estimator import MyEstimator
@@ -121,31 +122,68 @@ if __name__ == "__main__":
     DATA = filter_by_coordinate_uncertainty(DATA, max_uncertainty=15.0)
     DATA = filter_by_year(DATA, year_range=(2017, 2024))
     DATA = remove_empty_records(DATA)
-    DATA = filter_species_by_threshold(DATA, min_records_per_year=900)
+    DATA = filter_species_by_threshold(DATA, min_records_per_year=200)
 
     stats = describe_data(DATA, show_crosstab=False)
     print(stats)
-    # print(DATA)
+    print(DATA)
 
-    for y in [2017, 2018, 2019, 2020, 2021, 2022, 2023, 2024]:
-        input_data = DATA[DATA['year'] == y]
-        print(input_data)
+    # 筛选年份或组合年份
+    for YEAR in [
+        # 单年份
+        2017, 2018, 2019, 2020, 2021, 2022, 2023, 2024,
+        # 组合年份
+        # (2017, 2018, 2019), (2018, 2019, 2020), (2019, 2020, 2021), (2020, 2021, 2022), (2021, 2022, 2023), (2022, 2023, 2024),
+        # (2017, 2018, 2019, 2020), (2018, 2019, 2020, 2021), (2019, 2020, 2021, 2022), (2020, 2021, 2022, 2023), (2021, 2022, 2023, 2024), 
+        # (2017, 2018, 2019, 2020, 2021), (2018, 2019, 2020, 2021, 2022), (2019, 2020, 2021, 2022, 2023), (2020, 2021, 2022, 2023, 2024),
+        # (2017, 2018, 2019, 2020, 2021, 2022), (2018, 2019, 2020, 2021, 2022, 2023), (2019, 2020, 2021, 2022, 2023, 2024),
+        # (2017, 2018, 2019, 2020, 2021, 2022, 2023), (2018, 2019, 2020, 2021, 2022, 2023, 2024),
+        # (2017, 2018, 2019, 2020, 2021, 2022, 2023, 2024),
+    ]:
+        # 筛选模型
+        for MODEL_NAME in [
+            "rfc", 
+            "xgbc", 
+            # "lgbc", 
+            "catc"
+        ]:
+            if isinstance(YEAR, int):
+                input_data = DATA[DATA['year'] == YEAR]
+                # 单年份用数字表示
+                YEAR_NAME = str(YEAR)
+            elif isinstance(YEAR, tuple):
+                input_data = DATA[DATA['year'].isin(YEAR)]
+                # 组合年份用下划线连接 (首年_末年)
+                YEAR_NAME = f"{str(YEAR[0])}-{str(YEAR[-1])}"
 
-        mymodel = MyModel(random_state=42)
-        
-        mymodel.load(
-            model_name="lgbc",
-            input_data=input_data,
-            y="species",
-            x_list=["latitude", "longitude"] + [f"A{i:02d}" for i in range(64)],  # 波段 + 经纬度
-            test_ratio=0.3,
-            stratify=True,
-            model_configs_path="Model0/configs.yml",
-            results_dir=f"Model0/results/{str(y)}/",
-        ).run(
-            strategy="tpe",
-            cv=5,
-            trials=200,
-            n_jobs=5,
-            direction="maximize",
-        )
+            # 结果目录
+            RESULTS_DIR = f"Model0/results/{YEAR_NAME}_{MODEL_NAME}/"
+            print(RESULTS_DIR)
+
+            try:
+                mymodel = MyModel(random_state=42)
+                mymodel.load(
+                    model_name=MODEL_NAME,
+                    input_data=input_data,
+                    y="species",
+                    x_list=["latitude", "longitude"] + [f"A{i:02d}" for i in range(64)],  # 波段 + 经纬度
+                    test_ratio=0.3,
+                    stratify=True,
+                    model_configs_path="Model0/configs.yml",
+                    results_dir=RESULTS_DIR,
+                ).run(
+                    strategy="tpe",
+                    cv=5,
+                    trials=200,
+                    n_jobs=5,
+                    direction="maximize",
+                )
+            except Exception as e:
+                # 创建目录（如果不存在）
+                Path(RESULTS_DIR).mkdir(parents=True, exist_ok=True)
+                
+                # 将错误信息写入日志文件
+                log_path = Path(RESULTS_DIR) / "log.txt"
+                log_path.write_text(str(e), encoding="utf-8")
+                
+                print(f"Error occurred for {YEAR_NAME}_{MODEL_NAME}. Log saved to {log_path}")

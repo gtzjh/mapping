@@ -280,14 +280,13 @@ def describe_data(
 
 
 if __name__ == '__main__':
-    print("开始加载GSE数据...")
     df = pd.read_csv('data/GSE/data.csv', encoding='utf-8')
 
     # 数据清洗和筛选
     df = filter_by_coordinate_uncertainty(df, max_uncertainty=15.0)
     df = filter_by_year(df, year_range=(2017, 2024))
     df = remove_empty_records(df)
-    df = filter_species_by_threshold(df, min_records_per_year=900)
+    df = filter_species_by_threshold(df, min_records_per_year=200)
 
     # 查看统计信息
     stats = describe_data(df, show_crosstab=True)
