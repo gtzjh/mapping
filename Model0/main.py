@@ -145,7 +145,7 @@ if __name__ == "__main__":
         ).run(
             strategy="tpe",
             cv=5,
-            trials=100,
+            trials=200,
             n_jobs=5,
             direction="maximize",
         )

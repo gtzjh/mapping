@@ -58,7 +58,7 @@ def load_results_as_dataframe(yml_path: str | Path, year: str) -> pd.DataFrame:
     # 创建DataFrame，列名包含年份
     df = pd.DataFrame({
         f"{year}_test": test_data,
-        f"{year}_train": train_data
+        # f"{year}_train": train_data
     })
     
     return df
@@ -67,7 +67,7 @@ def load_results_as_dataframe(yml_path: str | Path, year: str) -> pd.DataFrame:
 results_df = None
 for year in range(2017, 2025):  # 2017-2024
     year_df = load_results_as_dataframe(
-        f"Model0/results/20260109/{year}/evaluation/accuracy.yml", 
+        f"Model0/results/20260110/{year}/evaluation/accuracy.yml", 
         year=year
     )
     if results_df is None:
