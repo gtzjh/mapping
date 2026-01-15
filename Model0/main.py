@@ -1,8 +1,11 @@
 """Machine Learning Pipeline for model training, evaluation and optimization."""
 import json
+import yaml
 import pandas as pd
 from sklearn.pipeline import Pipeline
 from pathlib import Path
+from sklearn.model_selection import train_test_split
+from autogluon.tabular import TabularPredictor
 
 from mymodels._data_loader import MyDataLoader
 from mymodels._estimator import MyEstimator
@@ -133,57 +136,115 @@ if __name__ == "__main__":
         # 单年份
         2017, 2018, 2019, 2020, 2021, 2022, 2023, 2024,
         # 组合年份
-        # (2017, 2018, 2019), (2018, 2019, 2020), (2019, 2020, 2021), (2020, 2021, 2022), (2021, 2022, 2023), (2022, 2023, 2024),
-        # (2017, 2018, 2019, 2020), (2018, 2019, 2020, 2021), (2019, 2020, 2021, 2022), (2020, 2021, 2022, 2023), (2021, 2022, 2023, 2024), 
-        # (2017, 2018, 2019, 2020, 2021), (2018, 2019, 2020, 2021, 2022), (2019, 2020, 2021, 2022, 2023), (2020, 2021, 2022, 2023, 2024),
-        # (2017, 2018, 2019, 2020, 2021, 2022), (2018, 2019, 2020, 2021, 2022, 2023), (2019, 2020, 2021, 2022, 2023, 2024),
-        # (2017, 2018, 2019, 2020, 2021, 2022, 2023), (2018, 2019, 2020, 2021, 2022, 2023, 2024),
-        # (2017, 2018, 2019, 2020, 2021, 2022, 2023, 2024),
+        (2022, 2023, 2024),                                # 把结果归到2023年
+        (2020, 2021, 2022, 2023, 2024),                    # 当成所有年份
+        # (2019, 2020, 2021, 2022, 2023, 2024),              # 当成所有年份
+        # (2018, 2019, 2020, 2021, 2022, 2023, 2024),        # 当成所有年份
+        # (2017, 2018, 2019, 2020, 2021, 2022, 2023, 2024),  # 当成所有年份
     ]:
+        # 根据年份筛选数据
+        if isinstance(YEAR, int):
+            input_data = DATA[DATA['year'] == YEAR]
+            # 单年份用数字表示
+            YEAR_NAME = str(YEAR)
+        elif isinstance(YEAR, tuple):
+            input_data = DATA[DATA['year'].isin(YEAR)]
+            # 组合年份用下划线连接 (首年_末年)
+            YEAR_NAME = f"{str(YEAR[0])}-{str(YEAR[-1])}"
+        
+        # 去除重复地理记录的数据
+        input_data = input_data.drop_duplicates(subset=["species", "latitude", "longitude"])
+        
+        '''
         # 筛选模型
         for MODEL_NAME in [
             "rfc", 
             "xgbc", 
-            # "lgbc", 
+            "lgbc", 
             "catc"
         ]:
-            if isinstance(YEAR, int):
-                input_data = DATA[DATA['year'] == YEAR]
-                # 单年份用数字表示
-                YEAR_NAME = str(YEAR)
-            elif isinstance(YEAR, tuple):
-                input_data = DATA[DATA['year'].isin(YEAR)]
-                # 组合年份用下划线连接 (首年_末年)
-                YEAR_NAME = f"{str(YEAR[0])}-{str(YEAR[-1])}"
-
             # 结果目录
-            RESULTS_DIR = f"Model0/results/{YEAR_NAME}_{MODEL_NAME}/"
+            RESULTS_DIR = f"Results_mymodels/{YEAR_NAME}_{MODEL_NAME}/"
             print(RESULTS_DIR)
 
-            try:
-                mymodel = MyModel(random_state=42)
-                mymodel.load(
-                    model_name=MODEL_NAME,
-                    input_data=input_data,
-                    y="species",
-                    x_list=["latitude", "longitude"] + [f"A{i:02d}" for i in range(64)],  # 波段 + 经纬度
-                    test_ratio=0.3,
-                    stratify=True,
-                    model_configs_path="Model0/configs.yml",
-                    results_dir=RESULTS_DIR,
-                ).run(
-                    strategy="tpe",
-                    cv=5,
-                    trials=200,
-                    n_jobs=5,
-                    direction="maximize",
-                )
-            except Exception as e:
-                # 创建目录（如果不存在）
-                Path(RESULTS_DIR).mkdir(parents=True, exist_ok=True)
-                
-                # 将错误信息写入日志文件
-                log_path = Path(RESULTS_DIR) / "log.txt"
-                log_path.write_text(str(e), encoding="utf-8")
-                
-                print(f"Error occurred for {YEAR_NAME}_{MODEL_NAME}. Log saved to {log_path}")
+            mymodel = MyModel(random_state=42)
+            mymodel.load(
+                model_name=MODEL_NAME,
+                input_data=input_data,
+                y="species",
+                x_list=["latitude", "longitude"] + [f"A{i:02d}" for i in range(64)],  # 波段 + 经纬度
+                test_ratio=0.3,
+                stratify=True,
+                model_configs_path="Model0/configs.yml",
+                results_dir=RESULTS_DIR,
+            ).run(
+                strategy="tpe",
+                cv=5,
+                trials=200,
+                n_jobs=5,
+                direction="maximize",
+            )
+        '''
+
+        """使用Autogluon训练模型"""
+        # 准备结果目录
+        RESULTS_DIR = Path(f"Results_autogluon/{YEAR_NAME}/")
+
+        # 划分数据集
+        y_name = "species"
+        X_list = ["latitude", "longitude"] + [f"A{i:02d}" for i in range(64)]
+        X_train, X_test, y_train, y_test = train_test_split(
+            input_data[X_list],
+            input_data[y_name],
+            test_size=0.3,
+            random_state=42,
+            shuffle=True,
+            stratify=input_data[y_name],
+        )
+        # 训练集和测试集分开合并
+        data_train = X_train.join(y_train, how="left").sample(1000)
+        data_test = X_test.join(y_test, how="left")
+
+        # 使用autogluon训练
+        label = y_train.name
+        predictor = TabularPredictor(
+            label=label,
+            problem_type="multiclass",
+            eval_metric="f1_macro",
+            path=RESULTS_DIR,
+            verbosity=1
+        ).fit(
+            data_train,
+            # presets='best_quality',
+            time_limit=120,
+            excluded_model_types=['TABPFNV2', 'FASTAI', 'AG_AUTOMM'],
+            # hyperparameter_tune_kwargs="auto"
+        )
+
+        # 评估模型精度
+        evaluate_dict = predictor.evaluate(data_test)
+        evaluate_dict = {k: float(v) for k, v in evaluate_dict.items()}
+        
+        # 获取每个类别的F1分数
+        from sklearn.metrics import f1_score, classification_report
+        y_pred = predictor.predict(data_test)
+        y_true = data_test[label]
+        
+        # 计算每个类别的F1分数
+        per_class_f1 = f1_score(y_true, y_pred, average=None, zero_division=0)
+        classes = sorted(y_true.unique())
+        
+        # 添加每个类别的F1分数到评估字典
+        for cls, f1_val in zip(classes, per_class_f1):
+            evaluate_dict[f"F1_class_{cls}"] = float(f1_val)
+        
+        # 打印分类报告（可选，便于查看详细信息）
+        print("\n=== Classification Report ===")
+        print(classification_report(y_true, y_pred, zero_division=0))
+        print("\n=== Evaluation Metrics ===")
+        print(evaluate_dict)
+
+        # 保存结果
+        with open(RESULTS_DIR.joinpath("accuracy.yml"), 'w', encoding = "utf-8") as file:
+            yaml.dump(evaluate_dict, file, allow_unicode=True)
+

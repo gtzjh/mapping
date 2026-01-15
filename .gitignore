@@ -3,7 +3,8 @@
 .DS_Store
 .vscode
 data/
-nohup.out
+Results_mymodels/
+Results_autogluon/
 
 # Byte-compiled / optimized / DLL files
 __pycache__/

@@ -5,29 +5,22 @@ rfc:  # RandomForestClassifier
   PARAM_SPACE:
     n_estimators:
       type: integer
-      values: {min: 100, max: 1000, step: 100}
-    criterion:
-      type: categorical
-      values: ["gini", "entropy", "log_loss"]
+      values: {min: 500, max: 5000, step: 500}
     max_depth:
       type: integer
       values: {min: 3, max: 10}
     min_samples_leaf:
       type: integer
       values: {min: 5, max: 20, step: 1}
-    min_samples_split:
-      type: integer
-      values: {min: 5, max: 20, step: 1}
     max_features:
       type: float
       values: {min: 0.3, max: 0.8, step: 0.1}
-    bootstrap:
-      type: categorical
-      values: [true]
   STATIC_PARAMS:
     verbose: 0
     n_jobs: 8
     class_weight: balanced
+    criterion: gini
+    bootstrap: true
   SHAP_EXPLAINER_TYPE: tree
   SAVE_TYPE: joblib
 
@@ -44,37 +37,27 @@ xgbc:  # XGBClassifier
       values: {min: 0.005, max: 0.1, log: true}
     n_estimators:
       type: integer
-      values: {min: 100, max: 1000, step: 100}
+      values: {min: 500, max: 5000, step: 500}
     subsample:
       type: float
       values: {min: 0.6, max: 0.9, step: 0.1}
     colsample_bytree:
       type: float
       values: {min: 0.5, max: 0.8, step: 0.1}
-    colsample_bylevel:
-      type: float
-      values: {min: 0.5, max: 0.8, step: 0.1}
     min_child_weight:
       type: integer
       values: {min: 3, max: 20}
-    gamma:
-      type: float
-      values: {min: 0.1, max: 2.0, step: 0.1}
-    reg_alpha:
-      type: float
-      values: {min: 0.1, max: 20.0, log: true}
     reg_lambda:
       type: float
       values: {min: 0.1, max: 20.0, log: true}
-    tree_method:
-      type: categorical
-      values: ["hist"]
   STATIC_PARAMS:
     booster: gbtree
     enable_categorical: false
     verbosity: 0
     n_jobs: 8
     max_delta_step: 1
+    tree_method: hist
+    gamma: 0
   SHAP_EXPLAINER_TYPE: tree
   SAVE_TYPE: json
 
@@ -86,41 +69,32 @@ lgbc:  # LGBMClassifier
     num_leaves:
       type: integer
       values: {min: 15, max: 63}
-    max_depth:
-      type: integer
-      values: {min: 3, max: 8}
     learning_rate:
       type: float
       values: {min: 0.005, max: 0.1, log: true}
     n_estimators:
       type: integer
-      values: {min: 100, max: 1000, step: 100}
+      values: {min: 500, max: 5000, step: 500}
     min_child_samples:
       type: integer
       values: {min: 20, max: 150}
     subsample:
       type: float
       values: {min: 0.6, max: 0.9, step: 0.1}
-    subsample_freq:
-      type: integer
-      values: {min: 1, max: 7}
     colsample_bytree:
       type: float
       values: {min: 0.5, max: 0.8}
-    reg_alpha:
-      type: float
-      values: {min: 0.1, max: 20.0, log: true}
     reg_lambda:
       type: float
       values: {min: 0.1, max: 20.0, log: true}
-    min_split_gain:
-      type: float
-      values: {min: 0.1, max: 1.0}
   STATIC_PARAMS:
     boosting_type: gbdt
     verbose: -1
     n_jobs: 8
     class_weight: balanced
+    max_depth: -1
+    subsample_freq: 1
+    min_split_gain: 0
   SHAP_EXPLAINER_TYPE: tree
   SAVE_TYPE: txt
 
@@ -131,7 +105,7 @@ catc:  # CatBoostClassifier
   PARAM_SPACE:
     iterations:
       type: integer
-      values: {min: 100, max: 1000, step: 100}
+      values: {min: 500, max: 5000, step: 500}
     learning_rate:
       type: float
       values: {min: 0.005, max: 0.1, log: true}
@@ -141,18 +115,6 @@ catc:  # CatBoostClassifier
     l2_leaf_reg:
       type: float
       values: {min: 3.0, max: 50.0, log: true}
-    bagging_temperature:
-      type: float
-      values: {min: 0.5, max: 1.0}
-    random_strength:
-      type: float
-      values: {min: 0.5, max: 2.0}
-    border_count:
-      type: integer
-      values: {min: 32, max: 128}
-    grow_policy:
-      type: categorical
-      values: ["SymmetricTree", "Depthwise"]
     min_data_in_leaf:
       type: integer
       values: {min: 10, max: 100}
@@ -162,5 +124,9 @@ catc:  # CatBoostClassifier
     train_dir: null
     thread_count: 8
     auto_class_weights: Balanced
+    bagging_temperature: 1
+    random_strength: 1
+    border_count: 128
+    grow_policy: SymmetricTree
   SHAP_EXPLAINER_TYPE: tree
   SAVE_TYPE: cbm
