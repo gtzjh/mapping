@@ -5,7 +5,7 @@ rfc:  # RandomForestClassifier
   PARAM_SPACE:
     n_estimators:
       type: integer
-      values: {min: 500, max: 5000, step: 500}
+      values: {min: 500, max: 5000, step: 250}
     max_depth:
       type: integer
       values: {min: 3, max: 10}
@@ -17,7 +17,7 @@ rfc:  # RandomForestClassifier
       values: {min: 0.3, max: 0.8, step: 0.1}
   STATIC_PARAMS:
     verbose: 0
-    n_jobs: 8
+    n_jobs: 6
     class_weight: balanced
     criterion: gini
     bootstrap: true
@@ -37,7 +37,7 @@ xgbc:  # XGBClassifier
       values: {min: 0.005, max: 0.1, log: true}
     n_estimators:
       type: integer
-      values: {min: 500, max: 5000, step: 500}
+      values: {min: 500, max: 5000, step: 250}
     subsample:
       type: float
       values: {min: 0.6, max: 0.9, step: 0.1}
@@ -54,7 +54,7 @@ xgbc:  # XGBClassifier
     booster: gbtree
     enable_categorical: false
     verbosity: 0
-    n_jobs: 8
+    n_jobs: 6
     max_delta_step: 1
     tree_method: hist
     gamma: 0
@@ -74,7 +74,7 @@ lgbc:  # LGBMClassifier
       values: {min: 0.005, max: 0.1, log: true}
     n_estimators:
       type: integer
-      values: {min: 500, max: 5000, step: 500}
+      values: {min: 500, max: 5000, step: 250}
     min_child_samples:
       type: integer
       values: {min: 20, max: 150}
@@ -90,7 +90,7 @@ lgbc:  # LGBMClassifier
   STATIC_PARAMS:
     boosting_type: gbdt
     verbose: -1
-    n_jobs: 8
+    n_jobs: 6
     class_weight: balanced
     max_depth: -1
     subsample_freq: 1
@@ -105,7 +105,7 @@ catc:  # CatBoostClassifier
   PARAM_SPACE:
     iterations:
       type: integer
-      values: {min: 500, max: 5000, step: 500}
+      values: {min: 500, max: 5000, step: 250}
     learning_rate:
       type: float
       values: {min: 0.005, max: 0.1, log: true}
@@ -122,7 +122,7 @@ catc:  # CatBoostClassifier
     verbose: 0
     allow_writing_files: false
     train_dir: null
-    thread_count: 8
+    thread_count: 6
     auto_class_weights: Balanced
     bagging_temperature: 1
     random_strength: 1

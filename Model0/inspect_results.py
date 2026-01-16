@@ -64,16 +64,109 @@ def load_results_as_dataframe(yml_path: str | Path, year: str) -> pd.DataFrame:
     return df
 
 
-results_df = None
-for year in range(2017, 2025):  # 2017-2024
-    year_df = load_results_as_dataframe(
-        f"Model0/results/20260110/{year}/evaluation/accuracy.yml", 
-        year=year
-    )
-    if results_df is None:
-        results_df = year_df
-    else:
-        results_df = results_df.merge(year_df, left_index=True, right_index=True)
+def load_results_as_dataframe2(
+    base_dir: str | Path = "Results_mymodels/20260115/"
+) -> pd.DataFrame:
+    """
+    读取指定目录下所有年份和模型的yml结果文件，合并为一个DataFrame。
+    
+    目录结构应为：
+    base_dir/
+        ├── {year}_{model}/
+        │   └── evaluation/
+        │       └── accuracy.yml
+    
+    Args:
+        base_dir: 结果目录的路径（字符串或Path对象），默认为"Results_mymodels/20260115/"
+    
+    Returns:
+        DataFrame，index为各个指标名称，列为"{year}_{model}_test"格式
+        列按照年份和模型名排序
+    
+    Raises:
+        FileNotFoundError: 如果基础目录不存在
+        ValueError: 如果目录名格式不符合"{year}_{model}"格式
+    
+    Example:
+        >>> df = load_results_as_dataframe2()
+        >>> print(df.columns)
+        Index(['2017_catc_test', '2017_rfc_test', '2017_xgbc_test', ...], dtype='object')
+        >>> print(df.index)
+        Index(['F1 (Class Alnus glutinosa)', 'F1 (Class Ambrosia artemisiifolia)', ...])
+    """
+    base_dir = Path(base_dir)
+    
+    if not base_dir.exists():
+        raise FileNotFoundError(f"目录不存在: {base_dir}")
+    
+    # 存储所有结果的字典，key为列名，value为数据
+    all_results = {}
+    
+    # 遍历base_dir下的所有子目录
+    subdirs = [d for d in base_dir.iterdir() if d.is_dir()]
+    
+    # 按照年份和模型名排序
+    subdirs.sort()
+    
+    for subdir in subdirs:
+        dir_name = subdir.name
+        
+        # 解析目录名，格式应为 "{year}_{model}"
+        parts = dir_name.split('_', 1)
+        if len(parts) != 2:
+            print(f"警告: 跳过格式不符的目录 {dir_name}")
+            continue
+        
+        year, model_name = parts
+        
+        # 检查年份是否为数字
+        if not year.isdigit():
+            print(f"警告: 跳过年份格式不正确的目录 {dir_name}")
+            continue
+        
+        # 构建yml文件路径
+        yml_path = subdir / "evaluation" / "accuracy.yml"
+        
+        if not yml_path.exists():
+            print(f"警告: 文件不存在，跳过 {yml_path}")
+            continue
+        
+        try:
+            # 读取yml文件
+            with open(yml_path, 'r', encoding='utf-8') as f:
+                results = yaml.safe_load(f)["model"]
+            
+            # 提取test数据
+            test_data = results.get('test')
+            
+            if test_data is None:
+                print(f"警告: {yml_path} 缺少'test'键，跳过")
+                continue
+            
+            # 添加到结果字典
+            col_name = f"{year}_{model_name}_test"
+            all_results[col_name] = test_data
+            
+        except Exception as e:
+            print(f"警告: 读取 {yml_path} 时发生错误: {e}")
+            continue
+    
+    if not all_results:
+        raise ValueError(f"在 {base_dir} 中没有找到有效的结果文件")
+    
+    # 创建DataFrame
+    df = pd.DataFrame(all_results)
+    
+    return df
 
-print(results_df)
 
+# 使用新函数加载所有年份和模型的结果
+results_df = load_results_as_dataframe2("Results_mymodels/20260115/")
+
+# 计算每一行的均值
+results_df['mean'] = results_df.mean(axis=1)
+
+print(results_df[['mean']].sort_values(by='mean', ascending=False))
+# print(f"\n数据形状: {results_df.shape}")
+# print(f"列数: {len(results_df.columns)}")
+# print(f"指标数: {len(results_df.index)}")
