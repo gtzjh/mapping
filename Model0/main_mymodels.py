@@ -14,6 +14,7 @@ from data_loader import (
     filter_by_year,
     remove_empty_records,
     filter_species_by_threshold,
+    filter_species_by_list,
     describe_data
 )
 
@@ -122,6 +123,7 @@ if __name__ == "__main__":
     DATA = filter_by_year(DATA, year_range=(2017, 2024))
     DATA = remove_empty_records(DATA)
     DATA = filter_species_by_threshold(DATA, min_records_per_year=200)
+    DATA = filter_species_by_list(DATA)
 
     stats = describe_data(DATA, show_crosstab=False)
     print(stats)

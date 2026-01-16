@@ -6,10 +6,10 @@
 - 删除波段列中有空值的记录
 - 按物种记录数阈值筛选
 - 描述性统计和物种×年份交叉分析
+- 筛选物种
 """
 
 from typing import Any
-
 import pandas as pd
 
 
@@ -279,6 +279,22 @@ def describe_data(
     return stats['crosstab']
 
 
+def filter_species_by_list(
+    data: pd.DataFrame,
+) -> pd.DataFrame:
+    """筛选物种列表中的物种。
+
+    排除在 species_list 中的物种。
+    """
+    # 部分草本植物光谱特征不明显，识别难度极大，暂不考虑
+    species_list = [
+        "Parietaria judaica", "Plantago lanceolata", "Poa pratensis",
+        "Phleum pratense", "Dactylis glomerata", "Lolium perenne"
+    ]
+
+    return data[~data['species'].isin(species_list)]
+
+
 if __name__ == '__main__':
     df = pd.read_csv('data/GSE/data.csv', encoding='utf-8')
 
@@ -287,6 +303,7 @@ if __name__ == '__main__':
     df = filter_by_year(df, year_range=(2017, 2024))
     df = remove_empty_records(df)
     df = filter_species_by_threshold(df, min_records_per_year=200)
+    df = filter_species_by_list(df)
 
     # 查看统计信息
     stats = describe_data(df, show_crosstab=True)
