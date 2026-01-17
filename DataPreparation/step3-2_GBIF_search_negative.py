@@ -19,20 +19,19 @@ from utils.Proxy import get_proxies
 
 
 # =================================================================================================
-MAX_WORKERS = 100                              # 线程池最大工作线程数，使用代理时可以设置较大值
-WAIT = 0.1  # 不使用代理时每次执行fetch_occurrences_page()后距离下一次执行需要间隔的最小时间，只有在MAX_WORKERS=1时生效
+"""运行配置"""
+MAX_WORKERS = 130                               # 线程池最大工作线程数
+USE_PROXY = True                                # 是否使用代理
+FETCH_RETRY = 3                                # 获取观测记录的重试次数：最好在3以上，不建议超过5
+
+"""文件存储"""
 ISO_CODE_PATH = "data/ISO_3166-1_alpha-2.csv"  # ISO国家代码文件
 DF_PATH = "data/list_species.csv"  # 加载物种数据库 CSV 文件
 GEOLOCATIONS_DIR = "data/Geolocations"         # 地理位置数据目录
-USE_PROXY = False                              # 是否使用代理
-FETCH_RETRY = 6                                # 获取观测记录的重试次数：最好在3以上，不建议超过5
+
 
 """创建存储目录"""
 Path(GEOLOCATIONS_DIR).mkdir(parents=True, exist_ok=True)
-
-"""使用代理的时候不需要等待"""
-if USE_PROXY:
-    WAIT = 0
 
 """配置 logging 输出到控制台"""
 logging.basicConfig(
@@ -111,7 +110,7 @@ def load_fetched_progress():
 
 @retry(
     stop=stop_after_attempt(FETCH_RETRY),
-    wait=wait_fixed(1)
+    wait=wait_fixed(0.1)
 )
 def search_occurrences(species_key, country_code):
     """检查指定物种在指定国家是否存在观测记录。
@@ -199,10 +198,6 @@ def process_query(specie_key, country_code, progress_file):
         
         # 写入到日志中
         logger.info(f"Species key: {specie_key} in {country_code} has data: {has_data}")
-        
-        # 如果需要等待（不使用代理且MAX_WORKERS=1时），则等待
-        if WAIT > 0 and MAX_WORKERS == 1:
-            time.sleep(WAIT)
         
         return (specie_key, country_code, True, None)
         
