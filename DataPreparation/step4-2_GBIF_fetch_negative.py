@@ -85,8 +85,6 @@ def get_dataset_info(dataset_key):
 
 def process_species(specie_key, code, output_file_path, progress_file):
     """处理单个物种：获取观测记录并保存"""
-
-    # time.sleep(random.uniform(6.0, 12.0))
     if not pd.notna(specie_key):
         logger.warning(f"Invalid species key: {specie_key}")
         return
@@ -149,7 +147,7 @@ def process_species(specie_key, code, output_file_path, progress_file):
                         dataset_key = futures[future]
                         logger.warning(f"Failed to get dataset info for {dataset_key}: {e}")
         
-        # 去重并构建数据（按物种键+坐标+年份+数据源去重）
+        # 去重并构建数据（按物种键+坐标+年份去重）
         seen_records = set()
         records = []
         for result in valid_results:
@@ -209,11 +207,11 @@ def process_species(specie_key, code, output_file_path, progress_file):
 
 def main():
     """根据物种-国家组合获取观测记录"""
-    # 读取step1进度文件
+    # 读取step3-2进度文件
     progress_search = f'{GEOLOCATIONS_DIR}/negative_progress_search.csv'
     if not Path(progress_search).exists():
         logger.error(f"Progress file not found: {progress_search}")
-        logger.error("Please run step1 first")
+        logger.error("Please run step3-2_GBIF_search_negative.py first")
         return None
     
     df_step1 = pd.read_csv(progress_search, keep_default_na=False, encoding='utf-8')
@@ -221,7 +219,7 @@ def main():
     logger.info(f"Found {len(df_with_data)} species-country records with data")
     
     if len(df_with_data) == 0:
-        logger.warning("No data found in step1 `progress_search.csv` file")
+        logger.warning("No data found in step1 `negative_progress_search.csv` file")
         return None
     
     # 加载上次查找的进度

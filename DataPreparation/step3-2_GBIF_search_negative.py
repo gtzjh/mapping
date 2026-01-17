@@ -6,7 +6,6 @@ sys.path.append(str(Path(__file__).resolve().parent.parent))
 
 import logging
 import threading
-import time
 from itertools import product
 from concurrent.futures import ThreadPoolExecutor, as_completed
 
@@ -20,13 +19,13 @@ from utils.Proxy import get_proxies
 
 # =================================================================================================
 """运行配置"""
-MAX_WORKERS = 130                               # 线程池最大工作线程数
-USE_PROXY = True                                # 是否使用代理
-FETCH_RETRY = 3                                # 获取观测记录的重试次数：最好在3以上，不建议超过5
+MAX_WORKERS = 150  # 线程池最大工作线程数
+USE_PROXY = True   # 是否使用代理
+FETCH_RETRY = 3    # 获取观测记录的重试次数：最好在3以上，不建议超过5
 
 """文件存储"""
 ISO_CODE_PATH = "data/ISO_3166-1_alpha-2.csv"  # ISO国家代码文件
-DF_PATH = "data/list_species.csv"  # 加载物种数据库 CSV 文件
+DF_PATH = "data/list_species.csv"              # 加载物种数据库 CSV 文件
 GEOLOCATIONS_DIR = "data/Geolocations"         # 地理位置数据目录
 
 
