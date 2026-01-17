@@ -1,7 +1,4 @@
-"""
-使用小象代理，选择 5并发/s，1天内可以爬完
-一定要在读取的csv的时候设置 `, keep_default_na=False, encoding='utf-8'`，否则 NA 会被当成空值
-"""
+"""查询负样本"""
 
 import sys
 from pathlib import Path
@@ -22,10 +19,10 @@ from utils.Proxy import get_proxies
 
 
 # =================================================================================================
-MAX_WORKERS = 15                               # 线程池最大工作线程数，使用代理时可以设置较大值
+MAX_WORKERS = 100                              # 线程池最大工作线程数，使用代理时可以设置较大值
 WAIT = 0.1  # 不使用代理时每次执行fetch_occurrences_page()后距离下一次执行需要间隔的最小时间，只有在MAX_WORKERS=1时生效
 ISO_CODE_PATH = "data/ISO_3166-1_alpha-2.csv"  # ISO国家代码文件
-DF_PATH = "data/allergen_data_speciesKey.csv"  # 加载物种数据库 CSV 文件
+DF_PATH = "data/list_species.csv"  # 加载物种数据库 CSV 文件
 GEOLOCATIONS_DIR = "data/Geolocations"         # 地理位置数据目录
 USE_PROXY = False                              # 是否使用代理
 FETCH_RETRY = 6                                # 获取观测记录的重试次数：最好在3以上，不建议超过5
@@ -58,37 +55,44 @@ PROGRESS_CACHE = set()  # 用于缓存已写入的记录，避免重复
 def get_queries():
     """生成所有需要查询的物种-国家组合。
     
-    通过加载致敏物种清单和ISO国家代码列表，生成两者的笛卡尔积，
+    通过加载所有物种清单，筛选出与【致敏物种】同属但非致敏的物种，再与ISO国家代码列表生成笛卡尔积，
     用于后续批量查询GBIF数据库中每个物种在各个国家的观测记录。
-    
-    Returns:
-        list of tuple: 元组列表，每个元组包含 (species_key, country_code)。
-            - species_key (int): GBIF物种键值
-            - country_code (str): ISO 3166-1 alpha-2国家代码
-    
-    Example:
-        >>> queries = get_queries()
-        >>> print(queries[:2])
-        [(2882482, 'US'), (2882482, 'CN')]
     """
-    # 加载致敏物种清单并去重
-    specie_df = pd.read_csv(DF_PATH, encoding="utf-8")
-    specie_list = specie_df['speciesKey'].drop_duplicates().tolist()
+    # 加载【所有物种】数据（包含genusKey）
+    all_species_df = pd.read_csv(DF_PATH, encoding="utf-8")
+
+    # 加载【致敏物种】数据
+    allergenic_species_df = pd.read_csv("data/allergen_data_speciesKey.csv", encoding="utf-8")
+    
+    # 获取【致敏物种】的speciesKey集合
+    allergenic_species_set = set(allergenic_species_df["speciesKey"].tolist())
+    
+    # 获取【致敏物种】的genusKey集合
+    allergenic_genus_set = set(allergenic_species_df["genusKey"].tolist())
+
+    # 筛选出与【致敏物种】【同属】的所有物种
+    same_genus_df = all_species_df[all_species_df["genusKey"].isin(allergenic_genus_set)]
+    
+    # 从同属物种中排除【致敏物种】，得到负样本
+    negative_species_list = [
+        species_key for species_key in same_genus_df["speciesKey"].tolist()
+        if species_key not in allergenic_species_set
+    ]
 
     # 加载国家或地区代码
-    code_list = pd.read_csv(ISO_CODE_PATH, encoding='utf-8', keep_default_na=False)['Code'].tolist()
+    country_code_list = pd.read_csv(ISO_CODE_PATH, encoding='utf-8', keep_default_na=False)['Code'].tolist()
 
     # 使用 itertools.product 创建物种和国家代码的笛卡尔积，每个组合保存为元组
     # 转换为 set 再转回 list 确保完全去重
-    combined_data = list(set(product(specie_list, code_list)))
+    query_data = list(set(product(negative_species_list, country_code_list)))
 
-    return combined_data
+    return query_data
 
 
 def load_fetched_progress():
     """从进度文件加载已完成的查询记录。
     
-    读取 progress_search.csv 文件并提取已处理的物种-国家组合，
+    读取 negative_progress_search.csv 文件并提取已处理的物种-国家组合，
     返回集合用于快速判断某个组合是否已被处理，避免重复请求。
     
     Returns:
@@ -96,9 +100,9 @@ def load_fetched_progress():
             使用 zip() 向量化提取，性能优于 iterrows()。
     
     Note:
-        要求 progress_search.csv 文件必须存在且包含 'specie_key' 和 'code' 列。
+        要求 negative_progress_search.csv 文件必须存在且包含 'specie_key' 和 'code' 列。
     """
-    progress_file = f'{GEOLOCATIONS_DIR}/progress_search.csv'
+    progress_file = f'{GEOLOCATIONS_DIR}/negative_progress_search.csv'
     df_progress = pd.read_csv(progress_file, encoding='utf-8', keep_default_na=False)
     
     # 使用 zip() 向量化提取，比 iterrows() 快数十倍    
@@ -145,12 +149,12 @@ def search_occurrences(species_key, country_code):
         headers={'User-Agent': UA.random}
     )
 
-    # 简化逻辑：直接返回是否有数据
+    # 直接返回是否有数据
     return len(data.get('results', [])) > 0
 
 
 def save_progress(progress_file, specie_key, country_code, has_data):
-    """保存进度到progress.csv文件（使用内存缓存防止重复写入）
+    """保存进度到negative_progress_search.csv文件（使用内存缓存防止重复写入）
     
     Args:
         progress_file: 进度文件路径
@@ -190,7 +194,7 @@ def process_query(specie_key, country_code, progress_file):
         # 发起请求查看是否有数据
         has_data = search_occurrences(specie_key, country_code)
         
-        # 保存进度：将结果写入到progress.csv中
+        # 保存进度：将结果写入到negative_progress_search.csv中
         save_progress(progress_file, specie_key, country_code, has_data)
         
         # 写入到日志中
@@ -216,7 +220,7 @@ def main():
     logger.info(f"Total queries: {len(list_queries)}")
     
     # 加载进度
-    progress_file = f'{GEOLOCATIONS_DIR}/progress_search.csv'
+    progress_file = f'{GEOLOCATIONS_DIR}/negative_progress_search.csv'
     if not Path(progress_file).exists():
         # 不存在进度文件则新建
         with open(progress_file, 'w') as f:
@@ -264,3 +268,4 @@ def main():
 
 if __name__ == "__main__":
     main()
+
