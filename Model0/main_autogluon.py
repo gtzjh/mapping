@@ -33,7 +33,8 @@ if __name__ == "__main__":
     # 筛选年份或组合年份
     for YEAR in [
         # 单年份
-        2017, 2018, 2019, 2020, 2021, 2022, 2023, 2024,
+        # 2017, 2018, 
+        2019, 2020, 2021, 2022, 2023, 2024,
         # 组合年份
         (2022, 2023, 2024),                                # 把结果归到2023年
         (2020, 2021, 2022, 2023, 2024),                    # 当成所有年份
@@ -84,13 +85,18 @@ if __name__ == "__main__":
         ).fit(
             data_train,
             presets='best_quality',
-            time_limit=3600*8,
+            time_limit=3600*6,
             keep_only_best=True,   # 每一次训练只保留最好的模型
             save_bag_folds=False,  # 不保留每次交叉验证的模型
+            dynamic_stacking=False,
+            num_bag_folds=5,
             refit_full='best',
-            # ag_args_ensemble={'fold_fitting_strategy': 'sequential_local'}
-            # excluded_model_types=['TABPFNV2', 'FASTAI', 'AG_AUTOMM'],
-            # hyperparameter_tune_kwargs="auto"
+            ag_args_ensemble={'fold_fitting_strategy': 'sequential_local'},
+            excluded_model_types=[
+                # 'TABPFNV2', 
+                'FASTAI', 'AG_AUTOMM'
+            ],
+            hyperparameter_tune_kwargs="auto"
         )
 
         # 评估模型精度
@@ -122,4 +128,4 @@ if __name__ == "__main__":
         # 删除不必要的模型和数据
         predictor.delete_models(models_to_keep='best', dry_run=False)
         predictor.save_space()
-        predictor.unpersist_models()
+        # predictor.unpersist_models()
