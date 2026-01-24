@@ -149,9 +149,9 @@ def worker(row_dict, output_file, log_file):
 
 
 def main():
-    input_file = Path("data/Geolocations/geolocations.csv")  # 输入文件路径（仅支持.csv格式）
-    output_file = Path("data/GSE/data.csv")                  # 输出CSV文件路径
-    log_file = Path(".logs/step5_fetch_GSE_progress.csv")                # 处理日志文件路径
+    input_file = Path("data/Geolocations/negative_geolocations.csv")  # 输入文件路径（仅支持.csv格式）
+    output_file = Path("data/GSE/negative_data.csv")                  # 输出CSV文件路径
+    log_file = Path(".logs/step5_fetch_GSE_negative_progress.csv")             # 处理日志文件路径
     
     # 读取数据
     df = pd.read_csv(input_file, encoding="utf-8")

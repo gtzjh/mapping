@@ -19,9 +19,9 @@ from utils.Proxy import get_proxies
 
 # =================================================================================================
 """运行配置"""
-MAX_WORKERS = 150  # 线程池最大工作线程数
-USE_PROXY = True   # 是否使用代理
-FETCH_RETRY = 3    # 获取观测记录的重试次数：最好在3以上，不建议超过5
+MAX_WORKERS = 3  # 线程池最大工作线程数
+USE_PROXY = False   # 是否使用代理
+FETCH_RETRY = 6    # 获取观测记录的重试次数：最好在3以上，不建议超过5
 
 """文件存储"""
 ISO_CODE_PATH = "data/ISO_3166-1_alpha-2.csv"  # ISO国家代码文件
@@ -93,10 +93,6 @@ def load_fetched_progress():
     读取 negative_progress_search.csv 文件并提取已处理的物种-国家组合，
     返回集合用于快速判断某个组合是否已被处理，避免重复请求。
     
-    Returns:
-        set of tuple: 已处理的 (specie_key, country_code) 组合集合。
-            使用 zip() 向量化提取，性能优于 iterrows()。
-    
     Note:
         要求 negative_progress_search.csv 文件必须存在且包含 'specie_key' 和 'code' 列。
     """
@@ -109,7 +105,7 @@ def load_fetched_progress():
 
 @retry(
     stop=stop_after_attempt(FETCH_RETRY),
-    wait=wait_fixed(0.1)
+    wait=wait_fixed(3)
 )
 def search_occurrences(species_key, country_code):
     """检查指定物种在指定国家是否存在观测记录。

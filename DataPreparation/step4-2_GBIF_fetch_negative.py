@@ -21,7 +21,7 @@ os.environ['HTTPS_PROXY'] = 'http://127.0.0.1:7890'
 
 # 配置参数
 MAX_WORKERS = 3
-WAIT = 0
+WAIT = 8
 BATCH_SIZE = 300
 PROJECT_ROOT = Path(__file__).resolve().parent.parent
 GEOLOCATIONS_DIR = PROJECT_ROOT / "data" / "Geolocations"
