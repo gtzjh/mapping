@@ -17,7 +17,7 @@ rfc:  # RandomForestClassifier
       values: {min: 0.3, max: 0.8, step: 0.1}
   STATIC_PARAMS:
     verbose: 0
-    n_jobs: 6
+    n_jobs: 8
     class_weight: balanced
     criterion: gini
     bootstrap: true
@@ -54,7 +54,7 @@ xgbc:  # XGBClassifier
     booster: gbtree
     enable_categorical: false
     verbosity: 0
-    n_jobs: 6
+    n_jobs: 8
     max_delta_step: 1
     tree_method: hist
     gamma: 0
@@ -90,7 +90,7 @@ lgbc:  # LGBMClassifier
   STATIC_PARAMS:
     boosting_type: gbdt
     verbose: -1
-    n_jobs: 6
+    n_jobs: 8
     class_weight: balanced
     max_depth: -1
     subsample_freq: 1
@@ -122,7 +122,7 @@ catc:  # CatBoostClassifier
     verbose: 0
     allow_writing_files: false
     train_dir: null
-    thread_count: 6
+    thread_count: 8
     auto_class_weights: Balanced
     bagging_temperature: 1
     random_strength: 1

@@ -286,10 +286,12 @@ def filter_species_by_list(
 
     排除在 species_list 中的物种。
     """
-    # 部分草本植物光谱特征不明显，识别难度极大，暂不考虑
     species_list = [
+        # 部分草本植物光谱特征不明显，识别难度极大，暂不考虑
         "Parietaria judaica", "Plantago lanceolata", "Poa pratensis",
-        "Phleum pratense", "Dactylis glomerata", "Lolium perenne"
+        "Phleum pratense", "Dactylis glomerata", "Lolium perenne",
+        'Triticum aestivum'  # 普通小麦没有必要再识别
+        'Betula pendula'     # 桦树确实也比较难识别
     ]
 
     return data[~data['species'].isin(species_list)]
