@@ -298,13 +298,13 @@ def filter_species_by_list(
 
 
 if __name__ == '__main__':
-    df = pd.read_csv('data/GSE/data.csv', encoding='utf-8')
+    df = pd.read_csv('data/GSE/negative_data.csv', encoding='utf-8')
 
     # 数据清洗和筛选
     df = filter_by_coordinate_uncertainty(df, max_uncertainty=15.0)
     df = filter_by_year(df, year_range=(2017, 2024))
     df = remove_empty_records(df)
-    df = filter_species_by_threshold(df, min_records_per_year=200)
+    df = filter_species_by_threshold(df, min_records_per_year=10)
     df = filter_species_by_list(df)
 
     # 查看统计信息

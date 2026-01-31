@@ -5,6 +5,7 @@
 data/
 Results_mymodels/
 Results_autogluon/
+Results/
 
 # Byte-compiled / optimized / DLL files
 __pycache__/
