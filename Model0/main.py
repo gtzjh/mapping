@@ -210,14 +210,16 @@ def run_autogluon(
         ).fit(
             data_train,
             presets="best_quality",
-            time_limit=3600 * 8,
+            # presets="medium_quality",
+            time_limit=3600 * 24,
+            # time_limit=600,
             keep_only_best=True,
             save_bag_folds=True,
             num_bag_folds=10,
             dynamic_stacking=True,
             ag_args_ensemble={"fold_fitting_strategy": "sequential_local"},
             excluded_model_types=["FASTAI", "AG_AUTOMM"],
-            hyperparameter_tune_kwargs="auto",
+            # hyperparameter_tune_kwargs="auto",
         )
 
         # Evaluate model
@@ -313,12 +315,13 @@ def main(
             subset=["species", "latitude", "longitude"]
         )
 
-        logger.info(
-            "Processing year %s with %d records", year_name, len(input_data)
-        )
+        logger.info("Processing year %s with %d records", year_name, len(input_data))
 
         # Create base results directory
         base_results_dir = Path(f"Results/{year_name}/")
+
+        # Sample input_data for debugging
+        # input_data = input_data.sample(200)
 
         # Run AutoGluon if flag is set
         if run_autogluon_flag:
@@ -344,6 +347,7 @@ def main(
                     model_name=model_name,
                     y_name="species",
                     random_state=random_state,
+                    # trials=50
                 )
     # =============================================================================================
 
@@ -351,14 +355,14 @@ def main(
 
 if __name__ == "__main__":
     YEARS: list[int | tuple[int, ...]] = [
-        2017, 2018, 2019, 2020, 2021, 2022, 2023, 2024,  # Single years
+        2017, 2018, 2019, 2020, 2021, 2022, 2023, 2024,
         # (2022, 2023, 2024),
         # (2020, 2021, 2022, 2023, 2024),
     ]
 
     main(
         years=YEARS,
-        run_autogluon_flag=False,
+        run_autogluon_flag=True,
         run_mymodels_flag=True,
         model_names=["lgbc", ],
         random_state=42,
