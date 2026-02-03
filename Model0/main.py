@@ -9,15 +9,8 @@ from sklearn.model_selection import train_test_split
 from sklearn.metrics import f1_score, classification_report
 from autogluon.tabular import TabularPredictor
 
-from data_loader import (
-    filter_by_coordinate_uncertainty,
-    filter_by_year,
-    remove_empty_records,
-    filter_species_by_threshold,
-    filter_species_by_list,
-    describe_data,
-)
 
+from data_loader import prepare_training_data
 from mymodels import MyDataLoader, MyEstimator, MyOptimizer, MyEvaluator, Output
 
 # Configure logging
@@ -282,18 +275,21 @@ def main(
 
     # =============================================================================================
     # Load and preprocess data
-    logger.info("Loading data...")
-    data = pd.read_csv("data/GSE/data.csv", encoding="utf-8")
+    exclude_species_list = [
+        "Parietaria judaica", "Plantago lanceolata", "Poa pratensis",
+        "Phleum pratense", "Dactylis glomerata", "Lolium perenne",
+        'Triticum aestivum',
+        'Betula pendula'
+    ]
 
-    data = filter_by_coordinate_uncertainty(data, max_uncertainty=15.0)
-    data = filter_by_year(data, year_range=(2017, 2024))
-    data = remove_empty_records(data)
-    data = filter_species_by_threshold(data, min_records_per_year=200)
-    data = filter_species_by_list(data)
-
-    stats = describe_data(data, show_crosstab=False)
-    print(stats)
-    print(data)
+    data = prepare_training_data(
+        positive_path="data/GSE/data.csv",
+        negative_path="data/GSE/negative_data.csv",
+        target_year=year,
+        max_uncertainty=15.0,
+        min_records_per_species=200,
+        exclude_species=exclude_species_list,
+    )
     # =============================================================================================
 
     # =============================================================================================
