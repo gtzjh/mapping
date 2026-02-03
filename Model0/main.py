@@ -274,27 +274,25 @@ def main(
         model_names = ["lgbc"]
 
     # =============================================================================================
-    # Load and preprocess data
-    exclude_species_list = [
-        "Parietaria judaica", "Plantago lanceolata", "Poa pratensis",
-        "Phleum pratense", "Dactylis glomerata", "Lolium perenne",
-        'Triticum aestivum',
-        'Betula pendula'
-    ]
-
-    data = prepare_training_data(
-        positive_path="data/GSE/data.csv",
-        negative_path="data/GSE/negative_data.csv",
-        target_year=year,
-        max_uncertainty=15.0,
-        min_records_per_species=200,
-        exclude_species=exclude_species_list,
-    )
-    # =============================================================================================
-
-    # =============================================================================================
     # Process each year
     for year in years:
+        # Load and preprocess data
+        exclude_species_list = [
+            "Parietaria judaica", "Plantago lanceolata", "Poa pratensis",
+            "Phleum pratense", "Dactylis glomerata", "Lolium perenne",
+            'Triticum aestivum',
+            'Betula pendula'
+        ]
+
+        data = prepare_training_data(
+            positive_path="data/GSE/data.csv",
+            negative_path="data/GSE/negative_data.csv",
+            target_year=year,
+            max_uncertainty=15.0,
+            min_records_per_species=200,
+            exclude_species=exclude_species_list,
+        )
+
         # Determine year name for directory
         if isinstance(year, int):
             input_data = data[data["year"] == year]
