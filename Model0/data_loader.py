@@ -416,7 +416,7 @@ def match_negative_samples_by_genus(
 
 def filter_species_by_list(
     data: pd.DataFrame,
-    species_list: list[str] | None = None
+    species_list: list[str]
 ) -> pd.DataFrame:
     """筛选物种列表中的物种。
 
@@ -432,14 +432,6 @@ def filter_species_by_list(
     Example:
         >>> df = filter_species_by_list(df, ['Species A', 'Species B'])
     """
-    if species_list is None:
-        species_list = [
-            # 部分草本植物光谱特征不明显，识别难度极大，暂不考虑
-            "Parietaria judaica", "Plantago lanceolata", "Poa pratensis",
-            "Phleum pratense", "Dactylis glomerata", "Lolium perenne",
-            'Triticum aestivum',  # 普通小麦没有必要再识别
-            'Betula pendula'      # 桦树确实也比较难识别
-        ]
 
     if 'species' not in data.columns:
         print("数据中没有 species 字段，跳过此筛选")

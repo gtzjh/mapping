@@ -203,16 +203,14 @@ def run_autogluon(
         ).fit(
             data_train,
             presets="best_quality",
-            # presets="medium_quality",
-            time_limit=3600 * 24,
-            # time_limit=600,
+            time_limit=3600 * 48,
             keep_only_best=True,
             save_bag_folds=True,
             num_bag_folds=10,
             dynamic_stacking=True,
             ag_args_ensemble={"fold_fitting_strategy": "sequential_local"},
-            excluded_model_types=["FASTAI", "AG_AUTOMM"],
-            # hyperparameter_tune_kwargs="auto",
+            # excluded_model_types=["FASTAI", "AG_AUTOMM"],
+            hyperparameter_tune_kwargs="auto",
         )
 
         # Evaluate model
@@ -277,20 +275,22 @@ def main(
     # Process each year
     for year in years:
         # Load and preprocess data
+        '''
         exclude_species_list = [
             "Parietaria judaica", "Plantago lanceolata", "Poa pratensis",
             "Phleum pratense", "Dactylis glomerata", "Lolium perenne",
             'Triticum aestivum',
             'Betula pendula'
         ]
+        '''
 
         data = prepare_training_data(
             positive_path="data/GSE/data.csv",
             negative_path="data/GSE/negative_data.csv",
             target_year=year,
             max_uncertainty=15.0,
-            min_records_per_species=200,
-            exclude_species=exclude_species_list,
+            min_records_per_species=100,
+            # exclude_species=exclude_species_list,
         )
 
         # Determine year name for directory
@@ -357,7 +357,7 @@ if __name__ == "__main__":
     main(
         years=YEARS,
         run_autogluon_flag=True,
-        run_mymodels_flag=True,
+        run_mymodels_flag=False,
         model_names=["lgbc", ],
         random_state=42,
     )
