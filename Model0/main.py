@@ -20,6 +20,8 @@ logger.propagate = False
 LOGGER_FORMATTER = logging.Formatter("%(asctime)s | %(levelname)s | %(message)s")
 
 
+'''
+# mymodels运行的时间太长了，先不用
 def run_mymodels(
     input_data: pd.DataFrame,
     results_dir: Path,
@@ -124,6 +126,7 @@ def run_mymodels(
     except Exception as exc:
         logger.exception("run_mymodels failed for %s: %s: %s", model_name, type(exc).__name__, exc)
         return {}
+'''
 
 
 def run_autogluon(
@@ -327,6 +330,7 @@ def main(
                 random_state=random_state,
             )
 
+        '''
         # Run MyModels if flag is set
         if run_mymodels_flag:
             for model_name in model_names:
@@ -343,15 +347,16 @@ def main(
                     random_state=random_state,
                     # trials=50
                 )
+        '''
     # =============================================================================================
 
 
 
 if __name__ == "__main__":
     YEARS: list[int | tuple[int, ...]] = [
-        2017, 2018, 2019, 2020, 2021, 2022, 2023, 2024,
+        # 2017, 2018, 2019, 2020, 2021, 2022, 2023, 2024,
         # (2022, 2023, 2024),
-        # (2020, 2021, 2022, 2023, 2024),
+        (2020, 2021, 2022, 2023, 2024),
     ]
 
     main(

@@ -86,31 +86,40 @@ def filter_by_coordinate_uncertainty(
 
 def filter_by_year(
     data: pd.DataFrame,
-    year_range: tuple[int, int] = (2017, 2024)
+    years: int | tuple[int, ...] | list[int] = (2017, 2024)
 ) -> pd.DataFrame:
     """按年份筛选记录。
 
-    保留指定年份范围内的记录。
+    保留指定离散年份集合内的记录。
 
     Args:
         data: 输入的 DataFrame。
-        year_range: 年份范围元组 (min_year, max_year)，默认 (2017, 2024)。
+        years: 单个年份或年份集合，默认 (2017, 2024)。
 
     Returns:
         pd.DataFrame: 筛选后的 DataFrame。
 
     Raises:
-        ValueError: 当 min_year > max_year 时抛出。
+        TypeError: 当 years 不是 int/tuple/list，或其中包含非 int 元素时抛出。
+        ValueError: 当 years 为空时抛出。
 
     Example:
-        >>> df = filter_by_year(df, year_range=(2018, 2023))
+        >>> df = filter_by_year(df, years=(2018, 2020, 2023))
     """
-    min_year, max_year = year_range
-
-    if min_year > max_year:
-        raise ValueError(
-            f"min_year ({min_year}) 不能大于 max_year ({max_year})"
+    if isinstance(years, int):
+        year_values = [years]
+    elif isinstance(years, (tuple, list)):
+        year_values = list(years)
+    else:
+        raise TypeError(
+            f"years 类型必须是 int、tuple[int, ...] 或 list[int]，当前为 {type(years).__name__}"
         )
+
+    if not year_values:
+        raise ValueError("years 不能为空")
+
+    if not all(isinstance(y, int) for y in year_values):
+        raise TypeError("years 中的所有元素必须为 int")
 
     if 'year' not in data.columns:
         print("数据中没有 year 字段，跳过此筛选")
@@ -118,15 +127,14 @@ def filter_by_year(
 
     before_count = len(data)
 
-    result = data[
-        (data['year'] >= min_year) & (data['year'] <= max_year)
-    ].copy()
+    result = data[data['year'].isin(year_values)].copy()
 
     after_count = len(result)
     removed_count = before_count - after_count
+    display_years = ", ".join(map(str, sorted(set(year_values))))
 
     print(
-        f"筛选年份 {min_year}-{max_year}: 删除 {removed_count} 条，"
+        f"筛选年份 [{display_years}]: 删除 {removed_count} 条，"
         f"剩余 {after_count} 条"
     )
 
@@ -400,9 +408,7 @@ def match_negative_samples_by_genus(
 
         # 5. 统计输出
         selected_df = pd.DataFrame(selected_rows)
-        species_stats = selected_df['species'].value_counts()
         print(f"genus '{genus}': 提取 {len(selected_df)} 条负样本")
-        print(f"  物种分布: {dict(species_stats)}")
 
         selected_samples.append(selected_df)
 
@@ -453,7 +459,7 @@ def filter_species_by_list(
 def prepare_training_data(
     positive_path: str = 'data/GSE/data.csv',
     negative_path: str = 'data/GSE/negative_data.csv',
-    target_year: int = 2017,
+    target_year: int | tuple[int, ...] | list[int] = 2017,
     max_uncertainty: float = 15.0,
     min_records_per_species: int = 200,
     exclude_species: list[str] | None = None
@@ -466,7 +472,7 @@ def prepare_training_data(
     Args:
         positive_path: 正样本文件路径，默认 'data/GSE/data.csv'。
         negative_path: 负样本文件路径，默认 'data/GSE/negative_data.csv'。
-        target_year: 目标年份，默认 2017。
+        target_year: 目标年份或离散年份集合，默认 2017。
         max_uncertainty: 最大坐标不确定性（米），默认 15.0。
         min_records_per_species: 单年内物种最小记录数，默认 200。
         exclude_species: 需要排除的物种列表，默认 None。
@@ -526,10 +532,10 @@ def prepare_training_data(
     print("\n" + "=" * 60)
     print("步骤6: 年份筛选")
     positive_data = filter_by_year(
-        positive_data, year_range=(target_year, target_year)
+        positive_data, years=target_year
     )
     negative_data = filter_by_year(
-        negative_data, year_range=(target_year, target_year)
+        negative_data, years=target_year
     )
 
     # === 步骤7: 剔除记录数不足的物种（正样本） ===
