@@ -32,7 +32,10 @@
 """
 
 from typing import Any
+import logging
 import pandas as pd
+
+logger = logging.getLogger(__name__)
 
 
 def filter_by_coordinate_uncertainty(
@@ -62,7 +65,7 @@ def filter_by_coordinate_uncertainty(
         )
 
     if 'coordinateUncertaintyInMeters' not in data.columns:
-        print("数据中没有 coordinateUncertaintyInMeters 字段，跳过此筛选")
+        logger.warning("数据中没有 coordinateUncertaintyInMeters 字段，跳过此筛选")
         return data
 
     before_count = len(data)
@@ -76,7 +79,7 @@ def filter_by_coordinate_uncertainty(
     after_count = len(result)
     removed_count = before_count - after_count
 
-    print(
+    logger.info(
         f"筛选坐标不确定性 0 ≤ uncertainty ≤ {max_uncertainty}m: "
         f"删除 {removed_count} 条，剩余 {after_count} 条"
     )
@@ -122,7 +125,7 @@ def filter_by_year(
         raise TypeError("years 中的所有元素必须为 int")
 
     if 'year' not in data.columns:
-        print("数据中没有 year 字段，跳过此筛选")
+        logger.warning("数据中没有 year 字段，跳过此筛选")
         return data
 
     before_count = len(data)
@@ -133,7 +136,7 @@ def filter_by_year(
     removed_count = before_count - after_count
     display_years = ", ".join(map(str, sorted(set(year_values))))
 
-    print(
+    logger.info(
         f"筛选年份 [{display_years}]: 删除 {removed_count} 条，"
         f"剩余 {after_count} 条"
     )
@@ -163,7 +166,7 @@ def remove_empty_records(data: pd.DataFrame) -> pd.DataFrame:
     check_fields = [col for col in band_columns if col in data.columns]
 
     if not check_fields:
-        print("数据中没有找到波段列（A00-A63），跳过此操作")
+        logger.warning("数据中没有找到波段列（A00-A63），跳过此操作")
         return data
 
     before_count = len(data)
@@ -173,7 +176,7 @@ def remove_empty_records(data: pd.DataFrame) -> pd.DataFrame:
     after_count = len(result)
     removed_count = before_count - after_count
 
-    print(
+    logger.info(
         f"删除 {removed_count} 条空记录（检查了 {len(check_fields)} 个波段列），"
         f"剩余 {after_count} 条"
     )
@@ -209,7 +212,7 @@ def filter_species_by_count_in_year(
         )
 
     if 'species' not in data.columns:
-        print("数据中缺少 species 字段，跳过此筛选")
+        logger.warning("数据中缺少 species 字段，跳过此筛选")
         return data
 
     before_species = data['species'].nunique()
@@ -226,7 +229,7 @@ def filter_species_by_count_in_year(
     removed_species = before_species - after_species
     removed_records = before_records - after_records
 
-    print(
+    logger.info(
         f"物种筛选（阈值: >= {min_records} 条记录）: "
         f"删除 {removed_species} 个物种，保留 {after_species} 个物种; "
         f"删除 {removed_records} 条记录，剩余 {after_records} 条记录"
@@ -252,7 +255,7 @@ def describe_data(
 
     Example:
         >>> stats = describe_data(df, show_crosstab=True)
-        >>> print(f"总记录数: {stats['total_records']}")
+        >>> logger.info("总记录数: %s", stats['total_records'])
     """
     stats: dict[str, Any] = {
         'total_records': len(data),
@@ -289,11 +292,11 @@ def describe_data(
         stats['crosstab'] = crosstab
 
         if show_crosstab:
-            print("物种×年份记录数分布统计完成")
+            logger.info("物种×年份记录数分布统计完成")
             crosstab_str = crosstab.to_string()
-            print(f"\n{crosstab_str}")
+            logger.info("\n%s", crosstab_str)
 
-    print(
+    logger.info(
         f"数据统计完成: {stats['total_records']} 条记录，"
         f"{stats['num_columns']} 个字段"
     )
@@ -317,7 +320,7 @@ def get_genus_counts(data: pd.DataFrame) -> dict[str, int]:
 
     Example:
         >>> genus_counts = get_genus_counts(df)
-        >>> print(genus_counts)
+        >>> logger.info("%s", genus_counts)
         {'Poa': 1000, 'Trifolium': 2000, 'Lolium': 3000}
     """
     if 'genus' not in data.columns:
@@ -365,7 +368,7 @@ def match_negative_samples_by_genus(
         genus_negative = negative_data[negative_data['genus'] == genus].copy()
 
         if len(genus_negative) == 0:
-            print(f"警告: genus '{genus}' 在负样本中没有记录，跳过")
+            logger.warning("genus '%s' 在负样本中没有记录，跳过", genus)
             continue
 
         # 2. 按species分组，组内按coordinateUncertaintyInMeters升序排序
@@ -376,7 +379,11 @@ def match_negative_samples_by_genus(
         # 3. 如果负样本数量 <= target_count，全部提取
         if len(genus_negative) <= target_count:
             selected_samples.append(genus_negative)
-            print(f"genus '{genus}': 负样本不足，提取全部 {len(genus_negative)} 条")
+            logger.warning(
+                "genus '%s': 负样本不足，提取全部 %s 条",
+                genus,
+                len(genus_negative),
+            )
             continue
 
         # 4. 轮询提取：从各species按顺序提取，每次每个species提取一条
@@ -408,12 +415,12 @@ def match_negative_samples_by_genus(
 
         # 5. 统计输出
         selected_df = pd.DataFrame(selected_rows)
-        print(f"genus '{genus}': 提取 {len(selected_df)} 条负样本")
+        logger.info("genus '%s': 提取 %s 条负样本", genus, len(selected_df))
 
         selected_samples.append(selected_df)
 
     if not selected_samples:
-        print("警告: 没有匹配到任何负样本")
+        logger.warning("没有匹配到任何负样本")
         return pd.DataFrame()
 
     result = pd.concat(selected_samples, ignore_index=True)
@@ -440,7 +447,7 @@ def filter_species_by_list(
     """
 
     if 'species' not in data.columns:
-        print("数据中没有 species 字段，跳过此筛选")
+        logger.warning("数据中没有 species 字段，跳过此筛选")
         return data
 
     before_count = len(data)
@@ -448,7 +455,7 @@ def filter_species_by_list(
     after_count = len(result)
     removed_count = before_count - after_count
 
-    print(
+    logger.info(
         f"排除指定物种: 删除 {removed_count} 条记录，"
         f"剩余 {after_count} 条记录"
     )
@@ -491,24 +498,24 @@ def prepare_training_data(
         ... )
     """
     # === 步骤1: 加载数据 ===
-    print("=" * 60)
-    print("步骤1: 加载数据")
+    logger.info("=" * 60)
+    logger.info("步骤1: 加载数据")
     positive_data = pd.read_csv(positive_path, encoding='utf-8')
     negative_data = pd.read_csv(negative_path, encoding='utf-8')
-    print(f"正样本: {len(positive_data)} 条记录")
-    print(f"负样本: {len(negative_data)} 条记录")
+    logger.info("正样本: %s 条记录", len(positive_data))
+    logger.info("负样本: %s 条记录", len(negative_data))
 
     # === 步骤2-3: 数据清洗（正样本） ===
-    print("\n" + "=" * 60)
-    print("步骤2-3: 正样本数据清洗")
+    logger.info("\n%s", "=" * 60)
+    logger.info("步骤2-3: 正样本数据清洗")
     positive_data = filter_by_coordinate_uncertainty(
         positive_data, max_uncertainty
     )
     positive_data = remove_empty_records(positive_data)
 
     # === 步骤2-3: 数据清洗（负样本） ===
-    print("\n" + "=" * 60)
-    print("步骤2-3: 负样本数据清洗")
+    logger.info("\n%s", "=" * 60)
+    logger.info("步骤2-3: 负样本数据清洗")
     negative_data = filter_by_coordinate_uncertainty(
         negative_data, max_uncertainty
     )
@@ -516,21 +523,21 @@ def prepare_training_data(
 
     # === 步骤4: 剔除指定物种（正样本） ===
     if exclude_species:
-        print("\n" + "=" * 60)
-        print("步骤4: 剔除指定致敏植物")
+        logger.info("\n%s", "=" * 60)
+        logger.info("步骤4: 剔除指定致敏植物")
         positive_data = filter_species_by_list(positive_data, exclude_species)
 
     # === 步骤5: 描述性统计（清洗后） ===
-    print("\n" + "=" * 60)
-    print("步骤5: 数据清洗后的描述性统计")
-    print("\n正样本统计:")
-    describe_data(positive_data, show_crosstab=True)
-    print("\n负样本统计:")
-    describe_data(negative_data, show_crosstab=True)
+    logger.info("\n%s", "=" * 60)
+    logger.info("步骤5: 数据清洗后的描述性统计")
+    # logger.info("\n正样本统计:")
+    # describe_data(positive_data, show_crosstab=True)
+    # logger.info("\n负样本统计:")
+    # describe_data(negative_data, show_crosstab=True)
 
     # === 步骤6: 年份筛选 ===
-    print("\n" + "=" * 60)
-    print("步骤6: 年份筛选")
+    logger.info("\n%s", "=" * 60)
+    logger.info("步骤6: 年份筛选")
     positive_data = filter_by_year(
         positive_data, years=target_year
     )
@@ -539,47 +546,50 @@ def prepare_training_data(
     )
 
     # === 步骤7: 剔除记录数不足的物种（正样本） ===
-    print("\n" + "=" * 60)
-    print("步骤7: 剔除年内记录数不足的物种")
+    logger.info("\n%s", "=" * 60)
+    logger.info("步骤7: 剔除年内记录数不足的物种")
     positive_data = filter_species_by_count_in_year(
         positive_data, min_records_per_species
     )
 
     # === 步骤8: 统计正样本genus分布 ===
-    print("\n" + "=" * 60)
-    print("步骤8: 统计正样本各属记录数")
+    logger.info("\n%s", "=" * 60)
+    logger.info("步骤8: 统计正样本各属记录数")
     genus_counts = get_genus_counts(positive_data)
-    print(f"正样本包含 {len(genus_counts)} 个属:")
+    logger.info("正样本包含 %s 个属:", len(genus_counts))
     for genus, count in sorted(genus_counts.items(), key=lambda x: -x[1]):
-        print(f"  {genus}: {count} 条记录")
+        logger.info("  %s: %s 条记录", genus, count)
 
     # === 步骤9: 负样本匹配 ===
-    print("\n" + "=" * 60)
-    print("步骤9: 按属匹配负样本")
+    logger.info("\n%s", "=" * 60)
+    logger.info("步骤9: 按属匹配负样本")
     matched_negative = match_negative_samples_by_genus(
         negative_data, genus_counts
     )
 
     # === 步骤10: 修改负样本species列 ===
-    print("\n" + "=" * 60)
-    print("步骤10: 修改负样本species标签")
+    logger.info("\n%s", "=" * 60)
+    logger.info("步骤10: 修改负样本species标签")
     matched_negative = matched_negative.copy()
     matched_negative['species'] = 'negative'
-    print(f"已将 {len(matched_negative)} 条负样本的species设置为 'negative'")
+    logger.info(
+        "已将 %s 条负样本的species设置为 'negative'",
+        len(matched_negative),
+    )
 
     # === 步骤11: 合并数据集 ===
-    print("\n" + "=" * 60)
-    print("步骤11: 合并正负样本")
+    logger.info("\n%s", "=" * 60)
+    logger.info("步骤11: 合并正负样本")
     final_data = pd.concat(
         [positive_data, matched_negative], ignore_index=True
     )
-    print(f"合并后总记录数: {len(final_data)}")
-    print(f"  正样本: {len(positive_data)} 条")
-    print(f"  负样本: {len(matched_negative)} 条")
+    logger.info("合并后总记录数: %s", len(final_data))
+    logger.info("  正样本: %s 条", len(positive_data))
+    logger.info("  负样本: %s 条", len(matched_negative))
 
     # === 步骤12: 最终描述性统计 ===
-    print("\n" + "=" * 60)
-    print("步骤12: 最终数据集描述性统计")
+    logger.info("\n%s", "=" * 60)
+    logger.info("步骤12: 最终数据集描述性统计")
     describe_data(final_data, show_crosstab=True)
 
     return final_data
@@ -604,6 +614,6 @@ if __name__ == '__main__':
         exclude_species=exclude_species_list
     )
 
-    print("\n" + "=" * 60)
-    print("数据准备完成！")
-    print(f"最终数据集形状: {final_dataset.shape}")
+    logger.info("\n%s", "=" * 60)
+    logger.info("数据准备完成！")
+    logger.info("最终数据集形状: %s", final_dataset.shape)
