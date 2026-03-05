@@ -1,56 +1,154 @@
+"""生成致敏物种 speciesKey 映射表。
+
+步骤：
+1. 读取 `data/allergen_data.csv`
+2. 使用 DeepSeek 判断 `allergenicity` 是否存在明确致敏证据，写入 `EXPLICIT`（0/1）
+3. 将带 `EXPLICIT` 的结果覆盖写回 `data/allergen_data.csv`
+4. 筛选 `EXPLICIT == 1` 的 `species_name` 列表
+5. 从 `data/list_species.csv` 中匹配并导出 `data/allergen_data_speciesKey.csv`
 """
-根据爬取得到的 allergen_protein_data.csv 文件 从list_species.csv文件中筛选出目标致敏植物
-"""
+
+import logging
+import re
+from pathlib import Path
+from typing import Any
 
 import pandas as pd
-
-allergen_df = pd.read_csv("data/allergen_data.csv", encoding="utf-8")
-
-# 筛选出传播途径是 Airway 的记录
-allergen_df = allergen_df[allergen_df["route_of_allergen_exposure"] == "Airway"]
-
-# 去掉 allergenicity 为空的记录
-allergen_df = allergen_df.dropna(subset=["allergenicity"])
-
-# 去掉部分异常记录
-exclude_terms = [
-    "no information found",
-    "No data found",
-    "see isoallegen records",
-    "See isoallergen records",
-    "see isoallergen records"
-]
-for term in exclude_terms:
-    allergen_df = allergen_df[~allergen_df["allergenicity"].str.contains(term, case=False, na=False)]
-
-# 去除缺乏明确致敏性证据的蛋白
-remove_allergen_list = [
-    "Ory s12", "Art v 3", "Hel a 17", "Tri a 14", "Art an 7", "Jug n 1", "Jug n 2"
-]
-for term in remove_allergen_list:
-    allergen_df = allergen_df[~allergen_df["allergen_name"].str.contains(term, case=False, na=False)]
-
-# 对species_name 列去重，使用 groupby 取第一条记录
-allergen_df = allergen_df.groupby("species_name", as_index=False).first()
-
-# 转为list
-allergenic_species_list = allergen_df["species_name"].tolist()
+from openai import OpenAI
 
 
-# 读取 data/list_species.csv 文件
-# 从中筛选出符合 allergenic_species_list 的 speciesKey
-# 因为一个物种可能有多种异名，每个异名对应不同speciesKey
-# 最后生成一张表格如下所示
-# ---------------------
-# species | speciesKey
-# ---------------------
-# ……
-# ---------------------
-# 存储在 data/allergen_data_speckesKey.csv 文件中
-list_species_df = pd.read_csv("data/list_species.csv", encoding="utf-8")
-list_species_df = list_species_df[list_species_df["species"].isin(allergenic_species_list)]
-allergenic_speciesKey_df = list_species_df[["familyKey", "family", "genusKey", "genus", "speciesKey", "species"]].reset_index(drop=True)
+ALLERGEN_DATA_PATH = "data/allergen_data.csv"
+SPECIES_CATALOG_PATH = "data/list_species.csv"
+SPECIES_KEY_OUTPUT_PATH = "data/allergen_data_speciesKey.csv"
+DEEPSEEK_BASE_URL = "https://api.deepseek.com"
+DEEPSEEK_MODEL = "deepseek-reasoner"
+DEEPSEEK_API_KEY = "sk-0c7e9bffb7ab45e8aa605a23d0cf6ec2"
 
-print(allergenic_speciesKey_df)
+OUTPUT_COLUMNS = ["familyKey", "family", "genusKey", "genus", "speciesKey", "species"]
 
-allergenic_speciesKey_df.to_csv("data/allergen_data_speciesKey.csv", index=False, encoding="utf-8")
+# =================================================================================================
+LOG_DIR = Path(".logs")
+LOG_DIR.mkdir(parents=True, exist_ok=True)
+LOG_FILE_PATH = LOG_DIR / "step2-2_fetch_allergenic_speciesKey.log"
+
+logging.basicConfig(
+    level=logging.INFO,
+    format="%(asctime)s - %(message)s",
+    handlers=[
+        logging.FileHandler(LOG_FILE_PATH, mode="a", encoding="utf-8"),
+        logging.StreamHandler(),
+    ],
+    force=True,
+)
+logger = logging.getLogger(__name__)
+logging.getLogger("httpx").setLevel(logging.WARNING)
+logging.getLogger("openai").setLevel(logging.WARNING)
+# =================================================================================================
+
+def _extract_binary_label(raw_content: str) -> int:
+    """从模型返回文本中提取 0/1 标签。"""
+    text = raw_content.strip()
+    if text in {"0", "1"}:
+        return int(text)
+
+    match = re.search(r"\b([01])\b", text)
+    if match:
+        return int(match.group(1))
+
+    return 0
+
+
+def classify_explicit_with_deepseek(allergenicity_text: Any, client: Any) -> int:
+    """判断 allergenicity 是否为明确致敏证据。
+
+    返回：
+        1: 明确存在致敏证据
+        0: 不明确或不存在明确证据
+    """
+    if pd.isna(allergenicity_text):
+        return 0
+
+    user_prompt = f"""请判断以下文本是否包含“明确的致敏证据”。
+文本：
+{str(allergenicity_text)}
+
+判定规则：
+- 仅当文本明确表达有实验/临床/IgE结合等致敏证据时返回 1
+- 其余情况返回 0
+
+输出要求：
+- 只能输出一个数字：0 或 1
+- 不要输出任何额外内容
+"""
+
+    try:
+        response = client.chat.completions.create(
+            model=DEEPSEEK_MODEL,
+            messages=[
+                {"role": "system", "content": "你是一位资深的致敏蛋白研究者。"},
+                {"role": "user", "content": user_prompt},
+            ],
+            stream=False,
+        )
+        content = response.choices[0].message.content or ""
+        return _extract_binary_label(content)
+    except Exception as exc:  # noqa: BLE001
+        logger.error("DeepSeek classification failed: %s", exc)
+        return 0
+
+
+def main() -> None:
+    """执行数据处理主流程。"""
+    # 初始化 DeepSeek 客户端
+    client = OpenAI(api_key=DEEPSEEK_API_KEY, base_url=DEEPSEEK_BASE_URL)
+
+    # 读取致敏蛋白原始数据
+    allergen_df = pd.read_csv(ALLERGEN_DATA_PATH, encoding="utf-8")
+
+    # 使用 DeepSeek 对 allergenicity 判定 EXPLICIT(0/1)
+    explicit_values: list[int] = []
+    for _, row in allergen_df.iterrows():
+        allergen_name = row.get("allergen_name")
+        allergenicity_text = row.get("allergenicity")
+        explicit_label = classify_explicit_with_deepseek(allergenicity_text, client)
+        explicit_values.append(explicit_label)
+        logger.info(
+            f"Allergen: {allergen_name} | Explicit: {explicit_label} | Allergenicity: {allergenicity_text}"
+        )
+    allergen_df["EXPLICIT"] = explicit_values
+
+    # 统计 EXPLICIT=1 的记录数及其占比
+    explicit_one_count = int((allergen_df["EXPLICIT"] == 1).sum())
+    total_count = len(allergen_df)
+    explicit_one_ratio = (explicit_one_count / total_count) if total_count else 0.0
+    logger.info("EXPLICIT == 1 rows: %s", explicit_one_count)
+    logger.info("EXPLICIT == 1 ratio: %.2f%%", explicit_one_ratio * 100)
+
+    # 保存带 EXPLICIT 的数据表
+    allergen_df.to_csv("data/allergen_data_explicit.csv", index=False, encoding="utf-8")
+
+    # 提取 EXPLICIT=1 对应的物种名列表
+    allergenic_species_list = (
+        allergen_df[allergen_df["EXPLICIT"] == 1]["species_name"]
+        .dropna()
+        .astype(str)
+        .drop_duplicates()
+        .tolist()
+    )
+    # 读取物种目录并匹配目标物种的 speciesKey 信息
+    species_catalog_df = pd.read_csv(SPECIES_CATALOG_PATH, encoding="utf-8")
+    species_key_df = (
+        species_catalog_df[species_catalog_df["species"].isin(allergenic_species_list)][OUTPUT_COLUMNS]
+        .reset_index(drop=True)
+    )
+    # 保存目标致敏植物的 speciesKey 结果表
+    species_key_df.to_csv(SPECIES_KEY_OUTPUT_PATH, index=False, encoding="utf-8")
+
+    # 输出本次处理统计信息
+    logger.info(f"Processed rows: {len(allergen_df)}")
+    logger.info(f"EXPLICIT == 1 species count: {len(allergenic_species_list)}")
+    logger.info(f"Saved speciesKey rows: {len(species_key_df)}")
+
+
+if __name__ == "__main__":
+    main()

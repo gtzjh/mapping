@@ -8,6 +8,8 @@ import logging
 import re
 import time
 import os
+import sys
+from pathlib import Path
 
 import requests
 import pandas as pd
@@ -18,11 +20,16 @@ from concurrent.futures import ThreadPoolExecutor, as_completed
 import threading
 from fake_useragent import UserAgent
 
+sys.path.append(str(Path(__file__).resolve().parent.parent))
+from utils.Proxy import get_proxies
+
 
 # =================================================================================================
 # 全局变量
-MAX_WORKERS = 100  # 最大并行线程数量
+MAX_WORKERS = 30  # 最大并行线程数量
 UA = UserAgent()  # 随机User-Agent
+USE_PROXY = True  # 是否使用代理
+PROGRESS_FILE = ".logs/step2-1_allergen_query_progress.csv"
 
 # 存储数据的dict
 DATA_DICT = dict({
@@ -53,7 +60,7 @@ formatter = logging.Formatter(
 
 # 创建文件处理器（写入日志文件）
 file_handler = logging.FileHandler(
-    os.path.join(".logs/", 'step2_allergen_query.log'),
+    os.path.join(".logs/", 'step2-1_allergen_query.log'),
     mode='a',
     encoding='utf-8'
 )
@@ -86,7 +93,12 @@ def _fetch_allergen_list(species_name):
     headers = {'User-Agent': UA.random}
     
     # 发送请求获取页面
-    response = requests.get(url, timeout=60, headers=headers)
+    response = requests.get(
+        url,
+        timeout=60,
+        headers=headers,
+        proxies=get_proxies() if USE_PROXY else None
+    )
     
     # 确保状态码为200
     if response.status_code != 200:
@@ -130,8 +142,8 @@ def get_allergen_list(species_name):
     try:
         return _fetch_allergen_list(species_name)
     except Exception as e:
-        logger.error(f"Failed to fetch allergen list after 3 retries for species: {species_name}, Error: {e}")
-        return None
+        logger.error(f"Failed to fetch allergen list after 6 retries for species: {species_name}, Error: {e}")
+        raise
 # =================================================================================================
 
 
@@ -148,12 +160,17 @@ def _fetch_protein_data(allergen_url, species_name):
     headers = {'User-Agent': UA.random}
     
     # 发送请求获取页面
-    response = requests.get(allergen_url, timeout=60, headers=headers)
+    response = requests.get(
+        allergen_url,
+        timeout=60,
+        headers=headers,
+        proxies=get_proxies() if USE_PROXY else None
+    )
     
     # 确保状态码为200
     if response.status_code != 200:
         raise Exception(f"Failed to fetch {allergen_url}, status code: {response.status_code}")
-    
+        
     # 解析HTML
     soup = BeautifulSoup(response.text, 'html.parser')
     
@@ -219,7 +236,7 @@ def get_protein(allergen_url, species_name):
         return _fetch_protein_data(allergen_url, species_name)
     except Exception as e:
         logger.error(f"Failed to fetch protein data after 6 retries for URL: {allergen_url}, Error: {e}")
-        return None
+        raise
 # =================================================================================================
 
 
@@ -234,6 +251,37 @@ def process_species(species_name):
             if protein_data:
                 results.append(protein_data)
     return results
+# =================================================================================================
+
+
+# =================================================================================================
+def load_completed_species(progress_file: str) -> set[str]:
+    """Load the set of species already processed in a previous run.
+
+    Args:
+        progress_file: Path to the progress CSV file.
+
+    Returns:
+        Set of species names that have been completed.
+    """
+    if not os.path.exists(progress_file):
+        return set()
+    df = pd.read_csv(progress_file, encoding='utf-8')
+    return set(df['species'].tolist())
+
+
+def record_species_progress(species_name: str, progress_file: str, lock: threading.Lock) -> None:
+    """Append a completed species to the progress CSV in a thread-safe manner.
+
+    Args:
+        species_name: The species that finished processing.
+        progress_file: Path to the progress CSV file.
+        lock: Threading lock to guard the file write.
+    """
+    with lock:
+        pd.DataFrame({'species': [species_name]}).to_csv(
+            progress_file, mode='a', header=False, index=False, encoding='utf-8'
+        )
 # =================================================================================================
 
 
@@ -254,14 +302,23 @@ if __name__ == "__main__":
         logger.info(f"Created CSV file with header: {output_file}")
     else:
         logger.info(f"CSV file already exists: {output_file}")
-    
+
+    # 初始化断点续传进度文件
+    if not os.path.exists(PROGRESS_FILE):
+        pd.DataFrame(columns=['species']).to_csv(PROGRESS_FILE, index=False, encoding='utf-8')
+        logger.info(f"Created progress file: {PROGRESS_FILE}")
+
     # 创建线程锁，用于保护CSV文件写入
     csv_lock = threading.Lock()
+    progress_lock = threading.Lock()
 
     # 迭代处理物种列表
     species_df = pd.read_csv("data/list_species.csv", encoding="utf-8")
-    species_list = species_df.drop_duplicates(subset=["species"])["species"].tolist()
-    logger.info(f"Total species to process: {len(species_list)}")
+    all_species = species_df.drop_duplicates(subset=["species"])["species"].tolist()
+
+    completed_species = load_completed_species(PROGRESS_FILE)
+    species_list = [s for s in all_species if s not in completed_species]
+    logger.info(f"Total species: {len(all_species)}, completed: {len(completed_species)}, remaining: {len(species_list)}")
     
     # 计时
     start_time = time.time()
@@ -279,14 +336,18 @@ if __name__ == "__main__":
             species_name = futures[future]
             try:
                 results = future.result()  # 获取该物种的所有protein_data
-                
+
                 # 如果有结果，立即写入CSV文件
                 if results:
                     with csv_lock:  # 使用锁保证线程安全
                         df_batch = pd.DataFrame(results)
                         df_batch.to_csv(output_file, mode='a', header=False, index=False, encoding='utf-8')
+
+                # 无论是否有结果，请求成功则记录进度
+                record_species_progress(species_name, PROGRESS_FILE, progress_lock)
             except Exception as e:
                 logger.error(f"Error processing species {species_name}: {e}")
+                continue
     
     # 去重
     df_all = pd.read_csv(output_file, encoding='utf-8')

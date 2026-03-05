@@ -31,11 +31,185 @@
 
 """
 
+from pathlib import Path
 from typing import Any
 import logging
+import geopandas as gpd
 import pandas as pd
 
 logger = logging.getLogger(__name__)
+
+
+def attach_region_fields_by_spatial_join(
+    data: pd.DataFrame,
+    region_shapefile_path: str = 'data/GISData/regions/ISO3166A2_4326.shp',
+    longitude_col: str = 'longitude',
+    latitude_col: str = 'latitude',
+) -> pd.DataFrame:
+    """通过点面空间连接为点数据补充国家/大洲字段。
+
+    Args:
+        data: 输入点数据，需包含经纬度字段。
+        region_shapefile_path: 国家/地区面要素路径。
+        longitude_col: 经度字段名，默认 ``longitude``。
+        latitude_col: 纬度字段名，默认 ``latitude``。
+
+    Returns:
+        pd.DataFrame: 新增 ``Code`` 与 ``Continent`` 字段后的数据。
+
+    Raises:
+        ValueError: 当输入缺少经纬度字段或面要素缺少必要属性时抛出。
+        FileNotFoundError: 当面要素文件不存在时抛出。
+    """
+    required_point_columns = {longitude_col, latitude_col}
+    missing_point_columns = required_point_columns - set(data.columns)
+    if missing_point_columns:
+        missing_str = ", ".join(sorted(missing_point_columns))
+        raise ValueError(f"点数据缺少必要字段: {missing_str}")
+
+    region_path = Path(region_shapefile_path)
+    if not region_path.exists():
+        raise FileNotFoundError(f"未找到国家/地区面要素文件: {region_path}")
+
+    region_gdf = gpd.read_file(region_path)
+    required_region_columns = {'Code', 'Continent'}
+    missing_region_columns = required_region_columns - set(region_gdf.columns)
+    if missing_region_columns:
+        missing_str = ", ".join(sorted(missing_region_columns))
+        raise ValueError(f"面要素缺少必要属性字段: {missing_str}")
+
+    if region_gdf.crs is None:
+        logger.warning("面要素 CRS 为空，按 EPSG:4326 处理")
+        region_gdf = region_gdf.set_crs(epsg=4326)
+    elif region_gdf.crs.to_epsg() != 4326:
+        region_gdf = region_gdf.to_crs(epsg=4326)
+
+    base_data = data.drop(columns=['Code', 'Continent'], errors='ignore').copy()
+    point_gdf = gpd.GeoDataFrame(
+        base_data,
+        geometry=gpd.points_from_xy(
+            base_data[longitude_col],
+            base_data[latitude_col],
+        ),
+        crs='EPSG:4326',
+    )
+
+    joined = gpd.sjoin(
+        point_gdf,
+        region_gdf[['Code', 'Continent', 'geometry']],
+        how='left',
+        predicate='within',
+    )
+
+    result = pd.DataFrame(
+        joined.drop(columns=['geometry', 'index_right'], errors='ignore')
+    )
+    result['Code'] = result['Code'].fillna('UNKNOWN')
+    result['Continent'] = result['Continent'].fillna('UNKNOWN')
+
+    total_count = len(result)
+    unknown_count = int((result['Code'] == 'UNKNOWN').sum())
+    matched_count = total_count - unknown_count
+    match_rate = (matched_count / total_count * 100.0) if total_count > 0 else 0.0
+
+    logger.info(
+        "空间连接完成: 总计 %s 条, 匹配 %s 条 (%.2f%%), UNKNOWN %s 条",
+        total_count,
+        matched_count,
+        match_rate,
+        unknown_count,
+    )
+
+    # 把"UNKNOWN"的记录删除
+    result = result[result['Code'] != 'UNKNOWN']
+
+    return result
+
+
+def attach_ecoregion_fields_by_spatial_join(
+    data: pd.DataFrame,
+    ecoregion_shapefile_path: str = 'data/GISData/Ecoregions2017.shp',
+    longitude_col: str = 'longitude',
+    latitude_col: str = 'latitude',
+) -> pd.DataFrame:
+    """通过点面空间连接为点数据补充生态区域字段。
+
+    Args:
+        data: 输入点数据，需包含经纬度字段。
+        ecoregion_shapefile_path: 生态区域面要素路径。
+        longitude_col: 经度字段名，默认 ``longitude``。
+        latitude_col: 纬度字段名，默认 ``latitude``。
+
+    Returns:
+        pd.DataFrame: 新增 ``ECO_NAME`` 与 ``BIOME_NAME`` 字段后的数据。
+
+    Raises:
+        ValueError: 当输入缺少经纬度字段或面要素缺少必要属性时抛出。
+        FileNotFoundError: 当面要素文件不存在时抛出。
+    """
+    required_point_columns = {longitude_col, latitude_col}
+    missing_point_columns = required_point_columns - set(data.columns)
+    if missing_point_columns:
+        missing_str = ", ".join(sorted(missing_point_columns))
+        raise ValueError(f"点数据缺少必要字段: {missing_str}")
+
+    ecoregion_path = Path(ecoregion_shapefile_path)
+    if not ecoregion_path.exists():
+        raise FileNotFoundError(f"未找到生态区域面要素文件: {ecoregion_path}")
+
+    ecoregion_gdf = gpd.read_file(ecoregion_path)
+    required_ecoregion_columns = {'ECO_NAME', 'BIOME_NAME'}
+    missing_ecoregion_columns = required_ecoregion_columns - set(ecoregion_gdf.columns)
+    if missing_ecoregion_columns:
+        missing_str = ", ".join(sorted(missing_ecoregion_columns))
+        raise ValueError(f"面要素缺少必要属性字段: {missing_str}")
+
+    if ecoregion_gdf.crs is None:
+        logger.warning("面要素 CRS 为空，按 EPSG:4326 处理")
+        ecoregion_gdf = ecoregion_gdf.set_crs(epsg=4326)
+    elif ecoregion_gdf.crs.to_epsg() != 4326:
+        ecoregion_gdf = ecoregion_gdf.to_crs(epsg=4326)
+
+    base_data = data.drop(columns=['ECO_NAME', 'BIOME_NAME'], errors='ignore').copy()
+    point_gdf = gpd.GeoDataFrame(
+        base_data,
+        geometry=gpd.points_from_xy(
+            base_data[longitude_col],
+            base_data[latitude_col],
+        ),
+        crs='EPSG:4326',
+    )
+
+    joined = gpd.sjoin(
+        point_gdf,
+        ecoregion_gdf[['ECO_NAME', 'BIOME_NAME', 'geometry']],
+        how='left',
+        predicate='within',
+    )
+
+    result = pd.DataFrame(
+        joined.drop(columns=['geometry', 'index_right'], errors='ignore')
+    )
+    result['ECO_NAME'] = result['ECO_NAME'].fillna('UNKNOWN')
+    result['BIOME_NAME'] = result['BIOME_NAME'].fillna('UNKNOWN')
+
+    total_count = len(result)
+    unknown_count = int((result['ECO_NAME'] == 'UNKNOWN').sum())
+    matched_count = total_count - unknown_count
+    match_rate = (matched_count / total_count * 100.0) if total_count > 0 else 0.0
+
+    logger.info(
+        "生态区域空间连接完成: 总计 %s 条, 匹配 %s 条 (%.2f%%), UNKNOWN %s 条",
+        total_count,
+        matched_count,
+        match_rate,
+        unknown_count,
+    )
+
+    # 把"UNKNOWN"的记录删除
+    result = result[result['ECO_NAME'] != 'UNKNOWN']
+
+    return result
 
 
 def filter_by_coordinate_uncertainty(
@@ -463,9 +637,79 @@ def filter_species_by_list(
     return result
 
 
+def filter_samples_by_region_codes(
+    data: pd.DataFrame,
+    region_codes: list[str] | None = None,
+    continents: list[str] | None = None,
+) -> pd.DataFrame:
+    """按国家/地区代码与大洲进行联合筛选样点。
+
+    Args:
+        data: 输入的 DataFrame。
+        region_codes: 需要保留的 ISO3166A2 代码列表，默认 None。
+        continents: 需要保留的大洲列表，默认 None。
+
+    Returns:
+        pd.DataFrame: 筛选后的 DataFrame。
+
+    Raises:
+        ValueError: 当筛选条件为空时抛出。
+    """
+    required_columns = {'Code', 'Continent'}
+    missing_columns = required_columns - set(data.columns)
+    if missing_columns:
+        logger.warning(
+            "数据中缺少字段 %s，跳过国家/地区筛选",
+            sorted(missing_columns),
+        )
+        return data
+
+    normalized_codes = {
+        code.strip().upper()
+        for code in (region_codes or [])
+        if isinstance(code, str) and code.strip()
+    }
+    normalized_continents = {
+        continent.strip().upper()
+        for continent in (continents or [])
+        if isinstance(continent, str) and continent.strip()
+    }
+    if not normalized_codes and not normalized_continents:
+        raise ValueError("region_codes 和 continents 不能同时为空")
+
+    before_count = len(data)
+    code_mask = pd.Series(True, index=data.index)
+    continent_mask = pd.Series(True, index=data.index)
+
+    if normalized_codes:
+        code_mask = data['Code'].astype(str).str.upper().isin(normalized_codes)
+    if normalized_continents:
+        continent_mask = data['Continent'].astype(str).str.upper().isin(
+            normalized_continents
+        )
+
+    # 联合筛选：当两个条件都提供时，必须同时满足
+    result = data[code_mask & continent_mask].copy()
+    after_count = len(result)
+    removed_count = before_count - after_count
+
+    logger.info(
+        "按国家/地区联合筛选(Code in %s, Continent in %s): 删除 %s 条记录，剩余 %s 条记录",
+        sorted(normalized_codes) if normalized_codes else "ALL",
+        sorted(normalized_continents) if normalized_continents else "ALL",
+        removed_count,
+        after_count,
+    )
+
+    return result
+
+
 def prepare_training_data(
     positive_path: str = 'data/GSE/data.csv',
     negative_path: str = 'data/GSE/negative_data.csv',
+    region_shapefile_path: str = 'data/GISData/regions/ISO3166A2_4326.shp',
+    filter_region_codes: list[str] | None = None,
+    filter_continents: list[str] | None = None,
     target_year: int | tuple[int, ...] | list[int] = 2017,
     max_uncertainty: float = 15.0,
     min_records_per_species: int = 200,
@@ -474,11 +718,17 @@ def prepare_training_data(
     """完整的数据准备流程。
 
     编排从数据加载到最终合并的完整流程，包括数据清洗、筛选、
-    负样本匹配等12个步骤。
+    负样本匹配等13个步骤。
 
     Args:
         positive_path: 正样本文件路径，默认 'data/GSE/data.csv'。
         negative_path: 负样本文件路径，默认 'data/GSE/negative_data.csv'。
+        region_shapefile_path: 国家/地区面要素路径，默认
+            'data/GISData/regions/ISO3166A2_4326.shp'。
+        filter_region_codes: 需要保留的国家/地区代码列表（ISO3166A2），
+            默认 None（不筛选）。
+        filter_continents: 需要保留的大洲列表（Continent 字段），
+            默认 None（不筛选）。
         target_year: 目标年份或离散年份集合，默认 2017。
         max_uncertainty: 最大坐标不确定性（米），默认 15.0。
         min_records_per_species: 单年内物种最小记录数，默认 200。
@@ -491,6 +741,8 @@ def prepare_training_data(
         >>> final_data = prepare_training_data(
         ...     positive_path='data/GSE/data.csv',
         ...     negative_path='data/GSE/negative_data.csv',
+        ...     filter_region_codes=['CN', 'US'],
+        ...     filter_continents=['Asia', 'North America'],
         ...     target_year=2017,
         ...     max_uncertainty=15.0,
         ...     min_records_per_species=200,
@@ -505,39 +757,61 @@ def prepare_training_data(
     logger.info("正样本: %s 条记录", len(positive_data))
     logger.info("负样本: %s 条记录", len(negative_data))
 
-    # === 步骤2-3: 数据清洗（正样本） ===
+    # === 步骤2: 空间连接补充国家/大洲字段 ===
     logger.info("\n%s", "=" * 60)
-    logger.info("步骤2-3: 正样本数据清洗")
+    logger.info("步骤2: 空间连接补充国家/大洲字段")
+    positive_data = attach_region_fields_by_spatial_join(
+        positive_data,
+        region_shapefile_path=region_shapefile_path,
+    )
+    negative_data = attach_region_fields_by_spatial_join(
+        negative_data,
+        region_shapefile_path=region_shapefile_path,
+    )
+    logger.info("正样本已新增字段: Code, Continent")
+    logger.info("负样本已新增字段: Code, Continent")
+
+    # === 步骤3: 空间连接补充生态区域字段 ===
+    logger.info("\n%s", "=" * 60)
+    logger.info("步骤3: 空间连接补充生态区域字段")
+    positive_data = attach_ecoregion_fields_by_spatial_join(positive_data)
+    negative_data = attach_ecoregion_fields_by_spatial_join(negative_data)
+    logger.info("正样本已新增字段: ECO_NAME, BIOME_NAME")
+    logger.info("负样本已新增字段: ECO_NAME, BIOME_NAME")
+
+    # === 步骤4: 数据清洗（正样本） ===
+    logger.info("\n%s", "=" * 60)
+    logger.info("步骤4: 正样本数据清洗")
     positive_data = filter_by_coordinate_uncertainty(
         positive_data, max_uncertainty
     )
     positive_data = remove_empty_records(positive_data)
 
-    # === 步骤2-3: 数据清洗（负样本） ===
+    # === 步骤5: 数据清洗（负样本） ===
     logger.info("\n%s", "=" * 60)
-    logger.info("步骤2-3: 负样本数据清洗")
+    logger.info("步骤5: 负样本数据清洗")
     negative_data = filter_by_coordinate_uncertainty(
         negative_data, max_uncertainty
     )
     negative_data = remove_empty_records(negative_data)
 
-    # === 步骤4: 剔除指定物种（正样本） ===
+    # === 步骤6: 剔除指定物种（正样本） ===
     if exclude_species:
         logger.info("\n%s", "=" * 60)
-        logger.info("步骤4: 剔除指定致敏植物")
+        logger.info("步骤6: 剔除指定致敏植物")
         positive_data = filter_species_by_list(positive_data, exclude_species)
 
-    # === 步骤5: 描述性统计（清洗后） ===
+    # === 步骤7: 描述性统计（清洗后） ===
     logger.info("\n%s", "=" * 60)
-    logger.info("步骤5: 数据清洗后的描述性统计")
+    logger.info("步骤7: 数据清洗后的描述性统计")
     # logger.info("\n正样本统计:")
     # describe_data(positive_data, show_crosstab=True)
     # logger.info("\n负样本统计:")
     # describe_data(negative_data, show_crosstab=True)
 
-    # === 步骤6: 年份筛选 ===
+    # === 步骤8: 年份筛选 ===
     logger.info("\n%s", "=" * 60)
-    logger.info("步骤6: 年份筛选")
+    logger.info("步骤8: 年份筛选")
     positive_data = filter_by_year(
         positive_data, years=target_year
     )
@@ -545,31 +819,31 @@ def prepare_training_data(
         negative_data, years=target_year
     )
 
-    # === 步骤7: 剔除记录数不足的物种（正样本） ===
+    # === 步骤9: 剔除记录数不足的物种（正样本） ===
     logger.info("\n%s", "=" * 60)
-    logger.info("步骤7: 剔除年内记录数不足的物种")
+    logger.info("步骤9: 剔除年内记录数不足的物种")
     positive_data = filter_species_by_count_in_year(
         positive_data, min_records_per_species
     )
 
-    # === 步骤8: 统计正样本genus分布 ===
+    # === 步骤10: 统计正样本genus分布 ===
     logger.info("\n%s", "=" * 60)
-    logger.info("步骤8: 统计正样本各属记录数")
+    logger.info("步骤10: 统计正样本各属记录数")
     genus_counts = get_genus_counts(positive_data)
     logger.info("正样本包含 %s 个属:", len(genus_counts))
     for genus, count in sorted(genus_counts.items(), key=lambda x: -x[1]):
         logger.info("  %s: %s 条记录", genus, count)
 
-    # === 步骤9: 负样本匹配 ===
+    # === 步骤11: 负样本匹配 ===
     logger.info("\n%s", "=" * 60)
-    logger.info("步骤9: 按属匹配负样本")
+    logger.info("步骤11: 按属匹配负样本")
     matched_negative = match_negative_samples_by_genus(
         negative_data, genus_counts
     )
 
-    # === 步骤10: 修改负样本species列 ===
+    # === 步骤12: 修改负样本species列 ===
     logger.info("\n%s", "=" * 60)
-    logger.info("步骤10: 修改负样本species标签")
+    logger.info("步骤12: 修改负样本species标签")
     matched_negative = matched_negative.copy()
     matched_negative['species'] = 'negative'
     logger.info(
@@ -577,9 +851,9 @@ def prepare_training_data(
         len(matched_negative),
     )
 
-    # === 步骤11: 合并数据集 ===
+    # === 步骤13: 合并数据集 ===
     logger.info("\n%s", "=" * 60)
-    logger.info("步骤11: 合并正负样本")
+    logger.info("步骤13: 合并正负样本")
     final_data = pd.concat(
         [positive_data, matched_negative], ignore_index=True
     )
@@ -587,9 +861,19 @@ def prepare_training_data(
     logger.info("  正样本: %s 条", len(positive_data))
     logger.info("  负样本: %s 条", len(matched_negative))
 
-    # === 步骤12: 最终描述性统计 ===
+    # === 步骤14: 按国家/地区筛选样点 ===
+    if filter_region_codes or filter_continents:
+        logger.info("\n%s", "=" * 60)
+        logger.info("步骤14: 按国家/地区筛选样点（Code + Continent）")
+        final_data = filter_samples_by_region_codes(
+            final_data,
+            region_codes=filter_region_codes,
+            continents=filter_continents,
+        )
+
+    # === 步骤15: 最终描述性统计 ===
     logger.info("\n%s", "=" * 60)
-    logger.info("步骤12: 最终数据集描述性统计")
+    logger.info("步骤15: 最终数据集描述性统计")
     describe_data(final_data, show_crosstab=True)
 
     return final_data
@@ -608,6 +892,9 @@ if __name__ == '__main__':
     final_dataset = prepare_training_data(
         positive_path='data/GSE/data.csv',
         negative_path='data/GSE/negative_data.csv',
+        region_shapefile_path='data/GISData/regions/ISO3166A2_4326.shp',
+        # filter_region_codes: list[str] | None = None,
+        filter_continents = ["Europe",],
         target_year=2017,
         max_uncertainty=15.0,
         min_records_per_species=200,
