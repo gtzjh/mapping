@@ -3,9 +3,9 @@
 步骤：
 1. 读取 `data/allergen_data.csv`
 2. 使用 DeepSeek 判断 `allergenicity` 是否存在明确致敏证据，写入 `EXPLICIT`（0/1）
-3. 将带 `EXPLICIT` 的结果覆盖写回 `data/allergen_data.csv`
+3. 将带 `EXPLICIT` 的结果写到 `data/allergen_data_explicit.csv`
 4. 筛选 `EXPLICIT == 1` 的 `species_name` 列表
-5. 从 `data/list_species.csv` 中匹配并导出 `data/allergen_data_speciesKey.csv`
+5. 从 `data/list_species.csv` 中匹配并导出到 `data/allergen_data_speciesKey.csv`
 """
 
 import logging
@@ -135,12 +135,14 @@ def main() -> None:
         .drop_duplicates()
         .tolist()
     )
+
     # 读取物种目录并匹配目标物种的 speciesKey 信息
     species_catalog_df = pd.read_csv(SPECIES_CATALOG_PATH, encoding="utf-8")
     species_key_df = (
         species_catalog_df[species_catalog_df["species"].isin(allergenic_species_list)][OUTPUT_COLUMNS]
         .reset_index(drop=True)
     )
+
     # 保存目标致敏植物的 speciesKey 结果表
     species_key_df.to_csv(SPECIES_KEY_OUTPUT_PATH, index=False, encoding="utf-8")
 

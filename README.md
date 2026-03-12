@@ -1,104 +1,105 @@
 # 数据准备：DataPreparation
 
-## 1. 候选致敏植物（属）清单整理
+## 1. 候选致敏植物分类单元标准化与扩展
 
-> 理论上还需要对其他不同的国家和地区进行整理
+> 理论上还需要继续补充其他国家和地区的花粉来源数据
 
-`data/Pollination.xlsx`：从历史文献和欧洲监测站点数据`data/pollen_data/`中梳理的致敏花粉类别（科、属）
+输入文件为 `data/Pollination.xlsx`，其中整理了历史文献和欧洲监测站点数据中出现的致敏花粉科、属信息。
 
-读取 `data/Pollination.xlsx` 的 Family 和 Genus 两个 sheet，使用 GBIF `/species/match` API 对所有科名和属名进行标准化处理，解决异名、拼写差异等问题
+`DataPreparation/step1_gbif_species_query.py` 会完成两件事：
 
-对于科一级的分类单元，使用 GBIF `/species/{usageKey}/childrenAll` API 获取该科下的所有属
+1. 读取 `Family` 和 `Genus` 两个 sheet，使用 GBIF `/species/match` API 对原始名称做标准化，处理异名、拼写差异和接受名映射。
+2. 对科级分类单元调用 GBIF `/species/{usageKey}/childrenAll` 获取其下属，再对所有属调用 GBIF `/species/search` 获取种级名称，并按 GBIF Key 去重。
 
-模块：`step1_gbif_species_query.py`
+输出：
+- `data/list_standardized_taxon.csv`：标准化后的科、属分类单元
+- `data/list_species.csv`：扩展后的候选植物物种清单
 
-结果：标准化后的分类单元（属）：`data/list_standardized_taxon.csv`
-  
-## 2. 候选致敏植物（种）清单获取
+## 2. 根据致敏蛋白确定致敏物种
 
-对所有属级分类单元（包括原始输入和科级扩展得到的），使用 GBIF `/species/search` API 查询其下所有种级学名
+### 2.1 抓取致敏蛋白信息
 
-基于 GBIF Key 进行去重，移除已灭绝物种（`extinct=true`）
+`DataPreparation/step2-1_allergen_query.py` 会遍历 `data/list_species.csv` 中的候选物种，从 [allergen.org](https://www.allergen.org/) 抓取对应致敏蛋白页面，并提取以下字段：
 
-模块：`step1_gbif_species_query.py`
+- `allergen_name`
+- `biochemical_name`
+- `molecular_mass`
+- `allergenicity`
+- `allergenicity_reference`
+- `route_of_allergen_exposure`
+- `created`
+- `last_updated`
+- `url`
+- `species_name`
 
-结果：候选致敏植物（种）清单：`data/list_species.csv`
+输出：
+- `data/allergen_data.csv`
+- `.logs/step2-1_allergen_query_progress.csv`
 
-## 3. 根据致敏蛋白确定致敏物种
+### 2.2 判定明确致敏证据并映射 speciesKey
 
-### 3.1 确定致敏蛋白
+`DataPreparation/step2-2_fetch_allergenic_speciesKey.py` 当前会读取 `data/allergen_data.csv`，调用 DeepSeek 对 `allergenicity` 文本做二分类判断，生成 `EXPLICIT` 字段：
 
-从www.allergen.org爬取各候选物种的致敏蛋白信息
+- `EXPLICIT = 1`：文本中存在明确致敏证据
+- `EXPLICIT = 0`：证据不明确或未识别到明确证据
 
-模块：`step2_allergen_query.py`
+随后脚本会将 `EXPLICIT == 1` 的 `species_name` 与 `data/list_species.csv` 对齐，导出对应的 GBIF `speciesKey` 信息。
 
-结果：`data/allergen_data.csv`
+输出：
+- `data/allergen_data_explicit.csv`
+- `data/allergen_data_speciesKey.csv`
 
-### 3.2 确定致敏植物
+## 3. 搜索存在观测记录的 国家-物种 组合
 
-筛选原则：
-- 致敏植物包含至少一种具有明确致敏证据的致敏蛋白
-- 致敏蛋白的暴露途径为Airway
+`DataPreparation/step3_GBIF_search.py` 会基于 `data/allergen_data_explicit.csv` 中 `EXPLICIT == 1` 的物种，先回溯到其属，再从 `data/list_species.csv` 中取出这些属下的全部 `speciesKey`，与 `data/ISO_3166-1_alpha-2.csv` 中的国家代码做笛卡尔积，逐个检查该 国家-物种 组合是否在 GBIF 中存在观测记录。
 
-模块：`step3_fetch_allergenic_speciesKey.py`
+当前搜索条件为：
+- 有地理坐标：`hasCoordinate=true`
+- 人为观测：`basisOfRecord=HUMAN_OBSERVATION`
+- 时间范围：`2017-2025`
+- 无地理空间问题：`hasGeospatialIssue=false`
+- 存在状态：`occurrenceStatus=present`
 
-结果：`data/allergen_data_speciesKey.csv`
+输出：
+- `.logs/step3_progress_search.csv`
 
+其中 `has_data = 1` 表示该 国家-物种 组合存在满足条件的记录，`has_data = 0` 表示不存在。
 
-## 4. 致敏物种观测记录获取
+## 4. 批量下载并整理 GBIF 观测记录
 
-从GBIF的API中获取数据。分为2个阶段，阶段1先搜索存在物种观测记录的 国家-物种键 对，阶段2爬取对应的参数并筛选。
+`DataPreparation/step4_GBIF_download.py` 读取 `.logs/step3_progress_search.csv` 中 `has_data = 1` 的组合，按国家和物种批次提交 GBIF occurrence download 任务，等待任务完成后自动下载、解压、清洗并汇总到统一结果文件。
 
-筛选原则：
-   - 有地理坐标（`hasCoordinate=true`）
-   - 人为观测（`basisOfRecord=HUMAN_OBSERVATION`）
-   - 时间范围：2017-2025 年
-   - 无地理空间问题（`hasGeospatialIssue=false`）
-   - 存在状态（`occurrenceStatus=present`）
-   - 按照：国家-物种键-年份-信息源 四个关键参数来去重
+当前脚本中的筛选与清洗规则包括：
+- 有地理坐标
+- 人为观测
+- 时间范围：2017-2025 年
+- 存在状态：`PRESENT`
+- 坐标不确定性小于 `30` 米
+- 去重时主要基于 `speciesKey`、经纬度、年份等字段
 
-阶段1：搜索阶段
-执行 `step4-1_search.py` 对所有需要请求的 国家-物种键 参数组合发起请求，并记录是否能获得数据。国家代码参考 `data/ISO_3166-1_alpha-2.csv`
-并记录到 `progress_search.csv` 中。有数据的记录为`1`，没有数据的记录为`0`。
+输出：
+- `data/geolocations.csv`
+- `.logs/step4_progress_records.csv`
+- `.logs/step4_progress_batch.csv`
+- `.cache/gbif_downloads/`
 
-阶段2：数据获取阶段
-方法1（推荐）：使用 `step4-2_download.py` - 异步下载API
-  - 基于`progress_search.csv`中的数据，使用GBIF的下载API下载观测记录
-  - 输出到 `geolocations_download.csv` 中
-  - 优点：适合大规模数据下载，服务器端处理
-  - 缺点：需要等待下载完成，需要GBIF账户凭证
-  - 使用前需在文件中配置GBIF凭证（GBIF_USER, GBIF_PASSWORD, GBIF_EMAIL）
+备注：
+- `DataPreparation/.abandon_step4_GBIF_fetch.py` 是旧的同步抓取实现，当前已弃用。
+- 读取这些 CSV 时，代码中普遍依赖 `keep_default_na=False, encoding='utf-8'`。
 
-方法2：使用 `step4-2_fetch.py` - 同步搜索API
-  - 使用GBIF的搜索API逐页获取观测记录
-  - 输出到 `geolocations.csv` 中
-  - 优点：无需等待，实时获取
-  - 缺点：分页请求，速度可能较慢
+## 5. 获取 Google Satellite Embedding 特征
 
-目前已完成代码：`step4-2_download.py`（需要先注册GBIF账户），但未测试；`step4-2_fetch.py`通过了测试
+`DataPreparation/step5_fetch_GSE.py` 使用 Google Earth Engine 的 `GOOGLE/SATELLITE_EMBEDDING/V1/ANNUAL` 数据集，为观测点提取 64 维年度 embedding 特征。
 
-注意：`pandas.read_csv()`一定要加入参数`keep_default_na=False, encoding='utf-8'`
-
-模块：`step4-1_search.py`, `step4-2_download.py`, `step4-2_fetch.py`
-
-结果：`data/Geolocations/`中。其中`geolocations.csv`为获取到的数据，`progress_search.csv`和`progress_fetch.csv`分别为阶段1和阶段2的进度文件
-
-
-## 5. 环境变量获取
-
-> 步骤5和6无所谓顺序
-
-方案1：从Google Satellite Embedding V1中获取各波段的数据
-
-模块：`step5_fetch_GSE.py`
-
+当前脚本行为：
+- 默认输入路径：`data/geolocations.csv`
+- 输出文件：`data/GSE/data.csv`
+- 进度文件：`.logs/step5_fetch_GSE_progress.csv`
+- 仅处理年份在 `2017-2024` 的记录
 
 ## 6. 物种性状描述信息获取
 
-
-## 7. 物种观测记录再筛选
-
-- 筛选地理坐标不确定性小于或于指定范围的记录
+当前 `DataPreparation` 目录中暂无对应脚本。
 
 
 # 致敏树种制图模型0 Model0

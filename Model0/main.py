@@ -3,7 +3,7 @@ from pathlib import Path
 
 import pandas as pd
 
-from data_loader import prepare_training_data
+from data_loader import load_data
 from models import run_autogluon, run_mymodels
 
 logger = logging.getLogger(__name__)
@@ -53,13 +53,13 @@ if __name__ == "__main__":
                 ]
                 '''
 
-                data = prepare_training_data(
-                    positive_path="data/GSE/data.csv",
-                    negative_path="data/GSE/negative_data.csv",
+                data = load_data(
+                    data_path="data/GSE.csv",
+                    allergen_path="data/allergen_data_speciesKey.csv",
+                    region_shapefile_path="data/GISData/regions/ISO3166A2_4326.shp",
                     filter_continents = continent,
                     target_year=year,
                     max_uncertainty=15.0,
-                    min_records_per_species=100,
                     # exclude_species=exclude_species_list,
                 )
 

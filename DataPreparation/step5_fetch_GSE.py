@@ -1,7 +1,15 @@
-import logging, time
-from pathlib import Path
+"""
+状态码说明 (status):
+    0: 请求失败，发生错误（如网络错误、API错误等）
+    1: 请求成功，成功提取到特征数据
+    2: 请求成功，但该区域/时间无卫星影像数据
+"""
+
+import logging
+import time
 from functools import partial
 from multiprocessing.dummy import Pool
+from pathlib import Path
 from threading import Lock
 
 import pandas as pd
@@ -10,20 +18,22 @@ import ee
 from tenacity import retry, stop_after_attempt, wait_fixed
 
 
-# =================================================================================================
-"""
-状态码说明 (status):
-    0: 请求失败，发生错误（如网络错误、API错误等）
-    1: 请求成功，成功提取到特征数据
-    2: 请求成功，但该区域/时间无卫星影像数据
-"""
+"""项目根目录与文件路径配置"""
+PROJECT_ROOT = Path(__file__).resolve().parent.parent
+INPUT_FILE_PATH = PROJECT_ROOT / "data" / "geolocations.csv"
+OUTPUT_FILE_PATH = PROJECT_ROOT / "data" / "GSE.csv"
+PROGRESS_LOG_PATH = PROJECT_ROOT / ".logs" / "step5_fetch_GSE_progress.csv"
 
 """并行工作线程数"""
 WORKERS = 10
 
+
+# =================================================================================================
+"""GSE 特征列"""
+FEATURE_COLUMNS = [f'A{i:02d}' for i in range(64)]
+
 """全局文件锁"""
-DATA_LOCK = Lock()
-LOG_LOCK = Lock()
+CSV_LOCK = Lock()
 
 """配置日志"""
 logging.basicConfig(
@@ -34,127 +44,109 @@ logging.basicConfig(
 # =================================================================================================
 
 
+def _build_status_result(sample_id, status, error_message="", error_type=""):
+    """构造统一的单样本结果。"""
+    result = {
+        'sample_id': sample_id,
+        'status': status,
+        'error_message': error_message,
+        'error_type': error_type,
+    }
+    result.update({column: None for column in FEATURE_COLUMNS})
+    return result
+
+
+def _normalize_feature_values(properties):
+    """提取固定的 64 个 embedding 维度，避免输出列漂移。"""
+    return {column: properties.get(column) for column in FEATURE_COLUMNS}
+
+
 @retry(
     stop=stop_after_attempt(3),
     wait=wait_fixed(1.0)
 )
-def _extract_features(lon, lat, year):
-    """特征提取模块
-    Extract embedding features for a single point.
-    
-    Args:
-        lon: Longitude as float
-        lat: Latitude as float
-        year: Year as integer
-        
-    Returns:
-        dict: Feature properties including all bands and status
-              If error occurs, returns dict with status=0 and error_message
-    """
-    assert isinstance(lon, float), "`lon` must be a float"
-    assert isinstance(lat, float), "`lat` must be a float"
-    assert isinstance(year, int), "`year` must be an integer"
-    
+def _extract_features(row):
+    """提取单个点位的 GSE 特征。"""
+    year = int(row['year'])
+    start_date = f"{year-1}-12-1"
+    end_date = f"{year}-12-1"
+    dataset = ee.ImageCollection('GOOGLE/SATELLITE_EMBEDDING/V1/ANNUAL')
+    point = ee.Geometry.Point([float(row['longitude']), float(row['latitude'])])
+    image = dataset.filterDate(start_date, end_date).filterBounds(point).first()
+
+    if image.getInfo() is None:
+        return _build_status_result(
+            sample_id=row['sample_id'],
+            status=2,
+            error_message=f"无数据 (sample_id={row['sample_id']}, year={year}): 无卫星影像数据",
+            error_type='NoData',
+        )
+
+    sampled = image.sample(
+        region=point,
+        scale=10,
+        geometries=False,
+    ).getInfo()
+
+    features = sampled.get('features', [])
+    if not features:
+        return _build_status_result(
+            sample_id=row['sample_id'],
+            status=2,
+            error_message=f"无数据 (sample_id={row['sample_id']}, year={year}): 点位无有效像元",
+            error_type='NoData',
+        )
+
+    properties = features[0].get('properties', {})
+    result = _build_status_result(sample_id=row['sample_id'], status=1)
+    result.update(_normalize_feature_values(properties))
+    return result
+
+
+def process_row(row, output_file, log_file, data_columns, log_columns):
+    """处理单个样本点并写入 CSV。"""
+    started_at = time.monotonic()
+    year = int(row['year'])
+
     try:
-        point = ee.Geometry.Point([lon, lat])
-        start_date = f"{year-1}-12-1"
-        end_date = f"{year}-12-1"
-        dataset = ee.ImageCollection('GOOGLE/SATELLITE_EMBEDDING/V1/ANNUAL')
-        image = dataset.filterDate(start_date, end_date).filterBounds(point).first()
-        
-        # 检查 image 是否为空（该区域/时间无数据）
-        if image.getInfo() is None:
-            return {
-                'status': 2,  # 请求成功但无数据
-                'error_message': f"无数据 (lon={lon}, lat={lat}, year={year}): 无卫星影像数据",
-                'error_type': 'NoData'
-            }
-        
-        # 使用 reduceRegion 进行单点精确采样
-        properties = image.reduceRegion(
-            reducer=ee.Reducer.first(),
-            geometry=point,
-            scale=10,
-            bestEffort=False  # 确保不会因为计算资源不足而降低提取的分辨率
-        ).getInfo()
-
-        # 添加状态标识
-        properties['status'] = 1
-        
-        return properties
-    
+        result = _extract_features(row)
     except Exception as e:
-        error_msg = f"错误 (lon={lon}, lat={lat}, year={year}): {type(e).__name__} - {str(e)}"
-        return {
-            'status': 0,
-            'error_message': error_msg,
-            'error_type': type(e).__name__
-        }
+        result = _build_status_result(
+            sample_id=row['sample_id'],
+            status=0,
+            error_message=f"处理异常 (sample_id={row['sample_id']}, year={year}): {type(e).__name__} - {str(e)}",
+            error_type=type(e).__name__,
+        )
 
-
-def worker(row_dict, output_file, log_file):
-    """
-    工作线程函数，处理单个样本点的特征提取并直接写入CSV
-    
-    Args:
-        row_dict: dict - 包含原始geolocations.csv中的所有字段（包括sample_id, year等）
-        output_file: Path - 输出CSV文件路径
-        log_file: Path - 处理日志文件路径
-    """
-    worker_start = time.monotonic()
-    
-    # 获取基本信息
-    sample_id = row_dict['sample_id']
-    year = row_dict['year']
-    lon = row_dict['longitude']
-    lat = row_dict['latitude']
-    
-    # 提取特征
-    try:
-        gse_features = _extract_features(lon, lat, year)
-    except Exception as e:
-        gse_features = {
-            'status': 0,
-            'error_message': f"Worker异常: {type(e).__name__} - {str(e)}",
-            'error_type': type(e).__name__
-        }
-    
-    # 获取状态码
-    status = gse_features.get('status', 0)
-    
-    # 日志记录
-    # 只有 status=1（成功提取到特征数据）时才写入数据文件
+    status = result.get('status', 0)
+    output_rows = []
     if status == 1:
-        logging.info(f"sample_id = {sample_id}, 提取成功")
-        result = row_dict.copy()
-        result.update(gse_features)
-        result.pop('status', None)  # 移除 status 字段
-        with DATA_LOCK:
-            pd.DataFrame([result]).to_csv(output_file, mode='a', header=False, index=False, encoding='utf-8')
+        logging.info(f"sample_id = {row['sample_id']}, 提取成功")
+        output_row = row.copy()
+        output_row.update(_normalize_feature_values(result))
+        output_rows.append(output_row)
     elif status == 2:
-        logging.warning(f"sample_id = {sample_id}, 请求成功但无数据: {gse_features.get('error_message', '')}")
+        logging.warning(f"sample_id = {row['sample_id']}, 请求成功但无数据: {result.get('error_message', '')}")
     else:
-        logging.warning(f"sample_id = {sample_id}, 请求错误: {gse_features.get('error_message', '未知错误')}")
-    
-    # 写入日志到CSV（使用日志锁）
-    with LOG_LOCK:
-        pd.DataFrame([{"sample_id": sample_id, "status": status}]).to_csv(
+        logging.warning(f"sample_id = {row['sample_id']}, 请求错误: {result.get('error_message', '未知错误')}")
+
+    with CSV_LOCK:
+        if output_rows:
+            pd.DataFrame(output_rows, columns=data_columns).to_csv(
+                output_file, mode='a', header=False, index=False, encoding='utf-8'
+            )
+        pd.DataFrame([{'sample_id': row['sample_id'], 'status': status}], columns=log_columns).to_csv(
             log_file, mode='a', header=False, index=False, encoding='utf-8'
         )
-    
-    # 限制API调用频率
-    elapsed = time.monotonic() - worker_start
+
+    elapsed = time.monotonic() - started_at
     if elapsed < 1.1:
         time.sleep(1.1 - elapsed)
 
 
 def main():
-    input_file = Path("data/Geolocations/negative_geolocations.csv")  # 输入文件路径（仅支持.csv格式）
-    output_file = Path("data/GSE/negative_data.csv")                  # 输出CSV文件路径
-    log_file = Path(".logs/step5_fetch_GSE_negative_progress.csv")             # 处理日志文件路径
-    
     # 读取数据
-    df = pd.read_csv(input_file, encoding="utf-8")
+    df = pd.read_csv(INPUT_FILE_PATH, encoding="utf-8")
     
     # 如果没有 sample_id 列，自动生成
     if 'sample_id' not in df.columns:
@@ -162,28 +154,29 @@ def main():
         logging.info(f"自动生成 sample_id 列: 0 到 {len(df)-1}")
     
     # 创建输出目录
-    output_file.parent.mkdir(parents=True, exist_ok=True)
-    log_file.parent.mkdir(parents=True, exist_ok=True)
+    OUTPUT_FILE_PATH.parent.mkdir(parents=True, exist_ok=True)
+    PROGRESS_LOG_PATH.parent.mkdir(parents=True, exist_ok=True)
     
     # 自动检测是否需要恢复：如果日志文件存在且有效，则进入恢复模式
-    resume_mode = log_file.exists() and log_file.stat().st_size > 0
+    resume_mode = PROGRESS_LOG_PATH.exists() and PROGRESS_LOG_PATH.stat().st_size > 0
     
+    data_columns = list(df.columns) + FEATURE_COLUMNS
+    log_columns = ['sample_id', 'status']
+
     # 初始化CSV文件（写入表头）
     if not resume_mode:
         # 初始化数据文件表头（基于原始列和GSE特征列）
-        data_columns = list(df.columns) + [f'A{i:02d}' for i in range(64)]
-        pd.DataFrame(columns=data_columns).to_csv(output_file, index=False, encoding='utf-8')
+        pd.DataFrame(columns=data_columns).to_csv(OUTPUT_FILE_PATH, index=False, encoding='utf-8')
         
         # 初始化日志文件表头
-        log_columns = ['sample_id', 'status']
-        pd.DataFrame(columns=log_columns).to_csv(log_file, index=False, encoding='utf-8')
-        logging.info(f"已初始化CSV文件: {output_file} 和 {log_file}")
+        pd.DataFrame(columns=log_columns).to_csv(PROGRESS_LOG_PATH, index=False, encoding='utf-8')
+        logging.info(f"已初始化CSV文件: {OUTPUT_FILE_PATH} 和 {PROGRESS_LOG_PATH}")
     
     # 自动检查断点续传
     processed_samples = set()
     if resume_mode:
         try:
-            log_df = pd.read_csv(log_file, encoding = "utf-8")
+            log_df = pd.read_csv(PROGRESS_LOG_PATH, encoding = "utf-8")
             processed_samples = set(log_df[log_df['status'] >= 1]['sample_id'].tolist())
             logging.info(f"检测到日志文件，自动从上次中断处继续，已成功处理 {len(processed_samples)} 个样本")
         except Exception as e:
@@ -225,19 +218,22 @@ def main():
     # 确保 year 列是整型
     df_to_process['year'] = df_to_process['year'].astype(int)
 
-    # 构建任务列表
-    tasks = df_to_process.to_dict('records')
-    logging.info(f"待处理样本数: {len(tasks)}")
+    rows_to_process = df_to_process.to_dict('records')
+    logging.info(f"待处理样本数: {len(rows_to_process)}，按单点并行处理")
     # =============================================================================================
     
     # =============================================================================================
-    """多线程处理（直接写入CSV）"""
-    logging.info(f"使用多线程模式 ({WORKERS} 个工作线程)")
-    bound_worker = partial(worker, output_file=output_file, log_file=log_file)
-    with Pool(processes=WORKERS) as p:
-        # 使用map而不是imap_unordered，确保所有任务完成
-        # worker函数内部已经直接写入CSV，无需消费返回值
-        list(p.imap_unordered(bound_worker, tasks))
+    """单点并行处理（直接写入CSV）"""
+    logging.info(f"使用单点并行处理模式 ({WORKERS} 个工作线程)")
+    bound_worker = partial(
+        process_row,
+        output_file=OUTPUT_FILE_PATH,
+        log_file=PROGRESS_LOG_PATH,
+        data_columns=data_columns,
+        log_columns=log_columns,
+    )
+    with Pool(processes=WORKERS) as pool:
+        list(pool.imap_unordered(bound_worker, rows_to_process))
     
     logging.info(f"✓ 所有样本处理完成")
     # =============================================================================================
@@ -259,7 +255,7 @@ if __name__ == '__main__':
     try:
         logging.info("开始处理GSE数据")
         main()
-        logging.info(f"✓ 所有数据已批量写入完成")
+        logging.info("✓ 所有数据已写入完成")
     except Exception as e:
         logging.error(f"处理数据时出错: {e}")
         exit(1)
