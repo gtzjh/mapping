@@ -107,7 +107,7 @@ def run_autogluon(
 ) -> dict:
     """Train a multiclass model using AutoGluon."""
     if x_list is None:
-        x_list = ["latitude", "longitude"] + [f"A{i:02d}" for i in range(64)]
+        x_list = ["latitude", "longitude"] + [f"A{i:02d}" for i in range(64)] + ["ECO_NAME", "BIOME_NAME"]
 
     results_dir = Path(results_dir) / "autogluon"
     results_dir.mkdir(parents=True, exist_ok=True)
