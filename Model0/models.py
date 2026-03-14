@@ -14,6 +14,7 @@ logger = logging.getLogger(__name__)
 LOGGER_FORMATTER = logging.Formatter("%(asctime)s | %(levelname)s | %(message)s")
 
 
+'''
 def run_mymodels(
     input_data: pd.DataFrame,
     results_dir: Path,
@@ -94,6 +95,7 @@ def run_mymodels(
             "run_mymodels failed for %s: %s: %s", model_name, type(exc).__name__, exc
         )
         return {}
+'''
 
 
 def run_autogluon(
@@ -139,19 +141,17 @@ def run_autogluon(
             problem_type="multiclass",
             eval_metric="f1_macro",
             path=str(results_dir),
-            verbosity=1,
+            verbosity=0,
         ).fit(
             data_train,
-            # presets="best_quality",
-            presets="medium_quality",
-            # time_limit=3600 * 48,
-            time_limit=120,
+            presets="best_quality",
+            time_limit=3600 * 48,
             keep_only_best=True,
             save_bag_folds=True,
             num_bag_folds=10,
             dynamic_stacking=True,
             ag_args_ensemble={"fold_fitting_strategy": "sequential_local"},
-            # hyperparameter_tune_kwargs="auto",
+            hyperparameter_tune_kwargs="auto",
         )
 
         y_pred_train = predictor.predict(data_train)

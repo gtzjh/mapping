@@ -1,107 +1,114 @@
+import itertools
 import logging
+from datetime import datetime
 from pathlib import Path
+from typing import Any
 
-import pandas as pd
+import yaml
 
 from data_loader import load_data
-from models import run_autogluon, run_mymodels
+from models import run_autogluon
 
 logger = logging.getLogger(__name__)
+CONFIG_PATH = Path(__file__).parent / "experiments.yml"
 
-if __name__ == "__main__":
-    YEARS: list[int | tuple[int, ...]] = [
-        # 2017, 2018, 2019, 
-        # 2020, 2021, 2022, 2023, 2024,
-        # (2022, 2023, 2024),
-        (2020, 2021, 2022, 2023, 2024),
-    ]
-    CONTINENTS = (["Europe", "North America"], None)
-    RANDOM_STATE = 42
 
-    _log_path = Path("Results/log")
-    _log_path.parent.mkdir(parents=True, exist_ok=True)
+def _setup_logger() -> None:
+    """Configure one shared log file for all runs."""
+    log_path = Path("Results/log")
+    log_path.parent.mkdir(parents=True, exist_ok=True)
     logging.basicConfig(
         level=logging.INFO,
         format="%(asctime)s | %(levelname)s | %(message)s",
-        handlers=[logging.FileHandler(_log_path, encoding="utf-8")],
+        handlers=[logging.FileHandler(log_path, encoding="utf-8")],
+        force=True,
     )
 
-    # =============================================================================================
-    # Process each year
-    for year in YEARS:
-        for continent in CONTINENTS:
-            logger.info(f"\n\n\n================================Starting Year(s): {year} | Continent(s): {continent}================================\n")
 
-            if isinstance(year, int):
-                year_name = str(year)
-            elif isinstance(year, tuple):
-                year_name = f"{year[0]}-{year[-1]}"
-            else:
-                logger.warning(f"Invalid year format: {year}, skipping")
-                continue
+def _load_config(config_path: Path) -> dict[str, Any]:
+    """Load experiment configuration from YAML."""
+    with config_path.open("r", encoding="utf-8") as file:
+        config = yaml.safe_load(file) or {}
+    if not isinstance(config, dict):
+        raise ValueError("experiments.yml must be a mapping.")
+    return config
 
-            base_results_dir = Path(f"Results/{year_name}/")
 
-            try:
-                # Load and preprocess data
-                '''
-                exclude_species_list = [
-                    "Parietaria judaica", "Plantago lanceolata", "Poa pratensis",
-                    "Phleum pratense", "Dactylis glomerata", "Lolium perenne",
-                    'Triticum aestivum',
-                    'Betula pendula'
-                ]
-                '''
+def _normalize_years(years: Any) -> list[int]:
+    """Normalize year set to an integer list."""
+    if isinstance(years, int):
+        return [years]
+    if isinstance(years, list) and years and all(isinstance(y, int) for y in years):
+        return years
+    raise ValueError(f"Invalid years_set item: {years!r}")
 
-                data = load_data(
-                    data_path="data/GSE.csv",
-                    allergen_path="data/allergen_data_speciesKey.csv",
-                    region_shapefile_path="data/GISData/regions/ISO3166A2_4326.shp",
-                    filter_continents = continent,
-                    target_year=year,
-                    max_uncertainty=15.0,
-                    # exclude_species=exclude_species_list,
-                )
 
-                if isinstance(year, int):
-                    input_data = data[data["year"] == year]
-                elif isinstance(year, tuple):
-                    input_data = data[data["year"].isin(year)]
+def _normalize_continents(continents: Any) -> list[str] | None:
+    """Normalize continent set to string list or None."""
+    if continents is None:
+        return None
+    if isinstance(continents, list) and all(isinstance(c, str) for c in continents):
+        return continents
+    raise ValueError(f"Invalid continent_set item: {continents!r}")
 
-                '''
-                # Remove duplicate geographic records
-                input_data = input_data.drop_duplicates(
-                    subset=["species", "latitude", "longitude"]
-                )
-                '''
 
-                logger.info(f"Processing year(s): {year_name} with {len(input_data)} records")
+def _years_key(years: list[int]) -> str:
+    """Build stable key for year set."""
+    return "y" + "_".join(str(y) for y in years)
 
-                # Sample input_data for debugging
-                species_list = input_data["species"].unique()
-                sampled_data = []
-                for species in species_list:
-                    species_data = input_data[input_data["species"] == species]
-                    if len(species_data) >= 30:
-                        sampled_species = species_data.sample(n=30, random_state=RANDOM_STATE)
-                        sampled_data.append(sampled_species)
-                input_data = pd.concat(sampled_data, ignore_index=True) if sampled_data else input_data
 
-                # input_data.to_csv("test.csv", index=False, encoding="utf-8")
+def _continent_key(continents: list[str] | None) -> str:
+    """Build stable key for continent set."""
+    if continents is None:
+        return "c_all"
+    slug = "_".join(c.lower().replace(" ", "_") for c in continents)
+    return f"c_{slug}"
 
-                # Run AutoGluon
-                logger.info(f"\n==================Starting AutoGluon training for year {year_name} | continent {continent}==================")
-                '''
-                run_autogluon(
-                    input_data=input_data,
-                    results_dir=base_results_dir,
-                    y_name="species",
-                    random_state=RANDOM_STATE,
-                )
-                '''
 
-            except Exception as exc:
-                logger.exception(f"Year {year_name} failed: {type(exc).__name__}: {exc}")
+def main() -> None:
+    """Run all experiments from cartesian product config."""
+    _setup_logger()
+    config = _load_config(CONFIG_PATH)
 
-            logger.info(f"\n================================Year {year_name} | continent {continent} completed================================\n\n\n")
-        # =============================================================================================
+    years_sets_raw = config.get("years_sets", [])
+    continent_sets_raw = config.get("continent_sets", [])
+    global_params = config.get("global_params", {})
+
+    years_sets = [_normalize_years(item) for item in years_sets_raw]
+    continent_sets = [_normalize_continents(item) for item in continent_sets_raw]
+
+    experiments = list(itertools.product(years_sets, continent_sets))
+    logger.info("Total experiments: %s", len(experiments))
+
+    for years, continents in experiments:
+        timestamp = datetime.now().strftime("%Y%m%dT%H%M%S")
+        run_id = f"{timestamp}__{_years_key(years)}__{_continent_key(continents)}"
+        results_dir = Path("Results") / run_id
+
+        logger.info(f"\n\n\n[run_id={run_id}] START years={years} continents={continents}")
+
+        try:
+            data = load_data(
+                data_path=global_params["data_path"],
+                allergen_path=global_params["allergen_path"],
+                region_shapefile_path=global_params["region_shapefile_path"],
+                filter_continents=continents,
+                target_year=years,
+                max_uncertainty=float(global_params["max_uncertainty"]),
+                sample=bool(global_params["sample"]),
+            )
+
+            run_autogluon(
+                data,
+                results_dir=results_dir,
+                y_name=global_params["y_name"],
+                random_state=int(global_params["random_state"]),
+            )
+            logger.info(f"[run_id={run_id}] DONE")
+
+        except Exception as exc:
+            logger.exception(f"[run_id={run_id}] FAILED: {type(exc).__name__}: {exc}")
+
+
+if __name__ == "__main__":
+    main()

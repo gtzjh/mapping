@@ -29,7 +29,9 @@
 
 from pathlib import Path
 from typing import Any
+
 import logging
+import yaml
 import geopandas as gpd
 import numpy as np
 import pandas as pd
@@ -706,7 +708,8 @@ def load_data(
     filter_continents: list[str] | None = None,
     target_year: int | tuple[int, ...] | list[int] = 2017,
     max_uncertainty: float = 15.0,
-    exclude_species: list[str] | None = None
+    exclude_species: bool = True,
+    sample: bool = False,
 ) -> pd.DataFrame:
     """
     Args:
@@ -720,7 +723,9 @@ def load_data(
             默认 None（不筛选）。
         target_year: 目标年份或离散年份集合，默认 2017。
         max_uncertainty: 最大坐标不确定性（米），默认 15.0。
-        exclude_species: 需要排除的物种列表，默认 None。
+        exclude_species: 是否启用默认排除物种列表，默认 True。
+        sample: 是否按物种进行抽样（每个物种最多保留 30 条且仅保留
+            记录数不少于 30 的物种），默认 False。
 
     Returns:
         pd.DataFrame: 合并并处理后的最终数据集。
@@ -742,7 +747,12 @@ def load_data(
 
     # 步骤 5: 剔除指定物种
     if exclude_species:
-        all_data = filter_species_by_list(all_data, exclude_species)
+        _data_config_path = Path(__file__).parent / "excluded_species.yml"
+        with open(_data_config_path, encoding="utf-8") as f:
+            _data_config = yaml.safe_load(f)
+        excluded_species_list = _data_config.get("exclude_species") or []
+        if excluded_species_list:
+            all_data = filter_species_by_list(all_data, excluded_species_list)
 
     # 步骤 6: 可选的地理区域筛选
     if filter_region_codes or filter_continents:
@@ -789,21 +799,33 @@ def load_data(
     logger.info("  正样本: %s 条", len(positive_data))
     logger.info("  负样本: %s 条", len(matched_negative))
 
-    # 步骤 12: 输出最后数据集的描述性统计
+    # 步骤 12: 删除重复的记录
+    final_data = final_data.drop_duplicates(
+        subset=["species", "latitude", "longitude", "year"]
+    )
+
+    # 步骤 13: 输出最后数据集的描述性统计
+    if sample:
+        logger.info("开始执行: 按物种采样（每个物种 30 条）")
+        species_list = final_data["species"].unique()
+        sampled_data = []
+        for species in species_list:
+            species_data = final_data[final_data["species"] == species]
+            if len(species_data) >= 30:
+                sampled_species = species_data.sample(n=30, random_state=42)
+                sampled_data.append(sampled_species)
+        final_data = (
+            pd.concat(sampled_data, ignore_index=True)
+            if sampled_data else final_data
+        )
+        logger.info("采样完成，当前记录数: %s", len(final_data))
+
     describe_data(final_data, show_crosstab=True)
 
     return final_data
 
 
 if __name__ == '__main__':
-    # 定义需要排除的物种列表
-    exclude_species_list = [
-        "Parietaria judaica", "Plantago lanceolata", "Poa pratensis",
-        "Phleum pratense", "Dactylis glomerata", "Lolium perenne",
-        'Triticum aestivum',
-        'Betula pendula'
-    ]
-
     # 执行数据准备流程
     final_dataset = load_data(
         data_path='data/GSE.csv',
@@ -813,5 +835,5 @@ if __name__ == '__main__':
         filter_continents = ["Europe",],
         target_year=2017,
         max_uncertainty=15.0,
-        exclude_species=exclude_species_list
+        exclude_species=True,
     )
