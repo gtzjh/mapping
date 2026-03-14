@@ -92,9 +92,11 @@ def main() -> None:
                 data_path=global_params["data_path"],
                 allergen_path=global_params["allergen_path"],
                 region_shapefile_path=global_params["region_shapefile_path"],
+                filter_region_codes=None,
                 filter_continents=continents,
                 target_year=years,
                 max_uncertainty=float(global_params["max_uncertainty"]),
+                exclude_species=bool(global_params["exclude_species"]),
                 sample=bool(global_params["sample"]),
             )
 
