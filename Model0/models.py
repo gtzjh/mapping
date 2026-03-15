@@ -14,6 +14,14 @@ logger = logging.getLogger(__name__)
 LOGGER_FORMATTER = logging.Formatter("%(asctime)s | %(levelname)s | %(message)s")
 
 
+if not logging.getLogger().handlers:
+    logging.basicConfig(
+        level=logging.INFO,
+        format="%(asctime)s | %(levelname)s | %(message)s",
+        handlers=[logging.StreamHandler()],
+    )
+
+
 '''
 def run_mymodels(
     input_data: pd.DataFrame,

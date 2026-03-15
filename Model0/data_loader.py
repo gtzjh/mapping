@@ -38,6 +38,13 @@ import pandas as pd
 
 logger = logging.getLogger(__name__)
 
+if not logging.getLogger().handlers:
+    logging.basicConfig(
+        level=logging.INFO,
+        format="%(asctime)s | %(levelname)s | %(message)s",
+        handlers=[logging.StreamHandler()],
+    )
+
 
 def split_by_allergen_list(
     data: pd.DataFrame,
@@ -704,6 +711,7 @@ def load_data(
     data_path: str = 'data/GSE.csv',
     allergen_path: str = 'data/allergen_data_speciesKey.csv',
     region_shapefile_path: str = 'data/GISData/regions/ISO3166A2_4326.shp',
+    ecoregion_shapefile_path: str = 'data/GISData/Ecoregions2017.shp',
     filter_region_codes: list[str] | None = None,
     filter_continents: list[str] | None = None,
     target_year: int | tuple[int, ...] | list[int] = 2017,
@@ -717,6 +725,8 @@ def load_data(
         allergen_path: 致敏名录路径，默认 'data/allergen_data_speciesKey.csv'。
         region_shapefile_path: 国家/地区面要素路径，默认
             'data/GISData/regions/ISO3166A2_4326.shp'。
+        ecoregion_shapefile_path: 生态区域面要素路径，默认
+            'data/GISData/Ecoregions2017.shp'。
         filter_region_codes: 需要保留的国家/地区代码列表（ISO3166A2），
             默认 None（不筛选）。
         filter_continents: 需要保留的大洲列表（Continent 字段），
@@ -754,7 +764,13 @@ def load_data(
         if excluded_species_list:
             all_data = filter_species_by_list(all_data, excluded_species_list)
 
-    # 步骤 6: 可选的地理区域筛选
+    # 步骤 6: 补充生态区域字段
+    all_data = attach_ecoregion_fields_by_spatial_join(
+        all_data,
+        ecoregion_shapefile_path=ecoregion_shapefile_path,
+    )
+
+    # 步骤 7: 可选的地理区域筛选
     if filter_region_codes or filter_continents:
         all_data = attach_region_fields_by_spatial_join(
             all_data,
@@ -766,13 +782,13 @@ def load_data(
             continents=filter_continents,
         )
 
-    # 步骤 7-8: 从致敏名录提取 speciesKey 或物种名，拆分正负样本
+    # 步骤 8-9: 从致敏名录提取 speciesKey 或物种名，拆分正负样本
     positive_data, negative_data = split_by_allergen_list(
         data=all_data,
         allergen_csv_path=allergen_path,
     )
 
-    # 步骤 9: 基于正样本的 genus 统计，匹配负样本
+    # 步骤 10: 基于正样本的 genus 统计，匹配负样本
     logger.info("开始执行: 统计属记录数分布")
     if 'genus' not in positive_data.columns:
         raise ValueError("数据中缺少 genus 字段")
@@ -831,9 +847,12 @@ if __name__ == '__main__':
         data_path='data/GSE.csv',
         allergen_path='data/allergen_data_speciesKey.csv',
         region_shapefile_path='data/GISData/regions/ISO3166A2_4326.shp',
+        ecoregion_shapefile_path='data/GISData/Ecoregions2017.shp',
         # filter_region_codes: list[str] | None = None,
         filter_continents = ["Europe",],
         target_year=2017,
         max_uncertainty=15.0,
         exclude_species=True,
     )
+
+    print(final_dataset.columns)
