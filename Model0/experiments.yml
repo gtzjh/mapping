@@ -21,4 +21,4 @@ global_params:
   sample: false
   random_state: 42
   y_name: species
-  exclude_species: False
+  exclude_species: True
