@@ -118,7 +118,7 @@ def run_autogluon(
         X_train, X_test, y_train, y_test = train_test_split(
             X,
             y,
-            test_size=0.3,
+            test_size=0.2,
             random_state=random_state,
             shuffle=True,
             stratify=y,
@@ -141,11 +141,11 @@ def run_autogluon(
             problem_type="multiclass",
             eval_metric="f1_macro",
             path=str(results_dir),
-            verbosity=0,
+            verbosity=1,
         ).fit(
             data_train,
-            presets="best_quality",
-            time_limit=3600 * 48,
+            presets="best_v150",
+            time_limit=3600 * 24,
             keep_only_best=True,
             save_bag_folds=True,
             num_bag_folds=10,
