@@ -100,6 +100,7 @@ def main() -> None:
                 target_year=years,
                 max_uncertainty=float(global_params["max_uncertainty"]),
                 exclude_species=bool(global_params["exclude_species"]),
+                min_species_records=int(global_params["min_species_records"]),
                 sample=bool(global_params["sample"]),
             )
 

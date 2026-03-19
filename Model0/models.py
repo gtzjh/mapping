@@ -8,7 +8,7 @@ from autogluon.tabular import TabularPredictor
 from sklearn.metrics import classification_report
 from sklearn.model_selection import train_test_split
 
-from mymodels import MyDataLoader, MyEstimator, MyEvaluator, MyOptimizer, Output
+# from mymodels import MyDataLoader, MyEstimator, MyEvaluator, MyOptimizer, Output
 
 logger = logging.getLogger(__name__)
 LOGGER_FORMATTER = logging.Formatter("%(asctime)s | %(levelname)s | %(message)s")
@@ -157,8 +157,10 @@ def run_autogluon(
             keep_only_best=True,
             save_bag_folds=True,
             num_bag_folds=10,
+            refit_full=True,  # 不记得是否会导致没有得到集成模型
             dynamic_stacking=True,
             ag_args_ensemble={"fold_fitting_strategy": "sequential_local"},
+            excluded_model_types=['FASTAI', 'AG_AUTOMM'],
             hyperparameter_tune_kwargs="auto",
         )
 

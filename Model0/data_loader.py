@@ -7,12 +7,13 @@
    并保留该字段在 0 到指定阈值（如 15m）之间的记录。
 4. 删除波段列中存在空值的记录。
 5. 剔除指定物种。
-6. 可选地通过空间连接补充国家/大洲字段，并按区域筛选候选样本。
+6. 按 species 记录数阈值筛选，剔除记录数少于指定值的物种。
+7. 可选地通过空间连接补充国家/大洲字段，并按区域筛选候选样本。
 
 正负样本提取与匹配：
-7. 从致敏名录中提取 `speciesKey`。
-8. 在清洗后的数据中筛选致敏物种作为正样本，其余样本作为负样本候选。
-9. 基于正样本的 `genus` 字段统计各属记录数，得到 `[genus, count]` 配对。
+8. 从致敏名录中提取 `speciesKey`。
+9. 在清洗后的数据中筛选致敏物种作为正样本，其余样本作为负样本候选。
+10. 基于正样本的 `genus` 字段统计各属记录数，得到 `[genus, count]` 配对。
    对于每个 `(genus, count)`:
    - 从负样本候选中筛选该属的全部记录；
    - 若记录数小于等于 `count`，则全部保留；
@@ -22,9 +23,9 @@
    - 输出该属匹配了多少条负样本记录。
 
 数据合并与统计：
-10. 将匹配后的负样本 `species` 标签统一设置为 `negative`。
-11. 合并正样本与匹配后的负样本。
-12. 输出最后数据集的描述性统计。
+11. 将匹配后的负样本 `species` 标签统一设置为 `negative`。
+12. 合并正样本与匹配后的负样本。
+13. 输出最后数据集的描述性统计。
 """
 
 from pathlib import Path
@@ -572,6 +573,66 @@ def filter_species_by_list(
     return result
 
 
+def filter_species_by_min_records(
+    data: pd.DataFrame,
+    min_records: int,
+) -> pd.DataFrame:
+    """按物种最小记录数筛选数据。
+
+    统计每个 ``species`` 的记录数，剔除记录数少于 ``min_records`` 的整个物种。
+
+    Args:
+        data: 输入的 DataFrame。
+        min_records: 每个物种允许保留的最小记录数。
+
+    Returns:
+        pd.DataFrame: 筛选后的 DataFrame。
+
+    Raises:
+        ValueError: 当 ``min_records`` 小于 1 时抛出。
+    """
+    logger.info("开始执行: 按物种最小记录数筛选")
+
+    if min_records < 1:
+        raise ValueError(f"min_records 必须为正整数，当前值: {min_records}")
+
+    if 'species' not in data.columns:
+        logger.warning("数据中没有 species 字段，跳过此筛选")
+        return data
+
+    species_counts = data.groupby('species', dropna=False).size().sort_values()
+    removed_species_counts = species_counts[species_counts < min_records]
+
+    if removed_species_counts.empty:
+        logger.info(
+            "按物种最小记录数筛选: 没有 species 的记录数少于 %s，保留全部 %s 条记录",
+            min_records,
+            len(data),
+        )
+        return data
+
+    for species_name, count in removed_species_counts.items():
+        display_name = '<NA>' if pd.isna(species_name) else str(species_name)
+        logger.info(
+            "剔除 species '%s': %s 条记录（少于阈值 %s）",
+            display_name,
+            int(count),
+            min_records,
+        )
+
+    group_sizes = data.groupby('species', dropna=False)['species'].transform('size')
+    result = data[group_sizes >= min_records].copy()
+
+    logger.info(
+        "按物种最小记录数筛选完成: 剔除 %s 个 species，共 %s 条记录，剩余 %s 条记录",
+        len(removed_species_counts),
+        int(removed_species_counts.sum()),
+        len(result),
+    )
+
+    return result
+
+
 def filter_samples_by_region_codes(
     data: pd.DataFrame,
     region_codes: list[str] | None = None,
@@ -717,6 +778,7 @@ def load_data(
     target_year: int | tuple[int, ...] | list[int] = 2017,
     max_uncertainty: float = 15.0,
     exclude_species: bool = True,
+    min_species_records: int | None = None,
     sample: bool = False,
 ) -> pd.DataFrame:
     """
@@ -734,6 +796,8 @@ def load_data(
         target_year: 目标年份或离散年份集合，默认 2017。
         max_uncertainty: 最大坐标不确定性（米），默认 15.0。
         exclude_species: 是否启用默认排除物种列表，默认 True。
+        min_species_records: 每个 species 允许保留的最小记录数。若为 None，
+            则不启用该筛选。
         sample: 是否按物种进行抽样（每个物种最多保留 30 条且仅保留
             记录数不少于 30 的物种），默认 False。
 
@@ -764,13 +828,20 @@ def load_data(
         if excluded_species_list:
             all_data = filter_species_by_list(all_data, excluded_species_list)
 
-    # 步骤 6: 补充生态区域字段
+    # 步骤 6: 按物种最小记录数筛选
+    if min_species_records is not None:
+        all_data = filter_species_by_min_records(
+            all_data,
+            min_records=min_species_records,
+        )
+
+    # 步骤 7: 补充生态区域字段
     all_data = attach_ecoregion_fields_by_spatial_join(
         all_data,
         ecoregion_shapefile_path=ecoregion_shapefile_path,
     )
 
-    # 步骤 7: 可选的地理区域筛选
+    # 步骤 8: 可选的地理区域筛选
     if filter_region_codes or filter_continents:
         all_data = attach_region_fields_by_spatial_join(
             all_data,
@@ -782,13 +853,13 @@ def load_data(
             continents=filter_continents,
         )
 
-    # 步骤 8-9: 从致敏名录提取 speciesKey 或物种名，拆分正负样本
+    # 步骤 9-10: 从致敏名录提取 speciesKey 或物种名，拆分正负样本
     positive_data, negative_data = split_by_allergen_list(
         data=all_data,
         allergen_csv_path=allergen_path,
     )
 
-    # 步骤 10: 基于正样本的 genus 统计，匹配负样本
+    # 步骤 11: 基于正样本的 genus 统计，匹配负样本
     logger.info("开始执行: 统计属记录数分布")
     if 'genus' not in positive_data.columns:
         raise ValueError("数据中缺少 genus 字段")
@@ -802,25 +873,25 @@ def load_data(
         negative_data, genus_counts
     )
 
-    # 步骤 10: 将所有非致敏样本的 species 标签统一设置为 negative
+    # 步骤 12: 将所有非致敏样本的 species 标签统一设置为 negative
     logger.info("开始执行: 统一设置负样本 species 标签")
     matched_negative = matched_negative.copy()
     matched_negative['species'] = 'negative'
     logger.info("已将 %s 条负样本的 species 设置为 '%s'", len(matched_negative), 'negative')
 
-    # 步骤 11: 合并正样本与匹配后的负样本
+    # 步骤 13: 合并正样本与匹配后的负样本
     logger.info("开始执行: 合并正负样本数据")
     final_data = pd.concat([positive_data, matched_negative], ignore_index=True)
     logger.info("正负样本合并完成: 总计 %s 条记录", len(final_data))
     logger.info("  正样本: %s 条", len(positive_data))
     logger.info("  负样本: %s 条", len(matched_negative))
 
-    # 步骤 12: 删除重复的记录
+    # 步骤 14: 删除重复的记录
     final_data = final_data.drop_duplicates(
         subset=["species", "latitude", "longitude", "year"]
     )
 
-    # 步骤 13: 输出最后数据集的描述性统计
+    # 步骤 15: 输出最后数据集的描述性统计
     if sample:
         logger.info("开始执行: 按物种采样（每个物种 30 条）")
         species_list = final_data["species"].unique()
@@ -853,6 +924,7 @@ if __name__ == '__main__':
         target_year=2017,
         max_uncertainty=15.0,
         exclude_species=True,
+        min_species_records=10,
     )
 
     print(final_dataset.columns)
