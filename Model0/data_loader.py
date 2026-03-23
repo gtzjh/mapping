@@ -828,20 +828,13 @@ def load_data(
         if excluded_species_list:
             all_data = filter_species_by_list(all_data, excluded_species_list)
 
-    # 步骤 6: 按物种最小记录数筛选
-    if min_species_records is not None:
-        all_data = filter_species_by_min_records(
-            all_data,
-            min_records=min_species_records,
-        )
-
-    # 步骤 7: 补充生态区域字段
+    # 步骤 6: 补充生态区域字段
     all_data = attach_ecoregion_fields_by_spatial_join(
         all_data,
         ecoregion_shapefile_path=ecoregion_shapefile_path,
     )
 
-    # 步骤 8: 可选的地理区域筛选
+    # 步骤 7: 可选的地理区域筛选
     if filter_region_codes or filter_continents:
         all_data = attach_region_fields_by_spatial_join(
             all_data,
@@ -853,13 +846,13 @@ def load_data(
             continents=filter_continents,
         )
 
-    # 步骤 9-10: 从致敏名录提取 speciesKey 或物种名，拆分正负样本
+    # 步骤 8-9: 从致敏名录提取 speciesKey 或物种名，拆分正负样本
     positive_data, negative_data = split_by_allergen_list(
         data=all_data,
         allergen_csv_path=allergen_path,
     )
 
-    # 步骤 11: 基于正样本的 genus 统计，匹配负样本
+    # 步骤 10: 基于正样本的 genus 统计，匹配负样本
     logger.info("开始执行: 统计属记录数分布")
     if 'genus' not in positive_data.columns:
         raise ValueError("数据中缺少 genus 字段")
@@ -873,23 +866,30 @@ def load_data(
         negative_data, genus_counts
     )
 
-    # 步骤 12: 将所有非致敏样本的 species 标签统一设置为 negative
+    # 步骤 11: 将所有非致敏样本的 species 标签统一设置为 negative
     logger.info("开始执行: 统一设置负样本 species 标签")
     matched_negative = matched_negative.copy()
     matched_negative['species'] = 'negative'
     logger.info("已将 %s 条负样本的 species 设置为 '%s'", len(matched_negative), 'negative')
 
-    # 步骤 13: 合并正样本与匹配后的负样本
+    # 步骤 12: 合并正样本与匹配后的负样本
     logger.info("开始执行: 合并正负样本数据")
     final_data = pd.concat([positive_data, matched_negative], ignore_index=True)
     logger.info("正负样本合并完成: 总计 %s 条记录", len(final_data))
     logger.info("  正样本: %s 条", len(positive_data))
     logger.info("  负样本: %s 条", len(matched_negative))
 
-    # 步骤 14: 删除重复的记录
+    # 步骤 13: 删除重复的记录
     final_data = final_data.drop_duplicates(
         subset=["species", "latitude", "longitude", "year"]
     )
+
+    # 步骤 14: 按物种最小记录数筛选
+    if min_species_records is not None:
+        final_data = filter_species_by_min_records(
+            final_data,
+            min_records=min_species_records,
+        )
 
     # 步骤 15: 输出最后数据集的描述性统计
     if sample:
