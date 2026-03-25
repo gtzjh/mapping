@@ -2,30 +2,30 @@
 set -euo pipefail
 
 # Usage:
-#   ./run.sh            # default target: 65%
-#   ./run.sh 40         # target: 40%
+#   ./run.sh            # use all CPU cores
+#   ./run.sh 4          # fully load 4 CPU cores
 #
-# The script keeps CPU usage above the target percentage by launching
-# enough busy workers to fully occupy a subset of CPU cores.
+# The script creates CPU load by launching one busy worker per core
+# you want to fully occupy.
 
-TARGET_PERCENT="${1:-65}"
-
-if ! [[ "${TARGET_PERCENT}" =~ ^[0-9]+$ ]]; then
-  echo "Error: target percent must be an integer (e.g. 35)." >&2
-  exit 1
-fi
-
-if (( TARGET_PERCENT < 1 || TARGET_PERCENT > 100 )); then
-  echo "Error: target percent must be between 1 and 100." >&2
-  exit 1
-fi
+REQUESTED_CORES="${1:-}"
 
 CPU_CORES="$(nproc)"
-# Ceiling division to ensure we stay above target.
-WORKERS="$(( (CPU_CORES * TARGET_PERCENT + 99) / 100 ))"
 
-if (( WORKERS < 1 )); then
-  WORKERS=1
+if [[ -n "${REQUESTED_CORES}" ]]; then
+  if ! [[ "${REQUESTED_CORES}" =~ ^[0-9]+$ ]]; then
+    echo "Error: CPU cores must be an integer (e.g. 4)." >&2
+    exit 1
+  fi
+
+  if (( REQUESTED_CORES < 1 || REQUESTED_CORES > CPU_CORES )); then
+    echo "Error: CPU cores must be between 1 and ${CPU_CORES}." >&2
+    exit 1
+  fi
+
+  CORES_TO_USE="${REQUESTED_CORES}"
+else
+  CORES_TO_USE="${CPU_CORES}"
 fi
 
 PIDS=()
@@ -43,10 +43,10 @@ cleanup() {
 trap cleanup INT TERM EXIT
 
 echo "CPU cores: ${CPU_CORES}"
-echo "Target load: >${TARGET_PERCENT}%"
-echo "Starting ${WORKERS} busy worker(s). Press Ctrl+C to stop."
+echo "Using cores: ${CORES_TO_USE}"
+echo "Starting ${CORES_TO_USE} busy worker(s). Press Ctrl+C to stop."
 
-for ((i = 1; i <= WORKERS; i++)); do
+for ((i = 1; i <= CORES_TO_USE; i++)); do
   yes > /dev/null &
   PIDS+=("$!")
 done
