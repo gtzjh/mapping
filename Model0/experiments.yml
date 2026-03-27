@@ -1,25 +1,19 @@
-years_sets:
-  - [2022, 2023, 2024]
-  # - [2020, 2021, 2022, 2023, 2024]
-  - [2024]
-  - [2023]
-  - [2022]
-  # - [2021]
-  # - [2020]
+iterative_params:
+  years:
+    - [2022, 2023, 2024]
+    - [2024]
+    - [2023]
+    - [2022]
+  continents:
+    - [Europe, North America]
+    - [Europe]
+    - [North America]
 
-continent_sets:
-  - [Europe, North America]
-  - [Europe]
-  - [North America]
-  # - null
-
-global_params:
-  data_path: data/GSE.csv
-  allergen_path: data/allergen_data_speciesKey.csv
-  region_shapefile_path: data/GISData/regions/ISO3166A2_4326.shp
+fixed_params:
   max_uncertainty: 15.0
   min_species_records: 10
   sample: false
   random_state: 42
   y_name: species
-  exclude_species: True
+  target_species: null  # str, list[str], or null (null = all allergen species)
+  filter_region_codes: null  # list[str] or null (null = no region code filter)
