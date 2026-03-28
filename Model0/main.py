@@ -86,20 +86,32 @@ def _run_id(run_params: dict[str, Any]) -> str:
 def main() -> None:
     """Run all experiments from the Cartesian product of iterative_params."""
     
+
+    # =============================== 读取配置 ===============================
     CONFIG_PATH = Path(__file__).parent / "experiments.yml"
     config = _load_config(CONFIG_PATH)
 
-    iterative_params: dict[str, list[Any]] = config.get("iterative_params") or {}
-    fixed_params: dict[str, Any] = config.get("fixed_params") or {}
+    raw_iterative_params = config.get("iterative_params")
+    raw_fixed_params = config.get("fixed_params")
 
-    if not isinstance(iterative_params, dict):
+    if raw_iterative_params is None:
+        raw_iterative_params = {}
+    if raw_fixed_params is None:
+        raw_fixed_params = {}
+
+    if not isinstance(raw_iterative_params, dict):
         raise ValueError("experiments.yml: iterative_params must be a mapping.")
-    if not isinstance(fixed_params, dict):
+    if not isinstance(raw_fixed_params, dict):
         raise ValueError("experiments.yml: fixed_params must be a mapping.")
 
+    iterative_params: dict[str, list[Any]] = raw_iterative_params
+    fixed_params: dict[str, Any] = raw_fixed_params
+
+    # =============================== 构建实验组合 ===============================
     runs = _build_runs(iterative_params)
     logger.info("Total experiments: %s", len(runs))
 
+    # =============================== 执行实验 ===============================
     for run_params in runs:
         params = {**fixed_params, **run_params}
         rid = _run_id(run_params)
@@ -108,28 +120,33 @@ def main() -> None:
         logger.info("\n\n\n[run_id=%s] START params=%s", rid, run_params)
 
         try:
-            # ── Stage 1: Data Cleaning ──────────────────────────────────────
-            logger.info("==== 阶段 1：数据清洗 [run_id=%s] ====", rid)
+            # =============================== 数据清洗 ===============================
+            logger.info("==== 阶段 1: 数据清洗 [run_id=%s] ====", rid)
             cleaned = clean(
                 target_year=params.get("years"),
                 max_uncertainty=float(params.get("max_uncertainty")),
                 continents=params.get("continents"),
                 region_codes=params.get("filter_region_codes"),
             )
-            logger.info("==== 阶段 1 完成：清洗后数据 %s 条 [run_id=%s] ====", len(cleaned), rid)
+            logger.info("==== 阶段 1: 完成清洗，清洗后数据 %s 条 [run_id=%s] ====", len(cleaned), rid)
 
-            # ── Stage 2: Dataset Assembly ───────────────────────────────────
-            logger.info("==== 阶段 2：数据集组装 [run_id=%s] ====", rid)
+            # =============================== 数据集组装 ===============================
+            logger.info("==== 阶段 2: 数据集组装 [run_id=%s] ====", rid)
             dataset = load(
                 clean_df=cleaned,
                 target_species=params.get("target_species"),
                 min_species_records=int(params["min_species_records"]),
                 sample=bool(params.get("sample")),
             )
-            logger.info("==== 阶段 2 完成：数据集 %s 条 [run_id=%s] ====", len(dataset), rid)
+            # 只保留必要的波段
+            band_cols = [f"A{i:02d}" for i in range(64)]
+            coord_cols = [c for c in ("longitude", "longititude", "latitude") if c in dataset.columns]
+            keep_cols = [c for c in ["species", *coord_cols, *band_cols] if c in dataset.columns]
+            dataset = dataset.loc[:, keep_cols]
+            logger.info("==== 阶段 2: 完成数据集组装，数据集 %s 条 [run_id=%s] ====", len(dataset), rid)
 
-            # ── Stage 3: Experiment Pipeline ────────────────────────────────
-            logger.info("==== 阶段 3：实验管道 [run_id=%s] ====", rid)
+            # =============================== 执行实验 ===============================
+            logger.info("==== 阶段 3: 执行实验 [run_id=%s] ====", rid)
             y_name: str = params["y_name"]
             random_state = int(params["random_state"])
 
@@ -146,7 +163,7 @@ def main() -> None:
                 results_dir=results_dir,
                 y_name=y_name,
             )
-            logger.info("==== 阶段 3 完成 [run_id=%s] ====", rid)
+            logger.info("==== 阶段 3: 完成实验 [run_id=%s] ====", rid)
 
             logger.info("[run_id=%s] DONE", rid)
 

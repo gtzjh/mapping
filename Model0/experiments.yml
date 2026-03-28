@@ -1,19 +1,28 @@
 iterative_params:
-  years:
-    - [2022, 2023, 2024]
-    - [2024]
-    - [2023]
-    - [2022]
-  continents:
-    - [Europe, North America]
-    - [Europe]
-    - [North America]
+  target_species:
+    - Juniperus ashei
+    - Juniperus oxycedrus
+    - Artemisia vulgaris
+    - Hordeum vulgare
+    - Castanea sativa
+    - Triticum aestivum
+    - Alnus glutinosa
+    - Ambrosia artemisiifolia
+    - Ambrosia trifida
+    - Corylus avellana
+    - Holcus lanatus
+    - Juniperus virginiana
+    - Quercus ilex
+    - Sorghum halepense
+    - Vachellia farnesiana
+
 
 fixed_params:
+  years: [2022, 2023, 2024]
+  continents: [Europe, North America]
   max_uncertainty: 15.0
-  min_species_records: 10
+  min_species_records: 1000
   sample: false
   random_state: 42
   y_name: species
-  target_species: null  # str, list[str], or null (null = all allergen species)
   filter_region_codes: null  # list[str] or null (null = no region code filter)

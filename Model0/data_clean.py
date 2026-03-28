@@ -107,7 +107,7 @@ def attach_region_fields_by_spatial_join(
 ) -> pd.DataFrame:
     """通过点面空间连接为点数据补充国家/大洲字段。"""
     logger.info("开始执行: 补充国家/大洲字段")
-    return _attach_fields_by_spatial_join(
+    result = _attach_fields_by_spatial_join(
         data=data,
         shapefile_path='data/GISData/regions/ISO3166A2_4326.shp',
         join_columns=('Code', 'Continent'),
@@ -116,6 +116,27 @@ def attach_region_fields_by_spatial_join(
         longitude_col=longitude_col,
         latitude_col=latitude_col,
     )
+    required_columns = {'Code', 'location'}
+    if required_columns.issubset(result.columns):
+        code_values = result['Code'].fillna('').astype(str).str.strip().str.upper()
+        location_values = (
+            result['location'].fillna('').astype(str).str.strip().str.upper()
+        )
+        consistent_mask = code_values == location_values
+        inconsistent_count = int((~consistent_mask).sum())
+        if inconsistent_count > 0:
+            logger.info(
+                "Code 与 location 不一致记录 %s 条，已删除",
+                inconsistent_count,
+            )
+        result = result[consistent_mask].copy()
+    else:
+        missing_columns = sorted(required_columns - set(result.columns))
+        logger.info(
+            "未同时检测到 Code 和 location 字段，跳过一致性检查，缺少字段: %s",
+            ", ".join(missing_columns),
+        )
+    return result
 
 
 def attach_ecoregion_fields_by_spatial_join(
@@ -259,12 +280,17 @@ def filter_samples_by_region_codes(
         for continent in (continents or [])
         if isinstance(continent, str) and continent.strip()
     }
+    has_europe = any(
+        isinstance(continent, str) and continent.strip().casefold() == 'europe'
+        for continent in (continents or [])
+    )
     if not normalized_codes and not normalized_continents:
         raise ValueError("region_codes 和 continents 不能同时为空")
 
     before_count = len(data)
     code_mask = pd.Series(True, index=data.index)
     continent_mask = pd.Series(True, index=data.index)
+    longitude_mask = pd.Series(True, index=data.index)
 
     if normalized_codes:
         code_mask = data['Code'].astype(str).str.upper().isin(normalized_codes)
@@ -272,15 +298,24 @@ def filter_samples_by_region_codes(
         continent_mask = data['Continent'].astype(str).str.upper().isin(
             normalized_continents
         )
+    if has_europe:
+        if 'longitude' not in data.columns:
+            raise ValueError("当 continents 包含 Europe 时，数据必须包含 longitude 字段，仅保留欧洲大陆范围内的数据")
+        longitude_values = pd.to_numeric(data['longitude'], errors='coerce')
+        longitude_mask = longitude_values <= 65.0
+        logger.info("检测到 Europe 筛选，追加经度约束: longitude <= 65.0")
 
-    result = data[code_mask & continent_mask].copy()
+    result = data[code_mask & continent_mask & longitude_mask].copy()
     after_count = len(result)
     removed_count = before_count - after_count
 
     logger.info(
-        "按国家/地区联合筛选(Code in %s, Continent in %s): 删除 %s 条记录，剩余 %s 条记录",
+        "按国家/地区联合筛选(Code in %s, Continent in %s, longitude_rule=%s): 删除 %s 条记录，剩余 %s 条记录",
         sorted(normalized_codes) if normalized_codes else "ALL",
-        sorted(normalized_continents) if normalized_continents else "ALL",
+        sorted(continent.strip() for continent in (continents or []) if isinstance(continent, str) and continent.strip())
+        if normalized_continents
+        else "ALL",
+        "longitude <= 65.0 (Europe)" if has_europe else "ALL",
         removed_count,
         after_count,
     )
@@ -313,7 +348,7 @@ def clean(
 
 
 if __name__ == '__main__':
-    clean(
+    data = clean(
         target_year=[2024],
         continents=['Europe'],
     )

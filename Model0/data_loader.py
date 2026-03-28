@@ -3,10 +3,10 @@
 数据集组装阶段依次执行以下操作：
 1. 按致敏名录拆分正负样本。
 2. 可选地将正样本筛选为目标物种。
-3. 基于正样本的 genus 分布匹配负样本。
-4. 统一负样本 species 标签为 `negative`。
-5. 合并正负样本并去重。
-6. 可选地按物种最小记录数筛选。
+3. 可选地按物种最小记录数筛选正样本。
+4. 基于正样本的 genus 分布匹配负样本。
+5. 统一负样本 species 标签为 `negative`。
+6. 合并正负样本并去重。
 7. 可选地按物种抽样。
 8. 输出描述性统计。
 """
@@ -364,7 +364,7 @@ def describe_data(
 def load(
     clean_df: pd.DataFrame,
     target_species: str | list[str] | tuple[str, ...] | None = None,
-    min_species_records: int | None = None,
+    min_species_records: int = 150,
     sample: bool = False,
 ) -> pd.DataFrame:
     """根据清洗后的全量数据组装最终实验数据集。
@@ -373,20 +373,35 @@ def load(
         clean_df: 经过 ``clean_data`` 清洗后的全量 DataFrame。
         target_species: 目标物种学名，可为单个字符串、字符串列表/元组，
             或 ``None``（使用全部致敏物种）。
-        min_species_records: 每个 species 允许保留的最小记录数，
-            ``None`` 表示不筛选。
+        min_species_records: 正样本中每个 species 允许保留的最小记录数，
+            默认 ``150``。
         sample: 是否按物种进行抽样（每个物种最多保留 30 条且仅保留
             记录数不少于 30 的物种），默认 False。
 
     Returns:
         pd.DataFrame: 合并并处理后的最终数据集。
     """
+    # 按致敏名录拆分正负样本。
     positive_data, negative_data = split_by_allergen_list(
         data=clean_df,
         allergen_csv_path='data/allergen_data_speciesKey.csv',
     )
 
+    # 筛选目标物种
     positive_data = filter_by_target_species(positive_data, target_species)
+
+    # 仅在正样本内执行最小记录数筛选，避免影响负样本池。
+    positive_data = filter_species_by_min_records(
+        positive_data,
+        min_records=min_species_records,
+    )
+
+    if positive_data.empty:
+        raise ValueError(
+            "正样本在目标物种筛选和最小记录数过滤后为空，"
+            f"无法继续组装数据集。target_species={target_species!r}, "
+            f"min_species_records={min_species_records}"
+        )
 
     if 'genus' not in positive_data.columns:
         raise ValueError("数据中缺少 genus 字段")
@@ -396,6 +411,7 @@ def load(
     for genus, count in sorted(genus_counts.items(), key=lambda x: -x[1]):
         logger.info("  %s: %s 条记录", genus, count)
 
+    # 按正样本的 genus 分布从负样本中匹配数量。
     matched_negative = match_negative_samples_by_genus(negative_data, genus_counts)
 
     logger.info("开始执行: 统一设置负样本 species 标签")
@@ -409,17 +425,13 @@ def load(
     logger.info("  正样本: %s 条", len(positive_data))
     logger.info("  负样本: %s 条", len(matched_negative))
 
+    # 以 species + 坐标去重，降低同点重复记录对训练的干扰。
     final_data = final_data.drop_duplicates(
         subset=["species", "latitude", "longitude"]
     )
 
-    if min_species_records is not None:
-        final_data = filter_species_by_min_records(
-            final_data,
-            min_records=min_species_records,
-        )
-
     if sample:
+        # 可选步骤：每个物种最多保留 30 条，平衡不同物种的样本量。
         logger.info("开始执行: 按物种采样（每个物种 30 条）")
         species_list = final_data["species"].unique()
         sampled_data = []

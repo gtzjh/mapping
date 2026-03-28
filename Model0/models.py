@@ -49,7 +49,7 @@ def run_autogluon(
         ).fit(
             data_train,
             presets="best_v150",
-            time_limit=3600 * 24,
+            time_limit=3600 * 12,
             keep_only_best=True,
             save_bag_folds=True,
             num_bag_folds=10,
