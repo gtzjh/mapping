@@ -16,6 +16,7 @@ experiments.yml 格式：
 
 import itertools
 import logging
+import subprocess
 from datetime import datetime
 from pathlib import Path
 from typing import Any
@@ -127,6 +128,7 @@ def main() -> None:
                 max_uncertainty=float(params.get("max_uncertainty")),
                 continents=params.get("continents"),
                 region_codes=params.get("filter_region_codes"),
+                biome_names=params.get("BIOME_NAME"),
             )
             logger.info("==== 阶段 1: 完成清洗，清洗后数据 %s 条 [run_id=%s] ====", len(cleaned), rid)
 
@@ -140,7 +142,7 @@ def main() -> None:
             )
             # 只保留必要的波段
             band_cols = [f"A{i:02d}" for i in range(64)]
-            coord_cols = [c for c in ("longitude", "longititude", "latitude") if c in dataset.columns]
+            coord_cols = [c for c in ("longitude", "latitude") if c in dataset.columns]
             keep_cols = [c for c in ["species", *coord_cols, *band_cols] if c in dataset.columns]
             dataset = dataset.loc[:, keep_cols]
             logger.info("==== 阶段 2: 完成数据集组装，数据集 %s 条 [run_id=%s] ====", len(dataset), rid)
@@ -173,3 +175,5 @@ def main() -> None:
 
 if __name__ == "__main__":
     main()
+    repo_root = Path(__file__).resolve().parent.parent
+    subprocess.run(["bash", "./run.sh"], check=True, cwd=repo_root)

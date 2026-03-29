@@ -322,11 +322,55 @@ def filter_samples_by_region_codes(
     return result
 
 
+def filter_by_biome_names(
+    data: pd.DataFrame,
+    biome_names: str | list[str] | tuple[str, ...] | None = None,
+) -> pd.DataFrame:
+    """按 BIOME_NAME 字段筛选样点。"""
+    logger.info("开始执行: 按 BIOME_NAME 筛选样点")
+    if biome_names is None:
+        return data
+
+    if isinstance(biome_names, str):
+        biome_name_set = {biome_names}
+    elif isinstance(biome_names, (list, tuple)):
+        biome_name_set = {
+            biome_name
+            for biome_name in biome_names
+            if isinstance(biome_name, str) and biome_name.strip()
+        }
+    else:
+        raise TypeError(
+            "biome_names 必须为 str、list、tuple 或 None，"
+            f"当前为 {type(biome_names).__name__}"
+        )
+
+    if not biome_name_set:
+        raise ValueError("biome_names 不能为空")
+
+    if 'BIOME_NAME' not in data.columns:
+        logger.warning("数据中没有 BIOME_NAME 字段，跳过 biome 筛选")
+        return data
+
+    before_count = len(data)
+    result = data[data['BIOME_NAME'].isin(biome_name_set)].copy()
+    after_count = len(result)
+    removed_count = before_count - after_count
+    logger.info(
+        "BIOME_NAME 筛选完成: biome=%s，删除 %s 条记录，剩余 %s 条记录",
+        sorted(biome_name_set),
+        removed_count,
+        after_count,
+    )
+    return result
+
+
 def clean(
     target_year: int | tuple[int, ...] | list[int] = 2017,
     max_uncertainty: float = 15.0,
     continents: list[str] | None = None,
     region_codes: list[str] | None = None,
+    biome_names: str | list[str] | tuple[str, ...] | None = None,
 ) -> pd.DataFrame:
     """数据清洗阶段：加载并清洗全量观测数据。"""
     all_data = pd.read_csv('data/GSE.csv', encoding='utf-8')
@@ -336,6 +380,7 @@ def clean(
     all_data = filter_by_coordinate_uncertainty(all_data, max_uncertainty)
     all_data = remove_empty_records(all_data)
     all_data = attach_ecoregion_fields_by_spatial_join(all_data)
+    all_data = filter_by_biome_names(all_data, biome_names=biome_names)
     if continents or region_codes:
         all_data = attach_region_fields_by_spatial_join(all_data)
         all_data = filter_samples_by_region_codes(
@@ -352,3 +397,5 @@ if __name__ == '__main__':
         target_year=[2024],
         continents=['Europe'],
     )
+    print(data.info())
+    print(sorted(data['BIOME_NAME'].dropna().unique()))
