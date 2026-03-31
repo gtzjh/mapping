@@ -138,7 +138,7 @@ def main() -> None:
                 clean_df=cleaned,
                 target_species=params.get("target_species"),
                 min_species_records=int(params["min_species_records"]),
-                sample=bool(params.get("sample")),
+                match_negative_by=params.get("match_negative_by", "all"),
             )
             # 只保留必要的波段
             band_cols = [f"A{i:02d}" for i in range(64)]

@@ -11,7 +11,7 @@
 8. 输出描述性统计。
 """
 
-from typing import Any
+from typing import Any, Literal
 
 import logging
 import numpy as np
@@ -32,6 +32,7 @@ def split_by_allergen_list(
     allergen_csv_path: str,
 ) -> tuple[pd.DataFrame, pd.DataFrame]:
     """按致敏名录将数据拆分为正负样本。"""
+
     logger.info("开始执行: 按致敏名录拆分正负样本")
     allergen_df = pd.read_csv(allergen_csv_path, encoding='utf-8')
     if 'speciesKey' in allergen_df.columns:
@@ -111,6 +112,66 @@ def filter_by_target_species(
         data[data['species'].isin(species_set)]['species'].nunique(),
         removed_count,
         after_count,
+    )
+
+    return result
+
+
+def filter_species_by_min_records(
+    data: pd.DataFrame,
+    min_records: int,
+) -> pd.DataFrame:
+    """按物种最小记录数筛选数据。
+
+    统计每个 ``species`` 的记录数，剔除记录数少于 ``min_records`` 的整个物种。
+
+    Args:
+        data: 输入的 DataFrame。
+        min_records: 每个物种允许保留的最小记录数。
+
+    Returns:
+        pd.DataFrame: 筛选后的 DataFrame。
+
+    Raises:
+        ValueError: 当 ``min_records`` 小于 1 时抛出。
+    """
+    logger.info("开始执行: 按物种最小记录数筛选")
+
+    if min_records < 1:
+        raise ValueError(f"min_records 必须为正整数，当前值: {min_records}")
+
+    if 'species' not in data.columns:
+        logger.warning("数据中没有 species 字段，跳过此筛选")
+        return data
+
+    species_counts = data.groupby('species', dropna=False).size().sort_values()
+    removed_species_counts = species_counts[species_counts < min_records]
+
+    if removed_species_counts.empty:
+        logger.info(
+            "按物种最小记录数筛选: 没有 species 的记录数少于 %s，保留全部 %s 条记录",
+            min_records,
+            len(data),
+        )
+        return data
+
+    for species_name, count in removed_species_counts.items():
+        display_name = '<NA>' if pd.isna(species_name) else str(species_name)
+        logger.info(
+            "剔除 species '%s': %s 条记录（少于阈值 %s）",
+            display_name,
+            int(count),
+            min_records,
+        )
+
+    group_sizes = data.groupby('species', dropna=False)['species'].transform('size')
+    result = data[group_sizes >= min_records].copy()
+
+    logger.info(
+        "按物种最小记录数筛选完成: 剔除 %s 个 species，共 %s 条记录，剩余 %s 条记录",
+        len(removed_species_counts),
+        int(removed_species_counts.sum()),
+        len(result),
     )
 
     return result
@@ -262,110 +323,59 @@ def match_negative_samples_by_genus(
     return result
 
 
-def filter_species_by_min_records(
-    data: pd.DataFrame,
-    min_records: int,
+def match_negative(
+    negative_data: pd.DataFrame,
+    target_negative_count: int,
 ) -> pd.DataFrame:
-    """按物种最小记录数筛选数据。
-
-    统计每个 ``species`` 的记录数，剔除记录数少于 ``min_records`` 的整个物种。
-
-    Args:
-        data: 输入的 DataFrame。
-        min_records: 每个物种允许保留的最小记录数。
-
-    Returns:
-        pd.DataFrame: 筛选后的 DataFrame。
-
-    Raises:
-        ValueError: 当 ``min_records`` 小于 1 时抛出。
-    """
-    logger.info("开始执行: 按物种最小记录数筛选")
-
-    if min_records < 1:
-        raise ValueError(f"min_records 必须为正整数，当前值: {min_records}")
-
-    if 'species' not in data.columns:
-        logger.warning("数据中没有 species 字段，跳过此筛选")
-        return data
-
-    species_counts = data.groupby('species', dropna=False).size().sort_values()
-    removed_species_counts = species_counts[species_counts < min_records]
-
-    if removed_species_counts.empty:
-        logger.info(
-            "按物种最小记录数筛选: 没有 species 的记录数少于 %s，保留全部 %s 条记录",
-            min_records,
-            len(data),
-        )
-        return data
-
-    for species_name, count in removed_species_counts.items():
-        display_name = '<NA>' if pd.isna(species_name) else str(species_name)
-        logger.info(
-            "剔除 species '%s': %s 条记录（少于阈值 %s）",
-            display_name,
-            int(count),
-            min_records,
-        )
-
-    group_sizes = data.groupby('species', dropna=False)['species'].transform('size')
-    result = data[group_sizes >= min_records].copy()
-
+    """按负样本 species 分层抽样，构造负样本集。"""
     logger.info(
-        "按物种最小记录数筛选完成: 剔除 %s 个 species，共 %s 条记录，剩余 %s 条记录",
-        len(removed_species_counts),
-        int(removed_species_counts.sum()),
-        len(result),
+        "开始执行: 按负样本 species 分层抽样，目标数量与正样本一致 (%s 条)",
+        target_negative_count,
     )
 
-    return result
+    if 'species' not in negative_data.columns:
+        raise ValueError("负样本数据中缺少 species 字段")
 
+    if len(negative_data) <= target_negative_count:
+        logger.info(
+            "负样本总数 (%s) 小于等于目标数 (%s)，全部保留",
+            len(negative_data),
+            target_negative_count,
+        )
+        return negative_data.copy()
 
-def describe_data(
-    data: pd.DataFrame,
-) -> dict[str, Any]:
-    """生成数据描述性统计。
+    negative_species_counts = negative_data['species'].value_counts()
+    total_negative_count = int(negative_species_counts.sum())
+    species_quotas = np.ceil(
+        negative_species_counts * target_negative_count / total_negative_count
+    ).astype(int)
+    sampled_negative_frames = [
+        negative_data[negative_data['species'] == species_name].sample(
+            n=quota,
+            random_state=42,
+        )
+        for species_name, quota in species_quotas.items()
+        if quota > 0
+    ]
 
-    包含基本统计信息、物种数量和缺失值统计。
-
-    Args:
-        data: 输入的 DataFrame。
-
-    Returns:
-        dict[str, Any]: 包含统计信息的字典。
-
-    Example:
-        >>> stats = describe_data(df)
-        >>> logger.info("总记录数: %s", stats['total_records'])
-    """
-    logger.info("开始执行: 生成描述性统计")
-    stats: dict[str, Any] = {
-        'total_records': len(data),
-        'num_columns': len(data.columns),
-        'columns': list(data.columns)
-    }
-
-    if 'species' in data.columns:
-        stats['num_species'] = data['species'].nunique()
-        stats['species_list'] = data['species'].unique().tolist()
-
-    missing = data.isnull().sum()
-    stats['missing_values'] = missing[missing > 0].to_dict()
-
-    logger.info(
-        f"数据统计完成: {stats['total_records']} 条记录，"
-        f"{stats['num_columns']} 个字段"
+    matched_negative = (
+        pd.concat(sampled_negative_frames, ignore_index=True)
+        if sampled_negative_frames else pd.DataFrame()
     )
 
-    return stats
+    logger.info(
+        "负样本分层抽样完成: 从 %s 条候选记录中选出 %s 条",
+        len(negative_data),
+        len(matched_negative),
+    )
+    return matched_negative
 
 
 def load(
     clean_df: pd.DataFrame,
     target_species: str | list[str] | tuple[str, ...] | None = None,
     min_species_records: int = 150,
-    sample: bool = False,
+    match_negative_by: Literal["genus", "all"] = "all",
 ) -> pd.DataFrame:
     """根据清洗后的全量数据组装最终实验数据集。
 
@@ -375,8 +385,9 @@ def load(
             或 ``None``（使用全部致敏物种）。
         min_species_records: 正样本中每个 species 允许保留的最小记录数，
             默认 ``150``。
-        sample: 是否按物种进行抽样（每个物种最多保留 30 条且仅保留
-            记录数不少于 30 的物种），默认 False。
+        match_negative_by: 负样本匹配方式，``"genus"`` 表示按正样本 genus
+            分布匹配，``"all"`` 表示按负样本整体 species 分层抽样，
+            默认 ``"all"``。
 
     Returns:
         pd.DataFrame: 合并并处理后的最终数据集。
@@ -403,16 +414,28 @@ def load(
             f"min_species_records={min_species_records}"
         )
 
-    if 'genus' not in positive_data.columns:
-        raise ValueError("数据中缺少 genus 字段")
+    if match_negative_by == "genus":
+        if 'genus' not in positive_data.columns:
+            raise ValueError("数据中缺少 genus 字段")
 
-    genus_counts = positive_data['genus'].value_counts().to_dict()
-    logger.info("正样本包含 %s 个属", len(genus_counts))
-    for genus, count in sorted(genus_counts.items(), key=lambda x: -x[1]):
-        logger.info("  %s: %s 条记录", genus, count)
+        genus_counts = positive_data['genus'].value_counts().to_dict()
+        logger.info("正样本包含 %s 个属", len(genus_counts))
+        for genus, count in sorted(genus_counts.items(), key=lambda x: -x[1]):
+            logger.info("  %s: %s 条记录", genus, count)
 
-    # 按正样本的 genus 分布从负样本中匹配数量。
-    matched_negative = match_negative_samples_by_genus(negative_data, genus_counts)
+        matched_negative = match_negative_samples_by_genus(
+            negative_data,
+            genus_counts,
+        )
+    elif match_negative_by == "all":
+        matched_negative = match_negative(
+            negative_data=negative_data,
+            target_negative_count=len(positive_data),
+        )
+    else:
+        raise ValueError(
+            f"match_negative_by 必须为 'genus' 或 'all'，当前值: {match_negative_by!r}"
+        )
 
     logger.info("开始执行: 统一设置负样本 species 标签")
     matched_negative = matched_negative.copy()
@@ -429,22 +452,5 @@ def load(
     final_data = final_data.drop_duplicates(
         subset=["species", "latitude", "longitude"]
     )
-
-    if sample:
-        # 可选步骤：每个物种最多保留 30 条，平衡不同物种的样本量。
-        logger.info("开始执行: 按物种采样（每个物种 30 条）")
-        species_list = final_data["species"].unique()
-        sampled_data = []
-        for sp in species_list:
-            species_data = final_data[final_data["species"] == sp]
-            if len(species_data) >= 30:
-                sampled_data.append(species_data.sample(n=30, random_state=42))
-        final_data = (
-            pd.concat(sampled_data, ignore_index=True)
-            if sampled_data else final_data
-        )
-        logger.info("采样完成，当前记录数: %s", len(final_data))
-
-    describe_data(final_data)
 
     return final_data
