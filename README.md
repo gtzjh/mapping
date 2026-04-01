@@ -93,7 +93,7 @@
 
 当前脚本行为：
 - 默认输入路径：`data/geolocations.csv`
-- 输出文件：`data/GSE/data.csv`
+- 输出文件：`data/GSE.csv`
 - 进度文件：`.logs/step5_fetch_GSE_progress.csv`
 - 仅处理年份在 `2017-2024` 的记录
 
