@@ -32,7 +32,7 @@
     <FolderPairs>
         <Pair>
             <Left>\\wsl.localhost\Ubuntu-22.04\home\junhong\mapping\data</Left>
-            <Right>sftp://zjh_25110740047@10.193.2.99:30159/cpfs01/projects-HDD/cfff-ef56444dc2d8_HDD/zjh_25110740047/mapping/data|chan=10|zlib|pass64=ZmlyZXRoZWhvbGVBSzQ3IQ==</Right>
+            <Right>sftp://zjh_25110740047@10.193.2.99:30276/cpfs01/projects-HDD/cfff-ef56444dc2d8_HDD/zjh_25110740047/mapping/data|chan=10|zlib|pass64=ZmlyZXRoZWhvbGVBSzQ3IQ==</Right>
         </Pair>
     </FolderPairs>
     <Errors Ignore="false" Retry="0" Delay="5"/>
