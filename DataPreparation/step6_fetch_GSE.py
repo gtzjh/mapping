@@ -20,7 +20,7 @@ from tenacity import retry, retry_if_exception, stop_after_attempt, wait_fixed
 PROJECT_ROOT = Path(__file__).resolve().parent.parent
 INPUT_FILE_PATH = PROJECT_ROOT / "data" / "geolocations.csv"
 OUTPUT_FILE_PATH = PROJECT_ROOT / "data" / "GSE.csv"
-PROGRESS_LOG_PATH = PROJECT_ROOT / ".logs" / "step5_fetch_GSE_progress.csv"
+PROGRESS_LOG_PATH = PROJECT_ROOT / ".logs" / "step6_fetch_GSE_progress.csv"
 
 VALID_YEAR_MIN = 2017
 VALID_YEAR_MAX = 2024

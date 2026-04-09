@@ -5,7 +5,7 @@
 2. 使用 DeepSeek 判断 `allergenicity` 是否存在明确致敏证据，写入 `EXPLICIT`（0/1）
 3. 将带 `EXPLICIT` 的结果写到 `data/allergen_data_explicit.csv`
 4. 筛选 `EXPLICIT == 1` 的 `species_name` 列表
-5. 从 `data/list_species.csv` 中匹配并导出到 `data/allergen_data_speciesKey.csv`
+5. 从 `data/candidate_species.parquet` 中匹配并导出到 `data/allergen_data_speciesKey.csv`
 """
 
 import logging
@@ -17,17 +17,20 @@ import pandas as pd
 from openai import OpenAI
 
 
-ALLERGEN_DATA_PATH = "data/allergen_data.csv"
-SPECIES_CATALOG_PATH = "data/list_species.csv"
-SPECIES_KEY_OUTPUT_PATH = "data/allergen_data_speciesKey.csv"
+PROJECT_ROOT = Path(__file__).resolve().parent.parent
+DATA_DIR = PROJECT_ROOT / "data"
+LOG_DIR = PROJECT_ROOT / ".logs"
+ALLERGEN_DATA_PATH = DATA_DIR / "allergen_data.csv"
+SPECIES_CATALOG_PATH = DATA_DIR / "candidate_species.parquet"
+EXPLICIT_OUTPUT_PATH = DATA_DIR / "allergen_data_explicit.csv"
+SPECIES_KEY_OUTPUT_PATH = DATA_DIR / "allergen_data_speciesKey.csv"
 DEEPSEEK_BASE_URL = "https://api.deepseek.com"
 DEEPSEEK_MODEL = "deepseek-reasoner"
 DEEPSEEK_API_KEY = "sk-0c7e9bffb7ab45e8aa605a23d0cf6ec2"
 
-OUTPUT_COLUMNS = ["familyKey", "family", "genusKey", "genus", "speciesKey", "species"]
+OUTPUT_COLUMNS = ["family", "genus", "speciesKey", "species"]
 
 # =================================================================================================
-LOG_DIR = Path(".logs")
 LOG_DIR.mkdir(parents=True, exist_ok=True)
 LOG_FILE_PATH = LOG_DIR / "step2-2_fetch_allergenic_speciesKey.log"
 
@@ -125,7 +128,7 @@ def main() -> None:
     logger.info("EXPLICIT == 1 ratio: %.2f%%", explicit_one_ratio * 100)
 
     # 保存带 EXPLICIT 的数据表
-    allergen_df.to_csv("data/allergen_data_explicit.csv", index=False, encoding="utf-8")
+    allergen_df.to_csv(EXPLICIT_OUTPUT_PATH, index=False, encoding="utf-8")
 
     # 提取 EXPLICIT=1 对应的物种名列表
     allergenic_species_list = (
@@ -137,7 +140,7 @@ def main() -> None:
     )
 
     # 读取物种目录并匹配目标物种的 speciesKey 信息
-    species_catalog_df = pd.read_csv(SPECIES_CATALOG_PATH, encoding="utf-8")
+    species_catalog_df = pd.read_parquet(SPECIES_CATALOG_PATH, columns=OUTPUT_COLUMNS)
     species_key_df = (
         species_catalog_df[species_catalog_df["species"].isin(allergenic_species_list)][OUTPUT_COLUMNS]
         .reset_index(drop=True)

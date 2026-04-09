@@ -11,5 +11,38 @@ email:
 proxy:
   host: 'http-dynamic-S02.xiaoxiangdaili.com'
   port: 10030
-  username: '1346428027617562624'
-  password: 'N86Kb2K6'
+  username: '1359106358796242944'
+  password: '16jc3TuS'
+
+# The following parameters are for `step4-1_GBIF_download.py`
+gbif_accounts:
+  account_1:
+    user: 'tydfae86'
+    pwd: 'firetheholeAK47'
+    email: 'tydfae86@gmail.com'
+    max_active_jobs: 3
+  account_2:
+    user: 'zhongjh'
+    pwd: 'firetheholeAK47'
+    email: 'zhongjh86@outlook.com'
+    max_active_jobs: 3
+  account_3:
+    user: 'gtzjh86'
+    pwd: 'firetheholeAK47'
+    email: 'gtzjh86@outlook.com'
+    max_active_jobs: 3
+  account_4:
+    user: 'zjh3386'
+    pwd: 'firetheholeAK47'
+    email: 'zjh3386@126.com'
+    max_active_jobs: 3
+  account_5:
+    user: 'zhongjh86'
+    pwd: 'firetheholeAK47'
+    email: 'zhongjh86@gmail.com'
+    max_active_jobs: 3
+  account_6:
+    user: 'tydfae86qq'
+    pwd: 'firetheholeAK47'
+    email: 'tydfae86@qq.com'
+    max_active_jobs: 3

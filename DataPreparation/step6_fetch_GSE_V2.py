@@ -1,7 +1,7 @@
 """
 GEE 点位特征提取。
 
-本模块从 `data/geolocations.csv` 读取点位数据，校验 `sample_id`、`year`、
+本模块从 `data/GBIF_occurrences.parquet` 读取点位数据，校验 `sample_id`、`year`、
 `latitude`、`longitude` 后，按 `year + UTM 分区 + 纬度带` 切分为多个 chunk，
 并在本地并行调用 Google Earth Engine 为每个点提取年度遥感特征。
 
@@ -42,9 +42,9 @@ from tenacity import retry, retry_if_exception, stop_after_attempt, wait_fixed
 
 
 PROJECT_ROOT = Path(__file__).resolve().parent.parent
-INPUT_FILE_PATH = PROJECT_ROOT / "data" / "geolocations.csv"
+INPUT_FILE_PATH = PROJECT_ROOT / "data" / "GBIF_occurrences.parquet"
 OUTPUT_DIR = PROJECT_ROOT / "data" / "GSE"
-PROGRESS_LOG_PATH = PROJECT_ROOT / ".logs" / "step5_fetch_GSE_progress_v2.csv"
+PROGRESS_LOG_PATH = PROJECT_ROOT / ".logs" / "step6_fetch_GSE_progress_v2.csv"
 OUTPUT_FILE_FORMAT = os.getenv("STEP5_OUTPUT_FORMAT", "parquet").strip().lower()
 
 VALID_YEAR_MIN = 2017
@@ -567,13 +567,25 @@ def _initialize_gee() -> None:
 
     logging.info("GEE initialized successfully")
 
+def _load_geolocations(input_path: Path) -> pd.DataFrame:
+    """加载 geolocations 输入文件，支持 parquet/csv。"""
+    suffix = input_path.suffix.lower()
+    if suffix == ".parquet":
+        try:
+            return pd.read_parquet(input_path)
+        except ImportError as exc:
+            raise ImportError("当前环境缺少 Parquet 引擎，请安装 pyarrow 或 fastparquet。") from exc
+    if suffix == ".csv":
+        return pd.read_csv(input_path, encoding="utf-8")
+    raise ValueError(f"不支持的 geolocations 输入格式: {input_path.name}")
+
 
 def main() -> None:
     """主流程：按年构图并并行提取 chunk。"""
     _initialize_paths()
     completed_chunk_ids = _load_completed_chunk_ids()
 
-    source_df = pd.read_csv(INPUT_FILE_PATH, encoding="utf-8")
+    source_df = _load_geolocations(INPUT_FILE_PATH)
     filtered_df = _validate_and_filter_rows(source_df)
     if filtered_df.empty:
         logging.info("无可处理数据，程序结束")

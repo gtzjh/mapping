@@ -1,14 +1,12 @@
-"""
-从 www.allergen.org 网站爬取每一种植物的致敏蛋白的数据
-可能由于这个网站非常落后，所以不用代理的情况下开超线程也能爬取，只要每次请求都随机切换User-Agent即可
-"""
+"""从 www.allergen.org 网站爬取每一种植物的致敏蛋白的数据
 
+需要使用隧道代理才不容易出错
+"""
 
 import logging
 import re
 import time
 import os
-import sys
 from pathlib import Path
 
 import requests
@@ -20,16 +18,20 @@ from concurrent.futures import ThreadPoolExecutor, as_completed
 import threading
 from fake_useragent import UserAgent
 
-sys.path.append(str(Path(__file__).resolve().parent.parent))
 from utils.Proxy import get_proxies
 
 
 # =================================================================================================
 # 全局变量
-MAX_WORKERS = 30  # 最大并行线程数量
-UA = UserAgent()  # 随机User-Agent
-USE_PROXY = True  # 是否使用代理
-PROGRESS_FILE = ".logs/step2-1_allergen_query_progress.csv"
+PROJECT_ROOT = Path(__file__).resolve().parent.parent
+DATA_DIR = PROJECT_ROOT / "data"
+LOG_DIR = PROJECT_ROOT / ".logs"
+CANDIDATE_SPECIES_PATH = DATA_DIR / "candidate_species.parquet"
+
+MAX_WORKERS = 350  # 最大并行线程数量
+UA = UserAgent()   # 随机User-Agent
+USE_PROXY = True   # 是否使用代理
+PROGRESS_FILE = LOG_DIR / "step2-1_allergen_query_progress.csv"
 
 # 存储数据的dict
 DATA_DICT = dict({
@@ -49,6 +51,7 @@ DATA_DICT = dict({
 
 # =================================================================================================
 # 创建logger
+LOG_DIR.mkdir(parents=True, exist_ok=True)
 logger = logging.getLogger(__name__)
 logger.setLevel(logging.INFO)
 
@@ -60,7 +63,7 @@ formatter = logging.Formatter(
 
 # 创建文件处理器（写入日志文件）
 file_handler = logging.FileHandler(
-    os.path.join(".logs/", 'step2-1_allergen_query.log'),
+    LOG_DIR / "step2-1_allergen_query.log",
     mode='a',
     encoding='utf-8'
 )
@@ -287,7 +290,7 @@ def record_species_progress(species_name: str, progress_file: str, lock: threadi
 
 if __name__ == "__main__":
     # CSV输出文件路径
-    output_file = "data/allergen_data.csv"
+    output_file = DATA_DIR / "allergen_data.csv"
     logger.info(f"Output file: {output_file}")
 
     # 定义CSV文件的header
@@ -313,7 +316,7 @@ if __name__ == "__main__":
     progress_lock = threading.Lock()
 
     # 迭代处理物种列表
-    species_df = pd.read_csv("data/list_species.csv", encoding="utf-8")
+    species_df = pd.read_parquet(CANDIDATE_SPECIES_PATH, columns=["species"])
     all_species = species_df.drop_duplicates(subset=["species"])["species"].tolist()
 
     completed_species = load_completed_species(PROGRESS_FILE)
@@ -332,7 +335,7 @@ if __name__ == "__main__":
         }
         
         # 使用tqdm显示进度
-        for future in tqdm(as_completed(futures), total=len(futures)):
+        for future in tqdm(as_completed(futures), total=len(futures), smoothing=0.05):
             species_name = futures[future]
             try:
                 results = future.result()  # 获取该物种的所有protein_data
