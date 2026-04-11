@@ -11,8 +11,8 @@ email:
 proxy:
   host: 'http-dynamic-S02.xiaoxiangdaili.com'
   port: 10030
-  username: '1359106358796242944'
-  password: '16jc3TuS'
+  username: '1360231237209706496'
+  password: '1kS2jsl6'
 
 # The following parameters are for `step4-1_GBIF_download.py`
 gbif_accounts:

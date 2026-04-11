@@ -29,19 +29,31 @@ from pygbif import occurrences
 
 
 PROJECT_ROOT = Path(__file__).resolve().parent.parent
-PROGRESS_SEARCH_PATH = PROJECT_ROOT / ".logs" / "step3_progress_search_v2.csv"
+PROGRESS_SEARCH_PATH = PROJECT_ROOT / ".logs" / "step3_progress_search.csv"
 DOWNLOAD_JOBS_PATH = PROJECT_ROOT / ".logs" / "step4_progress_batch.csv"
 DOWNLOAD_CACHE_DIR = PROJECT_ROOT / ".cache" / "GBIF_downloads"
 CONFIG_PATH = PROJECT_ROOT / "DataPreparation" / "config.yml"
 
 DOWNLOAD_FORMAT = "SIMPLE_CSV"
-SPECIES_KEYS_PER_BATCH = 2000
-MAX_ACTIVE_JOBS = 3
+# 每批提交给 GBIF 的物种 key 数量，控制单次下载任务的规模。
+SPECIES_KEYS_PER_BATCH = 30000
+# 同时允许处于活跃状态的下载任务数量上限，避免并发过高。
+MAX_ACTIVE_JOBS = 2
+# 分页读取 GBIF download_list 时每页抓取的任务数。
+DOWNLOAD_LIST_PAGE_SIZE = 100
+# 为避免每轮同步扫描过多历史记录，限制每个账号最多扫描的页数。
+DOWNLOAD_LIST_MAX_PAGES = 20
+# 轮询下载任务状态的时间间隔，单位为秒。
 POLL_INTERVAL_SECONDS = 60
+# 查询下载任务元信息时的最大重试次数。
 DOWNLOAD_META_RETRY = 3
+# 失败后重试获取元信息时的等待间隔，单位为秒。
 DOWNLOAD_META_RETRY_DELAYS_SECONDS = (60, 120, 180)
-DOWNLOAD_ARCHIVE_RETRY = 3
+# 下载归档文件时的最大重试次数。
+DOWNLOAD_ARCHIVE_RETRY = 6
+# 只处理该年份下限及之后的数据。
 YEAR_MIN = 2017
+# 只处理该年份上限及之前的数据。
 YEAR_MAX = 2025
 MAX_COORDINATE_UNCERTAINTY = 30.0
 JOB_FIELDS = [
@@ -328,6 +340,7 @@ class JobStore:
             self._dirty = False
             return self._jobs
 
+        csv.field_size_limit(10 * 1024 * 1024)
         with open(self.file_path, "r", encoding="utf-8", newline="") as file:
             reader = csv.DictReader(file)
             self._jobs = {}
@@ -625,45 +638,81 @@ def download_succeeded_archives(store: JobStore) -> int:
 def sync_all_accounts_from_gbif(
     accounts: list[GbifAccount],
     store: JobStore,
-) -> dict[str, int]:
+) -> dict[str, set[str]]:
     """从 GBIF download_list 同步所有账号的真实任务状态。
 
-    对每个账号调用 GBIF download_list API 取得最近 20 条下载记录，
+    对每个账号调用 GBIF download_list API 分页读取最近的下载记录，
     统计每个账号在 GBIF 上真实占用的活跃槽位数，同时将本地仍标记为
     活跃但 GBIF 已变更状态（SUCCEEDED / FAILED 等）的 job 更新到最新。
 
     Returns:
-        dict[str, int]: 账号名 → GBIF 真实活跃任务数。
-            如果某账号 API 调用失败，回退到本地活跃计数。
+        dict[str, set[str]]: 账号名 → GBIF 侧仍处于活跃状态的 download key 集合。
+            如果某账号 API 调用失败，回退到本地活跃 job 的 download key 集合。
     """
     gbif_key_status: dict[str, str] = {}
-    real_active_counts: dict[str, int] = {account.name: 0 for account in accounts}
+    gbif_active_keys_by_account: dict[str, set[str]] = {account.name: set() for account in accounts}
 
     for account in accounts:
         try:
-            result = occurrences.download_list(user=account.user, pwd=account.pwd, limit=20)
+            seen_keys_for_account: set[str] = set()
+            local_active_keys = {
+                job.download_key
+                for job in store.all().values()
+                if job.is_active() and job.account_name == account.name and job.download_key
+            }
+
+            for page in range(DOWNLOAD_LIST_MAX_PAGES):
+                offset = page * DOWNLOAD_LIST_PAGE_SIZE
+                result = occurrences.download_list(
+                    user=account.user,
+                    pwd=account.pwd,
+                    limit=DOWNLOAD_LIST_PAGE_SIZE,
+                    offset=offset,
+                )
+                page_results = result.get("results", [])
+                if not page_results:
+                    break
+
+                for item in page_results:
+                    key = str(item.get("key", "")).strip()
+                    status = str(item.get("status", "")).strip().upper()
+                    if not key:
+                        continue
+                    seen_keys_for_account.add(key)
+                    gbif_key_status[key] = status
+                    if status in ACTIVE_JOB_STATUSES:
+                        gbif_active_keys_by_account[account.name].add(key)
+
+                if len(page_results) < DOWNLOAD_LIST_PAGE_SIZE:
+                    break
+
+                # 如果已经足以判定账号槽位占满，且本地活跃 job 也都已覆盖到，
+                # 则无需继续向更旧的历史记录翻页。
+                if (
+                    len(gbif_active_keys_by_account[account.name]) >= account.max_active_jobs
+                    and local_active_keys.issubset(seen_keys_for_account)
+                ):
+                    break
+            else:
+                logger.warning(
+                    "账号 %s 的 download_list 已扫描到上限(%s 页, %s 条/页)，活跃任务数可能仍被低估",
+                    account.name,
+                    DOWNLOAD_LIST_MAX_PAGES,
+                    DOWNLOAD_LIST_PAGE_SIZE,
+                )
         except Exception as exc:
             logger.warning("获取账号 %s 的下载列表失败，回退到本地计数: %s", account.name, exc)
-            real_active_counts[account.name] = sum(
-                1
+            gbif_active_keys_by_account[account.name] = {
+                job.download_key
                 for job in store.all().values()
-                if job.is_active() and job.account_name == account.name
-            )
+                if job.is_active() and job.account_name == account.name and job.download_key
+            }
             continue
-
-        for item in result.get("results", []):
-            key = str(item.get("key", "")).strip()
-            status = str(item.get("status", "")).strip().upper()
-            if not key:
-                continue
-            gbif_key_status[key] = status
-            if status in ACTIVE_JOB_STATUSES:
-                real_active_counts[account.name] += 1
 
         logger.info(
             "账号 %s 的 GBIF 真实活跃任务数: %s",
             account.name,
-            real_active_counts[account.name],
+            len(gbif_active_keys_by_account[account.name]),
         )
 
     for job in store.all().values():
@@ -689,7 +738,40 @@ def sync_all_accounts_from_gbif(
             gbif_status,
         )
 
-    return real_active_counts
+    return gbif_active_keys_by_account
+
+
+def build_effective_active_counts(
+    accounts: list[GbifAccount],
+    store: JobStore,
+    gbif_active_keys_by_account: dict[str, set[str]],
+) -> dict[str, int]:
+    """合并 GBIF 远端状态与本地轮询结果，得到提交门控所用的活跃任务数。"""
+    effective_counts: dict[str, int] = {}
+
+    for account in accounts:
+        local_active_keys = {
+            job.download_key
+            for job in store.all().values()
+            if job.is_active() and job.account_name == account.name and job.download_key
+        }
+        keyless_local_active_jobs = sum(
+            1
+            for job in store.all().values()
+            if job.is_active() and job.account_name == account.name and not job.download_key
+        )
+        merged_active_keys = set(gbif_active_keys_by_account.get(account.name, set()))
+        merged_active_keys.update(local_active_keys)
+        effective_counts[account.name] = len(merged_active_keys) + keyless_local_active_jobs
+        logger.info(
+            "账号 %s 的提交门控活跃任务数: GBIF=%s, local=%s, effective=%s",
+            account.name,
+            len(gbif_active_keys_by_account.get(account.name, set())),
+            len(local_active_keys) + keyless_local_active_jobs,
+            effective_counts[account.name],
+        )
+
+    return effective_counts
 
 
 def refresh_active_jobs(store: JobStore) -> None:
@@ -751,6 +833,13 @@ def submit_pending_batches_for_account(
             submitted_count += 1
             current_active += 1
         except Exception as exc:
+            if is_concurrent_download_limit_error(exc):
+                logger.warning(
+                    "账号 %s 提交出错，停止本轮继续提交: %s",
+                    account.name,
+                    exc,
+                )
+                break
             logger.error(
                 "提交下载任务失败(account=%s, batch_id=%s): %s",
                 account.name,
@@ -775,6 +864,18 @@ def count_pending_batches(batches: list[DownloadBatch], store: JobStore) -> int:
 def can_submit_more_jobs(real_active_count: int, account: GbifAccount) -> bool:
     """判断指定账号是否还能继续提交任务。"""
     return real_active_count < account.max_active_jobs
+
+
+def is_concurrent_download_limit_error(exc: Exception) -> bool:
+    """判断异常是否表示 GBIF 账号已达到并发下载上限。"""
+    message = str(exc).lower()
+    markers = (
+        "download limitation is exceeded",
+        "too many simultaneous downloads",
+        "error status code 420",
+        "active downloads",
+    )
+    return any(marker in message for marker in markers)
 
 
 class DownloadCoordinator:
@@ -806,9 +907,9 @@ class DownloadCoordinator:
                 logger.info("所有批次的压缩包均已在本地缓存目录中")
                 break
 
-            self._sync_and_refresh()
+            real_active_counts = self._sync_and_refresh()
             downloaded_this_round = download_succeeded_archives(self.store)
-            submitted_this_round = self._submit_all_accounts()
+            submitted_this_round = self._submit_all_accounts(real_active_counts)
 
             active_jobs = [job for job in self.store.all().values() if job.is_active()]
             logger.info(
@@ -834,22 +935,23 @@ class DownloadCoordinator:
         self.batch_account_map.update(new_map)
         self.store.flush()
 
-    def _sync_and_refresh(self) -> None:
+    def _sync_and_refresh(self) -> dict[str, int]:
         """同步远端状态并刷新本地活跃任务。"""
-        sync_all_accounts_from_gbif(self.accounts, self.store)
+        gbif_active_keys_by_account = sync_all_accounts_from_gbif(self.accounts, self.store)
         refresh_active_jobs(self.store)
         self.store.flush()
+        return build_effective_active_counts(self.accounts, self.store, gbif_active_keys_by_account)
 
-    def _submit_all_accounts(self) -> int:
+    def _submit_all_accounts(self, real_active_counts: dict[str, int]) -> int:
         """为所有账号补足待提交任务。"""
-        real_active_counts = {
-            account.name: sum(1 for job in self.store.all().values() if job.is_active() and job.account_name == account.name)
-            for account in self.accounts
-        }
         submitted_total = 0
         for account in self.accounts:
             submitted_total += submit_pending_batches_for_account(
-                account, self.batches, self.batch_account_map, self.store, real_active_counts[account.name]
+                account,
+                self.batches,
+                self.batch_account_map,
+                self.store,
+                real_active_counts.get(account.name, 0),
             )
         self.store.flush()
         return submitted_total
