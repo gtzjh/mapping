@@ -7,8 +7,6 @@ GEE 特征提取模块 - 定义要获取的数据源和特征规格。
 增加新的 GEE 数据源时，只需在此模块中修改特征定义，无需改动 step6_fetch_GSE_V2.py 的流水线逻辑。
 """
 
-from __future__ import annotations
-
 import ee
 
 

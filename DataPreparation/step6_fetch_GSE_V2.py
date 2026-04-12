@@ -1,32 +1,3 @@
-"""
-GEE 点位特征提取。
-
-本模块从 `data/GBIF_occurrences.parquet` 读取点位数据，校验 `sample_id`、`year`、
-`latitude`、`longitude` 后，按 `year + UTM 分区 + 纬度带` 切分为多个 chunk，
-并在本地并行调用 Google Earth Engine 为每个点提取年度遥感特征。
-
-提取结果包含三类特征：
-1. Google Satellite Embedding 年度 64 维特征（`A00`-`A63`）；
-2. Landsat 8-day 合成影像统计特征：EVI P95、BAI P95；
-3. Dynamic World 年度主导地类标签（mode）。
-
-核心策略：
-1. 输入记录先做年份与经纬度合法性校验，缺失 `sample_id` 时自动补齐；
-2. 以 chunk 为单位构建局部范围与采样影像，统一投影到点位所在 UTM 分区；
-3. 使用 `sampleRegions` 批量提取每个 chunk，再通过 `getInfo()` 拉回本地；
-4. 每个 chunk 单独写入 `data/GSE/`（默认 Parquet，也支持 CSV）；
-5. 使用 `.logs/step5_fetch_GSE_progress_v2.csv` 记录 chunk 状态，支持断点续跑；
-6. 对临时网络波动进行轻量重试，并用填充值（-9999）补齐空影像或掩码缺失样本。
-
-运行入口为模块末尾的 `__main__`：
-1. 初始化 GEE 认证与代理配置；
-2. 加载历史进度并跳过已完成 chunk；
-3. 按年份串行、按 chunk 并行执行提取任务；
-4. 将每个 chunk 的成功或失败结果追加写入进度日志。
-"""
-
-from __future__ import annotations
-
 import csv
 import logging
 from concurrent.futures import ThreadPoolExecutor, as_completed
@@ -44,14 +15,13 @@ from step6_GEE_features import (
     FEATURE_COLUMNS,
     BAND_TO_COLUMN,
     EMBEDDING_FEATURE_COLUMNS,
-    EXTRA_FEATURE_COLUMNS,
     FEATURE_FILL_VALUE,
     GSE_SAMPLE_SCALE,
 )
 
 
 PROJECT_ROOT = Path(__file__).resolve().parent.parent
-INPUT_FILE_PATH = PROJECT_ROOT / "data" / "GBIF_occurrences.parquet"
+INPUT_DIR_PATH = PROJECT_ROOT / "data" / "GBIF_thinned"
 OUTPUT_DIR = PROJECT_ROOT / "data" / "GSE"
 PROGRESS_LOG_PATH = PROJECT_ROOT / ".logs" / "step6_fetch_GSE_progress_v2.csv"
 VALID_YEAR_MIN = 2017
@@ -62,9 +32,14 @@ TILE_SCALE = 4
 LAT_BIN_DEGREES = 10.0
 CHUNK_BOUNDS_BUFFER_DEGREES = 0.1
 
-BASE_OUTPUT_COLUMNS = ["sample_id", "year", "latitude", "longitude"]
-OUTPUT_COLUMNS = BASE_OUTPUT_COLUMNS + FEATURE_COLUMNS
+BASE_COORD_COLUMNS = ["year", "latitude", "longitude"]
+INDEX_COLUMN = "record_id"
 
+
+
+# =================================================================================================
+# 公共函数
+# =================================================================================================
 PROGRESS_COLUMNS = [
     "chunk_id",
     "year",
@@ -91,7 +66,6 @@ logging.basicConfig(
 
 _PROGRESS_WRITE_LOCK = Lock()
 
-
 @dataclass(frozen=True)
 class ChunkTask:
     """描述单个 chunk 的元数据。"""
@@ -100,6 +74,7 @@ class ChunkTask:
     year: int
     utm_epsg: int
     data: pd.DataFrame
+    id_col: str
 
 
 def _is_retryable_exception(exc: BaseException) -> bool:
@@ -135,22 +110,8 @@ def _compute_utm_epsg(
     zone = int((float(longitude) + 180.0) // 6.0) + 1
     zone = max(1, min(60, zone))
     return 32600 + zone if float(latitude) >= 0 else 32700 + zone
+# =================================================================================================
 
-
-def _build_utm_projection(utm_epsg: int, *, scale: int) -> ee.Projection:
-    """构建给定 UTM EPSG 的采样投影对象。"""
-    return ee.Projection(f"EPSG:{utm_epsg}").atScale(scale)
-
-
-def _format_bin_value(value: int, positive_prefix: str, negative_prefix: str) -> str:
-    """格式化空间网格编号，用于生成稳定的 chunk_id。"""
-    prefix = positive_prefix if value >= 0 else negative_prefix
-    return f"{prefix}{abs(value):03d}"
-
-
-def _format_utm_zone_tag(utm_epsg: int) -> str:
-    """将 UTM EPSG 编码格式化为 chunk_id 片段。"""
-    return f"UTM{utm_epsg}"
 
 
 def _initialize_paths() -> None:
@@ -190,6 +151,200 @@ def _load_completed_chunk_ids() -> set[str]:
     return completed_ids
 
 
+def _validate_and_filter_rows(df: pd.DataFrame, id_col: str) -> pd.DataFrame:
+    """执行 year/经纬度校验，返回仅含必要列的规范化 DataFrame。"""
+    required_columns = {"latitude", "longitude", "year", id_col}
+    missing_columns = required_columns - set(df.columns)
+    if missing_columns:
+        raise ValueError(f"输入文件缺少必需列: {sorted(missing_columns)}")
+
+    result = df[[id_col, "year", "latitude", "longitude"]].copy()
+    for col in ("year", "latitude", "longitude"):
+        result[col] = pd.to_numeric(result[col], errors="coerce")
+    result[id_col] = pd.to_numeric(result[id_col], errors="coerce")
+
+    before_count = len(result)
+    result = result.dropna().copy()
+    result["year"] = result["year"].astype(int)
+    result[id_col] = result[id_col].astype(int)
+
+    valid_mask = (
+        result["year"].between(VALID_YEAR_MIN, VALID_YEAR_MAX)
+        & result["latitude"].between(-90, 90)
+        & result["longitude"].between(-180, 180)
+    )
+    result = result.loc[valid_mask].reset_index(drop=True)
+    dropped_count = before_count - len(result)
+    if dropped_count > 0:
+        logging.warning("因年份/经纬度非法或缺失被剔除记录数: %s", dropped_count)
+    return result
+
+
+def _build_chunk_tasks(df: pd.DataFrame, id_col: str) -> list[ChunkTask]:
+    """将输入数据按 year/UTM zone/局部纬度网格切分为 chunk 任务列表。"""
+    chunk_tasks: list[ChunkTask] = []
+    spatial_df = df.copy()
+    spatial_df["_lat_bin"] = (spatial_df["latitude"] // LAT_BIN_DEGREES).astype(int)
+    spatial_df["_utm_epsg"] = _compute_utm_epsg(
+        spatial_df["latitude"],
+        spatial_df["longitude"],
+    ).astype(int)
+
+    for (year, utm_epsg, lat_bin), group_df in spatial_df.groupby(
+        ["year", "_utm_epsg", "_lat_bin"],
+        sort=True,
+    ):
+        group_sorted = group_df.sort_values(id_col).reset_index(drop=True)
+        lat_bin_value = int(lat_bin)
+        lat_prefix = "n" if lat_bin_value >= 0 else "s"
+        lat_tag = f"{lat_prefix}{abs(lat_bin_value):03d}"
+        utm_tag = f"UTM{int(utm_epsg)}"
+        for start in range(0, len(group_sorted), CHUNK_SIZE):
+            part_index = start // CHUNK_SIZE + 1
+            chunk_id = f"{int(year)}_{utm_tag}_{lat_tag}_{part_index:04d}"
+            chunk_tasks.append(
+                ChunkTask(
+                    chunk_id=chunk_id,
+                    year=int(year),
+                    utm_epsg=int(utm_epsg),
+                    data=group_sorted.iloc[start : start + CHUNK_SIZE]
+                    .drop(columns=["_lat_bin", "_utm_epsg"])
+                    .copy(),
+                    id_col=id_col,
+                )
+            )
+    return chunk_tasks
+
+
+def _process_chunk(chunk_task: ChunkTask) -> tuple[str, str, str]:
+    """处理单个 chunk 并写入本地分块文件。"""
+    chunk_bounds = _build_chunk_bounds(chunk_task.data)
+    sampling_projection = ee.Projection(f"EPSG:{chunk_task.utm_epsg}").atScale(
+        GSE_SAMPLE_SCALE,
+    )
+    composite_image = build_chunk_composite(
+        chunk_task.year,
+        chunk_bounds,
+        chunk_task.utm_epsg,
+    )
+    feature_collection = _build_feature_collection(chunk_task.data, chunk_task.id_col)
+    sampled_fc = composite_image.sampleRegions(
+        collection=feature_collection,
+        scale=GSE_SAMPLE_SCALE,
+        projection=sampling_projection,
+        tileScale=TILE_SCALE,
+        geometries=False,
+    )
+    sampled_info = _get_info_with_retry(sampled_fc)
+    result_df = _merge_chunk_result(chunk_task.data, sampled_info, chunk_task.id_col)
+
+    output_file_path = OUTPUT_DIR / f"{chunk_task.chunk_id}.parquet"
+    result_df.to_parquet(output_file_path, index=False)
+    return "completed", "", str(output_file_path)
+
+
+def _build_chunk_bounds(chunk_df: pd.DataFrame) -> ee.Geometry:
+    """基于 chunk 点位生成局部采样范围，减少跨区域拼接。"""
+    min_lat = max(-90.0, float(chunk_df["latitude"].min()) - CHUNK_BOUNDS_BUFFER_DEGREES)
+    max_lat = min(90.0, float(chunk_df["latitude"].max()) + CHUNK_BOUNDS_BUFFER_DEGREES)
+    min_lon = max(-180.0, float(chunk_df["longitude"].min()) - CHUNK_BOUNDS_BUFFER_DEGREES)
+    max_lon = min(180.0, float(chunk_df["longitude"].max()) + CHUNK_BOUNDS_BUFFER_DEGREES)
+    return ee.Geometry.Rectangle([min_lon, min_lat, max_lon, max_lat], geodesic=False)
+
+
+def _build_feature_collection(chunk_df: pd.DataFrame, id_col: str) -> ee.FeatureCollection:
+    """将 chunk DataFrame 转为仅保留必要属性的 FeatureCollection。"""
+    geojson = {
+        "type": "FeatureCollection",
+        "features": [
+            {
+                "type": "Feature",
+                "geometry": {
+                    "type": "Point",
+                    "coordinates": [float(row.longitude), float(row.latitude)],
+                },
+                "properties": {
+                    id_col: int(getattr(row, id_col)),
+                    "year": int(row.year),
+                },
+            }
+            for row in chunk_df.itertuples(index=False)
+        ],
+    }
+    return ee.FeatureCollection(geojson)
+
+
+def _merge_chunk_result(
+    chunk_df: pd.DataFrame,
+    sampled_info: dict[str, Any],
+    id_col: str,
+) -> pd.DataFrame:
+    """将 sampleRegions 的返回结果转为固定列顺序的 DataFrame。"""
+    base_output_columns = [id_col] + BASE_COORD_COLUMNS
+    output_columns = base_output_columns + FEATURE_COLUMNS
+
+    features = sampled_info.get("features", [])
+    extracted_records = [
+        feature.get("properties", {})
+        for feature in features
+        if isinstance(feature, dict)
+    ]
+
+    extracted_df = pd.DataFrame(extracted_records)
+    if not extracted_df.empty:
+        extracted_df = _standardize_extracted_frame(extracted_df)
+
+    base_df = chunk_df[base_output_columns].copy()
+    if extracted_df.empty:
+        merged_df = base_df.copy()
+    else:
+        for join_col in (id_col, "year"):
+            if join_col not in extracted_df.columns:
+                extracted_df[join_col] = pd.NA
+            extracted_df[join_col] = pd.to_numeric(
+                extracted_df[join_col], errors="coerce",
+            ).astype("Int64")
+        extracted_df = extracted_df.dropna(subset=[id_col, "year"])
+        extracted_df[id_col] = extracted_df[id_col].astype(int)
+        extracted_df["year"] = extracted_df["year"].astype(int)
+
+        merged_df = base_df.merge(
+            extracted_df,
+            how="left",
+            on=[id_col, "year"],
+            suffixes=("", "_dup"),
+        )
+        dup_cols = [c for c in merged_df.columns if c.endswith("_dup")]
+        if dup_cols:
+            merged_df = merged_df.drop(columns=dup_cols)
+
+    for column in output_columns:
+        if column not in merged_df.columns:
+            merged_df[column] = pd.NA
+    merged_df.loc[:, FEATURE_COLUMNS] = merged_df[FEATURE_COLUMNS].fillna(FEATURE_FILL_VALUE)
+    merged_df.loc[:, "dynamic_world_label"] = pd.to_numeric(
+        merged_df["dynamic_world_label"],
+        errors="coerce",
+    ).fillna(FEATURE_FILL_VALUE).astype("int16")
+    return merged_df[output_columns]
+
+
+def _standardize_extracted_frame(extracted_df: pd.DataFrame) -> pd.DataFrame:
+    """标准化提取结果列名，确保最终输出 schema 固定。"""
+    standardized_df = extracted_df.copy()
+    rename_map = {src: dst for src, dst in BAND_TO_COLUMN.items() if src in standardized_df.columns}
+    if rename_map:
+        standardized_df = standardized_df.rename(columns=rename_map)
+
+    existing_embedding = [col for col in EMBEDDING_FEATURE_COLUMNS if col in standardized_df.columns]
+    if not existing_embedding:
+        logging.error(
+            "提取结果中未找到任何 GSE embedding 列 (A00-A63)，实际列: %s",
+            list(standardized_df.columns),
+        )
+    return standardized_df
+
+
 def _append_progress_row(
     *,
     chunk_id: str,
@@ -210,235 +365,27 @@ def _append_progress_row(
             csv.writer(f).writerow(row)
 
 
-def _validate_and_filter_rows(df: pd.DataFrame) -> pd.DataFrame:
-    """执行 year/经纬度校验，返回仅含必要列的规范化 DataFrame。"""
-    required_columns = {"latitude", "longitude", "year"}
-    missing_columns = required_columns - set(df.columns)
-    if missing_columns:
-        raise ValueError(f"输入文件缺少必需列: {sorted(missing_columns)}")
-
-    auto_id = "sample_id" not in df.columns
-    if auto_id:
-        df = df.copy()
-        df["sample_id"] = range(len(df))
-        logging.info("自动生成 sample_id 列: 0 到 %s", len(df) - 1)
-
-    result = df[["sample_id", "year", "latitude", "longitude"]].copy()
-    for col in ("year", "latitude", "longitude"):
-        result[col] = pd.to_numeric(result[col], errors="coerce")
-    if not auto_id:
-        result["sample_id"] = pd.to_numeric(result["sample_id"], errors="coerce")
-
-    before_count = len(result)
-    result = result.dropna().copy()
-    result["year"] = result["year"].astype(int)
-    result["sample_id"] = result["sample_id"].astype(int)
-
-    valid_mask = (
-        result["year"].between(VALID_YEAR_MIN, VALID_YEAR_MAX)
-        & result["latitude"].between(-90, 90)
-        & result["longitude"].between(-180, 180)
-    )
-    result = result.loc[valid_mask].reset_index(drop=True)
-    dropped_count = before_count - len(result)
-    if dropped_count > 0:
-        logging.warning("因年份/经纬度非法或缺失被剔除记录数: %s", dropped_count)
-    return result
-
-
-def _build_chunk_bounds(chunk_df: pd.DataFrame) -> ee.Geometry:
-    """基于 chunk 点位生成局部采样范围，减少跨区域拼接。"""
-    min_lat = max(-90.0, float(chunk_df["latitude"].min()) - CHUNK_BOUNDS_BUFFER_DEGREES)
-    max_lat = min(90.0, float(chunk_df["latitude"].max()) + CHUNK_BOUNDS_BUFFER_DEGREES)
-    min_lon = max(-180.0, float(chunk_df["longitude"].min()) - CHUNK_BOUNDS_BUFFER_DEGREES)
-    max_lon = min(180.0, float(chunk_df["longitude"].max()) + CHUNK_BOUNDS_BUFFER_DEGREES)
-    return ee.Geometry.Rectangle([min_lon, min_lat, max_lon, max_lat], geodesic=False)
-
-
-def _build_chunk_tasks(df: pd.DataFrame) -> list[ChunkTask]:
-    """将输入数据按 year/UTM zone/局部纬度网格切分为 chunk 任务列表。"""
-    chunk_tasks: list[ChunkTask] = []
-    spatial_df = df.copy()
-    spatial_df["_lat_bin"] = (spatial_df["latitude"] // LAT_BIN_DEGREES).astype(int)
-    spatial_df["_utm_epsg"] = _compute_utm_epsg(
-        spatial_df["latitude"],
-        spatial_df["longitude"],
-    ).astype(int)
-
-    for (year, utm_epsg, lat_bin), group_df in spatial_df.groupby(
-        ["year", "_utm_epsg", "_lat_bin"],
-        sort=True,
-    ):
-        group_sorted = group_df.sort_values("sample_id").reset_index(drop=True)
-        lat_tag = _format_bin_value(int(lat_bin), "n", "s")
-        utm_tag = _format_utm_zone_tag(int(utm_epsg))
-        for start in range(0, len(group_sorted), CHUNK_SIZE):
-            part_index = start // CHUNK_SIZE + 1
-            chunk_id = f"{int(year)}_{utm_tag}_{lat_tag}_{part_index:04d}"
-            chunk_tasks.append(
-                ChunkTask(
-                    chunk_id=chunk_id,
-                    year=int(year),
-                    utm_epsg=int(utm_epsg),
-                    data=group_sorted.iloc[start : start + CHUNK_SIZE]
-                    .drop(columns=["_lat_bin", "_utm_epsg"])
-                    .copy(),
-                )
-            )
-    return chunk_tasks
-
-
-def _build_feature_collection(chunk_df: pd.DataFrame) -> ee.FeatureCollection:
-    """将 chunk DataFrame 转为仅保留必要属性的 FeatureCollection。"""
-    geojson = {
-        "type": "FeatureCollection",
-        "features": [
-            {
-                "type": "Feature",
-                "geometry": {
-                    "type": "Point",
-                    "coordinates": [float(row.longitude), float(row.latitude)],
-                },
-                "properties": {
-                    "sample_id": int(row.sample_id),
-                    "year": int(row.year),
-                },
-            }
-            for row in chunk_df.itertuples(index=False)
-        ],
-    }
-    return ee.FeatureCollection(geojson)
-
-
-def _standardize_extracted_frame(extracted_df: pd.DataFrame) -> pd.DataFrame:
-    """标准化提取结果列名，确保最终输出 schema 固定。"""
-    standardized_df = extracted_df.copy()
-    rename_map = {src: dst for src, dst in BAND_TO_COLUMN.items() if src in standardized_df.columns}
-    if rename_map:
-        standardized_df = standardized_df.rename(columns=rename_map)
-
-    existing_embedding = [col for col in EMBEDDING_FEATURE_COLUMNS if col in standardized_df.columns]
-    if not existing_embedding:
-        logging.error(
-            "提取结果中未找到任何 GSE embedding 列 (A00-A63)，实际列: %s",
-            list(standardized_df.columns),
-        )
-
-    return standardized_df
-
-
-def _merge_chunk_result(
-    chunk_df: pd.DataFrame,
-    sampled_info: dict[str, Any],
-) -> pd.DataFrame:
-    """将 sampleRegions 的返回结果转为固定列顺序的 DataFrame。"""
-    features = sampled_info.get("features", [])
-    extracted_records = [
-        feature.get("properties", {})
-        for feature in features
-        if isinstance(feature, dict)
-    ]
-
-    extracted_df = pd.DataFrame(extracted_records)
-    if not extracted_df.empty:
-        extracted_df = _standardize_extracted_frame(extracted_df)
-
-    base_df = chunk_df[BASE_OUTPUT_COLUMNS].copy()
-    if extracted_df.empty:
-        merged_df = base_df.copy()
-    else:
-        for id_col in ("sample_id", "year"):
-            if id_col not in extracted_df.columns:
-                extracted_df[id_col] = pd.NA
-            extracted_df[id_col] = pd.to_numeric(
-                extracted_df[id_col], errors="coerce",
-            ).astype("Int64")
-        extracted_df = extracted_df.dropna(subset=["sample_id", "year"])
-        extracted_df["sample_id"] = extracted_df["sample_id"].astype(int)
-        extracted_df["year"] = extracted_df["year"].astype(int)
-
-        merged_df = base_df.merge(
-            extracted_df,
-            how="left",
-            on=["sample_id", "year"],
-            suffixes=("", "_dup"),
-        )
-        dup_cols = [c for c in merged_df.columns if c.endswith("_dup")]
-        if dup_cols:
-            merged_df = merged_df.drop(columns=dup_cols)
-
-    for column in OUTPUT_COLUMNS:
-        if column not in merged_df.columns:
-            merged_df[column] = pd.NA
-    merged_df.loc[:, FEATURE_COLUMNS] = merged_df[FEATURE_COLUMNS].fillna(FEATURE_FILL_VALUE)
-    merged_df.loc[:, "dynamic_world_label"] = pd.to_numeric(
-        merged_df["dynamic_world_label"],
-        errors="coerce",
-    ).fillna(FEATURE_FILL_VALUE).astype("int16")
-    return merged_df[OUTPUT_COLUMNS]
-
-
-def _get_chunk_output_file_path(chunk_id: str) -> Path:
-    """生成 chunk parquet 文件路径。"""
-    return OUTPUT_DIR / f"{chunk_id}.parquet"
-
-
-def _write_chunk_result(result_df: pd.DataFrame, output_file_path: Path) -> None:
-    """将 chunk 结果写入 parquet。"""
-    result_df.to_parquet(output_file_path, index=False)
-
-
-def _process_chunk(chunk_task: ChunkTask) -> tuple[str, str, str]:
-    """处理单个 chunk 并写入本地分块文件。"""
-    chunk_bounds = _build_chunk_bounds(chunk_task.data)
-    sampling_projection = _build_utm_projection(
-        chunk_task.utm_epsg,
-        scale=GSE_SAMPLE_SCALE,
-    )
-    composite_image = build_chunk_composite(
-        chunk_task.year,
-        chunk_bounds,
-        chunk_task.utm_epsg,
-    )
-    feature_collection = _build_feature_collection(chunk_task.data)
-    sampled_fc = composite_image.sampleRegions(
-        collection=feature_collection,
-        scale=GSE_SAMPLE_SCALE,
-        projection=sampling_projection,
-        tileScale=TILE_SCALE,
-        geometries=False,
-    )
-    sampled_info = _get_info_with_retry(sampled_fc)
-    result_df = _merge_chunk_result(chunk_task.data, sampled_info)
-
-    output_file_path = _get_chunk_output_file_path(chunk_task.chunk_id)
-    _write_chunk_result(result_df, output_file_path)
-    return "completed", "", str(output_file_path)
-
-
-def _load_geolocations(input_path: Path) -> pd.DataFrame:
-    """加载 geolocations 输入文件（仅支持 parquet）。"""
-    if input_path.is_dir() or input_path.suffix.lower() == ".parquet":
-        return pd.read_parquet(input_path)
-    raise ValueError(f"不支持的 geolocations 输入格式: {input_path.name}，仅支持 parquet")
-
-
 def main() -> None:
     """主流程：按年构图并并行提取 chunk。"""
+    id_col = INDEX_COLUMN
+
+    # 准备目录并读取已完成 chunk（断点续跑）
     _initialize_paths()
     completed_chunk_ids = _load_completed_chunk_ids()
 
-    source_df = _load_geolocations(INPUT_FILE_PATH)
-    filtered_df = _validate_and_filter_rows(source_df)
-    if filtered_df.empty:
-        logging.info("无可处理数据，程序结束")
-        return
+    # 读取全部 parquet 文件并合并
+    source_df = pd.read_parquet(INPUT_DIR_PATH)
 
-    chunk_tasks = _build_chunk_tasks(filtered_df)
+    # 校验并过滤数据
+    filtered_df = _validate_and_filter_rows(source_df, id_col)
+
+    # 切分为按 chunk 的任务列表
+    chunk_tasks = _build_chunk_tasks(filtered_df, id_col)
     if not chunk_tasks:
         logging.info("无可处理 chunk，程序结束")
         return
 
+    # 规模与待处理量概览
     total_points = sum(len(t.data) for t in chunk_tasks)
     pending_count = sum(1 for t in chunk_tasks if t.chunk_id not in completed_chunk_ids)
     logging.info(
@@ -448,16 +395,19 @@ def main() -> None:
         pending_count,
     )
 
+    # 按年份分组（GEE 构图与采样按年隔离）
     by_year_tasks: dict[int, list[ChunkTask]] = {}
     for task in chunk_tasks:
         by_year_tasks.setdefault(task.year, []).append(task)
 
+    # 完成 / 失败 / 跳过 计数
     stats = {
         "completed": 0,
         "failed": 0,
         "skipped": 0,
     }
 
+    # 逐年：过滤已完成的 chunk，其余并行处理
     for year in sorted(by_year_tasks):
         yearly_tasks = by_year_tasks[year]
         pending_tasks = [task for task in yearly_tasks if task.chunk_id not in completed_chunk_ids]
@@ -475,6 +425,7 @@ def main() -> None:
             skipped_count,
         )
 
+        # 同一年内多 chunk 并行采样
         with ThreadPoolExecutor(max_workers=MAX_WORKERS) as executor:
             future_map = {
                 executor.submit(_process_chunk, task): task
@@ -511,6 +462,7 @@ def main() -> None:
                 )
                 stats[status] += 1
 
+    # 最终统计
     logging.info(
         "处理结束: completed=%s, failed=%s, skipped=%s",
         stats["completed"],
