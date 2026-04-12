@@ -65,7 +65,7 @@ def load_v2_chunk_dataframe(chunks_dir: Path) -> pd.DataFrame:
         raise NotADirectoryError(f"给定路径不是目录: {chunks_dir}")
 
     combined_df = pd.read_parquet(chunks_dir)
-    return normalize_sample_id_column(combined_df, dataframe_name="V2 parquet 数据")
+    return normalize_id_column(combined_df, dataframe_name="V2 parquet 数据")
 
 
 def load_gse_csv_dataframe(gse_csv_path: Path) -> pd.DataFrame:
@@ -74,19 +74,29 @@ def load_gse_csv_dataframe(gse_csv_path: Path) -> pd.DataFrame:
         raise FileNotFoundError(f"找不到 GSE.csv 文件: {gse_csv_path}")
 
     gse_df = pd.read_csv(gse_csv_path, encoding="utf-8")
-    return normalize_sample_id_column(gse_df, dataframe_name="GSE.csv")
+    return normalize_id_column(gse_df, dataframe_name="GSE.csv")
 
 
-def normalize_sample_id_column(df: pd.DataFrame, *, dataframe_name: str) -> pd.DataFrame:
-    """Normalize the sample_id column to nullable integers."""
-    if "sample_id" not in df.columns:
-        raise ValueError(f"{dataframe_name} 缺少 sample_id 列")
-
+def normalize_id_column(df: pd.DataFrame, *, dataframe_name: str) -> pd.DataFrame:
+    """Normalize the ID column (record_id or sample_id) to a consistent format.
+    
+    - record_id: kept as string
+    - sample_id: converted to int (legacy support)
+    """
     normalized_df = df.copy()
-    normalized_df["sample_id"] = pd.to_numeric(normalized_df["sample_id"], errors="coerce").astype("Int64")
-    normalized_df = normalized_df.dropna(subset=["sample_id"]).copy()
-    normalized_df["sample_id"] = normalized_df["sample_id"].astype(int)
-    return normalized_df
+    
+    if "record_id" in normalized_df.columns:
+        normalized_df["record_id"] = normalized_df["record_id"].astype(str)
+        normalized_df = normalized_df.dropna(subset=["record_id"]).copy()
+        return normalized_df
+    
+    if "sample_id" in normalized_df.columns:
+        normalized_df["sample_id"] = pd.to_numeric(normalized_df["sample_id"], errors="coerce").astype("Int64")
+        normalized_df = normalized_df.dropna(subset=["sample_id"]).copy()
+        normalized_df["sample_id"] = normalized_df["sample_id"].astype(int)
+        return normalized_df
+    
+    raise ValueError(f"{dataframe_name} 缺少 record_id 或 sample_id 列")
 
 
 def ensure_feature_columns(df: pd.DataFrame, *, dataframe_name: str) -> None:
@@ -129,36 +139,38 @@ def are_values_equal(left_value: Any, right_value: Any) -> bool:
 
 
 def validate_feature_values(v2_df: pd.DataFrame, gse_df: pd.DataFrame) -> tuple[pd.DataFrame, pd.DataFrame]:
-    """Compare records after matching the intersection of sample_id values."""
-    v2_sample_ids = set(v2_df["sample_id"].tolist())
-    gse_sample_ids = set(gse_df["sample_id"].tolist())
-    common_sample_ids = v2_sample_ids & gse_sample_ids
+    """Compare records after matching the intersection of ID values (record_id or sample_id)."""
+    id_column = "record_id" if "record_id" in v2_df.columns else "sample_id"
+    
+    v2_ids = set(v2_df[id_column].tolist())
+    gse_ids = set(gse_df[id_column].tolist())
+    common_ids = v2_ids & gse_ids
 
     v2_records = {
-        record["sample_id"]: record
-        for record in v2_df.loc[v2_df["sample_id"].isin(common_sample_ids)].to_dict("records")
+        record[id_column]: record
+        for record in v2_df.loc[v2_df[id_column].isin(common_ids)].to_dict("records")
     }
     gse_records = {
-        record["sample_id"]: record
-        for record in gse_df.loc[gse_df["sample_id"].isin(common_sample_ids)].to_dict("records")
+        record[id_column]: record
+        for record in gse_df.loc[gse_df[id_column].isin(common_ids)].to_dict("records")
     }
 
     mismatch_records: list[dict[str, Any]] = []
     missing_records = [
-        {"sample_id": sample_id}
-        for sample_id in sorted(v2_sample_ids - common_sample_ids)
+        {id_column: id_val}
+        for id_val in sorted(v2_ids - common_ids)
     ]
 
-    for sample_id in tqdm(sorted(common_sample_ids)):
-        v2_record = v2_records[sample_id]
-        gse_record = gse_records[sample_id]
+    for id_val in tqdm(sorted(common_ids)):
+        v2_record = v2_records[id_val]
+        gse_record = gse_records[id_val]
         for feature_column in FEATURE_COLUMNS:
             if are_values_equal(v2_record.get(feature_column), gse_record.get(feature_column)):
                 continue
 
             mismatch_records.append(
                 {
-                    "sample_id": sample_id,
+                    id_column: id_val,
                     "latitude": resolve_coordinate_value(
                         v2_record=v2_record,
                         gse_record=gse_record,
@@ -188,17 +200,19 @@ def print_summary(
     missing_df: pd.DataFrame,
 ) -> None:
     """Print a concise validation summary."""
+    id_column = "record_id" if "record_id" in v2_df.columns else "sample_id"
+    
     matched_row_count = len(v2_df) - len(missing_df)
-    mismatch_sample_count = (
-        mismatch_df["sample_id"].nunique()
-        if not mismatch_df.empty and "sample_id" in mismatch_df.columns
+    mismatch_id_count = (
+        mismatch_df[id_column].nunique()
+        if not mismatch_df.empty and id_column in mismatch_df.columns
         else 0
     )
 
     print(f"V2 parquet 总行数: {len(v2_df)}")
     print(f"GSE.csv 总行数: {len(gse_df)}")
-    print(f"成功匹配 sample_id 的行数: {matched_row_count}")
-    print(f"存在特征差异的 sample_id 数量: {mismatch_sample_count}")
+    print(f"成功匹配 {id_column} 的行数: {matched_row_count}")
+    print(f"存在特征差异的 {id_column} 数量: {mismatch_id_count}")
     print(f"总特征差异条数: {len(mismatch_df)}")
 
     if not mismatch_df.empty:

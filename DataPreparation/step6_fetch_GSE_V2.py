@@ -29,7 +29,6 @@ from __future__ import annotations
 
 import csv
 import logging
-import os
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from dataclasses import dataclass
 from pathlib import Path
@@ -39,38 +38,32 @@ from typing import Any
 import ee
 import pandas as pd
 from tenacity import retry, retry_if_exception, stop_after_attempt, wait_fixed
+from utils.GEE import initialize_gee_client
+from step6_GEE_features import (
+    build_chunk_composite,
+    FEATURE_COLUMNS,
+    BAND_TO_COLUMN,
+    EMBEDDING_FEATURE_COLUMNS,
+    EXTRA_FEATURE_COLUMNS,
+    FEATURE_FILL_VALUE,
+    GSE_SAMPLE_SCALE,
+)
 
 
 PROJECT_ROOT = Path(__file__).resolve().parent.parent
 INPUT_FILE_PATH = PROJECT_ROOT / "data" / "GBIF_occurrences.parquet"
 OUTPUT_DIR = PROJECT_ROOT / "data" / "GSE"
 PROGRESS_LOG_PATH = PROJECT_ROOT / ".logs" / "step6_fetch_GSE_progress_v2.csv"
-OUTPUT_FILE_FORMAT = os.getenv("STEP5_OUTPUT_FORMAT", "parquet").strip().lower()
-
 VALID_YEAR_MIN = 2017
 VALID_YEAR_MAX = 2024
 CHUNK_SIZE = 5000
 MAX_WORKERS = 10
-GSE_SAMPLE_SCALE = 10
 TILE_SCALE = 4
 LAT_BIN_DEGREES = 10.0
 CHUNK_BOUNDS_BUFFER_DEGREES = 0.1
-FEATURE_FILL_VALUE = -9999
 
-GEE_PROJECT = os.getenv("EE_PROJECT", "mygee-459107")
-GEE_PROXY = os.getenv("EE_PROXY", "http://localhost:7890")
-
-EMBEDDING_FEATURE_COLUMNS = [f"A{i:02d}" for i in range(64)]
-EXTRA_FEATURE_COLUMNS = ["landsat_evi_p95", "landsat_bai", "dynamic_world_label"]
-FEATURE_COLUMNS = EMBEDDING_FEATURE_COLUMNS + EXTRA_FEATURE_COLUMNS
 BASE_OUTPUT_COLUMNS = ["sample_id", "year", "latitude", "longitude"]
 OUTPUT_COLUMNS = BASE_OUTPUT_COLUMNS + FEATURE_COLUMNS
-
-BAND_TO_COLUMN = {
-    "EVI_p95": "landsat_evi_p95",
-    "BAI": "landsat_bai",
-    "label_mode": "dynamic_world_label",
-}
 
 PROGRESS_COLUMNS = [
     "chunk_id",
@@ -90,8 +83,6 @@ NON_RETRYABLE_ERROR_KEYWORDS = (
     "project",
     "invalidargument",
 )
-SUPPORTED_OUTPUT_FORMATS = {"csv", "parquet"}
-
 logging.basicConfig(
     level=logging.INFO,
     format="%(asctime)s - %(levelname)s - %(message)s",
@@ -130,14 +121,6 @@ def _get_info_with_retry(feature_collection: ee.FeatureCollection) -> dict[str, 
     return feature_collection.getInfo()
 
 
-def _build_masked_constant_image(
-    values: float | int | list[float | int],
-    band_names: str | list[str],
-) -> ee.Image:
-    """构造全掩码占位影像，确保空集合时波段结构稳定。"""
-    return ee.Image.constant(values).rename(band_names).updateMask(ee.Image.constant(0))
-
-
 def _compute_utm_epsg(
     latitude: float | pd.Series,
     longitude: float | pd.Series,
@@ -159,39 +142,6 @@ def _build_utm_projection(utm_epsg: int, *, scale: int) -> ee.Projection:
     return ee.Projection(f"EPSG:{utm_epsg}").atScale(scale)
 
 
-def _set_sampling_projection(
-    image: ee.Image,
-    *,
-    utm_epsg: int,
-    is_categorical: bool = False,
-) -> ee.Image:
-    """为影像设置统一采样投影。分类波段默认最近邻语义。"""
-    projection = _build_utm_projection(utm_epsg, scale=GSE_SAMPLE_SCALE)
-    projected = image
-    if is_categorical:
-        projected = projected.toInt16()
-    return projected.setDefaultProjection(projection)
-
-
-def _finalize_sampling_image(
-    image: ee.Image,
-    *,
-    utm_epsg: int,
-    is_categorical: bool = False,
-) -> ee.Image:
-    """在采样前补齐掩码值并设置统一投影，避免 sampleRegions 因掩码丢样本。"""
-    filled_image = image.unmask(FEATURE_FILL_VALUE)
-    if is_categorical:
-        filled_image = filled_image.toInt16()
-    else:
-        filled_image = filled_image.toFloat()
-    return _set_sampling_projection(
-        filled_image,
-        utm_epsg=utm_epsg,
-        is_categorical=is_categorical,
-    )
-
-
 def _format_bin_value(value: int, positive_prefix: str, negative_prefix: str) -> str:
     """格式化空间网格编号，用于生成稳定的 chunk_id。"""
     prefix = positive_prefix if value >= 0 else negative_prefix
@@ -205,12 +155,6 @@ def _format_utm_zone_tag(utm_epsg: int) -> str:
 
 def _initialize_paths() -> None:
     """初始化输出目录与进度日志文件。"""
-    if OUTPUT_FILE_FORMAT not in SUPPORTED_OUTPUT_FORMATS:
-        raise ValueError(
-            f"不支持的 STEP5_OUTPUT_FORMAT={OUTPUT_FILE_FORMAT!r}，"
-            f"仅支持: {sorted(SUPPORTED_OUTPUT_FORMATS)}"
-        )
-
     OUTPUT_DIR.mkdir(parents=True, exist_ok=True)
     PROGRESS_LOG_PATH.parent.mkdir(parents=True, exist_ok=True)
     if not PROGRESS_LOG_PATH.exists() or PROGRESS_LOG_PATH.stat().st_size == 0:
@@ -309,73 +253,6 @@ def _build_chunk_bounds(chunk_df: pd.DataFrame) -> ee.Geometry:
     min_lon = max(-180.0, float(chunk_df["longitude"].min()) - CHUNK_BOUNDS_BUFFER_DEGREES)
     max_lon = min(180.0, float(chunk_df["longitude"].max()) + CHUNK_BOUNDS_BUFFER_DEGREES)
     return ee.Geometry.Rectangle([min_lon, min_lat, max_lon, max_lat], geodesic=False)
-
-
-def _load_or_fallback(
-    collection_id: str,
-    date_start: str,
-    date_end: str,
-    chunk_bounds: ee.Geometry,
-    output_bands: str | list[str],
-    utm_epsg: int,
-    *,
-    select_bands: str | list[str] | None = None,
-    reducer: ee.Reducer | None = None,
-    is_categorical: bool = False,
-) -> ee.Image:
-    """加载影像集合并 reduce，若集合为空则返回全掩码占位影像。"""
-    collection = (
-        ee.ImageCollection(collection_id)
-        .filterDate(date_start, date_end)
-        .filterBounds(chunk_bounds)
-    )
-    if select_bands is not None:
-        collection = collection.select(select_bands)
-
-    fallback_values = [0] * len(output_bands) if isinstance(output_bands, list) else 0
-    dtype_cast = ee.Image.toInt16 if is_categorical else ee.Image.toFloat
-
-    if reducer is not None:
-        computed = collection.reduce(reducer).rename(output_bands)
-    else:
-        computed = collection.mosaic().rename(output_bands)
-
-    image = ee.Image(
-        ee.Algorithms.If(
-            collection.size().gt(0),
-            dtype_cast(computed),
-            dtype_cast(_build_masked_constant_image(fallback_values, output_bands)),
-        )
-    )
-    return _finalize_sampling_image(image, utm_epsg=utm_epsg, is_categorical=is_categorical)
-
-
-def _build_chunk_composite(year: int, chunk_bounds: ee.Geometry, utm_epsg: int) -> ee.Image:
-    """按年份和 chunk 局部范围构建 67 波段合并影像。"""
-    gse_image = _load_or_fallback(
-        "GOOGLE/SATELLITE_EMBEDDING/V1/ANNUAL",
-        f"{year - 1}-12-01", f"{year}-12-01",
-        chunk_bounds, EMBEDDING_FEATURE_COLUMNS, utm_epsg,
-    )
-    evi_image = _load_or_fallback(
-        "LANDSAT/COMPOSITES/C02/T1_L2_8DAY_EVI",
-        f"{year}-01-01", f"{year + 1}-01-01",
-        chunk_bounds, "EVI_p95", utm_epsg,
-        select_bands="EVI", reducer=ee.Reducer.percentile([95]),
-    )
-    bai_image = _load_or_fallback(
-        "LANDSAT/COMPOSITES/C02/T1_L2_8DAY_BAI",
-        f"{year}-01-01", f"{year + 1}-01-01",
-        chunk_bounds, "BAI", utm_epsg,
-        select_bands="BAI", reducer=ee.Reducer.percentile([95]),
-    )
-    dynamic_world_image = _load_or_fallback(
-        "GOOGLE/DYNAMICWORLD/V1",
-        f"{year}-01-01", f"{year + 1}-01-01",
-        chunk_bounds, "label_mode", utm_epsg,
-        select_bands="label", reducer=ee.Reducer.mode(), is_categorical=True,
-    )
-    return gse_image.addBands(evi_image).addBands(bai_image).addBands(dynamic_world_image)
 
 
 def _build_chunk_tasks(df: pd.DataFrame) -> list[ChunkTask]:
@@ -502,23 +379,13 @@ def _merge_chunk_result(
 
 
 def _get_chunk_output_file_path(chunk_id: str) -> Path:
-    """根据输出格式生成 chunk 文件路径。"""
-    file_extension = "parquet" if OUTPUT_FILE_FORMAT == "parquet" else "csv"
-    return OUTPUT_DIR / f"{chunk_id}.{file_extension}"
+    """生成 chunk parquet 文件路径。"""
+    return OUTPUT_DIR / f"{chunk_id}.parquet"
 
 
 def _write_chunk_result(result_df: pd.DataFrame, output_file_path: Path) -> None:
-    """将 chunk 结果按配置格式写盘。"""
-    if OUTPUT_FILE_FORMAT == "parquet":
-        try:
-            result_df.to_parquet(output_file_path, index=False)
-        except ImportError as exc:
-            raise RuntimeError(
-                "当前环境缺少 Parquet 引擎，请安装 pyarrow 或 fastparquet。"
-            ) from exc
-        return
-
-    result_df.to_csv(output_file_path, index=False, encoding="utf-8")
+    """将 chunk 结果写入 parquet。"""
+    result_df.to_parquet(output_file_path, index=False)
 
 
 def _process_chunk(chunk_task: ChunkTask) -> tuple[str, str, str]:
@@ -528,7 +395,7 @@ def _process_chunk(chunk_task: ChunkTask) -> tuple[str, str, str]:
         chunk_task.utm_epsg,
         scale=GSE_SAMPLE_SCALE,
     )
-    composite_image = _build_chunk_composite(
+    composite_image = build_chunk_composite(
         chunk_task.year,
         chunk_bounds,
         chunk_task.utm_epsg,
@@ -549,35 +416,11 @@ def _process_chunk(chunk_task: ChunkTask) -> tuple[str, str, str]:
     return "completed", "", str(output_file_path)
 
 
-def _initialize_gee() -> None:
-    """初始化 GEE 客户端。"""
-    os.environ["http_proxy"] = GEE_PROXY
-    os.environ["https_proxy"] = GEE_PROXY
-    os.environ["HTTP_PROXY"] = GEE_PROXY
-    os.environ["HTTPS_PROXY"] = GEE_PROXY
-
-    try:
-        ee.Initialize(project=GEE_PROJECT)
-    except Exception as exc:
-        message = str(exc).lower()
-        if not any(keyword in message for keyword in ("auth", "credential", "token")):
-            raise
-        ee.Authenticate()
-        ee.Initialize(project=GEE_PROJECT)
-
-    logging.info("GEE initialized successfully")
-
 def _load_geolocations(input_path: Path) -> pd.DataFrame:
-    """加载 geolocations 输入文件，支持 parquet/csv。"""
-    suffix = input_path.suffix.lower()
-    if suffix == ".parquet":
-        try:
-            return pd.read_parquet(input_path)
-        except ImportError as exc:
-            raise ImportError("当前环境缺少 Parquet 引擎，请安装 pyarrow 或 fastparquet。") from exc
-    if suffix == ".csv":
-        return pd.read_csv(input_path, encoding="utf-8")
-    raise ValueError(f"不支持的 geolocations 输入格式: {input_path.name}")
+    """加载 geolocations 输入文件（仅支持 parquet）。"""
+    if input_path.is_dir() or input_path.suffix.lower() == ".parquet":
+        return pd.read_parquet(input_path)
+    raise ValueError(f"不支持的 geolocations 输入格式: {input_path.name}，仅支持 parquet")
 
 
 def main() -> None:
@@ -677,5 +520,5 @@ def main() -> None:
 
 
 if __name__ == "__main__":
-    _initialize_gee()
+    initialize_gee_client()
     main()
