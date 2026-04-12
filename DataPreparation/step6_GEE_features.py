@@ -1,13 +1,8 @@
-"""
-GEE 特征提取模块 - 定义要获取的数据源和特征规格。
-
-本模块独立于数据采样流水线，定义了从 Google Earth Engine 中要提取的所有特征，
-包括 GSE embedding、Landsat EVI/BAI、Dynamic World 地类标签等。
-
-增加新的 GEE 数据源时，只需在此模块中修改特征定义，无需改动 step6_fetch_GSE_V2.py 的流水线逻辑。
-"""
+import logging
+from typing import Any
 
 import ee
+import pandas as pd
 
 
 FEATURE_FILL_VALUE = -9999
@@ -141,3 +136,74 @@ def build_chunk_composite(year: int, chunk_bounds: ee.Geometry, utm_epsg: int) -
         select_bands="label", reducer=ee.Reducer.mode(), is_categorical=True,
     )
     return gse_image.addBands(evi_image).addBands(bai_image).addBands(dynamic_world_image)
+
+
+def merge_chunk_result(
+    chunk_df: pd.DataFrame,
+    sampled_info: dict[str, Any],
+    id_col: str,
+) -> pd.DataFrame:
+    """将 sampleRegions 的返回结果转为固定列顺序的 DataFrame。"""
+    base_output_columns = [id_col, "year", "latitude", "longitude"]
+    output_columns = base_output_columns + FEATURE_COLUMNS
+
+    features = sampled_info.get("features", [])
+    extracted_records = [
+        feature.get("properties", {})
+        for feature in features
+        if isinstance(feature, dict)
+    ]
+
+    extracted_df = pd.DataFrame(extracted_records)
+    if not extracted_df.empty:
+        extracted_df = _standardize_extracted_frame(extracted_df)
+
+    base_df = chunk_df[base_output_columns].copy()
+    if extracted_df.empty:
+        merged_df = base_df.copy()
+    else:
+        for join_col in (id_col, "year"):
+            if join_col not in extracted_df.columns:
+                extracted_df[join_col] = pd.NA
+            extracted_df[join_col] = pd.to_numeric(
+                extracted_df[join_col], errors="coerce",
+            ).astype("Int64")
+        extracted_df = extracted_df.dropna(subset=[id_col, "year"])
+        extracted_df[id_col] = extracted_df[id_col].astype(int)
+        extracted_df["year"] = extracted_df["year"].astype(int)
+
+        merged_df = base_df.merge(
+            extracted_df,
+            how="left",
+            on=[id_col, "year"],
+            suffixes=("", "_dup"),
+        )
+        dup_cols = [c for c in merged_df.columns if c.endswith("_dup")]
+        if dup_cols:
+            merged_df = merged_df.drop(columns=dup_cols)
+
+    for column in output_columns:
+        if column not in merged_df.columns:
+            merged_df[column] = pd.NA
+    merged_df.loc[:, FEATURE_COLUMNS] = merged_df[FEATURE_COLUMNS].fillna(FEATURE_FILL_VALUE)
+    merged_df.loc[:, "dynamic_world_label"] = pd.to_numeric(
+        merged_df["dynamic_world_label"],
+        errors="coerce",
+    ).fillna(FEATURE_FILL_VALUE).astype("int16")
+    return merged_df[output_columns]
+
+
+def _standardize_extracted_frame(extracted_df: pd.DataFrame) -> pd.DataFrame:
+    """标准化提取结果列名，确保最终输出 schema 固定。"""
+    standardized_df = extracted_df.copy()
+    rename_map = {src: dst for src, dst in BAND_TO_COLUMN.items() if src in standardized_df.columns}
+    if rename_map:
+        standardized_df = standardized_df.rename(columns=rename_map)
+
+    existing_embedding = [col for col in EMBEDDING_FEATURE_COLUMNS if col in standardized_df.columns]
+    if not existing_embedding:
+        logging.error(
+            "提取结果中未找到任何 GSE embedding 列 (A00-A63)，实际列: %s",
+            list(standardized_df.columns),
+        )
+    return standardized_df
