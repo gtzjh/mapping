@@ -1,4 +1,6 @@
+import functools
 import logging
+from dataclasses import dataclass
 from typing import Any
 
 import ee
@@ -92,6 +94,75 @@ def _load_or_fallback(
     return _finalize_sampling_image(image, utm_epsg=utm_epsg, is_categorical=is_categorical)
 
 
+@dataclass(frozen=True)
+class _LayerSpec:
+    """Configuration for a single data source layer in the composite image."""
+
+    collection_id: str
+    start_year_offset: int
+    start_month: int
+    end_year_offset: int
+    end_month: int
+    output_bands: str | list[str]
+    select_bands: str | list[str] | None = None
+    reducer_name: str | None = None
+    is_categorical: bool = False
+
+
+def _reducer_from_spec(spec: _LayerSpec) -> ee.Reducer | None:
+    """Convert reducer_name string to ee.Reducer object."""
+    if spec.reducer_name is None:
+        return None
+    if spec.reducer_name == "percentile_95":
+        return ee.Reducer.percentile([95])
+    if spec.reducer_name == "mode":
+        return ee.Reducer.mode()
+    raise ValueError(f"Unknown reducer_name: {spec.reducer_name}")
+
+
+_LAYER_SPECS = [
+    _LayerSpec(
+        collection_id="GOOGLE/SATELLITE_EMBEDDING/V1/ANNUAL",
+        start_year_offset=-1,
+        start_month=12,
+        end_year_offset=0,
+        end_month=12,
+        output_bands=EMBEDDING_FEATURE_COLUMNS,
+    ),
+    _LayerSpec(
+        collection_id="LANDSAT/COMPOSITES/C02/T1_L2_8DAY_EVI",
+        start_year_offset=0,
+        start_month=1,
+        end_year_offset=1,
+        end_month=1,
+        output_bands="EVI_p95",
+        select_bands="EVI",
+        reducer_name="percentile_95",
+    ),
+    _LayerSpec(
+        collection_id="LANDSAT/COMPOSITES/C02/T1_L2_8DAY_BAI",
+        start_year_offset=0,
+        start_month=1,
+        end_year_offset=1,
+        end_month=1,
+        output_bands="BAI",
+        select_bands="BAI",
+        reducer_name="percentile_95",
+    ),
+    _LayerSpec(
+        collection_id="GOOGLE/DYNAMICWORLD/V1",
+        start_year_offset=0,
+        start_month=1,
+        end_year_offset=1,
+        end_month=1,
+        output_bands="label_mode",
+        select_bands="label",
+        reducer_name="mode",
+        is_categorical=True,
+    ),
+]
+
+
 def build_chunk_composite(year: int, chunk_bounds: ee.Geometry, utm_epsg: int) -> ee.Image:
     """按年份和 chunk 局部范围构建 67 波段合并影像。
 
@@ -112,30 +183,25 @@ def build_chunk_composite(year: int, chunk_bounds: ee.Geometry, utm_epsg: int) -
     Returns:
         包含所有波段的合并 GEE 影像，共 67 个波段。
     """
-    gse_image = _load_or_fallback(
-        "GOOGLE/SATELLITE_EMBEDDING/V1/ANNUAL",
-        f"{year - 1}-12-01", f"{year}-12-01",
-        chunk_bounds, EMBEDDING_FEATURE_COLUMNS, utm_epsg,
-    )
-    evi_image = _load_or_fallback(
-        "LANDSAT/COMPOSITES/C02/T1_L2_8DAY_EVI",
-        f"{year}-01-01", f"{year + 1}-01-01",
-        chunk_bounds, "EVI_p95", utm_epsg,
-        select_bands="EVI", reducer=ee.Reducer.percentile([95]),
-    )
-    bai_image = _load_or_fallback(
-        "LANDSAT/COMPOSITES/C02/T1_L2_8DAY_BAI",
-        f"{year}-01-01", f"{year + 1}-01-01",
-        chunk_bounds, "BAI", utm_epsg,
-        select_bands="BAI", reducer=ee.Reducer.percentile([95]),
-    )
-    dynamic_world_image = _load_or_fallback(
-        "GOOGLE/DYNAMICWORLD/V1",
-        f"{year}-01-01", f"{year + 1}-01-01",
-        chunk_bounds, "label_mode", utm_epsg,
-        select_bands="label", reducer=ee.Reducer.mode(), is_categorical=True,
-    )
-    return gse_image.addBands(evi_image).addBands(bai_image).addBands(dynamic_world_image)
+    images = []
+    for spec in _LAYER_SPECS:
+        start_date = f"{year + spec.start_year_offset}-{spec.start_month:02d}-01"
+        end_date = f"{year + spec.end_year_offset}-{spec.end_month:02d}-01"
+        reducer = _reducer_from_spec(spec)
+        image = _load_or_fallback(
+            spec.collection_id,
+            start_date,
+            end_date,
+            chunk_bounds,
+            spec.output_bands,
+            utm_epsg,
+            select_bands=spec.select_bands,
+            reducer=reducer,
+            is_categorical=spec.is_categorical,
+        )
+        images.append(image)
+    
+    return functools.reduce(lambda a, b: a.addBands(b), images)
 
 
 def merge_chunk_result(
@@ -147,14 +213,7 @@ def merge_chunk_result(
     base_output_columns = [id_col, "year", "latitude", "longitude"]
     output_columns = base_output_columns + FEATURE_COLUMNS
 
-    features = sampled_info.get("features", [])
-    extracted_records = [
-        feature.get("properties", {})
-        for feature in features
-        if isinstance(feature, dict)
-    ]
-
-    extracted_df = pd.DataFrame(extracted_records)
+    extracted_df = _parse_sampled_features(sampled_info)
     if not extracted_df.empty:
         extracted_df = _standardize_extracted_frame(extracted_df)
 
@@ -169,7 +228,7 @@ def merge_chunk_result(
                 extracted_df[join_col], errors="coerce",
             ).astype("Int64")
         extracted_df = extracted_df.dropna(subset=[id_col, "year"])
-        extracted_df[id_col] = extracted_df[id_col].astype(int)
+        extracted_df[id_col] = extracted_df[id_col].astype(str)
         extracted_df["year"] = extracted_df["year"].astype(int)
 
         merged_df = base_df.merge(
@@ -193,6 +252,17 @@ def merge_chunk_result(
     return merged_df[output_columns]
 
 
+def _parse_sampled_features(sampled_info: dict[str, Any]) -> pd.DataFrame:
+    """Parse GEE sampleRegions return value into a DataFrame of feature properties."""
+    features = sampled_info.get("features", [])
+    records = [
+        feature.get("properties", {})
+        for feature in features
+        if isinstance(feature, dict)
+    ]
+    return pd.DataFrame(records)
+
+
 def _standardize_extracted_frame(extracted_df: pd.DataFrame) -> pd.DataFrame:
     """标准化提取结果列名，确保最终输出 schema 固定。"""
     standardized_df = extracted_df.copy()
@@ -206,4 +276,5 @@ def _standardize_extracted_frame(extracted_df: pd.DataFrame) -> pd.DataFrame:
             "提取结果中未找到任何 GSE embedding 列 (A00-A63)，实际列: %s",
             list(standardized_df.columns),
         )
+        # Missing embeddings are handled downstream by FEATURE_FILL_VALUE; do not raise here.
     return standardized_df

@@ -20,6 +20,8 @@ PROJECT_ROOT = Path(__file__).resolve().parent.parent
 INPUT_DIR_PATH = PROJECT_ROOT / "data" / "GBIF_thinned"
 OUTPUT_DIR = PROJECT_ROOT / "data" / "GSE"
 PROGRESS_LOG_PATH = PROJECT_ROOT / ".logs" / "step6_fetch_GSE_progress_v2.csv"
+
+INDEX_COLUMN = "record_id"
 VALID_YEAR_MIN = 2017
 VALID_YEAR_MAX = 2024
 CHUNK_SIZE = 5000
@@ -27,7 +29,7 @@ MAX_WORKERS = 10
 TILE_SCALE = 4
 LAT_BIN_DEGREES = 10.0
 CHUNK_BOUNDS_BUFFER_DEGREES = 0.1
-INDEX_COLUMN = "record_id"
+PROGRESS_WRITE_LOCK = Lock()
 
 
 # =================================================================================================
@@ -38,8 +40,6 @@ logging.basicConfig(
     format="%(asctime)s - %(levelname)s - %(message)s",
     datefmt="%Y-%m-%d %H:%M:%S",
 )
-
-_PROGRESS_WRITE_LOCK = Lock()
 
 @dataclass(frozen=True)
 class ChunkTask:
@@ -52,20 +52,6 @@ class ChunkTask:
     id_col: str
 
 
-def _compute_utm_epsg(
-    latitude: float | pd.Series,
-    longitude: float | pd.Series,
-) -> int | pd.Series:
-    """根据经纬度计算 UTM EPSG 编码。"""
-    if isinstance(latitude, pd.Series) and isinstance(longitude, pd.Series):
-        zone = (((longitude + 180.0) // 6.0) + 1).astype(int).clip(lower=1, upper=60)
-        northern_epsg = zone + 32600
-        southern_epsg = zone + 32700
-        return northern_epsg.where(latitude >= 0, southern_epsg).astype(int)
-
-    zone = int((float(longitude) + 180.0) // 6.0) + 1
-    zone = max(1, min(60, zone))
-    return 32600 + zone if float(latitude) >= 0 else 32700 + zone
 # =================================================================================================
 
 
@@ -187,14 +173,20 @@ def build_chunk_tasks(df: pd.DataFrame, id_col: str) -> list[ChunkTask]:
     return chunk_tasks
 
 
-@retry(
-    stop=stop_after_attempt(3),
-    wait=wait_fixed(1.0),
-    reraise=True,
-)
-def _get_info_with_retry(feature_collection: ee.FeatureCollection) -> dict[str, Any]:
-    """对 getInfo 增加轻量重试，缓解偶发网络波动。"""
-    return feature_collection.getInfo()
+def _compute_utm_epsg(
+    latitude: float | pd.Series,
+    longitude: float | pd.Series,
+) -> int | pd.Series:
+    """根据经纬度计算 UTM EPSG 编码。"""
+    if isinstance(latitude, pd.Series) and isinstance(longitude, pd.Series):
+        zone = (((longitude + 180.0) // 6.0) + 1).astype(int).clip(lower=1, upper=60)
+        northern_epsg = zone + 32600
+        southern_epsg = zone + 32700
+        return northern_epsg.where(latitude >= 0, southern_epsg).astype(int)
+
+    zone = int((float(longitude) + 180.0) // 6.0) + 1
+    zone = max(1, min(60, zone))
+    return 32600 + zone if float(latitude) >= 0 else 32700 + zone
 
 
 def process_chunk(chunk_task: ChunkTask) -> tuple[str, str, str]:
@@ -235,6 +227,7 @@ def _build_chunk_bounds(chunk_df: pd.DataFrame) -> ee.Geometry:
 
 def _build_feature_collection(chunk_df: pd.DataFrame, id_col: str) -> ee.FeatureCollection:
     """将 chunk DataFrame 转为仅保留必要属性的 FeatureCollection。"""
+    records = chunk_df[[id_col, "year", "latitude", "longitude"]].to_dict("records")
     geojson = {
         "type": "FeatureCollection",
         "features": [
@@ -242,17 +235,27 @@ def _build_feature_collection(chunk_df: pd.DataFrame, id_col: str) -> ee.Feature
                 "type": "Feature",
                 "geometry": {
                     "type": "Point",
-                    "coordinates": [float(row.longitude), float(row.latitude)],
+                    "coordinates": [r["longitude"], r["latitude"]],
                 },
                 "properties": {
-                    id_col: int(getattr(row, id_col)),
-                    "year": int(row.year),
+                    id_col: int(r[id_col]),
+                    "year": int(r["year"]),
                 },
             }
-            for row in chunk_df.itertuples(index=False)
+            for r in records
         ],
     }
     return ee.FeatureCollection(geojson)
+
+
+@retry(
+    stop=stop_after_attempt(3),
+    wait=wait_fixed(1.0),
+    reraise=True,
+)
+def _get_info_with_retry(feature_collection: ee.FeatureCollection) -> dict[str, Any]:
+    """对 getInfo 增加轻量重试，缓解偶发网络波动。"""
+    return feature_collection.getInfo()
 
 
 def append_progress_row(
@@ -270,7 +273,7 @@ def append_progress_row(
         error_message, output_file,
         pd.Timestamp.utcnow().isoformat(),
     ]
-    with _PROGRESS_WRITE_LOCK:
+    with PROGRESS_WRITE_LOCK:
         with open(PROGRESS_LOG_PATH, "a", newline="", encoding="utf-8") as f:
             csv.writer(f).writerow(row)
 
