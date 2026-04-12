@@ -1,393 +1,378 @@
-"""
-状态码说明 (status):
-    0: 请求失败，发生错误（如网络错误、认证错误等）
-    1: 成功提取到必需的 GSE embedding 特征；附加特征允许缺失
-    2: 请求成功，但缺少必需的 GSE embedding 特征
-"""
-
+import csv
 import logging
-import os
-import time
-from concurrent.futures import ThreadPoolExecutor
+from concurrent.futures import ThreadPoolExecutor, as_completed
+from dataclasses import dataclass
 from pathlib import Path
 from threading import Lock
 
-import ee
 import pandas as pd
-from tenacity import retry, retry_if_exception, stop_after_attempt, wait_fixed
 
+from utils.GEE import initialize_gee_client
+from process_chunk import process_chunk_dataframe
 
 PROJECT_ROOT = Path(__file__).resolve().parent.parent
-INPUT_FILE_PATH = PROJECT_ROOT / "data" / "geolocations.csv"
-OUTPUT_FILE_PATH = PROJECT_ROOT / "data" / "GSE.csv"
-PROGRESS_LOG_PATH = PROJECT_ROOT / ".logs" / "step6_fetch_GSE_progress.csv"
+INPUT_DIR_PATH = PROJECT_ROOT / "data" / "GBIF_after_coordinatecleaner/"
+OUTPUT_DIR = PROJECT_ROOT / "data" / "GSE"
+PROGRESS_LOG_PATH = PROJECT_ROOT / ".logs" / "step6_fetch_GSE_progress_v2.csv"
 
+INDEX_COLUMN = "record_id"
+YEAR_COLUMN = "year"
+LATITUDE_COLUMN = "latitude"
+LONGITUDE_COLUMN = "longitude"
 VALID_YEAR_MIN = 2017
 VALID_YEAR_MAX = 2024
-GSE_SAMPLE_SCALE = 10
-MIN_REQUEST_INTERVAL_SECONDS = 1.1
-GEE_PROJECT = os.getenv("EE_PROJECT", "mygee-459107")
-GEE_PROXY = os.getenv("EE_PROXY", "http://localhost:7890")
+CHUNK_SIZE = 5000
 MAX_WORKERS = 10
+TILE_SCALE = 4
+LAT_BIN_DEGREES = 10.0
 
-EMBEDDING_FEATURE_COLUMNS = [f"A{i:02d}" for i in range(64)]
-EXTRA_FEATURE_COLUMNS = ["landsat_evi_p95", "landsat_bai", "dynamic_world_label"]
-FEATURE_COLUMNS = EMBEDDING_FEATURE_COLUMNS + EXTRA_FEATURE_COLUMNS
-BAND_TO_COLUMN = {
-    "EVI_p95": "landsat_evi_p95",
-    "BAI": "landsat_bai",
-    "label_mode": "dynamic_world_label",
-}
 
-NON_RETRYABLE_ERROR_KEYWORDS = (
-    "auth",
-    "credential",
-    "permission",
-    "forbidden",
-    "project",
-)
-
+# =================================================================================================
+# 公共函数
+# =================================================================================================
 logging.basicConfig(
     level=logging.INFO,
     format="%(asctime)s - %(levelname)s - %(message)s",
     datefmt="%Y-%m-%d %H:%M:%S",
 )
 
-CSV_WRITE_LOCK = Lock()
+
+@dataclass(frozen=True)
+class ChunkTask:
+    """描述单个 chunk 的元数据。"""
+    chunk_id: str
+    year: int
+    utm_epsg: int
+    data: pd.DataFrame
+# =================================================================================================
 
 
-def _build_status_result(sample_id, status, error_message="", error_type=""):
-    """构造统一的单样本结果。"""
-    result = {
-        "sample_id": sample_id,
-        "status": status,
-        "error_message": error_message,
-        "error_type": error_type,
-    }
-    result.update({column: None for column in FEATURE_COLUMNS})
-    return result
-
-
-def _select_feature_values(source, columns):
-    """按给定列提取特征值，确保输出列稳定。"""
-    return {column: source.get(column) for column in columns}
-
-
-def _build_no_data_result(row, year, reason):
-    """构造无数据结果。"""
-    return _build_status_result(
-        sample_id=row["sample_id"],
-        status=2,
-        error_message=f"无数据 (sample_id={row['sample_id']}, year={year}): {reason}",
-        error_type="NoData",
-    )
-
-
-def _build_exception_result(row, year, exc, prefix):
-    """构造异常结果。"""
-    return _build_status_result(
-        sample_id=row["sample_id"],
-        status=0,
-        error_message=f"{prefix} (sample_id={row['sample_id']}, year={year}): {type(exc).__name__} - {exc}",
-        error_type=type(exc).__name__,
-    )
-
-
-def _can_persist_result(result):
-    """仅当请求未失败时，允许写入输出和进度。"""
-    return result.get("status") != 0
-
-
-def _extract_sample_properties(sampled):
-    """从采样结果中提取属性字典。"""
-    features = sampled.get("features", [])
-    if not features:
-        return None
-    return features[0].get("properties", {})
-
-
-def _is_retryable_exception(exc):
-    """判断异常是否适合重试。"""
-    if isinstance(exc, (TypeError, ValueError)):
-        return False
-    message = str(exc).lower()
-    return not any(keyword in message for keyword in NON_RETRYABLE_ERROR_KEYWORDS)
-
-
-def _build_masked_constant_image(values, band_names):
-    """构造全掩码的占位影像，保证空数据时波段结构稳定。"""
-    return ee.Image.constant(values).rename(band_names).updateMask(ee.Image.constant(0))
-
-
-def _build_merged_image(row):
-    """构造单个点位对应的 67 波段合并影像。"""
-    year = int(row["year"])
-    point = ee.Geometry.Point([float(row["longitude"]), float(row["latitude"])])
-
-    gse_collection = (
-        ee.ImageCollection("GOOGLE/SATELLITE_EMBEDDING/V1/ANNUAL")
-        .filterDate(f"{year - 1}-12-01", f"{year}-12-01")
-        .filterBounds(point)
-    )
-    gse_image = ee.Image(
-        ee.Algorithms.If(
-            gse_collection.size().gt(0),
-            gse_collection.first(),
-            _build_masked_constant_image([0] * len(EMBEDDING_FEATURE_COLUMNS), EMBEDDING_FEATURE_COLUMNS),
-        )
-    )
-
-    evi_collection = (
-        ee.ImageCollection("LANDSAT/COMPOSITES/C02/T1_L2_8DAY_EVI")
-        .filterDate(f"{year}-01-01", f"{year + 1}-01-01")
-        .filterBounds(point)
-        .select("EVI")
-    )
-    evi_image = ee.Image(
-        ee.Algorithms.If(
-            evi_collection.size().gt(0),
-            evi_collection.reduce(ee.Reducer.percentile([95])).rename("EVI_p95"),
-            _build_masked_constant_image(0, "EVI_p95"),
-        )
-    )
-
-    bai_collection = (
-        ee.ImageCollection("LANDSAT/COMPOSITES/C02/T1_L2_ANNUAL_BAI")
-        .filterDate(f"{year}-01-01", f"{year + 1}-01-01")
-        .filterBounds(point)
-        .select("BAI")
-    )
-    bai_image = ee.Image(
-        ee.Algorithms.If(
-            bai_collection.size().gt(0),
-            bai_collection.first(),
-            _build_masked_constant_image(0, "BAI"),
-        )
-    )
-
-    dynamic_world_collection = (
-        ee.ImageCollection("GOOGLE/DYNAMICWORLD/V1")
-        .filterDate(f"{year}-01-01", f"{year + 1}-01-01")
-        .filterBounds(point)
-        .select("label")
-    )
-    dynamic_world_image = ee.Image(
-        ee.Algorithms.If(
-            dynamic_world_collection.size().gt(0),
-            dynamic_world_collection.reduce(ee.Reducer.mode()).rename("label_mode"),
-            _build_masked_constant_image(0, "label_mode"),
-        )
-    )
-
-    merged_image = (
-        gse_image.addBands(evi_image).addBands(bai_image).addBands(dynamic_world_image)
-    )
-    return merged_image, point
-
-
-def _has_any_feature_values(properties):
-    """判断采样结果中是否至少包含一个有效的目标特征值。"""
-    if properties is None:
-        return False
-    if any(properties.get(column) is not None for column in EMBEDDING_FEATURE_COLUMNS):
-        return True
-    return any(properties.get(band_name) is not None for band_name in BAND_TO_COLUMN)
-
-
-@retry(
-    retry=retry_if_exception(_is_retryable_exception),
-    stop=stop_after_attempt(3),
-    wait=wait_fixed(1.0),
-    reraise=True,
-)
-def _extract_features(row):
-    """提取单个点位的全部特征。"""
-    year = int(row["year"])
-    merged_image, point = _build_merged_image(row)
-    sampled = merged_image.sample(
-        region=point,
-        scale=GSE_SAMPLE_SCALE,
-        geometries=False,
-        dropNulls=False,
-    ).getInfo()
-    properties = _extract_sample_properties(sampled)
-    if not _has_any_feature_values(properties):
-        return _build_no_data_result(row, year, "全部目标波段为空")
-
-    result = _build_status_result(sample_id=row["sample_id"], status=1)
-    result.update(_select_feature_values(properties, EMBEDDING_FEATURE_COLUMNS))
-    for band_name, column_name in BAND_TO_COLUMN.items():
-        result[column_name] = properties.get(band_name)
-    return result
-
-
-def process_row(row, output_file, log_file, data_columns, log_columns):
-    """处理单个样本点并写入 CSV。"""
-    started_at = time.monotonic()
-
-    try:
-        result = _extract_features(row)
-    except Exception as exc:
-        result = _build_exception_result(row, int(row["year"]), exc, "处理异常")
-
-    status = result.get("status", 0)
-    can_persist = _can_persist_result(result)
-    if status == 1 and can_persist:
-        logging.info("sample_id = %s, 必需 GSE 特征提取成功", row["sample_id"])
-        output_row = row.copy()
-        output_row.update(_select_feature_values(result, FEATURE_COLUMNS))
-        with CSV_WRITE_LOCK:
-            pd.DataFrame([output_row], columns=data_columns).to_csv(
-                output_file,
-                mode="a",
-                header=False,
-                index=False,
-                encoding="utf-8",
-            )
-    elif status == 2 and can_persist:
-        logging.warning(
-            "sample_id = %s, 缺少必需 GSE 特征: %s",
-            row["sample_id"],
-            result.get("error_message", ""),
-        )
-    else:
-        logging.warning(
-            "sample_id = %s, 请求错误: %s",
-            row["sample_id"],
-            result.get("error_message", "未知错误"),
-        )
-
-    if can_persist:
-        with CSV_WRITE_LOCK:
-            pd.DataFrame([{"sample_id": row["sample_id"], "status": status}], columns=log_columns).to_csv(
-                log_file,
-                mode="a",
-                header=False,
-                index=False,
-                encoding="utf-8",
-            )
-
-    elapsed = time.monotonic() - started_at
-    if elapsed < MIN_REQUEST_INTERVAL_SECONDS:
-        time.sleep(MIN_REQUEST_INTERVAL_SECONDS - elapsed)
-
-
-def _initialize_output_files(data_columns, log_columns):
-    """初始化输出文件和进度日志。"""
-    pd.DataFrame(columns=data_columns).to_csv(OUTPUT_FILE_PATH, index=False, encoding="utf-8")
-    pd.DataFrame(columns=log_columns).to_csv(PROGRESS_LOG_PATH, index=False, encoding="utf-8")
-    logging.info("已初始化 CSV 文件: %s 和 %s", OUTPUT_FILE_PATH, PROGRESS_LOG_PATH)
-
-
-def _load_processed_samples():
-    """读取断点续传日志，返回已处理样本集合。"""
-    if not PROGRESS_LOG_PATH.exists() or PROGRESS_LOG_PATH.stat().st_size == 0:
-        return None
-
-    try:
-        log_df = pd.read_csv(PROGRESS_LOG_PATH, encoding="utf-8")
-        processed_samples = set(log_df[log_df["status"].isin([1, 2])]["sample_id"].tolist())
-        logging.info("检测到日志文件，自动续跑，已处理 %s 个样本", len(processed_samples))
-        return processed_samples
-    except Exception as exc:
-        logging.warning("读取日志文件失败: %s，将重置输出并从头开始处理", exc)
-        return None
-
-
-def _filter_valid_years(df):
-    """过滤有效年份并将 year 规范为整型。"""
-    numeric_years = pd.to_numeric(df["year"], errors="coerce")
-    valid_mask = numeric_years.between(VALID_YEAR_MIN, VALID_YEAR_MAX)
-    filtered_df = df.loc[valid_mask].copy()
-    filtered_df.loc[:, "year"] = numeric_years.loc[valid_mask].astype(int)
-    return filtered_df
-
-
-def main():
-    """主处理流程。"""
-    df = pd.read_csv(INPUT_FILE_PATH, encoding="utf-8")
-
-    if "sample_id" not in df.columns:
-        df["sample_id"] = range(len(df))
-        logging.info("自动生成 sample_id 列: 0 到 %s", len(df) - 1)
-
-    OUTPUT_FILE_PATH.parent.mkdir(parents=True, exist_ok=True)
+# =================================================================================================
+# 初始化输出目录与进度日志文件
+# =================================================================================================
+PROGRESS_COLUMNS = [
+    "chunk_id",
+    "year",
+    "num_points",
+    "status",
+    "error_message",
+    "output_file",
+    "timestamp",
+]
+def initialize_paths() -> None:
+    OUTPUT_DIR.mkdir(parents=True, exist_ok=True)
     PROGRESS_LOG_PATH.parent.mkdir(parents=True, exist_ok=True)
-
-    data_columns = list(df.columns) + FEATURE_COLUMNS
-    log_columns = ["sample_id", "status"]
-
-    processed_samples = _load_processed_samples()
-    resume_mode = processed_samples is not None
-    if not resume_mode:
-        processed_samples = set()
-        _initialize_output_files(data_columns, log_columns)
-
-    df_to_process = _filter_valid_years(df)
-    if resume_mode:
-        before_count = len(df_to_process)
-        df_to_process = df_to_process.loc[~df_to_process["sample_id"].isin(processed_samples)].copy()
-        logging.info("过滤已处理样本: %s -> %s", before_count, len(df_to_process))
-    else:
-        logging.info("未检测到可用日志文件，从头开始处理")
-
-    if df_to_process.empty:
-        logging.info("所有样本已处理完成，退出程序")
-        return
-
-    rows_to_process = df_to_process.to_dict("records")
-    max_workers = MAX_WORKERS
-    
-    logging.info("待处理样本数: %s，使用并行处理模式，worker=%s", len(rows_to_process), max_workers)
-    with ThreadPoolExecutor(max_workers=max_workers) as executor:
-        futures = [
-            executor.submit(
-                process_row,
-                row,
-                output_file=OUTPUT_FILE_PATH,
-                log_file=PROGRESS_LOG_PATH,
-                data_columns=data_columns,
-                log_columns=log_columns,
-            )
-            for row in rows_to_process
-        ]
-        for future in futures:
-            future.result()
-    '''
-    for row in rows_to_process:
-        process_row(
-            row,
-            output_file=OUTPUT_FILE_PATH,
-            log_file=PROGRESS_LOG_PATH,
-            data_columns=data_columns,
-            log_columns=log_columns,
+    if not PROGRESS_LOG_PATH.exists() or PROGRESS_LOG_PATH.stat().st_size == 0:
+        pd.DataFrame(columns=PROGRESS_COLUMNS).to_csv(
+            PROGRESS_LOG_PATH,
+            index=False,
+            encoding="utf-8",
         )
-    '''
+# =================================================================================================
 
-    logging.info("✓ 所有样本处理完成")
+
+# =================================================================================================
+# 读取 progress_v2，返回已完成 chunk_id 集合
+# =================================================================================================
+def load_progress() -> set[str]:
+    if not PROGRESS_LOG_PATH.exists() or PROGRESS_LOG_PATH.stat().st_size == 0:
+        return set()
+
+    try:
+        progress_df = pd.read_csv(PROGRESS_LOG_PATH, encoding="utf-8")
+    except Exception as exc:
+        logging.warning("读取 progress_v2 失败，将按无进度处理: %s", exc)
+        return set()
+
+    if not {"chunk_id", "status"}.issubset(progress_df.columns):
+        logging.warning("progress_v2 列结构异常，将按无进度处理")
+        return set()
+
+    completed_ids = set(
+        progress_df.loc[progress_df["status"] == "completed", "chunk_id"]
+        .dropna()
+        .astype(str)
+        .tolist()
+    )
+    logging.info("已记录完成 chunk 数: %s", len(completed_ids))
+    return completed_ids
+# =================================================================================================
+
+
+# =================================================================================================
+# 执行 year/经纬度校验，并支持自定义列名
+# =================================================================================================
+def validate(
+    df: pd.DataFrame,
+    *,
+    id_col: str,
+    year_col: str,
+    latitude_col: str,
+    longitude_col: str,
+) -> pd.DataFrame:
+    required_columns = {
+        id_col,
+        year_col,
+        latitude_col,
+        longitude_col,
+    }
+    missing_columns = required_columns - set(df.columns)
+    if missing_columns:
+        raise ValueError(f"输入文件缺少必需列: {sorted(missing_columns)}")
+
+    result = df[[id_col, year_col, latitude_col, longitude_col]].copy()
+
+    for col in (year_col, latitude_col, longitude_col):
+        result[col] = pd.to_numeric(result[col], errors="coerce")
+
+    before_count = len(result)
+    result = result.dropna().copy()
+
+    valid_mask = (
+        result[year_col].between(VALID_YEAR_MIN, VALID_YEAR_MAX)
+        & result[latitude_col].between(-90, 90)
+        & result[longitude_col].between(-180, 180)
+    )
+    result = result.loc[valid_mask]
+    dropped_count = before_count - len(result)
+    if dropped_count > 0:
+        logging.warning("因年份/经纬度非法或缺失被剔除记录数: %s", dropped_count)
+    return result
+# =================================================================================================
+
+
+# =================================================================================================
+# 将输入数据按 year/UTM zone/局部纬度网格切分为 chunk 任务列表
+# =================================================================================================
+def build_chunk_tasks(
+    df: pd.DataFrame,
+    *,
+    id_col: str,
+    year_col: str,
+    latitude_col: str,
+    longitude_col: str,
+) -> list[ChunkTask]:
+    chunk_tasks: list[ChunkTask] = []
+    spatial_df = df.copy()
+    spatial_df["_lat_bin"] = (
+        spatial_df[latitude_col] // LAT_BIN_DEGREES
+    ).astype(int)
+    spatial_df["_utm_epsg"] = _compute_utm_epsg(
+        spatial_df[latitude_col],
+        spatial_df[longitude_col],
+    ).astype(int)
+
+    for (year, utm_epsg, lat_bin), group_df in spatial_df.groupby(
+        [year_col, "_utm_epsg", "_lat_bin"],
+        sort=True,
+    ):
+        group_sorted = group_df.sort_values(id_col).reset_index(drop=True)
+        lat_bin_value = int(lat_bin)
+        lat_prefix = "n" if lat_bin_value >= 0 else "s"
+        lat_tag = f"{lat_prefix}{abs(lat_bin_value):03d}"
+        utm_tag = f"UTM{int(utm_epsg)}"
+        for start in range(0, len(group_sorted), CHUNK_SIZE):
+            part_index = start // CHUNK_SIZE + 1
+            chunk_id = f"{int(year)}_{utm_tag}_{lat_tag}_{part_index:04d}"
+            chunk_tasks.append(
+                ChunkTask(
+                    chunk_id=chunk_id,
+                    year=int(year),
+                    utm_epsg=int(utm_epsg),
+                    data=group_sorted.iloc[start : start + CHUNK_SIZE]
+                    .drop(columns=[year_col, "_lat_bin", "_utm_epsg"])
+                    .copy(),
+                )
+            )
+    return chunk_tasks
+
+
+def _compute_utm_epsg(
+    latitude: float | pd.Series,
+    longitude: float | pd.Series,
+) -> int | pd.Series:
+    """根据经纬度计算 UTM EPSG 编码。"""
+    if isinstance(latitude, pd.Series) and isinstance(longitude, pd.Series):
+        zone = (((longitude + 180.0) // 6.0) + 1).astype(int).clip(lower=1, upper=60)
+        northern_epsg = zone + 32600
+        southern_epsg = zone + 32700
+        return northern_epsg.where(latitude >= 0, southern_epsg).astype(int)
+
+    zone = int((float(longitude) + 180.0) // 6.0) + 1
+    zone = max(1, min(60, zone))
+    return 32600 + zone if float(latitude) >= 0 else 32700 + zone
+# =================================================================================================
+
+
+# =================================================================================================
+# 处理单个 chunk 并写入本地分块文件
+# =================================================================================================
+def process_chunk_task(chunk_task: ChunkTask) -> tuple[str, str, str]:
+    result_df = process_chunk_dataframe(
+        chunk_task.data,
+        id_col=INDEX_COLUMN,
+        longitude_col=LONGITUDE_COLUMN,
+        latitude_col=LATITUDE_COLUMN,
+        year=chunk_task.year,
+        utm_epsg=chunk_task.utm_epsg,
+        tile_scale=TILE_SCALE,
+    )
+
+    # 采集到数据，写入本地文件
+    if result_df is not None:
+        output_file_path = OUTPUT_DIR / f"{chunk_task.chunk_id}.parquet"
+        result_df.to_parquet(output_file_path, index=False)
+        return "completed", "", str(output_file_path)
+    
+    # 没有采集到任何数据
+    else:
+        return "skipped", "", "No data"
+# =================================================================================================
+
+
+# =================================================================================================
+# 将单条 chunk 结果追加写入 progress_v2
+# =================================================================================================
+PROGRESS_WRITE_LOCK = Lock()  # 线程安全
+
+def append_progress_row(
+    *,
+    chunk_id: str,
+    year: int,
+    num_points: int,
+    status: str,
+    error_message: str,
+    output_file: str,
+) -> None:
+    row = [
+        chunk_id, year, num_points, status,
+        error_message, output_file,
+        pd.Timestamp.now("UTC").isoformat(),
+    ]
+    with PROGRESS_WRITE_LOCK:
+        with open(PROGRESS_LOG_PATH, "a", newline="", encoding="utf-8") as f:
+            csv.writer(f).writerow(row)
+# =================================================================================================
+
+
+def main() -> None:
+    """主流程：按年构图并并行提取 chunk。"""
+    # 准备目录
+    initialize_paths()
+
+    # 读取全部 parquet 文件并合并
+    source_df = pd.read_parquet(INPUT_DIR_PATH)
+
+    # 校验并过滤数据
+    filtered_df = validate(
+        source_df,
+        id_col=INDEX_COLUMN,
+        year_col=YEAR_COLUMN,
+        latitude_col=LATITUDE_COLUMN,
+        longitude_col=LONGITUDE_COLUMN,
+    )
+
+    # 切分为按 chunk 的任务列表
+    chunk_tasks = build_chunk_tasks(
+        filtered_df,
+        id_col=INDEX_COLUMN,
+        year_col=YEAR_COLUMN,
+        latitude_col=LATITUDE_COLUMN,
+        longitude_col=LONGITUDE_COLUMN,
+    )
+    if not chunk_tasks:
+        logging.info("无可处理 chunk，程序结束")
+        return
+    
+    # 读取已完成的 chunk（断点续传）
+    completed_chunk_ids = load_progress()
+
+    # 规模与待处理量概览
+    logging.info(
+        "总计 chunk=%s, 总计样本=%s, 待处理 chunk=%s",
+        len(chunk_tasks),
+        sum(len(t.data) for t in chunk_tasks),
+        sum(1 for t in chunk_tasks if t.chunk_id not in completed_chunk_ids),
+    )
+
+    # 按年份分组（GEE 构图与采样按年隔离）
+    by_year_tasks: dict[int, list[ChunkTask]] = {}
+    for task in chunk_tasks:
+        by_year_tasks.setdefault(task.year, []).append(task)
+
+    # 完成 / 失败 / 跳过 计数
+    stats = {
+        "completed": 0,
+        "failed": 0,
+        "skipped": 0,
+        "resumed": 0,
+    }
+
+    # 逐年：过滤已完成的 chunk，其余并行处理
+    for year in sorted(by_year_tasks):
+        yearly_tasks = by_year_tasks[year]
+        pending_tasks = [task for task in yearly_tasks if task.chunk_id not in completed_chunk_ids]
+        skipped_count = len(yearly_tasks) - len(pending_tasks)
+        stats["resumed"] += skipped_count
+
+        if not pending_tasks:
+            logging.info("year=%s: 全部 chunk 已完成，跳过", year)
+            continue
+
+        logging.info(
+            "year=%s: 待处理 chunk=%s, 已跳过=%s",
+            year,
+            len(pending_tasks),
+            skipped_count,
+        )
+
+        # 同一年内多 chunk 并行采样
+        with ThreadPoolExecutor(max_workers=MAX_WORKERS) as executor:
+            future_map = {
+                executor.submit(process_chunk_task, task): task
+                for task in pending_tasks
+            }
+            for future in as_completed(future_map):
+                task = future_map[future]
+                try:
+                    status, error_message, output_file = future.result()
+                    logging.info(
+                        "chunk=%s 完成，样本数=%s，输出=%s",
+                        task.chunk_id,
+                        len(task.data),
+                        output_file,
+                    )
+                except Exception as exc:
+                    status = "failed"
+                    error_message = f"{type(exc).__name__}: {exc}"
+                    output_file = ""
+                    logging.warning(
+                        "chunk=%s 失败，样本数=%s，错误=%s",
+                        task.chunk_id,
+                        len(task.data),
+                        error_message,
+                    )
+
+                append_progress_row(
+                    chunk_id=task.chunk_id,
+                    year=task.year,
+                    num_points=len(task.data),
+                    status=status,
+                    error_message=error_message,
+                    output_file=output_file,
+                )
+                stats[status] += 1
+
+    # 最终统计
+    logging.info(
+        "处理结束: completed=%s, failed=%s, skipped=%s, resumed=%s",
+        stats["completed"],
+        stats["failed"],
+        stats["skipped"],
+        stats["resumed"],
+    )
 
 
 if __name__ == "__main__":
-    os.environ["http_proxy"] = GEE_PROXY
-    os.environ["https_proxy"] = GEE_PROXY
-    os.environ["HTTP_PROXY"] = GEE_PROXY
-    os.environ["HTTPS_PROXY"] = GEE_PROXY
-
-    try:
-        ee.Initialize(project=GEE_PROJECT)
-    except Exception as exc:
-        message = str(exc).lower()
-        if not any(keyword in message for keyword in ("auth", "credential", "token")):
-            raise
-        ee.Authenticate()
-        ee.Initialize(project=GEE_PROJECT)
-    logging.info("GEE initialized successfully")
-
-    try:
-        logging.info("开始处理 GSE 数据")
-        main()
-        logging.info("✓ 所有数据已写入完成")
-    except Exception as exc:
-        logging.error("处理数据时出错: %s", exc)
-        raise SystemExit(1) from exc
-
+    initialize_gee_client()
+    main()
