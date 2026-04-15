@@ -13,7 +13,7 @@ CANONICAL_LONGITUDE_COLUMN = "longitude"
 CHUNK_BOUNDS_BUFFER_DEGREES = 0.1
 
 
-def process_chunk_dataframe(
+def process_chunk(
     chunk_df: pd.DataFrame,
     *,
     id_col: str,
@@ -139,11 +139,9 @@ class ChunkProcessor:
                 self.longitude_col: CANONICAL_LONGITUDE_COLUMN,
             }
         )
-        standardized_df[CANONICAL_ID_COLUMN] = (
-            pd.to_numeric(standardized_df[CANONICAL_ID_COLUMN], errors="raise")
-            .astype("int64")
-            .astype(str)
-        )
+        standardized_df[CANONICAL_ID_COLUMN] = standardized_df[
+            CANONICAL_ID_COLUMN
+        ].astype("string")
         standardized_df[CANONICAL_LATITUDE_COLUMN] = pd.to_numeric(
             standardized_df[CANONICAL_LATITUDE_COLUMN], errors="raise"
         ).astype(float)
@@ -196,7 +194,7 @@ class ChunkProcessor:
                         ],
                     },
                     "properties": {
-                        CANONICAL_ID_COLUMN: int(record[CANONICAL_ID_COLUMN]),
+                        CANONICAL_ID_COLUMN: record[CANONICAL_ID_COLUMN],
                         CANONICAL_YEAR_COLUMN: int(record[CANONICAL_YEAR_COLUMN]),
                     },
                 }

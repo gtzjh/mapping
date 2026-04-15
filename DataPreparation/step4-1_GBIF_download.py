@@ -1,4 +1,6 @@
 """
+注意，一旦设置好了 `SPECIES_KEYS_PER_BATCH`，就不能改，否则所有进度会乱掉
+
 使用 GBIF occurrence download 异步下载 geolocations 原始数据压缩包。
 
 - 读取 step3 产出的物种-国家组合，构建下载批次；
@@ -36,15 +38,15 @@ CONFIG_PATH = PROJECT_ROOT / "DataPreparation" / "config.yml"
 
 DOWNLOAD_FORMAT = "SIMPLE_CSV"
 # 每批提交给 GBIF 的物种 key 数量，控制单次下载任务的规模。
-SPECIES_KEYS_PER_BATCH = 30000
+SPECIES_KEYS_PER_BATCH = 1
 # 同时允许处于活跃状态的下载任务数量上限，避免并发过高。
-MAX_ACTIVE_JOBS = 2
+MAX_ACTIVE_JOBS = 1
 # 分页读取 GBIF download_list 时每页抓取的任务数。
 DOWNLOAD_LIST_PAGE_SIZE = 100
 # 为避免每轮同步扫描过多历史记录，限制每个账号最多扫描的页数。
 DOWNLOAD_LIST_MAX_PAGES = 20
 # 轮询下载任务状态的时间间隔，单位为秒。
-POLL_INTERVAL_SECONDS = 60
+POLL_INTERVAL_SECONDS = 120
 # 查询下载任务元信息时的最大重试次数。
 DOWNLOAD_META_RETRY = 3
 # 失败后重试获取元信息时的等待间隔，单位为秒。

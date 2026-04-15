@@ -1,19 +1,20 @@
 import csv
 import logging
+from queue import Empty, Queue
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from dataclasses import dataclass
 from pathlib import Path
-from threading import Lock
+from threading import Event, Lock, Thread
 
 import pandas as pd
 
 from utils.GEE import initialize_gee_client
-from process_chunk import process_chunk_dataframe
+from process_chunk import process_chunk
 
 PROJECT_ROOT = Path(__file__).resolve().parent.parent
 INPUT_DIR_PATH = PROJECT_ROOT / "data" / "GBIF_after_coordinatecleaner/"
 OUTPUT_DIR = PROJECT_ROOT / "data" / "GSE"
-PROGRESS_LOG_PATH = PROJECT_ROOT / ".logs" / "step6_fetch_GSE_progress_v2.csv"
+PROGRESS_LOG_PATH = PROJECT_ROOT / ".logs" / "step6_fetch_GSE_progress.csv"
 
 INDEX_COLUMN = "record_id"
 YEAR_COLUMN = "year"
@@ -21,7 +22,8 @@ LATITUDE_COLUMN = "latitude"
 LONGITUDE_COLUMN = "longitude"
 VALID_YEAR_MIN = 2017
 VALID_YEAR_MAX = 2024
-CHUNK_SIZE = 5000
+CHUNK_SIZE = 5000        # 一个批次最多处理多少个点
+BATCH_FLUSH_CHUNKS = 5   # 达到多少个批次以后写入parquet
 MAX_WORKERS = 10
 TILE_SCALE = 4
 LAT_BIN_DEGREES = 10.0
@@ -44,6 +46,17 @@ class ChunkTask:
     year: int
     utm_epsg: int
     data: pd.DataFrame
+
+
+@dataclass(frozen=True)
+class ChunkResult:
+    """描述单个 chunk 的处理结果。"""
+    chunk_id: str
+    year: int
+    num_points: int
+    result_df: pd.DataFrame | None
+    status: str
+    error_message: str
 # =================================================================================================
 
 
@@ -205,10 +218,10 @@ def _compute_utm_epsg(
 
 
 # =================================================================================================
-# 处理单个 chunk 并写入本地分块文件
+# 处理单个 chunk 并返回结果对象
 # =================================================================================================
-def process_chunk_task(chunk_task: ChunkTask) -> tuple[str, str, str]:
-    result_df = process_chunk_dataframe(
+def process_chunk_task(chunk_task: ChunkTask) -> ChunkResult:
+    result_df = process_chunk(
         chunk_task.data,
         id_col=INDEX_COLUMN,
         longitude_col=LONGITUDE_COLUMN,
@@ -218,22 +231,40 @@ def process_chunk_task(chunk_task: ChunkTask) -> tuple[str, str, str]:
         tile_scale=TILE_SCALE,
     )
 
-    # 采集到数据，写入本地文件
-    if result_df is not None:
-        output_file_path = OUTPUT_DIR / f"{chunk_task.chunk_id}.parquet"
-        result_df.to_parquet(output_file_path, index=False)
-        return "completed", "", str(output_file_path)
-    
-    # 没有采集到任何数据
-    else:
-        return "skipped", "", "No data"
+    return ChunkResult(
+        chunk_id=chunk_task.chunk_id,
+        year=chunk_task.year,
+        num_points=len(chunk_task.data),
+        result_df=result_df,
+        status="completed",
+        error_message="",
+    )
 # =================================================================================================
 
 
 # =================================================================================================
 # 将单条 chunk 结果追加写入 progress_v2
 # =================================================================================================
-PROGRESS_WRITE_LOCK = Lock()  # 线程安全
+PROGRESS_QUEUE: Queue[list[str | int]] = Queue()
+PROGRESS_STOP_EVENT = Event()
+RESULT_QUEUE: Queue[ChunkResult] = Queue()
+WRITER_STOP_EVENT = Event()
+
+
+def progress_writer_worker() -> None:
+    """单线程消费进度队列并串行写入 CSV。"""
+    with open(PROGRESS_LOG_PATH, "a", newline="", encoding="utf-8") as file:
+        writer = csv.writer(file)
+        while not PROGRESS_STOP_EVENT.is_set() or not PROGRESS_QUEUE.empty():
+            try:
+                row = PROGRESS_QUEUE.get(timeout=1.0)
+            except Empty:
+                continue
+            try:
+                writer.writerow(row)
+                file.flush()
+            finally:
+                PROGRESS_QUEUE.task_done()
 
 def append_progress_row(
     *,
@@ -249,9 +280,107 @@ def append_progress_row(
         error_message, output_file,
         pd.Timestamp.now("UTC").isoformat(),
     ]
-    with PROGRESS_WRITE_LOCK:
-        with open(PROGRESS_LOG_PATH, "a", newline="", encoding="utf-8") as f:
-            csv.writer(f).writerow(row)
+    PROGRESS_QUEUE.put(row)
+
+
+def get_next_batch_index() -> int:
+    """扫描输出目录，返回下一个 batch 文件序号。"""
+    max_batch_index = 0
+    for file_path in OUTPUT_DIR.glob("batch_*.parquet"):
+        suffix = file_path.stem.replace("batch_", "")
+        if suffix.isdigit():
+            max_batch_index = max(max_batch_index, int(suffix))
+    return max_batch_index + 1
+
+
+def batch_writer_worker(stats: dict[str, int], stats_lock: Lock) -> None:
+    """消费结果队列，并在累计到固定 chunk 数后批量写入 parquet。"""
+    batch_index = get_next_batch_index()
+    buffered_chunks: list[ChunkResult] = []
+    buffered_frames: list[pd.DataFrame] = []
+    buffered_rows = 0
+
+    def flush_buffer() -> None:
+        nonlocal batch_index, buffered_rows, buffered_chunks, buffered_frames
+        if not buffered_chunks:
+            return
+
+        output_file_path = OUTPUT_DIR / f"batch_{batch_index:05d}.parquet"
+        try:
+            batch_df = pd.concat(buffered_frames, ignore_index=True)
+            batch_df.to_parquet(output_file_path, index=False)
+            output_file = str(output_file_path)
+            for chunk_result in buffered_chunks:
+                append_progress_row(
+                    chunk_id=chunk_result.chunk_id,
+                    year=chunk_result.year,
+                    num_points=chunk_result.num_points,
+                    status="completed",
+                    error_message="",
+                    output_file=output_file,
+                )
+            with stats_lock:
+                stats["completed"] += len(buffered_chunks)
+            logging.info(
+                "flush 成功: batch=%s, chunk=%s, rows=%s",
+                output_file_path.name,
+                len(buffered_chunks),
+                buffered_rows,
+            )
+            batch_index += 1
+        except Exception as exc:
+            error_message = f"{type(exc).__name__}: {exc}"
+            logging.warning(
+                "flush 失败: batch=%s, chunk=%s, rows=%s, error=%s",
+                output_file_path.name,
+                len(buffered_chunks),
+                buffered_rows,
+                error_message,
+            )
+            for chunk_result in buffered_chunks:
+                append_progress_row(
+                    chunk_id=chunk_result.chunk_id,
+                    year=chunk_result.year,
+                    num_points=chunk_result.num_points,
+                    status="failed",
+                    error_message=error_message,
+                    output_file="",
+                )
+            with stats_lock:
+                stats["failed"] += len(buffered_chunks)
+        finally:
+            buffered_chunks = []
+            buffered_frames = []
+            buffered_rows = 0
+
+    while not WRITER_STOP_EVENT.is_set() or not RESULT_QUEUE.empty():
+        try:
+            chunk_result = RESULT_QUEUE.get(timeout=1.0)
+        except Empty:
+            continue
+        try:
+            if chunk_result.result_df is None:
+                append_progress_row(
+                    chunk_id=chunk_result.chunk_id,
+                    year=chunk_result.year,
+                    num_points=chunk_result.num_points,
+                    status=chunk_result.status,
+                    error_message=chunk_result.error_message,
+                    output_file="No data",
+                )
+                with stats_lock:
+                    stats["completed"] += 1
+                continue
+
+            buffered_chunks.append(chunk_result)
+            buffered_frames.append(chunk_result.result_df)
+            buffered_rows += len(chunk_result.result_df)
+            if len(buffered_chunks) >= BATCH_FLUSH_CHUNKS:
+                flush_buffer()
+        finally:
+            RESULT_QUEUE.task_done()
+
+    flush_buffer()
 # =================================================================================================
 
 
@@ -304,38 +433,94 @@ def main() -> None:
     stats = {
         "completed": 0,
         "failed": 0,
-        "skipped": 0,
         "resumed": 0,
     }
+    stats_lock = Lock()
 
-    # 逐年：过滤已完成的 chunk，其余并行处理
-    for year in sorted(by_year_tasks):
-        yearly_tasks = by_year_tasks[year]
-        pending_tasks = [task for task in yearly_tasks if task.chunk_id not in completed_chunk_ids]
-        skipped_count = len(yearly_tasks) - len(pending_tasks)
-        stats["resumed"] += skipped_count
+    # 启动后台写线程：一个负责进度日志，一个负责批量写 parquet。
+    PROGRESS_STOP_EVENT.clear()
+    WRITER_STOP_EVENT.clear()
+    writer_thread = Thread(target=progress_writer_worker, name="step6-progress-writer")
+    batch_writer_thread = Thread(
+        target=batch_writer_worker,
+        args=(stats, stats_lock),
+        name="step6-batch-writer",
+    )
+    writer_thread.start()
+    batch_writer_thread.start()
 
-        if not pending_tasks:
-            logging.info("year=%s: 全部 chunk 已完成，跳过", year)
-            continue
+    try:
+        # 逐年：过滤已完成的 chunk，其余并行处理
+        for year in sorted(by_year_tasks):
+            yearly_tasks = by_year_tasks[year]
+            pending_tasks = [task for task in yearly_tasks if task.chunk_id not in completed_chunk_ids]
+            skipped_count = len(yearly_tasks) - len(pending_tasks)
+            stats["resumed"] += skipped_count
 
-        logging.info(
-            "year=%s: 待处理 chunk=%s, 已跳过=%s",
-            year,
-            len(pending_tasks),
-            skipped_count,
-        )
+            if not pending_tasks:
+                logging.info("year=%s: 全部 chunk 已完成，跳过", year)
+                continue
 
-        # 同一年内多 chunk 并行采样
-        with ThreadPoolExecutor(max_workers=MAX_WORKERS) as executor:
-            future_map = {
-                executor.submit(process_chunk_task, task): task
-                for task in pending_tasks
-            }
-            for future in as_completed(future_map):
-                task = future_map[future]
+            logging.info(
+                "year=%s: 待处理 chunk=%s, 已跳过=%s",
+                year,
+                len(pending_tasks),
+                skipped_count,
+            )
+
+            '''
+            # 同一年内多 chunk 并行采样
+            with ThreadPoolExecutor(max_workers=MAX_WORKERS) as executor:
+                future_map = {
+                    executor.submit(process_chunk_task, task): task
+                    for task in pending_tasks
+                }
+                for future in as_completed(future_map):
+                    task = future_map[future]
+                    try:
+                        chunk_result = future.result()
+                        RESULT_QUEUE.put(chunk_result)
+                        output_file = (
+                            "Pending batch write"
+                            if chunk_result.result_df is not None
+                            else "No data"
+                        )
+                        logging.info(
+                            "chunk=%s 完成，样本数=%s，输出=%s",
+                            task.chunk_id,
+                            len(task.data),
+                            output_file,
+                        )
+                    except Exception as exc:
+                        error_message = f"{type(exc).__name__}: {exc}"
+                        logging.warning(
+                            "chunk=%s 失败，样本数=%s，错误=%s",
+                            task.chunk_id,
+                            len(task.data),
+                            error_message,
+                        )
+                        append_progress_row(
+                            chunk_id=task.chunk_id,
+                            year=task.year,
+                            num_points=len(task.data),
+                            status="failed",
+                            error_message=error_message,
+                            output_file="",
+                        )
+                        with stats_lock:
+                            stats["failed"] += 1
+            '''
+            # '''
+            # 同一年内多 chunk 串行采样
+            for task in pending_tasks:
                 try:
-                    status, error_message, output_file = future.result()
+                    chunk_result = process_chunk_task(task)
+                    RESULT_QUEUE.put(chunk_result)
+                    output_file = (
+                        "Pending batch write"
+                        if chunk_result.result_df is not None
+                        else "No data"
+                    )
                     logging.info(
                         "chunk=%s 完成，样本数=%s，输出=%s",
                         task.chunk_id,
@@ -343,32 +528,38 @@ def main() -> None:
                         output_file,
                     )
                 except Exception as exc:
-                    status = "failed"
                     error_message = f"{type(exc).__name__}: {exc}"
-                    output_file = ""
                     logging.warning(
                         "chunk=%s 失败，样本数=%s，错误=%s",
                         task.chunk_id,
                         len(task.data),
                         error_message,
                     )
-
-                append_progress_row(
-                    chunk_id=task.chunk_id,
-                    year=task.year,
-                    num_points=len(task.data),
-                    status=status,
-                    error_message=error_message,
-                    output_file=output_file,
-                )
-                stats[status] += 1
+                    append_progress_row(
+                        chunk_id=task.chunk_id,
+                        year=task.year,
+                        num_points=len(task.data),
+                        status="failed",
+                        error_message=error_message,
+                        output_file="",
+                    )
+                    with stats_lock:
+                        stats["failed"] += 1
+            # '''
+    finally:
+        # 等待任务队列清空后再逐步停止并回收写线程，确保所有结果与进度都已落盘。
+        RESULT_QUEUE.join()
+        WRITER_STOP_EVENT.set()
+        batch_writer_thread.join()
+        PROGRESS_QUEUE.join()
+        PROGRESS_STOP_EVENT.set()
+        writer_thread.join()
 
     # 最终统计
     logging.info(
-        "处理结束: completed=%s, failed=%s, skipped=%s, resumed=%s",
+        "处理结束: completed=%s, failed=%s, resumed=%s",
         stats["completed"],
         stats["failed"],
-        stats["skipped"],
         stats["resumed"],
     )
 

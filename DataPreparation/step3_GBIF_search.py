@@ -35,11 +35,11 @@ from utils.Proxy import get_proxies
 
 # =================================================================================================
 YEARS = "2017,2024"      # 年份跨度
-MAX_WORKERS = 400        # 线程池最大工作线程数，使用代理时可以设置较大值
+MAX_WORKERS = 100        # 线程池最大工作线程数，使用代理时可以设置较大值
 BATCH_SIZE = 5000        # 每批提交到线程池的任务数，控制内存中 Future 对象的上限
 WRITE_BATCH_SIZE = 500   # 写入线程每批次落盘条数
 USE_PROXY = True         # 是否使用代理
-FETCH_RETRY = 4          # 获取观测记录的重试次数：最好在3以上，不建议超过5
+FETCH_RETRY = 10          # 获取观测记录的重试次数：最好在3以上，不建议超过5
 
 PROJECT_ROOT = Path(__file__).resolve().parent.parent
 DATA_DIR = PROJECT_ROOT / "data"
@@ -155,7 +155,7 @@ def search_occurrences(species_key: int, country_code: str) -> bool:
         country=country_code,
         offset=0,
         proxies=get_proxies() if USE_PROXY else None,
-        timeout=6,
+        timeout=30,
     )
 
     return len(data.get('results', [])) > 0
