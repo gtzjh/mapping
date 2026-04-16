@@ -8,29 +8,35 @@ email:
   subject: 'GBIF crawler'
 
 # The following parameters are for `utils/Proxy.py`
-proxy:
+proxy_dynamic:
   host: 'http-dynamic-S02.xiaoxiangdaili.com'
   port: 10030
-  username: '1360231237209706496'
-  password: '1kS2jsl6'
+  username: '1362055076264693760'
+  password: 'kgsYZFJr'
+
+proxy_short:
+  host: http-short.xiaoxiangdaili.com
+  port: 10010
+  username: '1362083351628238848'
+  password: 'tXGaoQSX'
 
 # The following parameters are for `step4-1_GBIF_download.py`
-gbif_accounts:
-  account_1:
-    user: '13924469151'
-    pwd: '123456789'
-    email: '13924469151@163.com'
-    max_active_jobs: 1
-  # account_2:
-  #   user: '2125685695'
-  #   pwd: '123456789'
-  #   email: '2125685695@qq.com'
-  #   max_active_jobs: 1
-  # account_3:
-  #   user: 'jhzhong'
-  #   pwd: 'firetheholeAK47'
-  #   email: 'jhzhong25@m.fudan.edu.cn'
-  #   max_active_jobs: 1
+# gbif_accounts:
+#   account_1:
+#     user: '13924469151'
+#     pwd: '123456789'
+#     email: '13924469151@163.com'
+#     max_active_jobs: 1
+#   account_2:
+#     user: '2125685695'
+#     pwd: '123456789'
+#     email: '2125685695@qq.com'
+#     max_active_jobs: 1
+#   account_3:
+#     user: 'jhzhong'
+#     pwd: 'firetheholeAK47'
+#     email: 'jhzhong25@m.fudan.edu.cn'
+#     max_active_jobs: 1
 
 # The following parameters are for GEE scripts (`step6_fetch_GSE.py`)
 gee:

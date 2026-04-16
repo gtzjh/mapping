@@ -8,7 +8,7 @@ import yaml
 import requests
 
 
-def test_proxy(proxies):
+def _test_proxy(proxies):
     """
     测试代理是否可用（通过访问GBIF API）
     
@@ -30,7 +30,7 @@ def test_proxy(proxies):
         return None
 
 
-def get_proxies():
+def get_proxies(mode: str = "dynamic") -> dict:
     """
     获取代理配置
     
@@ -40,8 +40,15 @@ def get_proxies():
     config_path = os.path.join(os.path.dirname(os.path.dirname(__file__)), 'config.yml')
     with open(config_path, 'r', encoding='utf-8') as f:
         config = yaml.safe_load(f)
-    
-    proxy_config = config['proxy']
+
+    proxy_key_map = {
+        "dynamic": "proxy_dynamic",
+        "short": "proxy_short",
+    }
+    if mode not in proxy_key_map:
+        raise ValueError("[Proxy] Invalid mode. Use 'dynamic' or 'short'.")
+
+    proxy_config = config[proxy_key_map[mode]]
     PROXY_HOST = proxy_config['host']
     PROXY_PORT = proxy_config['port']
     PROXY_USERNAME = proxy_config['username']
@@ -61,6 +68,11 @@ def get_proxies():
 
 
 if __name__ == "__main__":
-    proxies = get_proxies()
-    for i in range(5):
-        test_proxy(proxies)
+    for mode in (
+      # "dynamic", 
+      "short",
+    ):
+        print(f"[Proxy] Testing mode: {mode}")
+        proxies = get_proxies(mode=mode)
+        for _ in range(5):
+            _test_proxy(proxies)

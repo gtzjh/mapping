@@ -35,11 +35,13 @@ from utils.Proxy import get_proxies
 
 # =================================================================================================
 YEARS = "2017,2024"      # 年份跨度
-MAX_WORKERS = 100        # 线程池最大工作线程数，使用代理时可以设置较大值
+MAX_WORKERS = 3        # 线程池最大工作线程数，使用代理时可以设置较大值
 BATCH_SIZE = 5000        # 每批提交到线程池的任务数，控制内存中 Future 对象的上限
 WRITE_BATCH_SIZE = 500   # 写入线程每批次落盘条数
-USE_PROXY = True         # 是否使用代理
+USE_PROXY = False         # 是否使用代理
+PROXY_MODE = "dynamic"   # 代理模式
 FETCH_RETRY = 10          # 获取观测记录的重试次数：最好在3以上，不建议超过5
+MAX_COORDINATE_UNCERTAINTY = 30.0  # 坐标不确定性阈值，单位：米
 
 PROJECT_ROOT = Path(__file__).resolve().parent.parent
 DATA_DIR = PROJECT_ROOT / "data"
@@ -56,6 +58,7 @@ logging.basicConfig(
     force=True
 )
 logger = logging.getLogger(__name__)
+PROXIES: dict[str, str] | None = get_proxies(mode=PROXY_MODE) if USE_PROXY else None
 
 # 写入队列与线程事件
 RESULT_QUEUE = queue.Queue()
@@ -150,11 +153,12 @@ def search_occurrences(species_key: int, country_code: str) -> bool:
         basisOfRecord="HUMAN_OBSERVATION",
         year=YEARS,
         hasGeospatialIssue=False,
+        coordinateUncertaintyInMeters=MAX_COORDINATE_UNCERTAINTY,
         occurrenceStatus="present",
         limit=3,
         country=country_code,
         offset=0,
-        proxies=get_proxies() if USE_PROXY else None,
+        proxies=PROXIES,
         timeout=30,
     )
 
@@ -215,8 +219,7 @@ def process_query(specie_key: int, country_code: str) -> bool:
         return True
 
     except Exception as e:
-        _end_time = time.monotonic()
-        # logger.info(f"Failed to fetch species key {specie_key} in {country_code}: {e}, time taken: {_end_time - _start_time:.2f} seconds")
+        logger.error(f"Failed to fetch species key {specie_key} in {country_code}: {e}, time taken: {time.monotonic() - _start_time:.2f} seconds")
         return False
 
 
