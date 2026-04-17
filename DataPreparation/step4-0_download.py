@@ -23,18 +23,19 @@ from tenacity import retry, stop_after_attempt, wait_fixed
 from utils.Proxy import get_proxies
 
 
-MAX_WORKERS = 200
+MAX_WORKERS = 300
 USE_PROXY = True
 PROXY_MODE = "short"  # 代理模式
 
 YEAR_MIN = 2017
 YEAR_MAX = 2025
-MAX_COORDINATE_UNCERTAINTY = 30
+MAX_COORDINATE_UNCERTAINTY = "0,30" 
 SEARCH_LIMIT = 300
 MAX_OFFSET = 100_000
 READ_CHUNK_SIZE = 500_000
-FETCH_RETRY = 10
+FETCH_RETRY = 5
 WAIT_TIME = 0.1
+WAIT_TIMEOUT = 10
 
 PROJECT_ROOT = Path(__file__).resolve().parent.parent
 LOG_DIR = PROJECT_ROOT / ".logs"
@@ -58,13 +59,9 @@ RESULT_FIELDS = [
     "genus",
     "species",
     "scientificName",
-    "elevation",
-    "elevationAccuracy",
     "year",
     "month",
-    "day",
-    "iucnRedListCategory",
-    "distanceFromCentroidInMeters",
+    "day"
 ]
 OUTPUT_FIELDS = ID_FIELD + PROGRESS_FIELDS + RESULT_FIELDS
 
@@ -193,7 +190,7 @@ def search_occurrence_page(task: DownloadTask, offset: int) -> dict[str, Any]:
         limit=SEARCH_LIMIT,
         offset=offset,
         proxies=get_proxies(mode=PROXY_MODE) if USE_PROXY else None,
-        timeout=60,
+        timeout=WAIT_TIMEOUT,
     )
 
     if not isinstance(results, dict):
@@ -218,6 +215,7 @@ def process_task(task: DownloadTask, result_lock: threading.Lock, progress_lock:
             logger.error(f"Failed: specieKey={task.specie_key} countryCode={task.code} offset={offset} error={exc}")
             return False
         results = page.get("results", [])
+        logger.info(f"Successfully: specieKey={task.specie_key} countryCode={task.code} offset={offset} records={len(results)}")
 
         # 判断本页是否有数据
         if len(results) == 0:
@@ -244,7 +242,6 @@ def process_task(task: DownloadTask, result_lock: threading.Lock, progress_lock:
         progress_df = pd.DataFrame([{"specie_key": task.specie_key, "code": task.code}])
         progress_df.to_csv(PROGRESS_FINISHED_PATH, mode="a", header=False, index=False, encoding="utf-8", na_rep="")
     
-    logger.info(f"Successfully: specieKey={task.specie_key} countryCode={task.code} offset={offset} records={len(df)}")
     return True
 
 
@@ -312,6 +309,16 @@ def main() -> None:
     logger.info(f"任务完成: success={success_count} failed={failed_count}")
 
 
+'''
+def test():
+    df = pd.read_csv(RESULT_OUTPUT_PATH, encoding="utf-8")
+    print(df.describe())
+    # 统计一下species这一列有多少唯一值
+    unique_species = df["scientificName"].nunique()
+    logger.info(f"scientificName这一列有多少唯一值: {unique_species}")
+'''
+
 if __name__ == "__main__":
     while True:
         main()
+    # test()

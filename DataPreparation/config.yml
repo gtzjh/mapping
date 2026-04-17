@@ -11,8 +11,8 @@ email:
 proxy_dynamic:
   host: 'http-dynamic-S02.xiaoxiangdaili.com'
   port: 10030
-  username: '1362055076264693760'
-  password: 'kgsYZFJr'
+  username: '1362372820558303232'
+  password: 'uE8kb07X'
 
 proxy_short:
   host: http-short.xiaoxiangdaili.com

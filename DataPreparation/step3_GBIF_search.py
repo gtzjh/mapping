@@ -35,13 +35,13 @@ from utils.Proxy import get_proxies
 
 # =================================================================================================
 YEARS = "2017,2024"      # 年份跨度
-MAX_WORKERS = 3        # 线程池最大工作线程数，使用代理时可以设置较大值
+MAX_WORKERS = 300        # 线程池最大工作线程数，使用代理时可以设置较大值
 BATCH_SIZE = 5000        # 每批提交到线程池的任务数，控制内存中 Future 对象的上限
 WRITE_BATCH_SIZE = 500   # 写入线程每批次落盘条数
-USE_PROXY = False         # 是否使用代理
+USE_PROXY = True         # 是否使用代理
 PROXY_MODE = "dynamic"   # 代理模式
 FETCH_RETRY = 10          # 获取观测记录的重试次数：最好在3以上，不建议超过5
-MAX_COORDINATE_UNCERTAINTY = 30.0  # 坐标不确定性阈值，单位：米
+MAX_COORDINATE_UNCERTAINTY = "0,30"  # 坐标不确定性范围，单位：米（最小值,最大值）
 
 PROJECT_ROOT = Path(__file__).resolve().parent.parent
 DATA_DIR = PROJECT_ROOT / "data"
@@ -58,7 +58,6 @@ logging.basicConfig(
     force=True
 )
 logger = logging.getLogger(__name__)
-PROXIES: dict[str, str] | None = get_proxies(mode=PROXY_MODE) if USE_PROXY else None
 
 # 写入队列与线程事件
 RESULT_QUEUE = queue.Queue()
@@ -158,7 +157,7 @@ def search_occurrences(species_key: int, country_code: str) -> bool:
         limit=3,
         country=country_code,
         offset=0,
-        proxies=PROXIES,
+        proxies=get_proxies(mode=PROXY_MODE) if USE_PROXY else None,
         timeout=30,
     )
 
@@ -210,7 +209,7 @@ def process_query(specie_key: int, country_code: str) -> bool:
 
         has_data_value = 1 if has_data else 0
         RESULT_QUEUE.put(f"{specie_key},{country_code},{has_data_value}\n")
-        # logger.info(f"Species key: {specie_key} in {country_code} has data: {has_data}, time taken: {_end_time - _start_time:.2f} seconds")
+        logger.info(f"Species key: {specie_key} in {country_code} has data: {has_data}, time taken: {_end_time - _start_time:.2f} seconds")
 
         # 单线程且不使用代理时适当限速
         if not USE_PROXY and MAX_WORKERS == 1:
@@ -252,7 +251,7 @@ def main() -> None:
 
     it: Iterator[tuple[int, str]] = iter(list_queries)
     with ThreadPoolExecutor(max_workers=MAX_WORKERS) as executor:
-        # '''
+        '''
         # 显示进度条
         with tqdm(total=len(list_queries), smoothing=0.03) as pbar:
             while True:
@@ -300,7 +299,7 @@ def main() -> None:
                 except Exception as e:
                     logger.error(f"Unexpected error processing {specie_key} in {country_code}: {e}")
                     failed_count += 1
-        '''
+        # '''
 
     logger.info(f"All queries completed. Success: {success_count}, Failed: {failed_count}")
     STOP_EVENT.set()
@@ -308,4 +307,5 @@ def main() -> None:
 
 
 if __name__ == "__main__":
-    main()
+    while True:
+        main()
