@@ -1,20 +1,20 @@
-"""Step4-0: 从 step3 任务源分页抓取 occurrence 并落盘。
+"""Step4-0: 基于 step3 任务源分页抓取 GBIF occurrence 并落盘。
 
 工作流：
-1. 读取 `.logs/step3_progress_search.csv`，筛选 has_data=1 的 (specie_key, code) 任务。
-2. 读取 `.logs/step4_progress_download.csv`，跳过已完成任务。
-3. 并发分页请求 GBIF occurrences.search。
-4. 对每条记录做本地筛选（对齐 step4-1 的谓词语义），合格数据放入结果队列。
-5. 单一写线程统一处理结果与进度落盘，避免并发写 CSV 竞争。
+1. 读取 `.logs/step3_progress_search.csv`，提取 has_data=1 的 `(specie_key, code)` 任务。
+2. 读取 `.logs/step4_progress_download.csv`，跳过已完成任务，仅保留待处理集合。
+3. 按任务分页请求 `occurrences.search`（内置重试与分页终止判断）。
+4. 将返回记录标准化为输出字段并生成稳定 UUID，追加写入 `data/GBIF_download.csv`。
+5. 任务成功后追加写入 `.logs/step4_progress_download.csv`，并在循环入口基于进度实现断点续跑。
 """
 
 from dataclasses import dataclass
 from concurrent.futures import Future, ThreadPoolExecutor, as_completed
 from pathlib import Path
 from typing import Any
-import csv
 import logging
 import threading
+import uuid
 
 import pandas as pd
 from pygbif import occurrences
@@ -23,7 +23,7 @@ from tenacity import retry, stop_after_attempt, wait_fixed
 from utils.Proxy import get_proxies
 
 
-MAX_WORKERS = 300
+MAX_WORKERS = 200
 USE_PROXY = True
 PROXY_MODE = "short"  # 代理模式
 
@@ -33,7 +33,8 @@ MAX_COORDINATE_UNCERTAINTY = 30
 SEARCH_LIMIT = 300
 MAX_OFFSET = 100_000
 READ_CHUNK_SIZE = 500_000
-FETCH_RETRY = 5
+FETCH_RETRY = 10
+WAIT_TIME = 0.1
 
 PROJECT_ROOT = Path(__file__).resolve().parent.parent
 LOG_DIR = PROJECT_ROOT / ".logs"
@@ -42,24 +43,30 @@ PROGRESS_SEARCH_PATH = LOG_DIR / "step3_progress_search.csv"
 PROGRESS_FINISHED_PATH = LOG_DIR / "step4_progress_download.csv"
 RESULT_OUTPUT_PATH = DATA_DIR / "GBIF_download.csv"
 
+ID_FIELD = ["id"]
 PROGRESS_FIELDS = ["specie_key", "code"]
 RESULT_FIELDS = [
-    "specie_key",
-    "code",
-    "occurrence_key",
-    "gbif_id",
+    "countryCode",
     "decimalLatitude",
     "decimalLongitude",
-    "eventDate",
-    "event_year",
-    "country",
-    "basisOfRecord",
-    "occurrenceStatus",
-    "hasGeospatialIssue",
     "coordinateUncertaintyInMeters",
     "datasetKey",
+    "phylum",
+    "class",
+    "order",
+    "family",
+    "genus",
+    "species",
+    "scientificName",
+    "elevation",
+    "elevationAccuracy",
+    "year",
+    "month",
+    "day",
+    "iucnRedListCategory",
+    "distanceFromCentroidInMeters",
 ]
-
+OUTPUT_FIELDS = ID_FIELD + PROGRESS_FIELDS + RESULT_FIELDS
 
 logging.basicConfig(
     level=logging.INFO,
@@ -68,7 +75,6 @@ logging.basicConfig(
     force=True,
 )
 logger = logging.getLogger(__name__)
-PROXIES: dict[str, str] | None = get_proxies(mode=PROXY_MODE) if USE_PROXY else None
 
 
 @dataclass(frozen=True)
@@ -79,13 +85,12 @@ class DownloadTask:
 
 
 def ensure_csv_header(file_path: Path, fieldnames: list[str]) -> None:
-    """确保 CSV 存在并带有表头。"""
+    """Create CSV file with header if file does not exist."""
     file_path.parent.mkdir(parents=True, exist_ok=True)
     if file_path.exists():
         return
-    with file_path.open("w", encoding="utf-8", newline="") as file:
-        writer = csv.DictWriter(file, fieldnames=fieldnames)
-        writer.writeheader()
+    df = pd.DataFrame(columns=fieldnames)
+    df.to_csv(file_path, index=False, encoding="utf-8")
 
 
 def _normalize_task_frame(frame: pd.DataFrame) -> pd.DataFrame:
@@ -156,83 +161,26 @@ def load_finished_tasks() -> set[DownloadTask]:
     return finished_tasks
 
 
-def extract_year(record: dict[str, Any]) -> int | None:
-    """从记录中提取年份。"""
-    year_value = record.get("year")
-    if year_value is not None:
-        try:
-            return int(float(year_value))
-        except (TypeError, ValueError):
-            pass
-
-    event_date = record.get("eventDate")
-    if not isinstance(event_date, str) or len(event_date) < 4:
-        return None
-    try:
-        return int(event_date[:4])
-    except ValueError:
-        return None
-
-
-def to_float(value: Any) -> float | None:
-    """尝试将值转换为 float，失败返回 None。"""
-    try:
-        return float(value)
-    except (TypeError, ValueError):
-        return None
-
-
-def is_record_valid(record: dict[str, Any], task: DownloadTask) -> bool:
-    """本地兜底筛选，确保记录满足 step4-1 的谓词语义。"""
-    latitude = to_float(record.get("decimalLatitude"))
-    longitude = to_float(record.get("decimalLongitude"))
-    if latitude is None or longitude is None:
-        return False
-
-    if str(record.get("basisOfRecord", "")).strip().upper() != "HUMAN_OBSERVATION":
-        return False
-    if str(record.get("occurrenceStatus", "")).strip().lower() != "present":
-        return False
-    if record.get("hasGeospatialIssue") != False:
-        return False
-
-    uncertainty = to_float(record.get("coordinateUncertaintyInMeters"))
-    if uncertainty is None or uncertainty >= MAX_COORDINATE_UNCERTAINTY:
-        return False
-
-    year = extract_year(record)
-    if year is None or year < YEAR_MIN or year > YEAR_MAX:
-        return False
-
-    country = str(record.get("countryCode", "")).strip().upper()
-    if country != task.code:
-        return False
-    return True
-
-
 def transform_record(record: dict[str, Any], task: DownloadTask) -> dict[str, Any]:
-    """将记录转为统一输出格式。"""
-    return {
+    """Normalize one GBIF occurrence record to output schema."""
+    row: dict[str, Any] = {
         "specie_key": task.specie_key,
         "code": task.code,
-        "occurrence_key": record.get("key", ""),
-        "gbif_id": record.get("gbifID", ""),
-        "decimalLatitude": record.get("decimalLatitude", ""),
-        "decimalLongitude": record.get("decimalLongitude", ""),
-        "eventDate": record.get("eventDate", ""),
-        "event_year": extract_year(record),
-        "country": record.get("country", ""),
-        "basisOfRecord": record.get("basisOfRecord", ""),
-        "occurrenceStatus": record.get("occurrenceStatus", ""),
-        "hasGeospatialIssue": record.get("hasGeospatialIssue", ""),
-        "coordinateUncertaintyInMeters": record.get("coordinateUncertaintyInMeters", ""),
-        "datasetKey": record.get("datasetKey", ""),
+        **{field: record.get(field, "") for field in RESULT_FIELDS},
     }
+    gbif_id = record.get("gbifID")
+    if gbif_id not in ("", None):
+        uuid_source = f"{task.specie_key}|{task.code}|{gbif_id}"
+    else:
+        fallback_content = "|".join(str(row[field]) for field in sorted(RESULT_FIELDS))
+        uuid_source = f"{task.specie_key}|{task.code}|{fallback_content}"
+    row[ID_FIELD[0]] = str(uuid.uuid5(uuid.NAMESPACE_DNS, uuid_source))
+    return row
 
 
-@retry(stop=stop_after_attempt(FETCH_RETRY), wait=wait_fixed(5))
+@retry(stop=stop_after_attempt(FETCH_RETRY), wait=wait_fixed(WAIT_TIME))
 def search_occurrence_page(task: DownloadTask, offset: int) -> dict[str, Any]:
-    """请求单页 GBIF occurrence 结果。"""
+    """Fetch one page of GBIF occurrences."""
     results = occurrences.search(
         taxonKey=task.specie_key,
         country=task.code,
@@ -244,65 +192,59 @@ def search_occurrence_page(task: DownloadTask, offset: int) -> dict[str, Any]:
         occurrenceStatus="present",
         limit=SEARCH_LIMIT,
         offset=offset,
-        proxies=PROXIES,
+        proxies=get_proxies(mode=PROXY_MODE) if USE_PROXY else None,
         timeout=60,
     )
+
+    if not isinstance(results, dict):
+        raise RuntimeError(
+            f"Invalid GBIF response type for specieKey={task.specie_key} countryCode={task.code}: "
+            f"{type(results).__name__}"
+        )
 
     return results
 
 
 def process_task(task: DownloadTask, result_lock: threading.Lock, progress_lock: threading.Lock) -> bool:
-    """执行单个任务：逐页下载、筛选，并在成功后直写结果与进度。"""
+    """Download and persist one specie-country task."""
     offset = 0
-    seen_keys: set[Any] = set()
     valid_records: list[dict[str, Any]] = []
 
-    logger.debug(f"Start processing task: specieKey={task.specie_key} countryCode={task.code}")
-
     while True:
-        # 这一个判断块可能可以去掉
-        if offset > MAX_OFFSET:
-            logger.error(f"触发翻页上限，按照完成处理: specie_key={task.specie_key} code={task.code}")
-            return True
-
         # 拉取数据
         try:
             page = search_occurrence_page(task, offset)
-            logger.info(f"Fetched page successfully: specie_key={task.specie_key} code={task.code} offset={offset} records={len(page.get('results', []))}")
         except Exception as exc:
-            logger.error(f"Failed to fetch page: specie_key={task.specie_key} code={task.code} offset={offset} error={exc}")
+            logger.error(f"Failed: specieKey={task.specie_key} countryCode={task.code} offset={offset} error={exc}")
             return False
         results = page.get("results", [])
 
-        # 判断本页是否还有数据
+        # 判断本页是否有数据
         if len(results) == 0:
+            logger.info(f"Successfully: specieKey={task.specie_key} countryCode={task.code} offset={offset} records=0")
             break
 
         # 对数据清洗
-        # 这里不用再开并行，以免线程嵌套
         for record in results:
-            unique_key = record.get("key")
-            if unique_key in seen_keys:
-                continue
-            seen_keys.add(unique_key)
+            valid_records.append(transform_record(record, task))
 
-            if is_record_valid(record, task):
-                valid_records.append(transform_record(record, task))
-        
         # 判断是否是最后一页
         if len(results) < SEARCH_LIMIT:
-            logger.debug(f"End of page: specieKey={task.specie_key} countryCode={task.code} offset={offset} records={len(results)}")
+            logger.debug(f"End: specieKey={task.specie_key} countryCode={task.code} offset={offset} records={len(results)}")
             break
         offset += SEARCH_LIMIT
-    if valid_records:
-        with result_lock:
-            with RESULT_OUTPUT_PATH.open("a", encoding="utf-8", newline="") as file:
-                writer = csv.DictWriter(file, fieldnames=RESULT_FIELDS)
-                writer.writerows(valid_records)
+
+    # 写入结果
+    with result_lock:
+        df = pd.DataFrame(valid_records, columns=OUTPUT_FIELDS)
+        df.to_csv(RESULT_OUTPUT_PATH, mode="a", header=False, index=False, encoding="utf-8", na_rep="")
+
+    # 写入进度
     with progress_lock:
-        with PROGRESS_FINISHED_PATH.open("a", encoding="utf-8", newline="") as file:
-            writer = csv.DictWriter(file, fieldnames=PROGRESS_FIELDS)
-            writer.writerow({"specie_key": task.specie_key, "code": task.code})
+        progress_df = pd.DataFrame([{"specie_key": task.specie_key, "code": task.code}])
+        progress_df.to_csv(PROGRESS_FINISHED_PATH, mode="a", header=False, index=False, encoding="utf-8", na_rep="")
+    
+    logger.info(f"Successfully: specieKey={task.specie_key} countryCode={task.code} offset={offset} records={len(df)}")
     return True
 
 
@@ -310,7 +252,7 @@ def main() -> None:
     """程序入口。"""
     LOG_DIR.mkdir(parents=True, exist_ok=True)
     ensure_csv_header(PROGRESS_FINISHED_PATH, PROGRESS_FIELDS)
-    ensure_csv_header(RESULT_OUTPUT_PATH, RESULT_FIELDS)
+    ensure_csv_header(RESULT_OUTPUT_PATH, OUTPUT_FIELDS)
 
     all_tasks = read_step3_tasks()
     finished_tasks = load_finished_tasks()
@@ -329,6 +271,7 @@ def main() -> None:
     success_count = 0
     failed_count = 0
 
+    # '''
     # 并行爬取
     with ThreadPoolExecutor(max_workers=MAX_WORKERS) as executor:
         future_map: dict[Future[bool], DownloadTask] = {
@@ -350,7 +293,25 @@ def main() -> None:
                 failed_count += 1
 
     logger.info(f"任务完成: success={success_count} failed={failed_count}")
+    '''
+    # 调试: 顺序执行任务
+    for task in pending_tasks:
+        try:
+            finished = process_task(task, result_lock, progress_lock)
+        except Exception as exc:
+            finished = False
+            logger.error(
+                f"任务执行异常: specie_key={task.specie_key} code={task.code} error={exc}"
+            )
+        if finished:
+            success_count += 1
+        else:
+            failed_count += 1
+    '''
+
+    logger.info(f"任务完成: success={success_count} failed={failed_count}")
 
 
 if __name__ == "__main__":
-    main()
+    while True:
+        main()
