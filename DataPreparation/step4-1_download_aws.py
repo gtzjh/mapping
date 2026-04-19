@@ -46,13 +46,12 @@ REGION = "us-east-1"
 BUCKET = "gbif-open-data-us-east-1"
 OCCURRENCE_PREFIX = "occurrence/"
 
-
-# Runtime settings (edit directly in this file).
+# 运行设置
 SNAPSHOT_DATE: str | None = None
 THREADS = 16
-MEMORY_LIMIT = "10GB"
+MEMORY_LIMIT = "12GB"
 USE_PROXY = True
-PROXY_URL: str | None = "http://localhost:7890"
+PROXY_URL = "http://localhost:7890"
 HTTP_RETRIES = 10
 HTTP_RETRY_WAIT_MS = 1000
 HTTP_RETRY_BACKOFF = 4
@@ -227,7 +226,6 @@ def execute_query(
     output_path: Path,
 ) -> None:
     """Execute one year-continent query with retry and export to parquet."""
-    clear_existing_output_file(output_path)
     sql = build_query_sql(
         s3_glob_path=s3_glob_path,
         year=year,
@@ -237,10 +235,17 @@ def execute_query(
     con.execute(sql)
 
 
-def clear_existing_output_file(path: Path) -> None:
-    """Remove stale output file so the target path starts fresh."""
-    if path.exists():
+def should_skip_existing_output(path: Path) -> bool:
+    """Return True when a valid existing output should be kept and skipped."""
+    if not path.exists():
+        return False
+
+    if path.stat().st_size == 0:
+        logger.warning("Found empty output file, removing and rerunning: %s", path.name)
         path.unlink()
+        return False
+
+    return True
 
 
 def _slugify_continent(continent: str) -> str:
@@ -283,6 +288,7 @@ def main() -> None:
         for year, continent in product(range(YEAR_MAX, YEAR_MIN - 1, -1), CONTINENT_LIST)
     ]
 
+    # 确定快照日期并拼接 S3 数据源路径。
     snapshot_date = SNAPSHOT_DATE or detect_latest_snapshot_date(
         region=REGION,
         bucket=BUCKET,
@@ -298,8 +304,10 @@ def main() -> None:
     total_species = 0
     completed_tasks = 0
     try:
+        # 安装并加载 DuckDB httpfs 扩展以访问 S3。
         con.execute("INSTALL httpfs;")
         con.execute("LOAD httpfs;")
+        # 设置 S3、并发与网络重试参数，提升远程读取稳定性。
         con.execute(f"SET s3_region='{REGION}';")
         con.execute("SET s3_use_ssl=true;")
         con.execute("SET s3_access_key_id='';")
@@ -316,8 +324,18 @@ def main() -> None:
             con.execute(f"SET http_proxy='{_sql_quote(active_proxy)}';")
 
         logger.info("Start exporting tasks: total=%s", len(tasks))
+        # 逐个执行“年份 + 大洲”任务，按文件粒度输出结果。
         for task_index, (year, continent) in enumerate(tasks, start=1):
             output_path = OUTPUT_DIR / f"{_slugify_continent(continent)}_{year}.parquet"
+            # 已有有效文件则跳过，空文件会在检查函数中被删除后重跑。
+            if should_skip_existing_output(output_path):
+                logger.info(
+                    "Task %s/%s skipped: output already exists (%s)",
+                    task_index,
+                    len(tasks),
+                    output_path.name,
+                )
+                continue
             logger.info(
                 "Task %s/%s: year=%s continent=%s output=%s",
                 task_index,
@@ -326,6 +344,7 @@ def main() -> None:
                 continent,
                 output_path.name,
             )
+            # 执行筛选查询并导出单个任务 parquet 文件。
             execute_query(
                 con=con,
                 s3_glob_path=s3_glob_path,
@@ -338,6 +357,7 @@ def main() -> None:
                 logger.warning("No output produced for year=%s continent=%s", year, continent)
                 continue
 
+            # 统计当前任务输出行数与物种数，累加到总计指标。
             count_sql = f"""
             SELECT
               COUNT(*) AS row_count,
@@ -356,6 +376,7 @@ def main() -> None:
                 species_count,
             )
 
+        # 基于所有输出文件重新计算全局去重物种数。
         all_parquet = sorted(OUTPUT_DIR.glob("*.parquet"))
         if all_parquet:
             files_expr = ", ".join(

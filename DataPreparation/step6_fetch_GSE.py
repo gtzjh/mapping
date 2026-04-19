@@ -9,10 +9,10 @@ from threading import Event, Lock, Thread
 import pandas as pd
 
 from utils.GEE import initialize_gee_client
-from process_chunk import process_chunk
+from step6_sub_process_chunk import process_chunk
 
 PROJECT_ROOT = Path(__file__).resolve().parent.parent
-INPUT_DIR_PATH = PROJECT_ROOT / "data" / "GBIF_after_coordinatecleaner/"
+INPUT_DIR_PATH = PROJECT_ROOT / "data" / "GBIF_CoordinateCleaner/"
 OUTPUT_DIR = PROJECT_ROOT / "data" / "GSE"
 PROGRESS_LOG_PATH = PROJECT_ROOT / ".logs" / "step6_fetch_GSE_progress.csv"
 

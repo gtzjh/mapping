@@ -7,16 +7,38 @@ library(CoordinateCleaner)
 library(arrow)
 library(tidyverse)
 library(terra)
-library(digest)
 library(rnaturalearth)
+library(glue)
+
+
+INPUT_DIR <- "data/GBIF_download"  # 包含 parquet 文件的输入目录
+OUTPUT_DIR <- "data/GBIF_CoordinateCleaner"  # 输出目录
+IUCN_DATA_DIR <- "data/GISData/PLANTS"  # IUCN shapefile 数据目录
+
+LON <- "decimalLongitude"  # 经度列名
+LAT <- "decimalLatitude"  # 纬度列名
+SPECIES_COL <- "species"  # 物种列名
+COUNTRIES_COL <- "countryCode"  # 国家/地区列名
+DATASET_COL <- "datasetKey"  # 数据集列名
+UNCERTAINTY_COL <- "coordinateUncertaintyInMeters"  # 坐标不确定性列名
+MAX_UNCERTAINTY <- 10  # 最大坐标不确定性（米）
+
+TEST1 <- c("aohi", "dupl", "equal", "gbif", "institutions", "zeros")  # 综合坐标清洗测试
+TEST2 <- c("seas", "centroids")  # 海陆/质心清洗测试
 
 
 # =================================================================================================
-# 辅助函数定义
+# 自定义日志函数（带时间戳）
 # =================================================================================================
+log_message <- function(..., level = "INFO", .envir = parent.frame()) {
+  timestamp <- format(Sys.time(), "%Y-%m-%d %H:%M:%S")
+  msg <- glue::glue(..., .envir = .envir)
+  message(glue::glue("[{timestamp}] [{level}] {msg}"))
+}
 
+# =================================================================================================
 # 加载 IUCN 物种范围
-# 
+# =================================================================================================
 # 将三个分开的 IUCN shapefiles (PART1-3) 合并为一个 SpatVector 对象
 # 注意：此函数在主流程中只调用一次，后续所有块都共用这个对象以避免重复 I/O
 #
@@ -26,19 +48,19 @@ library(rnaturalearth)
 # 返回：
 #   terra::SpatVector 对象，包含所有物种的地理范围信息
 load_iucn_ranges <- function(data_dir) {
-  cat("Loading IUCN ranges from shapefiles...\n")
+  log_message("Loading IUCN ranges from shapefiles...")
   iucn_ranges <- rbind(
     terra::vect(file.path(data_dir, "PLANTS_PART1.shp")),
     terra::vect(file.path(data_dir, "PLANTS_PART2.shp")),
     terra::vect(file.path(data_dir, "PLANTS_PART3.shp"))
   )
-  cat("IUCN ranges loaded:", nrow(iucn_ranges), "entries\n")
+  log_message("IUCN ranges loaded: {nrow(iucn_ranges)} entries")
   return(iucn_ranges)
 }
 
-
+# =================================================================================================
 # 加载海陆参考数据
-#
+# =================================================================================================
 # 从 Natural Earth 下载全球陆地数据，用于 CoordinateCleaner::cc_sea 测试
 # 将 shapefile 转换为 terra::SpatVector 对象供所有 chunk 共用，避免重复下载
 #
@@ -48,7 +70,7 @@ load_iucn_ranges <- function(data_dir) {
 # 返回：
 #   terra::SpatVector 对象，包含全球陆地范围信息
 load_seas_reference <- function(scale = 50) {
-  cat("Loading seas reference data from Natural Earth...\n")
+  log_message("Loading seas reference data from Natural Earth...")
   seas_ref <- terra::vect(
     rnaturalearth::ne_download(
       scale       = scale,
@@ -57,251 +79,259 @@ load_seas_reference <- function(scale = 50) {
       returnclass = "sf"
     )
   )
-  cat("Seas reference loaded.\n")
+  log_message("Seas reference loaded.")
   return(seas_ref)
 }
 
-
-# 日志显示
+# =================================================================================================
+# 处理前后对比日志
+# =================================================================================================
 log_filter_step <- function(step_name, description, n_in, n_out) {
   n_removed <- n_in - n_out
   pct_removed <- if (n_in > 0) round(100 * n_removed / n_in, 2) else 0
-  cat(sprintf(
-    "[%s] %s\n  Input: %d | Output: %d | Removed: %d (%.2f%%)\n",
-    step_name, description, n_in, n_out, n_removed, pct_removed
-  ))
+  
+  log_message(
+    "[{step_name}] {description}\n  Input: {n_in} | Output: {n_out} | Removed: {n_removed} ({pct_removed}%)",
+    level = "INFO"
+  )
 }
 
-
+# =================================================================================================
 # 输入数据预处理
-#
-# 字段重命名、类型转换、NA 过滤、坐标精度去重，以及 cc_val 有效性检查。
+# =================================================================================================
+# NA 过滤、坐标不确定性上限过滤，以及 cc_val 有效性检查。
 # 在分块前对全量数据运行一次，减少后续各块的处理开销。
-prepare_input <- function(df) {
-  n_in <- nrow(df)
-  prepared <- df %>%
-    mutate(
-      location = dplyr::coalesce(na_if(countryCode, ""), code),
-      decimalLongitude = as.numeric(decimalLongitude),
-      decimalLatitude  = as.numeric(decimalLatitude),
-      coordinateUncertaintyInMeters = as.numeric(coordinateUncertaintyInMeters),
-      year       = as.numeric(year),
-      specie_key = as.integer(specie_key),
-      species    = as.character(species),
-      scientificName = as.character(scientificName)
-    ) %>%
-    filter(
-      !is.na(decimalLongitude), !is.na(decimalLatitude),
-      !is.na(species), species != "",
-      is.na(coordinateUncertaintyInMeters) | coordinateUncertaintyInMeters <= 30
-    ) %>%
-    distinct(specie_key, round(decimalLatitude, 5), round(decimalLongitude, 5), year, .keep_all = TRUE)
-  log_filter_step("prepare_input", "类型转换/NA过滤/坐标精度去重", n_in, nrow(prepared))
+# 参数：
+#   df: 输入数据框
+#   lon: 经度列名
+#   lat: 纬度列名
+#   uncertainty_col: 坐标不确定性列名（米）
+#   species_col: 物种名列名
+#   max_uncertainty_m: 允许的最大坐标不确定性（米）；NA 仍表示保留该行
+prepare_input <- function(
+  df,
+  lon = "decimalLongitude",
+  lat = "decimalLatitude",
+  uncertainty_col = "coordinateUncertaintyInMeters",
+  species_col = "species",
+  max_uncertainty_m = 10
+) {
+  log_message("Start: Input data preprocessing")
 
-  valid_flag <- cc_val(x = prepared, lon = "decimalLongitude", lat = "decimalLatitude",
-                       value = "flagged", verbose = FALSE)
-  result <- prepared %>% filter(valid_flag)
+  # 记录预处理前的行数，供后续日志对比
+  n_in <- nrow(df)
+  prepared <- df |>
+    dplyr::filter(
+      # 丢弃缺经纬度的记录
+      !is.na(.data[[lon]]), !is.na(.data[[lat]]),
+      # 丢弃缺种名或种名为空的记录
+      !is.na(.data[[species_col]]), .data[[species_col]] != "",
+      # 保留不确定性缺失或不超过上限的记录
+      is.na(.data[[uncertainty_col]]) | .data[[uncertainty_col]] <= max_uncertainty_m
+    )
+  # 输出本步筛选前后的行数与剔除比例
+  log_filter_step("prepare_input", "NA过滤/坐标不确定性阈值", n_in, nrow(prepared))
+
+  result <- CoordinateCleaner::cc_val(x = prepared, lon = lon, lat = lat,
+                       value = "clean", verbose = FALSE) |>
+    tibble::as_tibble()
+  
+  # 输出坐标校验后的行数变化
   log_filter_step("cc_val", "坐标有效性检查: 过滤超范围/非数值坐标", nrow(prepared), nrow(result))
+
+  # 描述性检查
+  print(head(result))
+  print(summary(result))
+
+  # 返回预处理后的数据框
   return(result)
 }
 
-
+# =================================================================================================
 # 坐标数据综合清洗
-#
+# =================================================================================================
 # 运行 CoordinateCleaner::clean_coordinates 执行指定的质量检查。
-# 支持两种典型调用方式：
-#
-# 丢弃标记为 .summary = FALSE 的记录和所有清洗标记列。
+# 使用 value = "clean" 直接返回已过滤的数据框，丢弃所有未通过测试的记录。
 #
 # 参数：
-#   df: 包含 decimalLongitude、decimalLatitude、species、location 列的数据框
+#   df: 输入数据框
 #   tests: 执行的测试列表（字符向量），见 CoordinateCleaner::clean_coordinates 文档
 #   seas_ref: 可选，预加载的海陆参考 SpatVector 对象，避免重复下载
+#   lon: 经度列名
+#   lat: 纬度列名
+#   species_col: 物种名列名
+#   countries_col: 国家/地区列名（用于 countries 参数）
 #
 # 返回：
 #   过滤后的数据框（仅保留通过所有测试的记录）
-run_coordinate_cleaning <- function(df, tests, seas_ref = NULL) {
+run_coordinate_cleaning <- function(
+  df,
+  tests,
+  seas_ref = NULL,
+  lon = "decimalLongitude",
+  lat = "decimalLatitude",
+  species_col = "species",
+  countries_col = "location"
+) {
+  log_message("Start: Coordinate cleaning (clean_coordinates)")
   n_in <- nrow(df)
-  cc_result <- clean_coordinates(
+  df_clean <- CoordinateCleaner::clean_coordinates(
     x = df,
-    lon = "decimalLongitude",
-    lat = "decimalLatitude",
-    species = "species",
-    countries = "location",
+    lon = lon,
+    lat = lat,
+    species = species_col,
+    countries = countries_col,
     tests = tests,
     centroids_rad = 1000,
     inst_rad = 100,
     zeros_rad = 0.5,
     aohi_rad = 10000,
     seas_ref = seas_ref,
-    value = "spatialvalid",
+    value = "clean",
     verbose = FALSE
-  )
-  
-  df_clean <- as_tibble(as.data.frame(cc_result)) %>%
-    filter(.summary) %>%
-    select(-starts_with("."))
-  
+  ) |> tibble::as_tibble()
+
   n_out <- nrow(df_clean)
   log_filter_step(
     step_name = "run_coordinate_cleaning",
-    description = paste("综合坐标清洗:", paste(tests, collapse = ", ")),
+    description = glue::glue("Coordinate cleaning: {glue::glue_collapse(tests, sep = ', ')}"),
     n_in = n_in,
     n_out = n_out
   )
   return(df_clean)
 }
 
-
+# =================================================================================================
 # 数据集属性检查
-#
+# =================================================================================================
 # 使用 CoordinateCleaner::clean_dataset 对数据集中的周期性/异常模式进行检测
 # 基于 dataset 字段进行分组检测，标记可疑的非人工观测数据
 #
 # 参数：
-#   df: 包含 decimalLongitude、decimalLatitude、species、datasetKey 列的数据框
+#   df: 输入数据框
+#   lon: 经度列名
+#   lat: 纬度列名
+#   dataset_col: 数据集键列名
 #
 # 返回：
 #   经过数据集属性检查的数据框（仅保留通过检查的记录）
-run_dataset_check <- function(df) {
-  n_before <- nrow(df)
+run_dataset_check <- function(
+  df,
+  lon = "decimalLongitude",
+  lat = "decimalLatitude",
+  dataset_col = "datasetkey"
+) {
+  log_message("Start: Dataset attribute check (clean_dataset)")
+  n_before <- nrow(df) # 本步输入行数（用于日志对比）
   
-  df_check <- df %>%
-    mutate(dataset = "GBIF_occurrences")
+  # 仅保留经纬度与数据集列均非 NA 的行，避免 clean_dataset 因缺失值强制改为 dataset 模式
+  complete_idx <- !is.na(df[[lon]]) & !is.na(df[[lat]]) & !is.na(df[[dataset_col]])
+  n_complete <- sum(complete_idx) # 可参与检测的完整行数
+  n_incomplete <- sum(!complete_idx) # 因缺失被排除的行数
   
-  ds_result <- clean_dataset(
-    x = df_check,
-    lon = "decimalLongitude",
-    lat = "decimalLatitude",
-    ds = "dataset",
+  if (n_incomplete > 0) {
+    log_message(
+      glue::glue("Note: {n_incomplete} rows excluded due to missing lon/lat/dataset_col; not tested")
+    )
+  }
+  
+  if (n_complete == 0) {
+    log_message("Warning: No complete cases for dataset check; returning empty result")
+    return(df[0, ]) # 无完整行则返回空表（列结构与原 df 一致）
+  }
+  
+  df_complete <- df[complete_idx, ] # 在完整行子集上检测，保留原始所有列
+  
+  # value="flagged" 得到每行是否通过 ddmm/periodicity 的汇总标记（summary）
+  ds_flags <- CoordinateCleaner::clean_dataset(
+    x = df_complete,
+    lon = lon,
+    lat = lat,
+    ds = dataset_col,
     tests = c("ddmm", "periodicity"),
-    value = "clean",
+    value = "flagged",
     verbose = FALSE
   )
   
-  df_checked <- as_tibble(as.data.frame(ds_result)) %>%
-    filter(.summary) %>%
-    select(-starts_with(".")) %>%
-    select(-dataset)
+  # 按 summary 过滤原行，避免用 value="clean" 仅返回 lon/lat/ds 而丢失列
+  df_checked <- df_complete[ds_flags$summary, ] |>
+    tibble::as_tibble()
   
-  n_after <- nrow(df_checked)
+  n_after <- nrow(df_checked) # 通过检测后保留的行数
   log_filter_step(
     step_name = "run_dataset_check",
-    description = "数据集属性检查 (clean_dataset): ddmm / periodicity 模式检测",
+    description = glue::glue("excluded {n_incomplete} rows with missing lon/lat/dataset_col before testing"),
     n_in = n_before,
     n_out = n_after
   )
   return(df_checked)
 }
 
-
+# =================================================================================================
 # IUCN 地理范围检查
-#
+# =================================================================================================
 # 使用 CoordinateCleaner::cc_iucn 验证记录点位是否在对应物种的已知分布范围内
 # 这是对地理准确性的最后一步验证，确保坐标符合物种的生态地理分布
 #
 # 参数：
-#   df: 包含 decimalLongitude、decimalLatitude、species 列的数据框
+#   df: 输入数据框
 #   iucn_ranges: terra::SpatVector 对象，包含 IUCN 物种范围
+#   lon: 经度列名
+#   lat: 纬度列名
+#   species_col: 物种名列名
 #
 # 返回：
 #   经过 IUCN 范围检查的数据框（仅保留范围内的记录）
-run_iucn_check <- function(df, iucn_ranges) {
+run_iucn_check <- function(
+  df,
+  iucn_ranges,
+  lon = "decimalLongitude",
+  lat = "decimalLatitude",
+  species_col = "species"
+) {
+  log_message("Start: IUCN geographic range check (cc_iucn)")
   n_before <- nrow(df)
-  df_iucn <- cc_iucn(
+  df_iucn <- CoordinateCleaner::cc_iucn(
     x = df,
     range = iucn_ranges,
-    lon = "decimalLongitude",
-    lat = "decimalLatitude",
-    species = "species",
+    lon = lon,
+    lat = lat,
+    species = species_col,
     buffer = 0,
     value = "clean",
     verbose = FALSE
   )
-  # cc_iucn() returns a custom class (e.g. spatialvalid); convert back to
-  # plain tabular data so downstream clean_coordinates() works reliably.
-  df_iucn <- as_tibble(as.data.frame(df_iucn))
+  df_iucn <- tibble::as_tibble(df_iucn)
   n_after <- nrow(df_iucn)
-  
+
   log_filter_step(
     step_name = "run_iucn_check",
-    description = "IUCN 地理范围检查 (cc_iucn): 过滤分布范围外记录",
+    description = glue::glue("IUCN geographic range check (cc_iucn): filter records outside distribution range"),
     n_in = n_before,
     n_out = n_after
   )
   return(df_iucn)
 }
 
-
-# 清洗单个数据块
-#
-# 按顺序执行四个清洗步骤：综合坐标清洗 → 数据集检查 → IUCN 范围检查 → 海陆/质心清洗
-# 在每一步设置检查点：如果前一步返回空数据框，则终止处理
-# 有效性检查（cc_val）已在 prepare_input 阶段对全量数据完成，此处不再重复
-#
-# 参数：
-#   df_chunk: 当前处理的数据块（data.frame）
-#   iucn_ranges: 共用的 IUCN 范围对象（terra::SpatVector）
-#   chunk_idx: 当前块的序号（整数）
-#   total_chunks: 总块数（整数）
-#   seas_ref: 可选，预加载的海陆参考 SpatVector 对象
-#
-# 返回：
-#   经过五个清洗步骤的数据框（可能为空）
-# 
-# 不启用的测试及原因：
-# - capitals: 不太合理 物种记录距首都 10km 内不一定表示错误
-# - outliers: 需要所有数据一起加载，时间太长
-# - countries: 有时候会把所有样点都剔除掉
-clean_chunk <- function(df_chunk, iucn_ranges, chunk_idx, total_chunks,
-                        seas_ref = NULL) {
-  cat(">>> Processing chunk", chunk_idx, "/", total_chunks, "...\n")
-  
-  df_clean <- run_coordinate_cleaning(df_chunk, tests = c("aohi", "dupl", "equal", "gbif", "institutions", "zeros"))
-  if (nrow(df_clean) == 0) {
-    cat("[WARNING] No records passed coordinate cleaning, returning empty\n")
-    return(df_clean)
-  }
-  
-  # df_clean <- run_dataset_check(df_clean)
-  # if (nrow(df_clean) == 0) {
-  #   cat("[WARNING] No records passed dataset checks, returning empty\n")
-  #   return(df_clean)
-  # }
-  
-  df_clean <- run_iucn_check(df_clean, iucn_ranges)
-  
-  df_clean <- run_coordinate_cleaning(df_clean, tests = c("seas", "centroids"), seas_ref = seas_ref)
-
-  cat("Chunk", chunk_idx, "/", total_chunks, "completed. Records retained:", nrow(df_clean), "\n")
-  
-  return(df_clean)
-}
-
-
 # =================================================================================================
-# 主流程：分块处理 GBIF 物种分布记录数据
+# 主流程：处理 GBIF_download 目录下的 parquet 文件
 # =================================================================================================
-# 
+#
 # 整个流程分为以下步骤：
-# 1. 定义常量：块大小、输出目录、IUCN 数据目录
-# 2. 读取完整的 GBIF 数据集
-# 3. 加载 IUCN 物种范围（仅一次，所有块共用）
-# 4. 按 CHUNK_SIZE 行拆分数据，逐块处理
-# 5. 每块处理后写入独立的 parquet 文件
+# 1. 定义常量：输入目录、输出目录、IUCN 数据目录
+# 2. 获取输入目录中所有的 parquet 文件
+# 3. 加载 IUCN 物种范围（仅一次，所有文件共用）
+# 4. 逐个文件读取、处理、输出
 
-CHUNK_SIZE <- 2000000  # 每块包含的行数，调整此值可改变内存占用
-INPUT_PATH <- "data/GBIF_download.csv"  # step4-0 直接产出的输入文件
-OUTPUT_DIR <- "data/GBIF_after_coordinatecleaner"  # 输出目录
-IUCN_DATA_DIR <- "data/GISData/PLANTS"  # IUCN shapefile 数据目录
+log_message("Starting GBIF data cleaning using CoordinateCleaner...")
 
-cat("Starting GBIF data cleanning using CoordinateCleaner...`\n")
+# 获取输入目录中所有 parquet 文件
+parquet_files <- list.files(INPUT_DIR, pattern = "\\.parquet$", full.names = TRUE)
+log_message(glue::glue("Found {length(parquet_files)} parquet files in {INPUT_DIR}"))
 
-# 读取全量数据
-df <- read_csv_arrow(INPUT_PATH) %>%
-  as_tibble() %>%
-  prepare_input()
-cat("Input records:", nrow(df), "\n")
+if (length(parquet_files) == 0) {
+  stop(glue::glue("No parquet files found in {INPUT_DIR}"))
+}
 
 # 创建输出目录
 dir.create(OUTPUT_DIR, recursive = TRUE, showWarnings = FALSE)
@@ -310,54 +340,72 @@ dir.create(OUTPUT_DIR, recursive = TRUE, showWarnings = FALSE)
 iucn_ranges <- load_iucn_ranges(IUCN_DATA_DIR)
 seas_ref_preloaded <- load_seas_reference(scale = 50)
 
-# 计算总块数，打印处理计划
-n_chunks <- ceiling(nrow(df) / CHUNK_SIZE)
-cat("Total chunks to process:", n_chunks, "(chunk size:", CHUNK_SIZE, ")\n\n")
+# 计算总文件数，打印处理计划
+n_files <- length(parquet_files)
+log_message(glue::glue("Total files to process: {n_files}"))
 
-# 逐块处理
-for (i in seq_len(n_chunks)) {
-  # 计算当前块的行索引
-  start_idx <- (i - 1) * CHUNK_SIZE + 1
-  end_idx <- min(i * CHUNK_SIZE, nrow(df))
-  
-  # 提取当前块数据并执行清洗
-  df_chunk <- df[start_idx:end_idx, ]
-  df_result <- clean_chunk(df_chunk, iucn_ranges, chunk_idx = i, total_chunks = n_chunks,
-                           seas_ref = seas_ref_preloaded)
+# 逐文件处理
+for (i in seq_len(n_files)) {
+  input_file <- parquet_files[i]
+  log_message(glue::glue("Processing file {i} / {n_files} : {basename(input_file)}"))
 
-  trace_columns <- c(
-    "id",
-    "specie_key",
-    "code",
-    "species",
-    "scientificName",
-    "decimalLatitude",
-    "decimalLongitude",
-    "location",
-    "coordinateUncertaintyInMeters",
-    "year",
-    "class",
-    "order",
-    "family",
-    "genus"
+  # 读取 parquet 文件并预处理
+  df <- arrow::read_parquet(input_file) |>
+    tibble::as_tibble() |>
+    prepare_input(
+        lon = LON,
+        lat = LAT,
+        uncertainty_col = UNCERTAINTY_COL,
+        species_col = SPECIES_COL,
+        max_uncertainty_m = MAX_UNCERTAINTY
+    )
+  log_message(glue::glue("Input records: {nrow(df)}"))
+
+  # 执行清洗步骤 1: 综合坐标清洗
+  df_clean <- run_coordinate_cleaning(
+    df = df,
+    tests = TEST1,
+    lon = LON,
+    lat = LAT,
+    species_col = SPECIES_COL,
+    countries_col = COUNTRIES_COL
   )
-  df_result <- df_result %>% select(any_of(trace_columns), everything())
 
-  cat(
-    "Chunk metrics:",
-    "chunk=", i, "/", n_chunks,
-    "retained=", nrow(df_result),
-    "unique_species=", n_distinct(df_result$species),
-    "\n"
+  # 执行清洗步骤 2: IUCN 范围检查
+  df_clean <- run_iucn_check(
+    df = df_clean,
+    iucn_ranges = iucn_ranges,
+    lon = LON,
+    lat = LAT,
+    species_col = SPECIES_COL
   )
-  
-  # 对当前块数据计算 hash，生成唯一的文件标识符
-  chunk_hash <- digest(df_result, algo = "md5") %>%
-    substr(1, 10)  # 取前 10 位十六进制哈希码
-  out_path <- file.path(OUTPUT_DIR, sprintf("chunk_%04d_%s.parquet", i, chunk_hash))
-  write_parquet(df_result, out_path)
-  
-  cat(">>> Written to", out_path, "\n\n")
+
+  # 执行清洗步骤 3: 海陆/质心清洗
+  df_clean <- run_coordinate_cleaning(
+    df = df_clean,
+    tests = TEST2,
+    seas_ref = seas_ref_preloaded,
+    lon = LON,
+    lat = LAT,
+    species_col = SPECIES_COL,
+    countries_col = COUNTRIES_COL
+  )
+
+  # # 执行清洗步骤 4: 数据集属性检查
+  df_clean <- run_dataset_check(
+    df = df_clean,
+    lon = LON,
+    lat = LAT,
+    dataset_col = DATASET_COL
+  )
+
+  print(head(df_clean))
+  print(summary(df_clean))
+
+  # 生成输出文件路径，使用原文件名
+  base_name <- tools::file_path_sans_ext(basename(input_file))
+  out_path <- file.path(OUTPUT_DIR, paste0(base_name, ".parquet"))
+  arrow::write_parquet(df_clean, out_path)
 }
 
-cat("All chunks processed successfully!\n")
+log_message("GBIF data cleaning completed!")

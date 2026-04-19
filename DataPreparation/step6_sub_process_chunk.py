@@ -3,7 +3,7 @@ from typing import Any
 import ee
 import pandas as pd
 
-from gee_composite import sample_composite
+from step6_sub_gee_composite import sample_composite
 
 
 CANONICAL_ID_COLUMN = "record_id"
