@@ -156,7 +156,7 @@ run_coordinate_cleaning <- function(df, tests, seas_ref = NULL) {
 # 数据集属性检查
 #
 # 使用 CoordinateCleaner::clean_dataset 对数据集中的周期性/异常模式进行检测
-# 基于 datasetKey 字段进行分组检测，标记可疑的非人工观测数据
+# 基于 dataset 字段进行分组检测，标记可疑的非人工观测数据
 #
 # 参数：
 #   df: 包含 decimalLongitude、decimalLatitude、species、datasetKey 列的数据框
@@ -263,11 +263,11 @@ clean_chunk <- function(df_chunk, iucn_ranges, chunk_idx, total_chunks,
     return(df_clean)
   }
   
-  df_clean <- run_dataset_check(df_clean)
-  if (nrow(df_clean) == 0) {
-    cat("[WARNING] No records passed dataset checks, returning empty\n")
-    return(df_clean)
-  }
+  # df_clean <- run_dataset_check(df_clean)
+  # if (nrow(df_clean) == 0) {
+  #   cat("[WARNING] No records passed dataset checks, returning empty\n")
+  #   return(df_clean)
+  # }
   
   df_clean <- run_iucn_check(df_clean, iucn_ranges)
   

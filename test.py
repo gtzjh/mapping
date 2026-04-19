@@ -1,35 +1,21 @@
-from __future__ import annotations
-
 from pathlib import Path
 
 import pandas as pd
 
 
-CSV_PATH = Path("/home/junhong/mapping/.logs/step3_progress_search - 副本.csv")
-SPLIT_LINE = 158500
-TARGET_COLUMN = "has_data"
-TARGET_VALUE = 1
+def main() -> None:
+    parquet_path = Path("data/GBIF_download/europe_2024.parquet")
+    df = pd.read_parquet(parquet_path)
+    df.dropna(inplace=True)
+    print(df.info(show_counts=True))
 
-
-def count_ones_by_split_line(
-    csv_path: Path,
-    split_line: int,
-    target_column: str = TARGET_COLUMN,
-    target_value: int = TARGET_VALUE,
-) -> tuple[int, int]:
-    """Count target values before and after a given file line."""
-    df = pd.read_csv(csv_path, encoding="utf-8")
-    split_index = split_line - 2
-    target_mask = df[target_column] == target_value
-
-    before_count = int((target_mask & (df.index < split_index)).sum())
-    after_count = int((target_mask & (df.index > split_index)).sum())
-
-    return before_count, after_count
+    # 用 describe 函数，并让输出保留3位小数，不要用科学计数法
+    with pd.option_context("display.float_format", "{:.3f}".format):
+        print(df.describe())
+    # 统计一下specieskey中的唯一值
+    # unique = df["species"].dropna().unique()
+    # print(f"Unique specieskey count: {len(unique)}")
 
 
 if __name__ == "__main__":
-    before, after = count_ones_by_split_line(CSV_PATH, SPLIT_LINE)
-    print(f"分界线: 第 {SPLIT_LINE} 行")
-    print(f"{TARGET_COLUMN} == {TARGET_VALUE} 的数量（前面）: {before}")
-    print(f"{TARGET_COLUMN} == {TARGET_VALUE} 的数量（后面）: {after}")
+    main()

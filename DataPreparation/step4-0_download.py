@@ -23,8 +23,8 @@ from tenacity import retry, stop_after_attempt, wait_fixed
 from utils.Proxy import get_proxies
 
 
-MAX_WORKERS = 300
-USE_PROXY = True
+MAX_WORKERS = 3
+USE_PROXY = False
 PROXY_MODE = "short"  # 代理模式
 
 YEAR_MIN = 2017
@@ -35,7 +35,7 @@ MAX_OFFSET = 100_000
 READ_CHUNK_SIZE = 500_000
 FETCH_RETRY = 5
 WAIT_TIME = 0.1
-WAIT_TIMEOUT = 10
+WAIT_TIMEOUT = 60
 
 PROJECT_ROOT = Path(__file__).resolve().parent.parent
 LOG_DIR = PROJECT_ROOT / ".logs"
@@ -309,14 +309,13 @@ def main() -> None:
     logger.info(f"任务完成: success={success_count} failed={failed_count}")
 
 
-'''
 def test():
     df = pd.read_csv(RESULT_OUTPUT_PATH, encoding="utf-8")
-    print(df.describe())
+    print(df.info())
     # 统计一下species这一列有多少唯一值
     unique_species = df["scientificName"].nunique()
     logger.info(f"scientificName这一列有多少唯一值: {unique_species}")
-'''
+
 
 if __name__ == "__main__":
     while True:
