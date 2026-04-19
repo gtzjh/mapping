@@ -1,3 +1,5 @@
+"""Step 5-3：从 GBIF 下载数据按候选物种筛选，为每行生成稳定 id，再分批导出为清洗后的 parquet（文件名按内容哈希命名）。"""
+
 from pathlib import Path
 import logging
 import hashlib
@@ -7,10 +9,10 @@ import pandas as pd
 
 
 PROJECT_ROOT = Path(__file__).resolve().parent.parent
-TARGET_DIR = PROJECT_ROOT / "data" / "GBIF_download"
+TARGET_DIR = PROJECT_ROOT / "data" / "GBIF_spThin"
 OUTPUT_DIR = PROJECT_ROOT / "data" / "GBIF_cleaned"
 ID_COLUMN = "id"
-BATCH_SIZE = 5_000_000  # 差不多就是100-200MB之间
+BATCH_SIZE = 5_000_000  # 导出的文件差不多就是100-200MB之间
 
 
 LOGGER = logging.getLogger(__name__)
@@ -92,11 +94,11 @@ def main(batch_size: int = BATCH_SIZE) -> None:
     # 读取数据
     candidate_species_keys = load_candidate_species_keys(PROJECT_ROOT)
     df = pd.read_parquet(TARGET_DIR)
-    LOGGER.info("Loaded %s rows from %s", len(df), TARGET_DIR)
 
     # 筛选目标物种
     filtered_df = filter_df_by_species_key(df, candidate_species_keys)
-    LOGGER.info("Filtered down to %s rows", len(filtered_df))
+    filtered_percent = (1 - len(filtered_df) / len(df)) * 100
+    LOGGER.info(f"Filtered down to {len(filtered_df)} rows ({filtered_percent:.2f}% filtered out)")
     
     # 构建索引列
     df_with_id = add_id_column(filtered_df)

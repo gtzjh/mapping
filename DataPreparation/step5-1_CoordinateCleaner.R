@@ -347,6 +347,24 @@ log_message(glue::glue("Total files to process: {n_files}"))
 # 逐文件处理
 for (i in seq_len(n_files)) {
   input_file <- parquet_files[i]
+  base_name <- tools::file_path_sans_ext(basename(input_file))
+  out_path <- file.path(OUTPUT_DIR, paste0(base_name, ".parquet"))
+
+  # 检查输出文件是否已存在且记录不为空，若是则跳过
+  if (file.exists(out_path)) {
+    existing_rows <- tryCatch(
+      nrow(arrow::open_dataset(out_path)),
+      error = function(e) 0L
+    )
+    if (existing_rows > 0L) {
+      log_message(
+        glue::glue("Skipping file {i} / {n_files} : {basename(input_file)} (already done, {existing_rows} rows)"),
+        level = "INFO"
+      )
+      next
+    }
+  }
+
   log_message(glue::glue("Processing file {i} / {n_files} : {basename(input_file)}"))
 
   # 读取 parquet 文件并预处理
@@ -402,9 +420,7 @@ for (i in seq_len(n_files)) {
   print(head(df_clean))
   print(summary(df_clean))
 
-  # 生成输出文件路径，使用原文件名
-  base_name <- tools::file_path_sans_ext(basename(input_file))
-  out_path <- file.path(OUTPUT_DIR, paste0(base_name, ".parquet"))
+  # 写出结果（out_path 已在循环开头定义）
   arrow::write_parquet(df_clean, out_path)
 }
 

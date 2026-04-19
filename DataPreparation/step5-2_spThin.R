@@ -40,8 +40,8 @@ LAT_COL <- "decimalLatitude"    # 纬度列名
 LONG_COL <- "decimalLongitude"  # 经度列名
 SPEC_COL <- "species"    # 物种列名
 YEAR_COL <- "year"             # 年份列名
-OUT_DIR <- "data/GBIF_thinned"  # spThin::thin 的 out.dir（与最终 parquet 同目录时注意磁盘与命名）
 INPUT_DIR <- "data/GBIF_CoordinateCleaner"  # 输入数据目录
+OUT_DIR <- "data/GBIF_spThin"  # spThin::thin 的 out.dir（与最终 parquet 同目录时注意磁盘与命名）
 
 # spThin 返回数据中的列名（通常固定为 Latitude 和 Longitude）
 SPTHIN_LAT_COL <- "Latitude"
