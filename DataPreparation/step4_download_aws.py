@@ -326,55 +326,67 @@ def main() -> None:
         logger.info("Start exporting tasks: total=%s", len(tasks))
         # 逐个执行“年份 + 大洲”任务，按文件粒度输出结果。
         for task_index, (year, continent) in enumerate(tasks, start=1):
-            output_path = OUTPUT_DIR / f"{_slugify_continent(continent)}_{year}.parquet"
-            # 已有有效文件则跳过，空文件会在检查函数中被删除后重跑。
-            if should_skip_existing_output(output_path):
+            try:
+                output_path = OUTPUT_DIR / f"{_slugify_continent(continent)}_{year}.parquet"
+                # 已有有效文件则跳过，空文件会在检查函数中被删除后重跑。
+                if should_skip_existing_output(output_path):
+                    logger.info(
+                        "Task %s/%s skipped: output already exists (%s)",
+                        task_index,
+                        len(tasks),
+                        output_path.name,
+                    )
+                    continue
                 logger.info(
-                    "Task %s/%s skipped: output already exists (%s)",
+                    "Task %s/%s: year=%s continent=%s output=%s",
                     task_index,
                     len(tasks),
+                    year,
+                    continent,
                     output_path.name,
                 )
-                continue
-            logger.info(
-                "Task %s/%s: year=%s continent=%s output=%s",
-                task_index,
-                len(tasks),
-                year,
-                continent,
-                output_path.name,
-            )
-            # 执行筛选查询并导出单个任务 parquet 文件。
-            execute_query(
-                con=con,
-                s3_glob_path=s3_glob_path,
-                year=year,
-                country_codes=continent_codes[continent],
-                output_path=output_path,
-            )
+                # 执行筛选查询并导出单个任务 parquet 文件。
+                execute_query(
+                    con=con,
+                    s3_glob_path=s3_glob_path,
+                    year=year,
+                    country_codes=continent_codes[continent],
+                    output_path=output_path,
+                )
 
-            if not output_path.exists():
-                logger.warning("No output produced for year=%s continent=%s", year, continent)
-                continue
+                if not output_path.exists():
+                    logger.warning("No output produced for year=%s continent=%s", year, continent)
+                    continue
 
-            # 统计当前任务输出行数与物种数，累加到总计指标。
-            count_sql = f"""
-            SELECT
-              COUNT(*) AS row_count,
-              COUNT(DISTINCT specieskey) AS species_count
-            FROM read_parquet('{output_path.as_posix()}');
-            """
-            row_count, species_count = con.execute(count_sql).fetchone()
-            total_rows += row_count
-            total_species += species_count
-            completed_tasks += 1
-            logger.info(
-                "Completed year=%s continent=%s rows=%s species=%s",
-                year,
-                continent,
-                row_count,
-                species_count,
-            )
+                # 统计当前任务输出行数与物种数，累加到总计指标。
+                count_sql = f"""
+                SELECT
+                  COUNT(*) AS row_count,
+                  COUNT(DISTINCT specieskey) AS species_count
+                FROM read_parquet('{output_path.as_posix()}');
+                """
+                row_count, species_count = con.execute(count_sql).fetchone()
+                total_rows += row_count
+                total_species += species_count
+                completed_tasks += 1
+                logger.info(
+                    "Completed year=%s continent=%s rows=%s species=%s",
+                    year,
+                    continent,
+                    row_count,
+                    species_count,
+                )
+            except Exception as e:
+                logger.error(
+                    "Task %s/%s failed: year=%s continent=%s error=%s",
+                    task_index,
+                    len(tasks),
+                    year,
+                    continent,
+                    str(e),
+                    exc_info=True,
+                )
+                continue
 
         # 基于所有输出文件重新计算全局去重物种数。
         all_parquet = sorted(OUTPUT_DIR.glob("*.parquet"))
