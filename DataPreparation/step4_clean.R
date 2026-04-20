@@ -19,12 +19,16 @@
 #
 # 参考文档：
 #   https://cran.r-project.org/web/packages/CoordinateCleaner/refman/CoordinateCleaner.html
+#   https://cran.r-project.org/web/packages/spThin/refman/spThin.html
 #
 # 输入数据：data/GBIF_download/*.parquet
 #           data/candidate_species.parquet（候选物种列表）
 # 输出数据：data/GBIF_cleaned/*.parquet
 #   命名规则：保留输入文件的基础名称，输出格式为 .parquet
 #   例如：input.parquet → input.parquet（内容已筛选、清洗并进行了 spThin 稀疏化）
+#
+# 注意：
+# - IUCN检查先不做
 ################################################################################
 
 
@@ -39,9 +43,9 @@ library(parallel)
 
 
 
-INPUT_DIR <- "data/GBIF_download"  # 包含 parquet 文件的输入目录
-SPTHIN_OUTPUT_DIR <- "data/GBIF_cleaned"  # 最终输出目录（spThin 结果）
-IUCN_DATA_DIR <- "data/GISData/PLANTS"  # IUCN shapefile 数据目录
+INPUT_DIR <- "data/GBIF_download"         # 输入目录
+SPTHIN_OUTPUT_DIR <- "data/GBIF_cleaned"  # 输出目录
+# IUCN_DATA_DIR <- "data/GISData/PLANTS"  # IUCN shapefile 数据目录
 CANDIDATE_SPECIES_FILE <- "data/candidate_species.parquet"  # 候选物种文件
 
 LON <- "decimalLongitude"  # 经度列名
@@ -57,12 +61,13 @@ TEST2 <- c("seas", "centroids")  # 海陆/质心清洗测试
 
 # spThin 相关参数
 YEAR_COL        <- "year"
-SPTHIN_LAT_COL  <- "Latitude"   # spThin 返回列名（包内固定）
-SPTHIN_LONG_COL <- "Longitude"  # spThin 返回列名（包内固定）
+SPTHIN_LAT_COL  <- "Latitude"   # spThin 返回列名（包内固定，不用改）
+SPTHIN_LONG_COL <- "Longitude"  # spThin 返回列名（包内固定，不用改）
 N_WORKERS       <- 10            # 并行工作进程数
 THIN_PAR        <- 0.01          # spThin 核心参数：点位间的最小距离（单位：KM）
 REPS            <- 10            # spThin 算法重复次数
 MAX_DELETION_RATIO <- 0.5        # 最大允许删除比例
+QUANTILE_PROB   <- 0.99          # 用于计算稀疏化阈值的分位数概率
 
 
 
@@ -428,12 +433,12 @@ run_iucn_check <- function(
 # 计算动态阈值：基于 species 列的 99% 分位数
 # =================================================================================================
 
-get_thin_threshold <- function(df, spec_col = SPECIES_COL) {
+get_thin_threshold <- function(df, spec_col = SPECIES_COL, quantile_prob = QUANTILE_PROB) {
   counts <- df |>
     dplyr::count(.data[[spec_col]], name = "record_count") |>
     dplyr::pull(record_count)
 
-  threshold <- as.numeric(stats::quantile(counts, probs = 0.99, names = FALSE))
+  threshold <- as.numeric(stats::quantile(counts, probs = quantile_prob, names = FALSE))
 
   species_stats <- dplyr::tibble(
     total_species = length(counts),
@@ -531,7 +536,8 @@ run_spatial_thinning <- function(
   out_dir           = SPTHIN_OUTPUT_DIR,
   spthin_lat_col    = SPTHIN_LAT_COL,
   spthin_long_col   = SPTHIN_LONG_COL,
-  max_deletion_ratio = MAX_DELETION_RATIO
+  max_deletion_ratio = MAX_DELETION_RATIO,
+  quantile_prob     = QUANTILE_PROB
 ) {
   log_message("Start: spatial thinning (spThin)...")
 
@@ -543,8 +549,8 @@ run_spatial_thinning <- function(
   )
   log_message("After deduplication by year-species-lon-lat: {nrow(df_thin)} records")
 
-  # 基于物种记录数的99分位数计算动态阈值
-  threshold <- get_thin_threshold(df_thin)
+  # 基于物种记录数的分位数计算动态阈值
+  threshold <- get_thin_threshold(df_thin, quantile_prob = quantile_prob)
 
   # 统计每个物种的总记录数并筛选出符合阈值的物种
   species_counts <- df_thin |>
@@ -641,7 +647,7 @@ dir.create(SPTHIN_OUTPUT_DIR, recursive = TRUE, showWarnings = FALSE)
 
 # 加载候选物种 speciesKey、IUCN 物种范围、海洋范围（均只加载一次，所有文件共用）
 candidate_species_keys <- load_candidate_species_keys(CANDIDATE_SPECIES_FILE)
-iucn_ranges <- load_iucn_ranges(IUCN_DATA_DIR)
+# iucn_ranges <- load_iucn_ranges(IUCN_DATA_DIR)
 seas_ref_preloaded <- load_seas_reference(scale = 50)
 
 # 计算总文件数，打印处理计划
@@ -685,14 +691,14 @@ for (i in seq_len(n_files)) {
     countries_col = COUNTRIES_COL
   )
 
-  # 执行清洗步骤 2: IUCN 范围检查
-  df_clean <- run_iucn_check(
-    df = df_clean,
-    iucn_ranges = iucn_ranges,
-    lon = LON,
-    lat = LAT,
-    species_col = SPECIES_COL
-  )
+  # # 执行清洗步骤 2: IUCN 范围检查
+  # df_clean <- run_iucn_check(
+  #   df = df_clean,
+  #   iucn_ranges = iucn_ranges,
+  #   lon = LON,
+  #   lat = LAT,
+  #   species_col = SPECIES_COL
+  # )
 
   # 执行清洗步骤 3: 海陆/质心清洗
   df_clean <- run_coordinate_cleaning(
@@ -714,7 +720,21 @@ for (i in seq_len(n_files)) {
   )
 
   # 执行清洗步骤 5: spThin 空间稀疏化
-  df_output <- run_spatial_thinning(df_clean)
+  df_output <- run_spatial_thinning(
+    df_clean = df_clean,
+    year_col = YEAR_COL,
+    species_col = SPECIES_COL,
+    lon = LON,
+    lat = LAT,
+    thin_par = THIN_PAR,
+    reps = REPS,
+    n_workers = N_WORKERS,
+    out_dir = SPTHIN_OUTPUT_DIR,
+    spthin_lat_col = SPTHIN_LAT_COL,
+    spthin_long_col = SPTHIN_LONG_COL,
+    max_deletion_ratio = MAX_DELETION_RATIO,
+    quantile_prob = QUANTILE_PROB
+  )
 
   # 写出结果（out_path 已在循环开头定义）
   arrow::write_parquet(df_output, out_path)
