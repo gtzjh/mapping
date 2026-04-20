@@ -29,6 +29,7 @@
 #
 # 注意：
 # - IUCN检查先不做
+# - 数据集检查中的 periodicity 先不做，因为如果某一些数据集的记录数量非常少。更加建议对庞大的数据集（比如全球的某个年份的数据）来做
 ################################################################################
 
 
@@ -40,6 +41,7 @@ library(rnaturalearth)
 library(glue)
 library(spThin)
 library(parallel)
+library(logger)
 
 
 
@@ -58,6 +60,7 @@ MAX_UNCERTAINTY <- 10  # 最大坐标不确定性（米）
 
 TEST1 <- c("aohi", "dupl", "equal", "gbif", "institutions", "zeros")  # 综合坐标清洗测试
 TEST2 <- c("seas", "centroids")  # 海陆/质心清洗测试
+TEST_DATASET <- c("ddmm")  # 数据集检查测试：可选 "ddmm"、"periodicity" 或两者都选
 
 # spThin 相关参数
 YEAR_COL        <- "year"
@@ -69,16 +72,10 @@ REPS            <- 10            # spThin 算法重复次数
 MAX_DELETION_RATIO <- 0.5        # 最大允许删除比例
 QUANTILE_PROB   <- 0.99          # 用于计算稀疏化阈值的分位数概率
 
+LOG_FILE <- ".logs/step4_clean.log"  # 日志文件路径
 
-
-# =================================================================================================
-# 自定义日志函数（带时间戳）
-# =================================================================================================
-log_message <- function(..., level = "INFO", .envir = parent.frame()) {
-  timestamp <- format(Sys.time(), "%Y-%m-%d %H:%M:%S")
-  msg <- glue::glue(..., .envir = .envir)
-  message(glue::glue("[{timestamp}] [{level}] {msg}"))
-}
+dir.create(dirname(LOG_FILE), showWarnings = FALSE, recursive = TRUE)
+log_appender(appender_tee(LOG_FILE))
 
 # =================================================================================================
 # 加载 IUCN 物种范围
@@ -92,13 +89,13 @@ log_message <- function(..., level = "INFO", .envir = parent.frame()) {
 # 返回：
 #   terra::SpatVector 对象，包含所有物种的地理范围信息
 load_iucn_ranges <- function(data_dir) {
-  log_message("Loading IUCN ranges from shapefiles...")
+  log_info("Loading IUCN ranges from shapefiles...")
   iucn_ranges <- rbind(
     terra::vect(file.path(data_dir, "PLANTS_PART1.shp")),
     terra::vect(file.path(data_dir, "PLANTS_PART2.shp")),
     terra::vect(file.path(data_dir, "PLANTS_PART3.shp"))
   )
-  log_message("IUCN ranges loaded: {nrow(iucn_ranges)} entries")
+  log_info("IUCN ranges loaded: {nrow(iucn_ranges)} entries")
   return(iucn_ranges)
 }
 
@@ -114,7 +111,7 @@ load_iucn_ranges <- function(data_dir) {
 # 返回：
 #   terra::SpatVector 对象，包含全球陆地范围信息
 load_seas_reference <- function(scale = 50) {
-  log_message("Loading seas reference data from Natural Earth...")
+  log_info("Loading seas reference data from Natural Earth...")
   seas_ref <- terra::vect(
     rnaturalearth::ne_download(
       scale       = scale,
@@ -123,7 +120,7 @@ load_seas_reference <- function(scale = 50) {
       returnclass = "sf"
     )
   )
-  log_message("Seas reference loaded.")
+  log_info("Seas reference loaded.")
   return(seas_ref)
 }
 
@@ -139,13 +136,13 @@ load_seas_reference <- function(scale = 50) {
 # 返回：
 #   整数向量，包含所有候选物种的 speciesKey
 load_candidate_species_keys <- function(candidate_file) {
-  log_message("Loading candidate species keys from {candidate_file}...")
+  log_info("Loading candidate species keys from {candidate_file}...")
   keys <- arrow::read_parquet(candidate_file, col_select = "speciesKey") |>
     dplyr::pull(speciesKey) |>
     as.integer() |>
     stats::na.omit() |>
     unique()
-  log_message("Loaded {length(keys)} candidate species keys")
+  log_info("Loaded {length(keys)} candidate species keys")
   return(keys)
 }
 
@@ -178,25 +175,23 @@ filter_by_species_key <- function(df, candidate_keys) {
 # =================================================================================================
 
 check_output_file <- function(path) {
-  # 如果文件不存在，返回 "not_found"
   if (!file.exists(path)) {
     return("not_found")
   }
 
-  # 尝试读取并检查是否有效非空
   tryCatch(
     {
       data <- arrow::read_parquet(path)
       if (nrow(data) == 0) {
-        log_message(glue::glue("Output file is empty (corrupt): {path}"), level = "WARN")
+        log_warn("Output file is empty (corrupt): {path}")
         file.remove(path)
         return("reprocess")
       }
-      log_message(glue::glue("Output file valid, skipping: {path}"))
+      log_info("Output file valid, skipping: {path}")
       return("skip")
     },
     error = function(e) {
-      log_message(glue::glue("Output file read failed (corrupt): {path}. Error: {e$message}"), level = "WARN")
+      log_warn("Output file read failed (corrupt): {path}. Error: {e$message}")
       file.remove(path)
       return("reprocess")
     }
@@ -209,11 +204,7 @@ check_output_file <- function(path) {
 log_filter_step <- function(step_name, description, n_in, n_out) {
   n_removed <- n_in - n_out
   pct_removed <- if (n_in > 0) round(100 * n_removed / n_in, 2) else 0
-  
-  log_message(
-    "[{step_name}] {description}\n  Input: {n_in} | Output: {n_out} | Removed: {n_removed} ({pct_removed}%)",
-    level = "INFO"
-  )
+  log_info("[{step_name}] {description}\n  Input: {n_in} | Output: {n_out} | Removed: {n_removed} ({pct_removed}%)")
 }
 
 # =================================================================================================
@@ -236,7 +227,7 @@ prepare_input <- function(
   species_col = "species",
   max_uncertainty_m = 10
 ) {
-  log_message("Start: Input data preprocessing")
+  log_info("Start: Input data preprocessing")
 
   # 记录预处理前的行数，供后续日志对比
   n_in <- nrow(df)
@@ -289,7 +280,7 @@ run_coordinate_cleaning <- function(
   species_col = "species",
   countries_col = "countryCode"
 ) {
-  log_message("Start: Coordinate cleaning (clean_coordinates)")
+  log_info("Start: Coordinate cleaning (clean_coordinates)")
   n_in <- nrow(df)
   df_clean <- CoordinateCleaner::clean_coordinates(
     x = df,
@@ -328,6 +319,10 @@ run_coordinate_cleaning <- function(
 #   lon: 经度列名
 #   lat: 纬度列名
 #   dataset_col: 数据集键列名
+#   test_dataset: 要运行的测试类型。可选值：
+#     - "ddmm": 测试 degree-minute 到 decimal-degree 的转换错误
+#     - "periodicity": 测试数据中的周期性模式（栅格化采样）
+#     - c("ddmm", "periodicity"): 同时运行两种测试（默认）
 #
 # 返回：
 #   经过数据集属性检查的数据框（仅保留通过检查的记录）
@@ -335,38 +330,37 @@ run_dataset_check <- function(
   df,
   lon = "decimalLongitude",
   lat = "decimalLatitude",
-  dataset_col = "datasetKey"
+  dataset_col = "datasetKey",
+  test_dataset = c("ddmm", "periodicity")
 ) {
-  log_message("Start: Dataset attribute check (clean_dataset)")
-  n_before <- nrow(df) # 本步输入行数（用于日志对比）
-  
-  # 仅保留经纬度与数据集列均非 NA 的行，避免 clean_dataset 因缺失值强制改为 dataset 模式
+  log_info("Start: Dataset attribute check (clean_dataset)")
+  n_before <- nrow(df)
+
   complete_idx <- !is.na(df[[lon]]) & !is.na(df[[lat]]) & !is.na(df[[dataset_col]])
-  n_complete <- sum(complete_idx) # 可参与检测的完整行数
-  n_incomplete <- sum(!complete_idx) # 因缺失被排除的行数
-  
+  n_complete <- sum(complete_idx)
+  n_incomplete <- sum(!complete_idx)
+
   if (n_incomplete > 0) {
-    log_message(
-      glue::glue("Note: {n_incomplete} rows excluded due to missing lon/lat/dataset_col; not tested")
-    )
+    log_info("Note: {n_incomplete} rows excluded due to missing lon/lat/dataset_col; not tested")
   }
-  
+
   if (n_complete == 0) {
-    log_message("Warning: No complete cases for dataset check; returning empty result")
-    return(df[0, ]) # 无完整行则返回空表（列结构与原 df 一致）
+    log_warn("No complete cases for dataset check; returning empty result")
+    return(df[0, ])
   }
   
   df_complete <- df[complete_idx, ] # 在完整行子集上检测，保留原始所有列
   
-  # value="flagged" 得到每行是否通过 ddmm/periodicity 的汇总标记（summary）
+  # value="flagged" 得到每行是否通过指定测试的汇总标记（summary）
   ds_flags <- CoordinateCleaner::clean_dataset(
     x = df_complete,
     lon = lon,
     lat = lat,
     ds = dataset_col,
-    tests = c("ddmm", "periodicity"),
+    tests = test_dataset,
     value = "flagged",
     verbose = FALSE
+    # graphs = FALSE
   )
   
   # 按 summary 过滤原行，避免用 value="clean" 仅返回 lon/lat/ds 而丢失列
@@ -405,7 +399,7 @@ run_iucn_check <- function(
   lat = "decimalLatitude",
   species_col = "species"
 ) {
-  log_message("Start: IUCN geographic range check (cc_iucn)")
+  log_info("Start: IUCN geographic range check (cc_iucn)")
   n_before <- nrow(df)
   df_iucn <- CoordinateCleaner::cc_iucn(
     x = df,
@@ -445,9 +439,7 @@ get_thin_threshold <- function(df, spec_col = SPECIES_COL, quantile_prob = QUANT
     num_species_above = sum(counts >= threshold)
   )
 
-  log_message(glue::glue(
-    "Dynamic threshold (99th pct): {threshold} records ({species_stats$num_species_above} / {species_stats$total_species} species will be thinned)"
-  ))
+  log_info("Dynamic threshold (99th pct): {threshold} records ({species_stats$num_species_above} / {species_stats$total_species} species will be thinned)")
 
   threshold
 }
@@ -499,16 +491,15 @@ thin_species_year <- function(df_full, y, s, thin_par, reps, lat_col, long_col, 
       
       # 如果删除的比例过高，将被判定为异常，就不保留结果
       if (deletion_ratio > max_deletion_ratio) {
-        log_message("[{y}] {round(deletion_ratio * 100, 2)}% records deleted for {s} (exceeds threshold {round(max_deletion_ratio * 100, 2)}%). Keeping original data.", level = "WARN")
+        log_warn("[{y}] {round(deletion_ratio * 100, 2)}% records deleted for {s} (exceeds threshold {round(max_deletion_ratio * 100, 2)}%). Keeping original data.")
         return(df_species_year)
       }
-      
-      # 如果低于一定比例，就说明是正常删除，保留处理后的结果
-      log_message("[{y}] {round(deletion_ratio * 100, 2)}% records deleted for {s}, remaining: {nrow(thinned_df_joined)}")
+
+      log_info("[{y}] {round(deletion_ratio * 100, 2)}% records deleted for {s}, remaining: {nrow(thinned_df_joined)}")
       thinned_df_joined
     },
     error = function(e) {
-      log_message("Error processing year {y}, species {s}: {e$message}", level = "WARN")
+      log_warn("Error processing year {y}, species {s}: {e$message}")
       NULL
     }
   )
@@ -539,52 +530,44 @@ run_spatial_thinning <- function(
   max_deletion_ratio = MAX_DELETION_RATIO,
   quantile_prob     = QUANTILE_PROB
 ) {
-  log_message("Start: spatial thinning (spThin)...")
+  log_info("Start: spatial thinning (spThin)...")
 
-  # 按年份、物种、经纬度去除完全重复的记录
   df_thin <- dplyr::distinct(
     df_clean,
     .data[[year_col]], .data[[species_col]], .data[[lon]], .data[[lat]],
     .keep_all = TRUE
   )
-  log_message("After deduplication by year-species-lon-lat: {nrow(df_thin)} records")
+  log_info("After deduplication by year-species-lon-lat: {nrow(df_thin)} records")
 
-  # 基于物种记录数的分位数计算动态阈值
   threshold <- get_thin_threshold(df_thin, quantile_prob = quantile_prob)
 
-  # 统计每个物种的总记录数并筛选出符合阈值的物种
   species_counts <- df_thin |>
     dplyr::count(.data[[species_col]], name = "record_count") |>
     dplyr::filter(record_count >= threshold)
 
-  # 若无符合阈值的物种，直接返回去重后的数据
   if (nrow(species_counts) == 0) {
-    log_message("No species meet threshold, returning deduplicated data as-is")
+    log_info("No species meet threshold, returning deduplicated data as-is")
     return(df_thin)
   }
 
-  # 对符合阈值的物种生成 year × species 任务队列
   task_queue <- df_thin |>
     dplyr::filter(.data[[species_col]] %in% species_counts[[species_col]]) |>
     dplyr::count(.data[[year_col]], .data[[species_col]]) |>
     dplyr::rename(year = !!rlang::sym(year_col), species = !!rlang::sym(species_col))
 
-  log_message("Task queue: {nrow(task_queue)} year-species combinations")
+  log_info("Task queue: {nrow(task_queue)} year-species combinations")
 
-  # 识别不符合阈值的低频物种数据
   skipped_data <- df_thin |>
     dplyr::filter(!.data[[species_col]] %in% species_counts[[species_col]])
 
-  # 记录被跳过的数据统计信息，无数据则设为NULL
   if (nrow(skipped_data) > 0) {
     n_skipped_sp <- dplyr::n_distinct(skipped_data[[species_col]])
-    log_message("Skipped {nrow(skipped_data)} records from {n_skipped_sp} low-record species")
+    log_info("Skipped {nrow(skipped_data)} records from {n_skipped_sp} low-record species")
   } else {
     skipped_data <- NULL
   }
 
-  # 使用多进程并行处理每个年份×物种组合的spThin稀疏化
-  log_message("Parallel processing {nrow(task_queue)} tasks with {n_workers} workers...")
+  log_info("Parallel processing {nrow(task_queue)} tasks with {n_workers} workers...")
   chunk_results <- parallel::mclapply(
     seq_len(nrow(task_queue)),
     function(j) {
@@ -612,7 +595,7 @@ run_spatial_thinning <- function(
 
   # 若无有效结果则回退到去重后的原始数据并清理内存
   if (is.null(result) || nrow(result) == 0) {
-    log_message("No valid data after spThin, returning deduplicated data as fallback", level = "WARN")
+    log_warn("No valid data after spThin, returning deduplicated data as fallback")
     return(df_thin)
   }
 
@@ -632,11 +615,10 @@ run_spatial_thinning <- function(
 # 3. 加载 IUCN 物种范围（仅一次，所有文件共用）
 # 4. 逐个文件读取、处理、输出
 
-log_message("Starting GBIF data cleaning using CoordinateCleaner...")
+log_info("Starting GBIF data cleaning using CoordinateCleaner...")
 
-# 获取输入目录中所有 parquet 文件
 parquet_files <- list.files(INPUT_DIR, pattern = "\\.parquet$", full.names = TRUE)
-log_message(glue::glue("Found {length(parquet_files)} parquet files in {INPUT_DIR}"))
+log_info("Found {length(parquet_files)} parquet files in {INPUT_DIR}")
 
 if (length(parquet_files) == 0) {
   stop(glue::glue("No parquet files found in {INPUT_DIR}"))
@@ -651,8 +633,9 @@ candidate_species_keys <- load_candidate_species_keys(CANDIDATE_SPECIES_FILE)
 seas_ref_preloaded <- load_seas_reference(scale = 50)
 
 # 计算总文件数，打印处理计划
-n_files <- length(parquet_files)
-log_message(glue::glue("Total files to process: {n_files}"))
+# n_files <- length(parquet_files)
+n_files <- 1
+log_info("Total files to process: {n_files}")
 
 # 逐文件处理
 for (i in seq_len(n_files)) {
@@ -666,7 +649,7 @@ for (i in seq_len(n_files)) {
     next
   }
 
-  log_message(glue::glue("Processing file {i} / {n_files} : {basename(input_file)}"))
+  log_info("Processing file {i} / {n_files} : {basename(input_file)}")
 
   # 读取 parquet 文件，先按候选物种过滤，再预处理
   df <- arrow::read_parquet(input_file) |>
@@ -679,7 +662,7 @@ for (i in seq_len(n_files)) {
         species_col = SPECIES_COL,
         max_uncertainty_m = MAX_UNCERTAINTY
     )
-  log_message(glue::glue("Input records after species filter: {nrow(df)}"))
+  log_info("Input records after species filter: {nrow(df)}")
 
   # 执行清洗步骤 1: 综合坐标清洗
   df_clean <- run_coordinate_cleaning(
@@ -716,7 +699,8 @@ for (i in seq_len(n_files)) {
     df = df_clean,
     lon = LON,
     lat = LAT,
-    dataset_col = DATASET_COL
+    dataset_col = DATASET_COL,
+    test_dataset = TEST_DATASET
   )
 
   # 执行清洗步骤 5: spThin 空间稀疏化
@@ -740,4 +724,4 @@ for (i in seq_len(n_files)) {
   arrow::write_parquet(df_output, out_path)
 }
 
-log_message("GBIF data cleaning completed!")
+log_info("GBIF data cleaning completed!")
