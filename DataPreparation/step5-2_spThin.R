@@ -84,11 +84,13 @@ get_thin_threshold <- function(df, spec_col = SPEC_COL) {
 
   threshold <- as.numeric(stats::quantile(counts, probs = 0.99, names = FALSE))
 
-  num_species_above <- sum(counts >= threshold)
-  total_species <- length(counts)
+  species_stats <- dplyr::tibble(
+    total_species = length(counts),
+    num_species_above = sum(counts >= threshold)
+  )
 
   log_message(glue::glue(
-    "Dynamic threshold (99th pct): {threshold} records ({num_species_above} / {total_species} species will be thinned)"
+    "Dynamic threshold (99th pct): {threshold} records ({species_stats$num_species_above} / {species_stats$total_species} species will be thinned)"
   ))
 
   threshold
@@ -159,20 +161,23 @@ dir.create(OUT_DIR, recursive = TRUE, showWarnings = FALSE)
 log_message("Starting spThin file-by-file processing...")
 
 # 列出输入目录的所有 parquet 文件
-input_files <- list.files(INPUT_DIR, pattern = "\\.parquet$", full.names = TRUE)
+parquet_files <- Sys.glob(file.path(INPUT_DIR, "*.parquet"))
 
-if (length(input_files) == 0) {
+if (length(parquet_files) == 0) {
   stop(glue::glue("No parquet files found in {INPUT_DIR}"))
 }
 
-log_message(glue::glue("Found {length(input_files)} input files to process"))
+n_files <- length(parquet_files)
+log_message(glue::glue("Found {n_files} input parquet files to process"))
 
 # 逐文件迭代处理
-for (input_file in input_files) {
+for (i in seq_len(n_files)) {
+  input_file <- parquet_files[i]
   input_basename <- basename(input_file)
-  output_file <- file.path(OUT_DIR, input_basename)
+  base_name <- tools::file_path_sans_ext(input_basename)
+  output_file <- file.path(OUT_DIR, paste0(base_name, ".parquet"))
 
-  log_message(glue::glue("Processing file: {input_basename}"))
+  log_message(glue::glue("Processing file {i} / {n_files}: {input_basename}"))
 
   # 检查输出文件是否已存在且有效
   check_status <- check_output_file(output_file)
