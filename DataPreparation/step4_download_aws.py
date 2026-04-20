@@ -42,8 +42,8 @@ OUTPUT_DIR = DATA_DIR / "GBIF_download"
 ISO_COUNTRY_CSV = DATA_DIR / "ISO_3166-1_alpha-2.csv"
 
 # S3存储桶链接
-REGION = "us-east-1"
-BUCKET = "gbif-open-data-us-east-1"
+REGION = "ap-southeast-2"
+BUCKET = "gbif-open-data-ap-southeast-2"
 OCCURRENCE_PREFIX = "occurrence/"
 
 # 运行设置
@@ -236,7 +236,11 @@ def execute_query(
 
 
 def should_skip_existing_output(path: Path) -> bool:
-    """Return True when a valid existing output should be kept and skipped."""
+    """Return True when a valid existing output should be kept and skipped.
+    
+    Uses pandas to read parquet files and verify they contain valid data.
+    Deletes files that cannot be read or are empty.
+    """
     if not path.exists():
         return False
 
@@ -245,7 +249,18 @@ def should_skip_existing_output(path: Path) -> bool:
         path.unlink()
         return False
 
-    return True
+    try:
+        df = pd.read_parquet(path)
+        if df.empty:
+            logger.warning("Found empty parquet file (no rows), removing and rerunning: %s", path.name)
+            path.unlink()
+            return False
+        logger.info("Verified valid parquet file: %s (rows=%d)", path.name, len(df))
+        return True
+    except Exception as e:
+        logger.warning("Failed to read parquet file, removing and rerunning: %s - error: %s", path.name, str(e))
+        path.unlink()
+        return False
 
 
 def _slugify_continent(continent: str) -> str:
@@ -328,6 +343,7 @@ def main() -> None:
         for task_index, (year, continent) in enumerate(tasks, start=1):
             try:
                 output_path = OUTPUT_DIR / f"{_slugify_continent(continent)}_{year}.parquet"
+                
                 # 已有有效文件则跳过，空文件会在检查函数中被删除后重跑。
                 if should_skip_existing_output(output_path):
                     logger.info(
@@ -337,6 +353,8 @@ def main() -> None:
                         output_path.name,
                     )
                     continue
+                
+                # 打印任务信息
                 logger.info(
                     "Task %s/%s: year=%s continent=%s output=%s",
                     task_index,
@@ -345,6 +363,7 @@ def main() -> None:
                     continent,
                     output_path.name,
                 )
+
                 # 执行筛选查询并导出单个任务 parquet 文件。
                 execute_query(
                     con=con,
@@ -353,7 +372,6 @@ def main() -> None:
                     country_codes=continent_codes[continent],
                     output_path=output_path,
                 )
-
                 if not output_path.exists():
                     logger.warning("No output produced for year=%s continent=%s", year, continent)
                     continue

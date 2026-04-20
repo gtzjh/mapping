@@ -4,7 +4,7 @@ import pandas as pd
 
 
 def main() -> None:
-    parquet_path = Path("data/GBIF_download/europe_2024.parquet")
+    parquet_path = Path("data/GBIF_download/europe_2022.parquet")
     df = pd.read_parquet(parquet_path)
     df.dropna(inplace=True)
     print(df.info(show_counts=True))
