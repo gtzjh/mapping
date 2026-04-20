@@ -1,3 +1,24 @@
+"""
+从 AWS S3 GBIF 数据源下载并筛选维管植物出现记录。
+
+模块功能：
+    从 AWS S3 GBIF 开放数据中下载指定年份和大陆的维管植物（Tracheophyta）出现记录，
+    按年份和大陆并行处理，输出为 Parquet 文件。
+    筛选条件：维管植物、人类观测、坐标精度≤MAX_COORDINATE_UNCERTAINTY、无地理位置错误。
+
+主要参数调整（代码第25-62行）：
+    - YEAR_MIN, YEAR_MAX: 数据年份范围（默认 2020-2024）
+    - SNAPSHOT_DATE: GBIF 快照日期（格式 YYYY-MM-DD，None 则自动检测最新快照）
+    - CONTINENT_LIST: 处理的大陆列表（默认全6个大陆）
+    - MAX_COORDINATE_UNCERTAINTY: 坐标精度阈值（默认 10 米）
+    - THREADS: DuckDB 并行线程数（默认 16）
+    - MEMORY_LIMIT: 内存限制（默认 "12GB"）
+    - USE_PROXY, PROXY_URL: 代理设置（网络受限时调整）
+
+输出：
+    所有结果存储在 data/GBIF_download/ 目录，格式为 {continent}_{year}.parquet。
+"""
+
 import logging
 import os
 import re

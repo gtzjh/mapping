@@ -1,6 +1,26 @@
-# 使用 `CoordinateCleaner` 对 GBIF occurrence 点位做坐标清洗
-# 这个包还有一些其他功能还没有发掘
-# https://cran.r-project.org/web/packages/CoordinateCleaner/refman/CoordinateCleaner.html
+################################################################################
+# 模块：GBIF 坐标质量清洗
+################################################################################
+#
+# 功能说明：
+#   - 对 GBIF 物种分布点位进行多阶段坐标质量检查与清洗
+#   - 批量处理 parquet 格式的 GBIF 原始数据文件
+#
+# 清洗流程：
+#   1. 数据预处理：剔除缺失经纬度、无效坐标、过大不确定性的记录
+#   2. 综合坐标检查：异常值、重复、机构坐标、零值等多项检验
+#   3. IUCN 范围检查：验证坐标是否落在物种已知分布范围内
+#   4. 海陆/质心检查：排除海洋坐标与明显的质心位置
+#   5. 数据集异常检查：识别周期性错误模式与数据采集异常
+#
+# 参考文档：
+#   https://cran.r-project.org/web/packages/CoordinateCleaner/refman/CoordinateCleaner.html
+#
+# 输入数据：data/GBIF_download/*.parquet
+# 输出数据：data/GBIF_CoordinateCleaner/*.parquet
+#   命名规则：保留输入文件的基础名称，输出格式为 .parquet
+#   例如：input.parquet → input.parquet（内容已清洗）
+################################################################################
 
 
 library(CoordinateCleaner)
