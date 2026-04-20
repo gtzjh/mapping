@@ -1,4 +1,4 @@
-"""Step 5-3：为清洗后的 GBIF 数据每行生成稳定 id，再分批导出为 parquet（文件名按内容哈希命名）。"""
+"""为清洗后的 GBIF 数据每行生成稳定 id，再分批导出为 parquet（文件名按内容哈希命名）。"""
 
 from pathlib import Path
 import logging
@@ -10,7 +10,7 @@ import pandas as pd
 
 PROJECT_ROOT = Path(__file__).resolve().parent.parent
 TARGET_DIR = PROJECT_ROOT / "data" / "GBIF_cleaned"
-OUTPUT_DIR = PROJECT_ROOT / "data" / "GBIF_cleaned_set_index"
+OUTPUT_DIR = PROJECT_ROOT / "data" / "GBIF_cleaned_formatted"
 ID_COLUMN = "id"
 BATCH_SIZE = 5_000_000  # 导出的文件差不多就是100-200MB之间
 

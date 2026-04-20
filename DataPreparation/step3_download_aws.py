@@ -17,6 +17,10 @@
 
 输出：
     所有结果存储在 data/GBIF_download/ 目录，格式为 {continent}_{year}.parquet。
+
+建议：
+    使用AWS的悉尼存储桶，挂日本的节点，速度最快最稳
+    因为日本的节点相对稳定，同时日本拥有亚洲地区通往悉尼最快的海底光缆
 """
 
 import logging
