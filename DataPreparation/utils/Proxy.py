@@ -1,11 +1,18 @@
-"""
-小象代理的隧道代理（动态转发）
-https://www.xiaoxiangdaili.com/tunnel-dynamic
-"""
+"""Load Xiaoxiang proxy settings from module-level default values."""
 
-import os
-import yaml
 import requests
+
+
+DEFAULT_PROXY_URLS = {
+    "dynamic": (
+        "http://1362372820558303232:uE8kb07X@"
+        "http-dynamic-S02.xiaoxiangdaili.com:10030"
+    ),
+    "short": (
+        "http://1362083351628238848:tXGaoQSX@"
+        "http-short.xiaoxiangdaili.com:10010"
+    ),
+}
 
 
 def _test_proxy(proxies):
@@ -30,6 +37,13 @@ def _test_proxy(proxies):
         return None
 
 
+def _build_proxy_url(mode: str) -> str:
+    """Build a proxy URL from module defaults for the requested mode."""
+    if mode not in DEFAULT_PROXY_URLS:
+        raise ValueError("[Proxy] Invalid mode. Use 'dynamic' or 'short'.")
+    return DEFAULT_PROXY_URLS[mode]
+
+
 def get_proxies(mode: str = "dynamic") -> dict:
     """
     获取代理配置
@@ -37,30 +51,8 @@ def get_proxies(mode: str = "dynamic") -> dict:
     Returns:
         dict: 包含 http 和 https 代理配置的字典
     """
-    config_path = os.path.join(os.path.dirname(os.path.dirname(__file__)), 'config.yml')
-    with open(config_path, 'r', encoding='utf-8') as f:
-        config = yaml.safe_load(f)
+    proxyMeta = _build_proxy_url(mode)
 
-    proxy_key_map = {
-        "dynamic": "proxy_dynamic",
-        "short": "proxy_short",
-    }
-    if mode not in proxy_key_map:
-        raise ValueError("[Proxy] Invalid mode. Use 'dynamic' or 'short'.")
-
-    proxy_config = config[proxy_key_map[mode]]
-    PROXY_HOST = proxy_config['host']
-    PROXY_PORT = proxy_config['port']
-    PROXY_USERNAME = proxy_config['username']
-    PROXY_PWD = proxy_config['password']
-    
-    proxyMeta = "http://%(user)s:%(pass)s@%(host)s:%(port)s" % {
-        "host": PROXY_HOST,
-        "port": PROXY_PORT,
-        "user": PROXY_USERNAME,
-        "pass": PROXY_PWD,
-    }
-    
     return {
         'http': proxyMeta,
         'https': proxyMeta,

@@ -1,39 +1,15 @@
 ################################################################################
 # 模块：GBIF 候选物种筛选 + 坐标质量清洗 + 空间稀疏化 (spThin)
-################################################################################
-#
-# 功能说明：
-#   - 按候选物种 speciesKey 提前过滤，缩减后续处理的数据量
-#   - 对 GBIF 物种分布点位进行多阶段坐标质量检查与清洗
-#   - 批量处理 parquet 格式的 GBIF 原始数据文件
-#   - 对清洗后的数据进行空间稀疏化处理
-#
-# 清洗流程：
-#   0. 候选物种过滤：仅保留 candidate_species.parquet 中的目标物种记录
-#   1. 数据预处理：剔除缺失经纬度、无效坐标、过大不确定性的记录
-#   2. 综合坐标检查：异常值、重复、机构坐标、零值等多项检验
-#   3. IUCN 范围检查：验证坐标是否落在物种已知分布范围内
-#   4. 海陆/质心检查：排除海洋坐标与明显的质心位置
-#   5. 数据集异常检查：识别周期性错误模式与数据采集异常
-#   6. spThin 空间稀疏化：按年份×物种进行空间稀疏化，去除空间冗余
-#
-# 参考文档：
-#   https://cran.r-project.org/web/packages/CoordinateCleaner/refman/CoordinateCleaner.html
-#   https://cran.r-project.org/web/packages/spThin/refman/spThin.html
-#
-# 输入数据：data/GBIF_download/*.parquet
-#           data/candidate_species.parquet（候选物种列表）
-# 输出数据：data/GBIF_cleaned/*.parquet
-#   命名规则：保留输入文件的基础名称，输出格式为 .parquet
-#   例如：input.parquet → input.parquet（内容已筛选、清洗并进行了 spThin 稀疏化）
-#
-# 注意：
-# - IUCN检查先不做
-# - 数据集检查中的 periodicity 先不做，因为如果某一些数据集的记录数量非常少。更加建议对庞大的数据集（比如全球的某个年份的数据）来做
-# - "seas" 和 "centroids" 这两个检查的处理效率很低，建议改为分批次，并调用多核心进行
-# - spThin如果并行的进程数设置太高，容易被系统杀掉，导致失败。
-# - spThin最好还是对全球的数据来做，不要像现在这样只对 99% 分位数以上的物种来做，现在只是妥协
-# - "seas" 检查可以考虑用 10m 的空间要素，但是可能要考虑运行时间
+# 流程：读取 data/GBIF_download/*.parquet -> 按 candidate speciesKey 过滤 ->
+# prepare_input -> 坐标清洗 -> 数据集检查 -> spThin -> 输出 data/GBIF_cleaned/*.parquet。
+# 参考文档：CoordinateCleaner、spThin 官方文档。
+# 输入目录和命名：data/GBIF_download/*.parquet，data/candidate_species.parquet。
+# 输出目录和命名：data/GBIF_cleaned/*.parquet，输出文件名沿用输入文件基础名。
+# 参数设置：模块顶部可调整列名、MAX_UNCERTAINTY、TEST1/TEST2、TEST_DATASET、
+# N_WORKERS、THIN_PAR、REPS、MAX_DELETION_RATIO、QUANTILE_PROB、
+# SEA_REF_SCALE 以及坐标清洗半径参数。
+# 注意事项：IUCN 检查当前默认不执行；periodicity 默认不执行；`seas`/`centroids`
+# 计算较慢；spThin 并发过高可能被系统杀掉；修改代码后需同步检查本注释是否仍与实际流程一致。
 ################################################################################
 
 
@@ -65,6 +41,11 @@ MAX_UNCERTAINTY <- 10  # 最大坐标不确定性（米）
 TEST1 <- c("aohi", "dupl", "equal", "gbif", "institutions", "zeros")  # 综合坐标清洗测试
 TEST2 <- c("seas", "centroids")  # 海陆/质心清洗测试
 TEST_DATASET <- c("ddmm")  # 数据集检查测试：可选 "ddmm"、"periodicity" 或两者都选
+SEA_REF_SCALE <- 50  # Natural Earth 海陆参考数据分辨率
+CLEAN_CENTROIDS_RAD <- 1000  # CoordinateCleaner centroids 半径
+CLEAN_INST_RAD <- 100  # CoordinateCleaner institutions 半径
+CLEAN_ZEROS_RAD <- 0.5  # CoordinateCleaner zeros 半径
+CLEAN_AOHI_RAD <- 10000  # CoordinateCleaner aohi 半径
 
 # spThin 相关参数
 YEAR_COL        <- "year"        # 记录年份信息对应的列
@@ -114,7 +95,7 @@ load_iucn_ranges <- function(data_dir) {
 #
 # 返回：
 #   terra::SpatVector 对象，包含全球陆地范围信息
-load_seas_reference <- function(scale = 50) {
+load_seas_reference <- function(scale = SEA_REF_SCALE) {
   log_info("Loading seas reference data from Natural Earth...")
   seas_ref <- terra::vect(
     rnaturalearth::ne_download(
@@ -229,7 +210,7 @@ prepare_input <- function(
   lat = "decimalLatitude",
   uncertainty_col = "coordinateUncertaintyInMeters",
   species_col = "species",
-  max_uncertainty_m = 10
+  max_uncertainty_m = MAX_UNCERTAINTY
 ) {
   log_info("Start: Input data preprocessing")
 
@@ -282,7 +263,11 @@ run_coordinate_cleaning <- function(
   lon = "decimalLongitude",
   lat = "decimalLatitude",
   species_col = "species",
-  countries_col = "countryCode"
+  countries_col = "countryCode",
+  centroids_rad = CLEAN_CENTROIDS_RAD,
+  inst_rad = CLEAN_INST_RAD,
+  zeros_rad = CLEAN_ZEROS_RAD,
+  aohi_rad = CLEAN_AOHI_RAD
 ) {
   log_info("Start: Coordinate cleaning (clean_coordinates)")
   n_in <- nrow(df)
@@ -293,10 +278,10 @@ run_coordinate_cleaning <- function(
     species = species_col,
     countries = countries_col,
     tests = tests,
-    centroids_rad = 1000,
-    inst_rad = 100,
-    zeros_rad = 0.5,
-    aohi_rad = 10000,
+    centroids_rad = centroids_rad,
+    inst_rad = inst_rad,
+    zeros_rad = zeros_rad,
+    aohi_rad = aohi_rad,
     seas_ref = seas_ref,
     value = "clean",
     verbose = FALSE
@@ -634,7 +619,7 @@ dir.create(SPTHIN_OUTPUT_DIR, recursive = TRUE, showWarnings = FALSE)
 # 加载候选物种 speciesKey、IUCN 物种范围、海洋范围（均只加载一次，所有文件共用）
 candidate_species_keys <- load_candidate_species_keys(CANDIDATE_SPECIES_FILE)
 # iucn_ranges <- load_iucn_ranges(IUCN_DATA_DIR)
-seas_ref_preloaded <- load_seas_reference(scale = 50)
+seas_ref_preloaded <- load_seas_reference(scale = SEA_REF_SCALE)
 
 # 计算总文件数，打印处理计划
 n_files <- length(parquet_files)
