@@ -67,7 +67,7 @@ TEST2 <- c("seas", "centroids")  # 海陆/质心清洗测试
 TEST_DATASET <- c("ddmm")  # 数据集检查测试：可选 "ddmm"、"periodicity" 或两者都选
 
 # spThin 相关参数
-YEAR_COL        <- "year"
+YEAR_COL        <- "year"        # 记录年份信息对应的列
 SPTHIN_LAT_COL  <- "Latitude"    # spThin 返回列名（包内固定，不用改）
 SPTHIN_LONG_COL <- "Longitude"   # spThin 返回列名（包内固定，不用改）
 N_WORKERS       <- 6             # 并行工作进程数
@@ -325,7 +325,7 @@ run_coordinate_cleaning <- function(
 #   dataset_col: 数据集键列名
 #   test_dataset: 要运行的测试类型。可选值：
 #     - "ddmm": 测试 degree-minute 到 decimal-degree 的转换错误
-#     - "periodicity": 测试数据中的周期性模式（栅格化采样）
+#     - "periodicity": 识别数据中由于栅格化采样导致的坐标出现周期性模式
 #     - c("ddmm", "periodicity"): 同时运行两种测试（默认）
 #
 # 返回：
