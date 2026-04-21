@@ -10,7 +10,7 @@ import pandas as pd
 
 PROJECT_ROOT = Path(__file__).resolve().parent.parent
 TARGET_DIR = PROJECT_ROOT / "data" / "GBIF_cleaned"
-OUTPUT_DIR = PROJECT_ROOT / "data" / "GBIF_cleaned_formatted"
+OUTPUT_DIR = PROJECT_ROOT / "data" / "GBIF_formatted"
 ID_COLUMN = "id"
 BATCH_SIZE = 5_000_000  # 导出的文件差不多就是100-200MB之间
 

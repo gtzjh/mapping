@@ -18,9 +18,10 @@ DEFAULT_CHUNK_DIR_CANDIDATES = [
 DEFAULT_GSE_CSV_PATH = PROJECT_ROOT / "data" / "GSE.csv"
 EMBEDDING_FEATURE_COLUMNS = [f"A{i:02d}" for i in range(64)]
 EXTRA_FEATURE_COLUMNS = [
-    "landsat_evi_p95", 
-    # "landsat_bai", 
-    "dynamic_world_label"
+    "EVI",
+    # "BAI",
+    "LAND",
+    "DEM",
     ]
 FEATURE_COLUMNS = EMBEDDING_FEATURE_COLUMNS + EXTRA_FEATURE_COLUMNS
 COORDINATE_COLUMNS = ["latitude", "longitude"]

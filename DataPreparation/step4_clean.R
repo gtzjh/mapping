@@ -30,6 +30,10 @@
 # 注意：
 # - IUCN检查先不做
 # - 数据集检查中的 periodicity 先不做，因为如果某一些数据集的记录数量非常少。更加建议对庞大的数据集（比如全球的某个年份的数据）来做
+# - "seas" 和 "centroids" 这两个检查的处理效率很低，建议改为分批次，并调用多核心进行
+# - spThin如果并行的进程数设置太高，容易被系统杀掉，导致失败。
+# - spThin最好还是对全球的数据来做，不要像现在这样只对 99% 分位数以上的物种来做，现在只是妥协
+# - "seas" 检查可以考虑用 10m 的空间要素，但是可能要考虑运行时间
 ################################################################################
 
 
@@ -615,7 +619,7 @@ run_spatial_thinning <- function(
 # 3. 加载 IUCN 物种范围（仅一次，所有文件共用）
 # 4. 逐个文件读取、处理、输出
 
-log_info("\n\nStarting GBIF data cleaning using CoordinateCleaner...")
+log_info("Starting GBIF data cleaning using CoordinateCleaner...")
 
 parquet_files <- list.files(INPUT_DIR, pattern = "\\.parquet$", full.names = TRUE)
 log_info("Found {length(parquet_files)} parquet files in {INPUT_DIR}")
@@ -648,6 +652,7 @@ for (i in seq_len(n_files)) {
     next
   }
 
+  cat("\n")
   log_info("Processing file {i} / {n_files} : {basename(input_file)}")
 
   # 读取 parquet 文件，先按候选物种过滤，再预处理
@@ -730,6 +735,7 @@ for (i in seq_len(n_files)) {
   if (pct_difference > 75) {
     log_warn("[{basename(input_file)}] WARNING: Data loss exceeds 75% ({pct_difference}% removed). Please review the cleaning process!")
   }
+  cat("\n")
   
   # 写出结果（out_path 已在循环开头定义）
   arrow::write_parquet(df_output, out_path)

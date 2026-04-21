@@ -4,7 +4,7 @@ import pandas as pd
 
 
 def main() -> None:
-    parquet_path = Path("data/GBIF_download/europe_2022.parquet")
+    parquet_path = Path("data/GBIF_cleaned/asia_2020.parquet")
     df = pd.read_parquet(parquet_path)
     df.dropna(inplace=True)
     print(df.info(show_counts=True))
@@ -13,8 +13,8 @@ def main() -> None:
     with pd.option_context("display.float_format", "{:.3f}".format):
         print(df.describe())
     # 统计一下specieskey中的唯一值
-    # unique = df["species"].dropna().unique()
-    # print(f"Unique specieskey count: {len(unique)}")
+    unique = df["species"].dropna().unique()
+    print(f"Unique specieskey count: {len(unique)}")
 
 
 if __name__ == "__main__":
