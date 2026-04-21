@@ -615,7 +615,7 @@ run_spatial_thinning <- function(
 # 3. 加载 IUCN 物种范围（仅一次，所有文件共用）
 # 4. 逐个文件读取、处理、输出
 
-log_info("Starting GBIF data cleaning using CoordinateCleaner...")
+log_info("\n\nStarting GBIF data cleaning using CoordinateCleaner...")
 
 parquet_files <- list.files(INPUT_DIR, pattern = "\\.parquet$", full.names = TRUE)
 log_info("Found {length(parquet_files)} parquet files in {INPUT_DIR}")
@@ -719,8 +719,18 @@ for (i in seq_len(n_files)) {
     quantile_prob = QUANTILE_PROB
   )
 
+  # 对比清洗前后数据的差异
+  n_before_clean <- nrow(df)  # 清洗前的行数
+  n_after_clean <- nrow(df_output)  # 清洗后的行数
+  n_difference <- n_before_clean - n_after_clean
+  pct_difference <- if (n_before_clean > 0) round(100 * n_difference / n_before_clean, 2) else 0
+  
+  log_info("[{basename(input_file)}] Data cleaning summary: Before: {n_before_clean} | After: {n_after_clean} | Removed: {n_difference} ({pct_difference}%)")
+  
+  if (pct_difference > 75) {
+    log_warn("[{basename(input_file)}] WARNING: Data loss exceeds 75% ({pct_difference}% removed). Please review the cleaning process!")
+  }
+  
   # 写出结果（out_path 已在循环开头定义）
   arrow::write_parquet(df_output, out_path)
 }
-
-log_info("GBIF data cleaning completed!")
