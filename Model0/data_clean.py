@@ -3,10 +3,8 @@
 数据清洗阶段依次执行以下操作：
 1. 读取全量原始观测数据。
 2. 按年份筛选记录。
-3. 按坐标不确定性筛选记录。
-4. 删除波段列和坐标列中存在空值的记录。
-5. 通过空间连接补充生态区域字段。
-6. 可选地补充国家/大洲字段并按大洲或国家筛选。
+3. 通过空间连接补充生态区域字段。
+4. 可选地补充国家/大洲字段并按大洲或国家筛选。
 """
 
 from pathlib import Path
@@ -158,37 +156,6 @@ def attach_ecoregion_fields_by_spatial_join(
     )
 
 
-def filter_by_coordinate_uncertainty(
-    data: pd.DataFrame,
-    max_uncertainty: float = 10.0,
-) -> pd.DataFrame:
-    """按坐标不确定性筛选记录。"""
-    logger.info("开始执行: 坐标不确定性筛选")
-    if max_uncertainty < 0:
-        raise ValueError(
-            f"max_uncertainty 必须为非负数，当前值: {max_uncertainty}"
-        )
-
-    if 'coordinateUncertaintyInMeters' not in data.columns:
-        logger.warning("数据中没有 coordinateUncertaintyInMeters 字段，跳过此筛选")
-        return data
-
-    before_count = len(data)
-    result = data[
-        data['coordinateUncertaintyInMeters'].notna()
-        & (data['coordinateUncertaintyInMeters'] >= 0.0)
-        & (data['coordinateUncertaintyInMeters'] <= max_uncertainty)
-    ].copy()
-
-    after_count = len(result)
-    removed_count = before_count - after_count
-    logger.info(
-        f"筛选坐标不确定性 0 ≤ uncertainty ≤ {max_uncertainty}m: "
-        f"删除 {removed_count} 条，剩余 {after_count} 条"
-    )
-    return result
-
-
 def filter_by_year(
     data: pd.DataFrame,
     years: int | tuple[int, ...] | list[int] = (2017, 2024),
@@ -224,31 +191,6 @@ def filter_by_year(
     display_years = ", ".join(map(str, sorted(set(year_values))))
     logger.info(
         f"筛选年份 [{display_years}]: 删除 {removed_count} 条，"
-        f"剩余 {after_count} 条"
-    )
-    return result
-
-
-def remove_empty_records(data: pd.DataFrame) -> pd.DataFrame:
-    """删除波段列中有任何空值的记录。"""
-    logger.info("开始执行: 删除空值记录")
-    band_columns = [
-        f'{"A"}{i:02d}'
-        for i in range(64)
-    ] + ["latitude", "longitude"]
-
-    check_fields = [col for col in band_columns if col in data.columns]
-    if not check_fields:
-        logger.warning("数据中没有找到波段列（A00-A63），跳过此操作")
-        return data
-
-    before_count = len(data)
-    result = data.dropna(subset=check_fields, how='any').copy()
-
-    after_count = len(result)
-    removed_count = before_count - after_count
-    logger.info(
-        f"删除 {removed_count} 条空记录（检查了 {len(check_fields)} 个波段列），"
         f"剩余 {after_count} 条"
     )
     return result
@@ -365,20 +307,36 @@ def filter_by_biome_names(
     return result
 
 
+def load_data(parquet_dir: str) -> pd.DataFrame:
+    """从指定目录加载单个 parquet 文件。"""
+    parquet_folder = Path(parquet_dir)
+    if not parquet_folder.exists() or not parquet_folder.is_dir():
+        raise FileNotFoundError(f"未找到 parquet 目录: {parquet_folder}")
+
+    first_parquet_path = next(parquet_folder.glob('*.parquet'), None)
+    if first_parquet_path is None:
+        raise FileNotFoundError(f"目录中未找到 parquet 文件: {parquet_folder}")
+
+    data = pd.read_parquet(first_parquet_path)
+    logger.info(
+        "样本加载完成: 文件=%s, 记录数=%s",
+        first_parquet_path,
+        len(data),
+    )
+    return data
+
+
 def clean(
     target_year: int | tuple[int, ...] | list[int] = 2017,
-    max_uncertainty: float = 15.0,
+    parquet_dir: str = 'data/',
     continents: list[str] | None = None,
     region_codes: list[str] | None = None,
     biome_names: str | list[str] | tuple[str, ...] | None = None,
 ) -> pd.DataFrame:
     """数据清洗阶段：加载并清洗全量观测数据。"""
-    all_data = pd.read_csv('data/GSE.csv', encoding='utf-8')
-    logger.info("全量样本加载完成: %s 条记录", len(all_data))
+    all_data = load_data(parquet_dir)
 
     all_data = filter_by_year(all_data, years=target_year)
-    all_data = filter_by_coordinate_uncertainty(all_data, max_uncertainty)
-    all_data = remove_empty_records(all_data)
     all_data = attach_ecoregion_fields_by_spatial_join(all_data)
     all_data = filter_by_biome_names(all_data, biome_names=biome_names)
     if continents or region_codes:

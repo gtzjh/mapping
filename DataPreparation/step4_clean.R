@@ -64,9 +64,9 @@ TEST_DATASET <- c("ddmm")  # 数据集检查测试：可选 "ddmm"、"periodicit
 
 # spThin 相关参数
 YEAR_COL        <- "year"
-SPTHIN_LAT_COL  <- "Latitude"   # spThin 返回列名（包内固定，不用改）
-SPTHIN_LONG_COL <- "Longitude"  # spThin 返回列名（包内固定，不用改）
-N_WORKERS       <- 10            # 并行工作进程数
+SPTHIN_LAT_COL  <- "Latitude"    # spThin 返回列名（包内固定，不用改）
+SPTHIN_LONG_COL <- "Longitude"   # spThin 返回列名（包内固定，不用改）
+N_WORKERS       <- 6             # 并行工作进程数
 THIN_PAR        <- 0.01          # spThin 核心参数：点位间的最小距离（单位：KM）
 REPS            <- 10            # spThin 算法重复次数
 MAX_DELETION_RATIO <- 0.5        # 最大允许删除比例
@@ -633,8 +633,7 @@ candidate_species_keys <- load_candidate_species_keys(CANDIDATE_SPECIES_FILE)
 seas_ref_preloaded <- load_seas_reference(scale = 50)
 
 # 计算总文件数，打印处理计划
-# n_files <- length(parquet_files)
-n_files <- 1
+n_files <- length(parquet_files)
 log_info("Total files to process: {n_files}")
 
 # 逐文件处理
