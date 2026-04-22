@@ -905,16 +905,16 @@ thin_species_year <- function(df_full, y, s, thin_par, reps, lat_col, long_col, 
         )
       )
 
-      # 计算删除比例
+      # 计算删除比例；这里的分母和分子都基于去重后的唯一坐标点
       deletion_ratio <- (nrow(df_species_year) - nrow(thinned_df_joined)) / nrow(df_species_year)
       
       # 如果删除的比例过高，将被判定为异常，就不保留结果
       if (deletion_ratio > max_deletion_ratio) {
-        log_warn("[{y}] {round(deletion_ratio * 100, 2)}% records deleted for {s} (exceeds threshold {round(max_deletion_ratio * 100, 2)}%). Keeping original data.")
+        log_warn("[{y}] spThin removed {round(deletion_ratio * 100, 2)}% of deduplicated unique-coordinate rows for {s} (exceeds threshold {round(max_deletion_ratio * 100, 2)}%). Keeping original deduplicated data for this group.")
         return(df_species_year)
       }
 
-      log_info("[{y}] {round(deletion_ratio * 100, 2)}% records deleted for {s}, remaining: {nrow(thinned_df_joined)}")
+      log_info("[{y}] spThin removed {round(deletion_ratio * 100, 2)}% of deduplicated unique-coordinate rows for {s}; remaining unique-coordinate rows: {nrow(thinned_df_joined)}")
       thinned_df_joined
     },
     error = function(e) {
@@ -966,7 +966,8 @@ run_spatial_thinning <- function(
     .data[[year_col]], .data[[species_col]], .data[[lon]], .data[[lat]],
     .keep_all = TRUE
   )
-  log_info("After deduplication by year-species-lon-lat: {nrow(df_thin)} records")
+  log_filter_step("deduplicate_year_species_lon_lat", nrow(df_clean), nrow(df_thin))
+  log_info("Deduplication keeps the first row for each unique year-species-lon-lat key; all subsequent spThin metrics in this function are based on deduplicated unique-coordinate rows.")
 
   if (nrow(df_thin) == 0) {
     log_info("No data remaining after deduplication")
@@ -980,7 +981,7 @@ run_spatial_thinning <- function(
     dplyr::filter(record_count >= threshold)
 
   if (nrow(species_counts) == 0) {
-    log_info("No species meet threshold, returning deduplicated data as-is")
+    log_info("No species meet threshold, returning deduplicated unique-coordinate data as-is")
     return(df_thin)
   }
 
@@ -996,7 +997,7 @@ run_spatial_thinning <- function(
 
   if (nrow(skipped_data) > 0) {
     n_skipped_sp <- dplyr::n_distinct(skipped_data[[species_col]])
-    log_info("Skipped {nrow(skipped_data)} records from {n_skipped_sp} low-record species")
+    log_info("Skipped {nrow(skipped_data)} deduplicated unique-coordinate rows from {n_skipped_sp} low-record species")
   } else {
     skipped_data <- NULL
   }
@@ -1025,15 +1026,15 @@ run_spatial_thinning <- function(
     NULL
   }
 
-  # 合并稀疏化后的数据与被跳过的低频物种数据
+  # 合并稀疏化后的唯一坐标点数据与被跳过的低频物种唯一坐标点数据
   result <- dplyr::bind_rows(
     thinned_data,
     skipped_data
   )
 
-  # 若无有效结果则回退到去重后的原始数据并清理内存
+  # 若无有效结果则回退到去重后的唯一坐标点数据并清理内存
   if (is.null(result) || nrow(result) == 0) {
-    log_warn("No valid data after spThin, returning deduplicated data as fallback")
+    log_warn("No valid data after spThin, returning deduplicated unique-coordinate data as fallback")
     return(df_thin)
   }
 

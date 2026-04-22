@@ -1,3 +1,4 @@
+import math
 from typing import Any
 
 import ee
@@ -6,28 +7,55 @@ import pandas as pd
 from step6_sub_gee_composite import sample_composite
 
 
-CANONICAL_ID_COLUMN = "record_id"
-CANONICAL_YEAR_COLUMN = "year"
-CANONICAL_LATITUDE_COLUMN = "latitude"
-CANONICAL_LONGITUDE_COLUMN = "longitude"
 CHUNK_BOUNDS_BUFFER_DEGREES = 0.1
+
+
+def _normalize_and_validate_index_column(
+    index_series: pd.Series,
+    *,
+    column_name: str,
+) -> pd.Series:
+    """将索引列规范为字符串，并校验其非空且唯一。"""
+    normalized_index = index_series.astype("string").str.strip()
+    missing_mask = normalized_index.isna() | normalized_index.eq("")
+    if missing_mask.any():
+        missing_count = int(missing_mask.sum())
+        raise ValueError(f"索引列 {column_name!r} 存在 {missing_count} 个缺失或空白值")
+
+    duplicate_values = normalized_index[
+        normalized_index.duplicated(keep=False)
+    ].drop_duplicates()
+    if not duplicate_values.empty:
+        duplicate_preview = ", ".join(repr(value) for value in duplicate_values.iloc[:5])
+        raise ValueError(
+            f"索引列 {column_name!r} 不是唯一键，存在重复值: {duplicate_preview}"
+        )
+    return normalized_index
+
+
+def _format_index_preview(index_values: pd.Index | pd.Series, limit: int = 5) -> str:
+    """格式化索引预览，便于错误提示。"""
+    preview_values = list(index_values[:limit])
+    return ", ".join(repr(value) for value in preview_values)
 
 
 def process_chunk(
     chunk_df: pd.DataFrame,
     *,
     id_col: str,
+    year_col: str,
     longitude_col: str,
     latitude_col: str,
     year: int,
     utm_epsg: int,
     tile_scale: int,
-) -> pd.DataFrame | None:
+) -> pd.DataFrame:
     """处理单个 chunk 的 DataFrame，并返回采样得到的特征。
 
     参数:
         chunk_df: 输入 chunk 数据，包含某一年的点位置。
         id_col: ``chunk_df`` 中唯一记录标识符的列名。
+        year_col: 内部标准化流程使用的年份列名。
         longitude_col: ``chunk_df`` 中经度列名。
         latitude_col: ``chunk_df`` 中纬度列名。
         year: 该 chunk 所代表的年份。
@@ -35,15 +63,17 @@ def process_chunk(
         tile_scale: 传给 GEE ``sampleRegions`` 的 ``tileScale`` 参数。
 
     返回:
-        包含基础列与采样特征的 DataFrame。
-        返回表中的空间列名与调用方提供的列名一致。
+        仅包含索引列与采样特征列的 DataFrame。
+        最终输出不保留 latitude、longitude、year 等基础空间字段。
 
     引发:
-        ValueError: 缺少必需列、数值无法转换，或 chunk 年份非法时。
+        ValueError: 缺少必需列、索引键不唯一、数值无法转换、
+            chunk 年份非法，或采样结果为空/漏点/缺失特征时。
     """
     processor = ChunkProcessor(
         chunk_df,
         id_col=id_col,
+        year_col=year_col,
         longitude_col=longitude_col,
         latitude_col=latitude_col,
         year=year,
@@ -61,6 +91,7 @@ class ChunkProcessor:
         chunk_df: pd.DataFrame,
         *,
         id_col: str,
+        year_col: str,
         longitude_col: str,
         latitude_col: str,
         year: int,
@@ -69,19 +100,17 @@ class ChunkProcessor:
     ) -> None:
         self.chunk_df = chunk_df
         self.id_col = id_col
+        self.year_col = year_col
         self.longitude_col = longitude_col
         self.latitude_col = latitude_col
         self.year = year
         self.utm_epsg = utm_epsg
         self.tile_scale = tile_scale
 
-    def run(self) -> pd.DataFrame | None:
-        """对单个 chunk 执行规范化、采样与输出列名重映射。"""
-        # 将输入列规范为内部统一列名并附加年份
-        standardized_df = self.standardize_chunk_dataframe()
-
-        # 从标准化表读取该 chunk 的年份（整型）
-        chunk_year = int(standardized_df[CANONICAL_YEAR_COLUMN].iat[0])
+    def run(self) -> pd.DataFrame:
+        """对单个 chunk 执行规范化、采样与结果回并。"""
+        chunk_year = self.normalize_year()
+        standardized_df = self.standardize_chunk_dataframe(chunk_year)
         
         # 由点集外扩缓冲得到 GEE 采样用的矩形范围
         chunk_bounds = self.build_chunk_bounds(standardized_df)
@@ -93,30 +122,21 @@ class ChunkProcessor:
         sampled_info = sample_composite(
             chunk_bounds, feature_collection, chunk_year, self.utm_epsg, self.tile_scale
         )
-        
-        # 将采样结果合并回与 chunk 对齐的表
-        result_df = self.merge_sampled_result(
-            standardized_df,
-            sampled_info,
-            CANONICAL_ID_COLUMN,
-        )
 
-        # 抓取到数据
-        if result_df is not None:
-            # 把内部列名还原为调用方传入的 id / 经纬度列名
-            return result_df.rename(
-                columns={
-                    CANONICAL_ID_COLUMN: self.id_col,
-                    CANONICAL_LATITUDE_COLUMN: self.latitude_col,
-                    CANONICAL_LONGITUDE_COLUMN: self.longitude_col,
-                }
-            )
-        
-        # 没有数据
-        else:
-            return None
+        # 将采样结果合并回与 chunk 对齐的表；非空 chunk 必须完整返回。
+        return self.merge_sampled_result(standardized_df, sampled_info)
 
-    def standardize_chunk_dataframe(self) -> pd.DataFrame:
+    def normalize_year(self) -> int:
+        """将 chunk 年份规范为整型。"""
+        try:
+            numeric_year = float(self.year)
+        except (TypeError, ValueError) as exc:
+            raise ValueError(f"chunk 年份非法: {self.year}") from exc
+        if not math.isfinite(numeric_year) or not numeric_year.is_integer():
+            raise ValueError(f"chunk 年份不是整数年: {self.year}")
+        return int(numeric_year)
+
+    def standardize_chunk_dataframe(self, normalized_year: int) -> pd.DataFrame:
         """选取所需列、规范化，并附加 chunk 年份。"""
         required_columns = {self.id_col, self.latitude_col, self.longitude_col}
         missing_columns = required_columns - set(self.chunk_df.columns)
@@ -125,49 +145,39 @@ class ChunkProcessor:
         if self.chunk_df.empty:
             raise ValueError("输入 chunk 不能为空")
 
-        try:
-            normalized_year = int(self.year)
-        except (TypeError, ValueError) as exc:
-            raise ValueError(f"chunk 年份非法: {self.year}") from exc
-
         standardized_df = self.chunk_df[
             [self.id_col, self.latitude_col, self.longitude_col]
-        ].copy().rename(
-            columns={
-                self.id_col: CANONICAL_ID_COLUMN,
-                self.latitude_col: CANONICAL_LATITUDE_COLUMN,
-                self.longitude_col: CANONICAL_LONGITUDE_COLUMN,
-            }
+        ].copy()
+        standardized_df[self.id_col] = _normalize_and_validate_index_column(
+            standardized_df[self.id_col],
+            column_name=self.id_col,
         )
-        standardized_df[CANONICAL_ID_COLUMN] = standardized_df[
-            CANONICAL_ID_COLUMN
-        ].astype("string")
-        standardized_df[CANONICAL_LATITUDE_COLUMN] = pd.to_numeric(
-            standardized_df[CANONICAL_LATITUDE_COLUMN], errors="raise"
+        standardized_df[self.latitude_col] = pd.to_numeric(
+            standardized_df[self.latitude_col], errors="raise"
         ).astype(float)
-        standardized_df[CANONICAL_LONGITUDE_COLUMN] = pd.to_numeric(
-            standardized_df[CANONICAL_LONGITUDE_COLUMN], errors="raise"
+        standardized_df[self.longitude_col] = pd.to_numeric(
+            standardized_df[self.longitude_col], errors="raise"
         ).astype(float)
-        standardized_df[CANONICAL_YEAR_COLUMN] = normalized_year
+        standardized_df[self.year_col] = normalized_year
         return standardized_df
 
     def build_chunk_bounds(self, chunk_df: pd.DataFrame) -> ee.Geometry:
         """由 chunk 内点位构建局部采样范围。"""
         min_lat = max(
             -90.0,
-            float(chunk_df[CANONICAL_LATITUDE_COLUMN].min()) - CHUNK_BOUNDS_BUFFER_DEGREES,
+            float(chunk_df[self.latitude_col].min()) - CHUNK_BOUNDS_BUFFER_DEGREES,
         )
         max_lat = min(
             90.0,
-            float(chunk_df[CANONICAL_LATITUDE_COLUMN].max()) + CHUNK_BOUNDS_BUFFER_DEGREES,
+            float(chunk_df[self.latitude_col].max()) + CHUNK_BOUNDS_BUFFER_DEGREES,
         )
         min_lon = max(
             -180.0,
-            float(chunk_df[CANONICAL_LONGITUDE_COLUMN].min()) - CHUNK_BOUNDS_BUFFER_DEGREES,
+            float(chunk_df[self.longitude_col].min()) - CHUNK_BOUNDS_BUFFER_DEGREES,
         )
         max_lon = min(
             180.0,
-            float(chunk_df[CANONICAL_LONGITUDE_COLUMN].max()) + CHUNK_BOUNDS_BUFFER_DEGREES,
+            float(chunk_df[self.longitude_col].max()) + CHUNK_BOUNDS_BUFFER_DEGREES,
         )
         return ee.Geometry.Rectangle([min_lon, min_lat, max_lon, max_lat], geodesic=False)
 
@@ -175,10 +185,9 @@ class ChunkProcessor:
         """将 chunk 的 DataFrame 转为最精简的 GEE FeatureCollection。"""
         records = chunk_df[
             [
-                CANONICAL_ID_COLUMN,
-                CANONICAL_YEAR_COLUMN,
-                CANONICAL_LATITUDE_COLUMN,
-                CANONICAL_LONGITUDE_COLUMN,
+                self.id_col,
+                self.latitude_col,
+                self.longitude_col,
             ]
         ].to_dict("records")
         geojson = {
@@ -189,13 +198,12 @@ class ChunkProcessor:
                     "geometry": {
                         "type": "Point",
                         "coordinates": [
-                            record[CANONICAL_LONGITUDE_COLUMN],
-                            record[CANONICAL_LATITUDE_COLUMN],
+                            record[self.longitude_col],
+                            record[self.latitude_col],
                         ],
                     },
                     "properties": {
-                        CANONICAL_ID_COLUMN: record[CANONICAL_ID_COLUMN],
-                        CANONICAL_YEAR_COLUMN: int(record[CANONICAL_YEAR_COLUMN]),
+                        self.id_col: record[self.id_col],
                     },
                 }
                 for record in records
@@ -207,46 +215,86 @@ class ChunkProcessor:
         self,
         chunk_df: pd.DataFrame,
         sampled_info: dict[str, Any],
-        id_col: str,
-    ) -> pd.DataFrame | None:
-        """将 sampleRegions 返回结果转为固定列顺序的 DataFrame。"""
+    ) -> pd.DataFrame:
+        """将 sampleRegions 返回结果转为最终输出 DataFrame。"""
         # 从 GeoJSON features 中取出每条要素的 properties
         features = sampled_info.get("features", [])
-        records = [
-            feature.get("properties", {})
-            for feature in features
-            if isinstance(feature, dict)
+        invalid_feature_indexes = [
+            index
+            for index, feature in enumerate(features)
+            if not isinstance(feature, dict)
+            or not isinstance(feature.get("properties"), dict)
         ]
+        if invalid_feature_indexes:
+            raise ValueError(
+                "采样结果包含非法 feature，数量=%s，首个位置=%s"
+                % (len(invalid_feature_indexes), invalid_feature_indexes[0])
+            )
+
+        records = [feature["properties"] for feature in features]
         # 将采样结果展平为 DataFrame
         extracted_df = pd.DataFrame(records)
 
         if extracted_df.empty:
-            # 没有获取到数据就不返回
-            return None
+            raise ValueError("非空 chunk 的采样结果为空，GEE 未返回任何 feature")
 
-        else:
-            # 统一 join 键：缺失列补 NA，year 转为可比较的整数
-            for join_col in (id_col, "year"):
-                if join_col not in extracted_df.columns:
-                    extracted_df[join_col] = pd.NA
-            extracted_df["year"] = pd.to_numeric(
-                extracted_df["year"], errors="coerce"
-            ).astype("Int64")
+        if self.id_col not in extracted_df.columns:
+            raise ValueError(f"采样结果缺少索引列: {self.id_col}")
 
-            # 丢弃无法对齐到 (id, year) 的行，并将键转为与 merge 一致的类型
-            extracted_df = extracted_df.dropna(subset=[id_col, "year"])
-            extracted_df[id_col] = extracted_df[id_col].astype(str)
-            extracted_df["year"] = extracted_df["year"].astype(int)
+        extracted_df[self.id_col] = _normalize_and_validate_index_column(
+            extracted_df[self.id_col],
+            column_name=self.id_col,
+        )
 
-            # 左连接：保留 chunk 中所有点，挂上采样到的特征；重名列用 _dup 标记后删除
-            merged_df = chunk_df.merge(
-                extracted_df,
-                how="left",
-                on=[id_col, "year"],
-                suffixes=("", "_dup"),
+        input_ids = pd.Index(chunk_df[self.id_col].astype("string"))
+        sampled_ids = pd.Index(extracted_df[self.id_col].astype("string"))
+        missing_ids = input_ids.difference(sampled_ids)
+        if not missing_ids.empty:
+            raise ValueError(
+                "采样结果缺少输入点，缺失数量=%s，示例索引=%s"
+                % (len(missing_ids), _format_index_preview(missing_ids))
             )
-            dup_cols = [column for column in merged_df.columns if column.endswith("_dup")]
-            if dup_cols:
-                merged_df = merged_df.drop(columns=dup_cols)
 
-            return merged_df
+        extra_ids = sampled_ids.difference(input_ids)
+        if not extra_ids.empty:
+            raise ValueError(
+                "采样结果出现未知索引，数量=%s，示例索引=%s"
+                % (len(extra_ids), _format_index_preview(extra_ids))
+            )
+
+        feature_columns = [
+            column for column in extracted_df.columns if column != self.id_col
+        ]
+        if not feature_columns:
+            raise ValueError("采样结果未包含任何特征列")
+
+        # 左连接：保留 chunk 中所有点，按索引键挂上采样到的特征；重名列用 _dup 标记后删除
+        merged_df = chunk_df.merge(
+            extracted_df,
+            how="left",
+            on=[self.id_col],
+            validate="one_to_one",
+            suffixes=("", "_dup"),
+        )
+        dup_cols = [column for column in merged_df.columns if column.endswith("_dup")]
+        if dup_cols:
+            merged_df = merged_df.drop(columns=dup_cols)
+
+        if len(merged_df) != len(chunk_df):
+            raise ValueError(
+                "按索引键拼接后的结果行数与输入 chunk 不一致"
+            )
+
+        missing_feature_rows = merged_df[feature_columns].isna().any(axis=1)
+        if missing_feature_rows.any():
+            affected_ids = merged_df.loc[missing_feature_rows, self.id_col].astype("string")
+            raise ValueError(
+                "采样结果存在缺失特征值，受影响记录数=%s，示例索引=%s"
+                % (
+                    int(missing_feature_rows.sum()),
+                    _format_index_preview(affected_ids),
+                )
+            )
+
+        output_columns = [self.id_col, *feature_columns]
+        return merged_df.loc[:, output_columns].copy()
