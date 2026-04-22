@@ -1,15 +1,38 @@
 ################################################################################
 # 模块：GBIF 候选物种筛选 + 坐标质量清洗 + 空间稀疏化 (spThin)
-# 流程：读取 data/GBIF_download/*.parquet -> 按 candidate speciesKey 过滤 ->
-# prepare_input -> 坐标清洗 -> 数据集检查 -> spThin -> 输出 data/GBIF_cleaned/*.parquet。
-# 参考文档：CoordinateCleaner、spThin 官方文档。
-# 输入目录和命名：data/GBIF_download/*.parquet，data/candidate_species.parquet。
-# 输出目录和命名：data/GBIF_cleaned/*.parquet，输出文件名沿用输入文件基础名。
-# 参数设置：模块顶部可调整列名、MAX_UNCERTAINTY、TEST1/TEST2、TEST_DATASET、
-# N_WORKERS、THIN_PAR、REPS、MAX_DELETION_RATIO、QUANTILE_PROB、
-# SEA_REF_SCALE 以及坐标清洗半径参数。
-# 注意事项：IUCN 检查当前默认不执行；periodicity 默认不执行；`seas`/`centroids`
-# 计算较慢；spThin 并发过高可能被系统杀掉；修改代码后需同步检查本注释是否仍与实际流程一致。
+################################################################################
+#
+# 功能说明：
+#   - 按候选物种 speciesKey 提前过滤，缩减后续处理的数据量
+#   - 对 GBIF 物种分布点位进行多阶段坐标质量检查与清洗
+#   - 批量处理 parquet 格式的 GBIF 原始数据文件
+#   - 对清洗后的数据进行空间稀疏化处理
+#
+# 清洗流程：
+#   0. 候选物种过滤：仅保留 candidate_species.parquet 中的目标物种记录
+#   1. 数据预处理：剔除缺失经纬度、无效坐标、过大不确定性的记录 cc_val
+#   2. 独立坐标检查：依次执行 cc_aohi、cc_dupl、cc_equ、cc_gbif、cc_inst、cc_zero、cc_sea、cc_cen
+#   3. IUCN 范围检查：验证坐标是否落在物种已知分布范围内
+#   4. 数据集异常检查：识别周期性错误模式与数据采集异常
+#   5. spThin 空间稀疏化：按年份×物种进行空间稀疏化，去除空间冗余
+#
+# 参考文档：
+#   https://cran.r-project.org/web/packages/CoordinateCleaner/refman/CoordinateCleaner.html
+#   https://cran.r-project.org/web/packages/spThin/refman/spThin.html
+#
+# 输入数据：data/GBIF_download/*.parquet
+#           data/candidate_species.parquet（候选物种列表）
+# 输出数据：data/GBIF_cleaned/*.parquet
+#   命名规则：保留输入文件的基础名称，输出格式为 .parquet
+#   例如：input.parquet → input.parquet（内容已筛选、清洗并进行了 spThin 稀疏化） 
+#
+# 注意：
+# - IUCN检查先不做
+# - 数据集检查中的 periodicity 先不做，因为如果某一些数据集的记录数量非常少。更加建议对庞大的数据集（比如全球的某个年份的数据）来做
+# - "seas" 和 "centroids" 这两个检查的处理效率很低，建议改为分批次，并调用多核心进行
+# - spThin如果并行的进程数设置太高，容易被系统杀掉，导致失败。
+# - spThin最好还是对全球的数据来做，不要像现在这样只对 99% 分位数以上的物种来做，现在只是妥协
+# - "seas" 检查可以考虑用 10m 的空间要素，但是可能要考虑运行时间
 ################################################################################
 
 
@@ -24,7 +47,6 @@ library(parallel)
 library(logger)
 
 
-
 INPUT_DIR <- "data/GBIF_download"         # 输入目录
 SPTHIN_OUTPUT_DIR <- "data/GBIF_cleaned"  # 输出目录
 # IUCN_DATA_DIR <- "data/GISData/PLANTS"  # IUCN shapefile 数据目录
@@ -33,19 +55,21 @@ CANDIDATE_SPECIES_FILE <- "data/candidate_species.parquet"  # 候选物种文件
 LON <- "decimalLongitude"  # 经度列名
 LAT <- "decimalLatitude"  # 纬度列名
 SPECIES_COL <- "species"  # 物种列名
-COUNTRIES_COL <- "countryCode"  # 国家/地区列名
 DATASET_COL <- "datasetKey"  # 数据集列名
 UNCERTAINTY_COL <- "coordinateUncertaintyInMeters"  # 坐标不确定性列名
 MAX_UNCERTAINTY <- 10  # 最大坐标不确定性（米）
 
-TEST1 <- c("aohi", "dupl", "equal", "gbif", "institutions", "zeros")  # 综合坐标清洗测试
-TEST2 <- c("seas", "centroids")  # 海陆/质心清洗测试
 TEST_DATASET <- c("ddmm")  # 数据集检查测试：可选 "ddmm"、"periodicity" 或两者都选
-SEA_REF_SCALE <- 50  # Natural Earth 海陆参考数据分辨率
-CLEAN_CENTROIDS_RAD <- 1000  # CoordinateCleaner centroids 半径
-CLEAN_INST_RAD <- 100  # CoordinateCleaner institutions 半径
-CLEAN_ZEROS_RAD <- 0.5  # CoordinateCleaner zeros 半径
-CLEAN_AOHI_RAD <- 10000  # CoordinateCleaner aohi 半径
+SEA_REF_SCALE <- 50  # cc_sea 参考陆地数据的 Natural Earth 分辨率
+AOHI_TAXA <- c("Aves", "Insecta", "Mammalia", "Plantae")  # cc_aohi 官方默认 taxa
+AOHI_BUFFER <- 10000  # cc_aohi 官方默认缓冲半径（米）
+CENTROIDS_BUFFER <- 1000  # cc_cen 官方默认缓冲半径（米）
+CENTROIDS_TEST <- "both"  # cc_cen 官方默认检测 country + province centroids
+GBIF_BUFFER <- 1000  # cc_gbif 用法区给出的默认缓冲半径（米）
+INSTITUTIONS_BUFFER <- 100  # cc_inst 官方默认缓冲半径
+INSTITUTIONS_GEOD <- FALSE  # cc_inst 用法区给出的官方默认 geod
+INSTITUTIONS_VERIFY_MULTPL <- 10  # cc_inst 官方默认 verify_mltpl
+ZERO_BUFFER <- 0.5  # cc_zero 官方默认缓冲半径（decimal degrees）
 
 # spThin 相关参数
 YEAR_COL        <- "year"        # 记录年份信息对应的列
@@ -151,7 +175,7 @@ filter_by_species_key <- function(df, candidate_keys) {
   n_in <- nrow(df)
   df_filtered <- df |>
     dplyr::filter(as.integer(.data[[species_col]]) %in% candidate_keys)
-  log_filter_step("filter_by_species_key", "按候选物种 speciesKey 过滤", n_in, nrow(df_filtered))
+  log_filter_step("filter_by_species_key", n_in, nrow(df_filtered))
   return(df_filtered)
 }
 
@@ -168,9 +192,8 @@ check_output_file <- function(path) {
     {
       data <- arrow::read_parquet(path)
       if (nrow(data) == 0) {
-        log_warn("Output file is empty (corrupt): {path}")
-        file.remove(path)
-        return("reprocess")
+        log_info("Output file valid but empty, skipping: {path}")
+        return("skip")
       }
       log_info("Output file valid, skipping: {path}")
       return("skip")
@@ -186,10 +209,76 @@ check_output_file <- function(path) {
 # =================================================================================================
 # 处理前后对比日志
 # =================================================================================================
-log_filter_step <- function(step_name, description, n_in, n_out) {
+log_filter_step <- function(step_name, n_in, n_out) {
   n_removed <- n_in - n_out
   pct_removed <- if (n_in > 0) round(100 * n_removed / n_in, 2) else 0
-  log_info("[{step_name}] {description}\n  Input: {n_in} | Output: {n_out} | Removed: {n_removed} ({pct_removed}%)")
+  log_info("[{step_name}] Input: {n_in} | Output: {n_out} | Removed: {n_removed} ({pct_removed}%)")
+}
+
+assert_required_columns <- function(df, required_cols, context) {
+  missing_cols <- setdiff(required_cols, names(df))
+  if (length(missing_cols) > 0) {
+    stop(glue::glue(
+      "{context} requires missing columns: {paste(missing_cols, collapse = ', ')}"
+    ))
+  }
+}
+
+extract_dataset_flags <- function(ds_flags, n_expected) {
+  flags <- NULL
+
+  if (is.logical(ds_flags)) {
+    flags <- ds_flags
+  } else if (is.data.frame(ds_flags) && "summary" %in% names(ds_flags)) {
+    flags <- ds_flags$summary
+  } else {
+    stop("clean_dataset(..., value = 'flagged') returned an unsupported result type.")
+  }
+
+  if (!is.logical(flags)) {
+    stop("clean_dataset(..., value = 'flagged') did not return logical flags.")
+  }
+
+  if (length(flags) != n_expected) {
+    stop(glue::glue(
+      "clean_dataset(..., value = 'flagged') returned {length(flags)} flags for {n_expected} rows."
+    ))
+  }
+
+  if (anyNA(flags)) {
+    n_na <- sum(is.na(flags))
+    log_warn("clean_dataset returned {n_na} NA flags; preserving those rows.")
+    flags[is.na(flags)] <- TRUE
+  }
+
+  flags
+}
+
+write_parquet_safely <- function(df, path) {
+  tmp_path <- tempfile(
+    pattern = paste0(basename(path), "_"),
+    tmpdir = dirname(path),
+    fileext = ".tmp.parquet"
+  )
+
+  on.exit(
+    {
+      if (file.exists(tmp_path)) {
+        file.remove(tmp_path)
+      }
+    },
+    add = TRUE
+  )
+
+  arrow::write_parquet(df, tmp_path)
+
+  if (file.exists(path)) {
+    file.remove(path)
+  }
+
+  if (!file.rename(tmp_path, path)) {
+    stop(glue::glue("Failed to move temporary parquet file into place: {path}"))
+  }
 }
 
 # =================================================================================================
@@ -210,7 +299,7 @@ prepare_input <- function(
   lat = "decimalLatitude",
   uncertainty_col = "coordinateUncertaintyInMeters",
   species_col = "species",
-  max_uncertainty_m = MAX_UNCERTAINTY
+  max_uncertainty_m = 10
 ) {
   log_info("Start: Input data preprocessing")
 
@@ -226,75 +315,393 @@ prepare_input <- function(
       is.na(.data[[uncertainty_col]]) | .data[[uncertainty_col]] <= max_uncertainty_m
     )
   # 输出本步筛选前后的行数与剔除比例
-  log_filter_step("prepare_input", "NA过滤/坐标不确定性阈值", n_in, nrow(prepared))
+  log_filter_step("prepare_input", n_in, nrow(prepared))
 
   result <- CoordinateCleaner::cc_val(x = prepared, lon = lon, lat = lat,
                        value = "clean", verbose = FALSE) |>
     tibble::as_tibble()
   
   # 输出坐标校验后的行数变化
-  log_filter_step("cc_val", "坐标有效性检查: 过滤超范围/非数值坐标", nrow(prepared), nrow(result))
+  log_filter_step("cc_val", nrow(prepared), nrow(result))
 
   # 返回预处理后的数据框
   return(result)
 }
 
 # =================================================================================================
-# 坐标数据综合清洗
+# 坐标清洗通用包装
 # =================================================================================================
-# 运行 CoordinateCleaner::clean_coordinates 执行指定的质量检查。
-# 使用 value = "clean" 直接返回已过滤的数据框，丢弃所有未通过测试的记录。
-#
-# 参数：
-#   df: 输入数据框
-#   tests: 执行的测试列表（字符向量），见 CoordinateCleaner::clean_coordinates 文档
-#   seas_ref: 可选，预加载的海陆参考 SpatVector 对象，避免重复下载
-#   lon: 经度列名
-#   lat: 纬度列名
-#   species_col: 物种名列名
-#   countries_col: 国家/地区列名（用于 countries 参数）
-#
-# 返回：
-#   过滤后的数据框（仅保留通过所有测试的记录）
-run_coordinate_cleaning <- function(
+# CoordinateCleaner 的各个 cc_* 函数均使用 value = "clean" 返回过滤后的数据框。
+# 这里统一封装日志、空输入处理，以及 seas/centroids 所需的可选并行切块逻辑。
+
+normalize_workers <- function(workers) {
+  workers <- as.integer(workers)
+  if (is.na(workers) || workers < 1L) {
+    return(1L)
+  }
+  workers
+}
+
+run_serial_cleaning_step <- function(df, step_name, cleaner) {
+  n_in <- nrow(df)
+  if (n_in == 0) {
+    log_info("{step_name} skipped: input is empty")
+    return(tibble::as_tibble(df))
+  }
+
+  result <- cleaner(df) |>
+    tibble::as_tibble()
+
+  log_filter_step(step_name, n_in, nrow(result))
+  result
+}
+
+run_parallel_cleaning_step <- function(df, step_name, cleaner, workers = 1L) {
+  n_in <- nrow(df)
+  if (n_in == 0) {
+    log_info("{step_name} skipped: input is empty")
+    return(tibble::as_tibble(df))
+  }
+
+  workers <- normalize_workers(workers)
+  use_parallel <- workers > 1L && n_in > 1L
+
+  if (!use_parallel) {
+    result <- cleaner(df) |>
+      tibble::as_tibble()
+    log_filter_step(step_name, n_in, nrow(result))
+    return(result)
+  }
+
+  workers_eff <- min(workers, n_in)
+  index_chunks <- parallel::splitIndices(n_in, workers_eff)
+  log_info("{step_name}: parallel mode with {workers_eff} workers and {length(index_chunks)} chunks")
+
+  chunk_results <- parallel::mclapply(
+    seq_along(index_chunks),
+    function(i) {
+      idx <- index_chunks[[i]]
+      chunk_df <- df[idx, , drop = FALSE]
+      tryCatch(
+        cleaner(chunk_df) |>
+          tibble::as_tibble(),
+        error = function(e) {
+          stop(glue::glue("{step_name} chunk {i} failed: {e$message}"))
+        }
+      )
+    },
+    mc.cores = workers_eff
+  )
+
+  error_idx <- which(vapply(chunk_results, inherits, logical(1), "try-error"))
+  if (length(error_idx) > 0) {
+    stop(as.character(chunk_results[[error_idx[1]]]))
+  }
+
+  result <- dplyr::bind_rows(chunk_results)
+  log_filter_step(step_name, n_in, nrow(result))
+  result
+}
+
+# =================================================================================================
+# 坐标清洗：cc_aohi
+# =================================================================================================
+run_cc_aohi <- function(
   df,
-  tests,
+  lon = "decimalLongitude",
+  lat = "decimalLatitude",
+  species_col = "species",
+  taxa = AOHI_TAXA,
+  buffer = AOHI_BUFFER
+) {
+  log_info("Start: Areas of high observation intensity check (cc_aohi)")
+  run_serial_cleaning_step(
+    df = df,
+    step_name = "run_cc_aohi",
+    cleaner = function(data) {
+      CoordinateCleaner::cc_aohi(
+        x = data,
+        lon = lon,
+        lat = lat,
+        species = species_col,
+        taxa = taxa,
+        buffer = buffer,
+        geod = TRUE,
+        value = "clean",
+        verbose = FALSE
+      )
+    }
+  )
+}
+
+# =================================================================================================
+# 坐标清洗：cc_dupl
+# =================================================================================================
+run_cc_dupl <- function(
+  df,
+  lon = "decimalLongitude",
+  lat = "decimalLatitude",
+  species_col = "species"
+) {
+  log_info("Start: Duplicate coordinate check (cc_dupl)")
+  run_serial_cleaning_step(
+    df = df,
+    step_name = "run_cc_dupl",
+    cleaner = function(data) {
+      CoordinateCleaner::cc_dupl(
+        x = data,
+        lon = lon,
+        lat = lat,
+        species = species_col,
+        value = "clean",
+        verbose = FALSE
+      )
+    }
+  )
+}
+
+# =================================================================================================
+# 坐标清洗：cc_equ
+# =================================================================================================
+run_cc_equ <- function(
+  df,
+  lon = "decimalLongitude",
+  lat = "decimalLatitude"
+) {
+  log_info("Start: Equal latitude/longitude check (cc_equ)")
+  run_serial_cleaning_step(
+    df = df,
+    step_name = "run_cc_equ",
+    cleaner = function(data) {
+      CoordinateCleaner::cc_equ(
+        x = data,
+        lon = lon,
+        lat = lat,
+        test = "absolute",
+        value = "clean",
+        verbose = FALSE
+      )
+    }
+  )
+}
+
+# =================================================================================================
+# 坐标清洗：cc_gbif
+# =================================================================================================
+run_cc_gbif <- function(
+  df,
+  lon = "decimalLongitude",
+  lat = "decimalLatitude",
+  species_col = "species",
+  buffer = GBIF_BUFFER
+) {
+  log_info("Start: GBIF headquarters check (cc_gbif)")
+  run_serial_cleaning_step(
+    df = df,
+    step_name = "run_cc_gbif",
+    cleaner = function(data) {
+      CoordinateCleaner::cc_gbif(
+        x = data,
+        lon = lon,
+        lat = lat,
+        species = species_col,
+        buffer = buffer,
+        geod = TRUE,
+        verify = FALSE,
+        value = "clean",
+        verbose = FALSE
+      )
+    }
+  )
+}
+
+# =================================================================================================
+# 坐标清洗：cc_inst
+# =================================================================================================
+run_cc_inst <- function(
+  df,
+  lon = "decimalLongitude",
+  lat = "decimalLatitude",
+  species_col = "species",
+  buffer = INSTITUTIONS_BUFFER,
+  geod = INSTITUTIONS_GEOD,
+  verify_mltpl = INSTITUTIONS_VERIFY_MULTPL
+) {
+  log_info("Start: Biodiversity institution check (cc_inst)")
+  run_serial_cleaning_step(
+    df = df,
+    step_name = "run_cc_inst",
+    cleaner = function(data) {
+      CoordinateCleaner::cc_inst(
+        x = data,
+        lon = lon,
+        lat = lat,
+        species = species_col,
+        buffer = buffer,
+        geod = geod,
+        verify = FALSE,
+        verify_mltpl = verify_mltpl,
+        value = "clean",
+        verbose = FALSE
+      )
+    }
+  )
+}
+
+# =================================================================================================
+# 坐标清洗：cc_zero
+# =================================================================================================
+run_cc_zero <- function(
+  df,
+  lon = "decimalLongitude",
+  lat = "decimalLatitude",
+  buffer = ZERO_BUFFER
+) {
+  log_info("Start: Zero coordinate check (cc_zero)")
+  run_serial_cleaning_step(
+    df = df,
+    step_name = "run_cc_zero",
+    cleaner = function(data) {
+      CoordinateCleaner::cc_zero(
+        x = data,
+        lon = lon,
+        lat = lat,
+        buffer = buffer,
+        value = "clean",
+        verbose = FALSE
+      )
+    }
+  )
+}
+
+# =================================================================================================
+# 坐标清洗：cc_sea
+# =================================================================================================
+run_cc_sea <- function(
+  df,
+  seas_ref = NULL,
+  lon = "decimalLongitude",
+  lat = "decimalLatitude",
+  scale = SEA_REF_SCALE,
+  workers = 1L
+) {
+  log_info("Start: Sea coordinate check (cc_sea)")
+  run_parallel_cleaning_step(
+    df = df,
+    step_name = "run_cc_sea",
+    workers = workers,
+    cleaner = function(data) {
+      if (is.null(seas_ref)) {
+        CoordinateCleaner::cc_sea(
+          x = data,
+          lon = lon,
+          lat = lat,
+          scale = scale,
+          speedup = TRUE,
+          value = "clean",
+          verbose = FALSE
+        )
+      } else {
+        CoordinateCleaner::cc_sea(
+          x = data,
+          lon = lon,
+          lat = lat,
+          ref = seas_ref,
+          speedup = TRUE,
+          value = "clean",
+          verbose = FALSE
+        )
+      }
+    }
+  )
+}
+
+# =================================================================================================
+# 坐标清洗：cc_cen
+# =================================================================================================
+run_cc_cen <- function(
+  df,
+  lon = "decimalLongitude",
+  lat = "decimalLatitude",
+  species_col = "species",
+  buffer = CENTROIDS_BUFFER,
+  test = CENTROIDS_TEST,
+  workers = 1L
+) {
+  log_info("Start: Political centroid check (cc_cen)")
+  run_parallel_cleaning_step(
+    df = df,
+    step_name = "run_cc_cen",
+    workers = workers,
+    cleaner = function(data) {
+      CoordinateCleaner::cc_cen(
+        x = data,
+        lon = lon,
+        lat = lat,
+        species = species_col,
+        buffer = buffer,
+        geod = TRUE,
+        verify = FALSE,
+        test = test,
+        value = "clean",
+        verbose = FALSE
+      )
+    }
+  )
+}
+
+# =================================================================================================
+# 坐标清洗流水线：按固定顺序执行 8 个独立清洗函数
+# =================================================================================================
+run_coordinate_cleaning_pipeline <- function(
+  df,
   seas_ref = NULL,
   lon = "decimalLongitude",
   lat = "decimalLatitude",
   species_col = "species",
-  countries_col = "countryCode",
-  centroids_rad = CLEAN_CENTROIDS_RAD,
-  inst_rad = CLEAN_INST_RAD,
-  zeros_rad = CLEAN_ZEROS_RAD,
-  aohi_rad = CLEAN_AOHI_RAD
+  workers = 1L
 ) {
-  log_info("Start: Coordinate cleaning (clean_coordinates)")
-  n_in <- nrow(df)
-  df_clean <- CoordinateCleaner::clean_coordinates(
-    x = df,
-    lon = lon,
-    lat = lat,
-    species = species_col,
-    countries = countries_col,
-    tests = tests,
-    centroids_rad = centroids_rad,
-    inst_rad = inst_rad,
-    zeros_rad = zeros_rad,
-    aohi_rad = aohi_rad,
-    seas_ref = seas_ref,
-    value = "clean",
-    verbose = FALSE
-  ) |> tibble::as_tibble()
-
-  n_out <- nrow(df_clean)
-  log_filter_step(
-    step_name = "run_coordinate_cleaning",
-    description = glue::glue("Coordinate cleaning: {glue::glue_collapse(tests, sep = ', ')}"),
-    n_in = n_in,
-    n_out = n_out
-  )
-  return(df_clean)
+  df |>
+    run_cc_aohi(
+      lon = lon,
+      lat = lat,
+      species_col = species_col
+    ) |>
+    run_cc_dupl(
+      lon = lon,
+      lat = lat,
+      species_col = species_col
+    ) |>
+    run_cc_equ(
+      lon = lon,
+      lat = lat
+    ) |>
+    run_cc_gbif(
+      lon = lon,
+      lat = lat,
+      species_col = species_col
+    ) |>
+    run_cc_inst(
+      lon = lon,
+      lat = lat,
+      species_col = species_col
+    ) |>
+    run_cc_zero(
+      lon = lon,
+      lat = lat
+    ) |>
+    run_cc_sea(
+      seas_ref = seas_ref,
+      lon = lon,
+      lat = lat,
+      workers = workers
+    ) |>
+    run_cc_cen(
+      lon = lon,
+      lat = lat,
+      species_col = species_col,
+      workers = workers
+    )
 }
 
 # =================================================================================================
@@ -323,24 +730,39 @@ run_dataset_check <- function(
   test_dataset = c("ddmm", "periodicity")
 ) {
   log_info("Start: Dataset attribute check (clean_dataset)")
-  n_before <- nrow(df)
+  assert_required_columns(
+    df,
+    required_cols = c(lon, lat, dataset_col),
+    context = "run_dataset_check"
+  )
 
-  complete_idx <- !is.na(df[[lon]]) & !is.na(df[[lat]]) & !is.na(df[[dataset_col]])
+  n_before <- nrow(df)
+  if (n_before == 0) {
+    log_info("run_dataset_check skipped: input is empty")
+    return(tibble::as_tibble(df))
+  }
+
+  df_with_row_id <- df |>
+    dplyr::mutate(.row_id = dplyr::row_number())
+
+  complete_idx <- !is.na(df_with_row_id[[lon]]) &
+    !is.na(df_with_row_id[[lat]]) &
+    !is.na(df_with_row_id[[dataset_col]])
   n_complete <- sum(complete_idx)
   n_incomplete <- sum(!complete_idx)
 
   if (n_incomplete > 0) {
-    log_info("Note: {n_incomplete} rows excluded due to missing lon/lat/dataset_col; not tested")
+    log_info("Note: {n_incomplete} rows skipped by dataset check due to missing lon/lat/dataset_col; these rows will be preserved")
   }
 
   if (n_complete == 0) {
-    log_warn("No complete cases for dataset check; returning empty result")
-    return(df[0, ])
+    log_warn("No complete cases for dataset check; returning input unchanged")
+    return(tibble::as_tibble(df))
   }
-  
-  df_complete <- df[complete_idx, ] # 在完整行子集上检测，保留原始所有列
-  
-  # value="flagged" 得到每行是否通过指定测试的汇总标记（summary）
+
+  df_complete <- df_with_row_id[complete_idx, , drop = FALSE]
+  df_incomplete <- df_with_row_id[!complete_idx, , drop = FALSE]
+
   ds_flags <- CoordinateCleaner::clean_dataset(
     x = df_complete,
     lon = lon,
@@ -351,15 +773,20 @@ run_dataset_check <- function(
     verbose = FALSE
     # graphs = FALSE
   )
-  
-  # 按 summary 过滤原行，避免用 value="clean" 仅返回 lon/lat/ds 而丢失列
-  df_checked <- df_complete[ds_flags$summary, ] |>
+
+  keep_flags <- extract_dataset_flags(ds_flags, nrow(df_complete))
+
+  df_checked <- dplyr::bind_rows(
+    df_complete[keep_flags, , drop = FALSE],
+    df_incomplete
+  ) |>
+    dplyr::arrange(.row_id) |>
+    dplyr::select(-.row_id) |>
     tibble::as_tibble()
-  
-  n_after <- nrow(df_checked) # 通过检测后保留的行数
+
+  n_after <- nrow(df_checked)
   log_filter_step(
     step_name = "run_dataset_check",
-    description = glue::glue("excluded {n_incomplete} rows with missing lon/lat/dataset_col before testing"),
     n_in = n_before,
     n_out = n_after
   )
@@ -405,7 +832,6 @@ run_iucn_check <- function(
 
   log_filter_step(
     step_name = "run_iucn_check",
-    description = glue::glue("IUCN geographic range check (cc_iucn): filter records outside distribution range"),
     n_in = n_before,
     n_out = n_after
   )
@@ -439,11 +865,15 @@ get_thin_threshold <- function(df, spec_col = SPECIES_COL, quantile_prob = QUANT
 # =================================================================================================
 
 thin_species_year <- function(df_full, y, s, thin_par, reps, lat_col, long_col, spec_col, year_col, out_dir, spthin_lat_col, spthin_long_col, max_deletion_ratio) {
+  df_species_year <- df_full |>
+    dplyr::filter(.data[[year_col]] == y, .data[[spec_col]] == s)
+
+  if (nrow(df_species_year) <= 1) {
+    return(df_species_year)
+  }
+
   tryCatch(
     {
-      df_species_year <- df_full |>
-        dplyr::filter(.data[[year_col]] == y, .data[[spec_col]] == s)
-
       thinned_results <- suppressMessages(
         spThin::thin(
           loc.data = df_species_year,
@@ -488,8 +918,8 @@ thin_species_year <- function(df_full, y, s, thin_par, reps, lat_col, long_col, 
       thinned_df_joined
     },
     error = function(e) {
-      log_warn("Error processing year {y}, species {s}: {e$message}")
-      NULL
+      log_warn("Error processing year {y}, species {s}: {e$message}. Keeping original data for this group.")
+      df_species_year
     }
   )
 }
@@ -520,6 +950,16 @@ run_spatial_thinning <- function(
   quantile_prob     = QUANTILE_PROB
 ) {
   log_info("Start: spatial thinning (spThin)...")
+  assert_required_columns(
+    df_clean,
+    required_cols = c(year_col, species_col, lon, lat),
+    context = "run_spatial_thinning"
+  )
+
+  if (nrow(df_clean) == 0) {
+    log_info("run_spatial_thinning skipped: input is empty")
+    return(tibble::as_tibble(df_clean))
+  }
 
   df_thin <- dplyr::distinct(
     df_clean,
@@ -527,6 +967,11 @@ run_spatial_thinning <- function(
     .keep_all = TRUE
   )
   log_info("After deduplication by year-species-lon-lat: {nrow(df_thin)} records")
+
+  if (nrow(df_thin) == 0) {
+    log_info("No data remaining after deduplication")
+    return(tibble::as_tibble(df_thin))
+  }
 
   threshold <- get_thin_threshold(df_thin, quantile_prob = quantile_prob)
 
@@ -570,15 +1015,19 @@ run_spatial_thinning <- function(
     mc.cores = n_workers
   )
 
-  # 过滤出有效的稀疏化结果（非NULL、非空数据框）并合并
-  thinned_data <- dplyr::bind_rows(Filter(
+  valid_chunk_results <- Filter(
     function(x) is.data.frame(x) && nrow(x) > 0,
     chunk_results
-  ))
+  )
+  thinned_data <- if (length(valid_chunk_results) > 0) {
+    dplyr::bind_rows(valid_chunk_results)
+  } else {
+    NULL
+  }
 
   # 合并稀疏化后的数据与被跳过的低频物种数据
   result <- dplyr::bind_rows(
-    if (nrow(thinned_data) > 0) thinned_data else NULL,
+    thinned_data,
     skipped_data
   )
 
@@ -589,7 +1038,7 @@ run_spatial_thinning <- function(
   }
 
   # 释放中间变量占用的内存
-  rm(df_thin, chunk_results, thinned_data, skipped_data)
+  rm(df_thin, chunk_results, valid_chunk_results, thinned_data, skipped_data)
   gc()
   result
 }
@@ -653,17 +1102,17 @@ for (i in seq_len(n_files)) {
     )
   log_info("Input records after species filter: {nrow(df)}")
 
-  # 执行清洗步骤 1: 综合坐标清洗
-  df_clean <- run_coordinate_cleaning(
+  # 执行清洗步骤 1: 8 个独立坐标清洗函数
+  df_clean <- run_coordinate_cleaning_pipeline(
     df = df,
-    tests = TEST1,
+    seas_ref = seas_ref_preloaded,
     lon = LON,
     lat = LAT,
     species_col = SPECIES_COL,
-    countries_col = COUNTRIES_COL
+    workers = N_WORKERS
   )
 
-  # # 执行清洗步骤 2: IUCN 范围检查
+  # 执行清洗步骤 2: IUCN 范围检查
   # df_clean <- run_iucn_check(
   #   df = df_clean,
   #   iucn_ranges = iucn_ranges,
@@ -672,18 +1121,7 @@ for (i in seq_len(n_files)) {
   #   species_col = SPECIES_COL
   # )
 
-  # 执行清洗步骤 3: 海陆/质心清洗
-  df_clean <- run_coordinate_cleaning(
-    df = df_clean,
-    tests = TEST2,
-    seas_ref = seas_ref_preloaded,
-    lon = LON,
-    lat = LAT,
-    species_col = SPECIES_COL,
-    countries_col = COUNTRIES_COL
-  )
-
-  # # 执行清洗步骤 4: 数据集属性检查
+  # 执行清洗步骤 3: 数据集属性检查
   df_clean <- run_dataset_check(
     df = df_clean,
     lon = LON,
@@ -692,7 +1130,7 @@ for (i in seq_len(n_files)) {
     test_dataset = TEST_DATASET
   )
 
-  # 执行清洗步骤 5: spThin 空间稀疏化
+  # 执行清洗步骤 4: spThin 空间稀疏化
   df_output <- run_spatial_thinning(
     df_clean = df_clean,
     year_col = YEAR_COL,
@@ -723,5 +1161,5 @@ for (i in seq_len(n_files)) {
   cat("\n")
   
   # 写出结果（out_path 已在循环开头定义）
-  arrow::write_parquet(df_output, out_path)
+  write_parquet_safely(df_output, out_path)
 }

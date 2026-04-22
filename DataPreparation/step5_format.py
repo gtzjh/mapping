@@ -12,11 +12,32 @@ PROJECT_ROOT = Path(__file__).resolve().parent.parent
 TARGET_DIR = PROJECT_ROOT / "data" / "GBIF_cleaned"
 OUTPUT_DIR = PROJECT_ROOT / "data" / "GBIF_formatted"
 ID_COLUMN = "id"
-BATCH_SIZE = 5_000_000  # 导出的文件差不多就是100-200MB之间
+BATCH_SIZE = 4_000_000  # 导出的文件差不多就是100-200MB之间
+DROP_COLUMNS = ["month", "day"]
 
 
 LOGGER = logging.getLogger(__name__)
 logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(message)s")
+
+
+def format_dataframe(df: pd.DataFrame) -> pd.DataFrame:
+    # 删除配置中指定且实际存在的列，避免后续导出保留无用字段。
+    columns_to_drop = [column for column in DROP_COLUMNS if column in df.columns]
+    if columns_to_drop:
+        df = df.drop(columns=columns_to_drop)
+        LOGGER.info("Dropped %s columns: %s", len(columns_to_drop), ", ".join(columns_to_drop))
+
+    # 将文本类 object 列统一转为 category，便于压缩存储并稳定后续导出类型。
+    object_columns = df.select_dtypes(include=["object"]).columns.tolist()
+    if object_columns:
+        df = df.astype({column: "category" for column in object_columns})
+        LOGGER.info(
+            "Converted %s object columns to category dtype: %s",
+            len(object_columns),
+            ", ".join(object_columns),
+        )
+
+    return df
 
 
 def add_id_column(df: pd.DataFrame) -> pd.DataFrame:
@@ -68,7 +89,8 @@ def main(batch_size: int = BATCH_SIZE) -> None:
     df = pd.read_parquet(TARGET_DIR)
     LOGGER.info("Loaded %s rows from %s", len(df), TARGET_DIR)
 
-    df_with_id = add_id_column(df)
+    formatted_df = format_dataframe(df)
+    df_with_id = add_id_column(formatted_df)
 
     exported_files = export_in_batches(df_with_id, OUTPUT_DIR, batch_size)
     LOGGER.info("Finished exporting %s files to %s", exported_files, OUTPUT_DIR)
