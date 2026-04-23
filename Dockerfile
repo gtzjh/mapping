@@ -1,0 +1,186 @@
+FROM autogluon/autogluon:1.3.1-cpu-framework-ubuntu22.04-py3.11
+
+ENV DEBIAN_FRONTEND=noninteractive \
+    PIP_NO_CACHE_DIR=1 \
+    PYTHONUNBUFFERED=1 \
+    R_INSTALL_STAGED=false \
+    NOT_CRAN=true \
+    LIBARROW_BINARY=true \
+    ARROW_USE_PKG_CONFIG=false
+
+SHELL ["/bin/bash", "-lc"]
+WORKDIR /app
+
+COPY env.yml /app/env.yml
+COPY test/test_container_python_env.py /app/test/test_container_python_env.py
+COPY test/test_container_r_env.R /app/test/test_container_r_env.R
+
+RUN apt-get update -qq && \
+    apt-get install -y --no-install-recommends \
+      software-properties-common \
+      dirmngr \
+      gnupg \
+      wget \
+      ca-certificates \
+      lsb-release && \
+    wget -qO- https://cloud.r-project.org/bin/linux/ubuntu/marutter_pubkey.asc | tee /etc/apt/trusted.gpg.d/cran_ubuntu_key.asc >/dev/null && \
+    add-apt-repository "deb https://cloud.r-project.org/bin/linux/ubuntu $(lsb_release -cs)-cran40/" && \
+    apt-get update -qq && \
+    R_BASE_VERSION="$(apt-cache madison r-base | awk '$3 ~ /^4\\.5\\./ { print $3; exit }')" && \
+    R_BASE_DEV_VERSION="$(apt-cache madison r-base-dev | awk '$3 ~ /^4\\.5\\./ { print $3; exit }')" && \
+    test -n "$R_BASE_VERSION" && \
+    test -n "$R_BASE_DEV_VERSION" && \
+    echo "Installing r-base ${R_BASE_VERSION} and r-base-dev ${R_BASE_DEV_VERSION}" && \
+    apt-get install -y --no-install-recommends \
+      "r-base=${R_BASE_VERSION}" \
+      "r-base-dev=${R_BASE_DEV_VERSION}" \
+      build-essential \
+      gfortran \
+      cmake \
+      pkg-config \
+      libbz2-dev \
+      libcairo2-dev \
+      libcurl4-openssl-dev \
+      libfontconfig1-dev \
+      libfreetype6-dev \
+      libfribidi-dev \
+      libgdal-dev \
+      libgeos-dev \
+      libharfbuzz-dev \
+      libicu-dev \
+      libjpeg-dev \
+      libpng-dev \
+      libproj-dev \
+      libsqlite3-dev \
+      libssl-dev \
+      libtiff5-dev \
+      libudunits2-dev \
+      libxml2-dev \
+      liblzma-dev \
+      zlib1g-dev && \
+    R --version | head -n 1 && \
+    rm -rf /var/lib/apt/lists/*
+
+RUN python - <<'PY'
+from pathlib import Path
+import subprocess
+import sys
+
+
+def load_env_dependencies(path: Path) -> list[str]:
+    dependencies: list[str] = []
+    in_dependencies = False
+
+    for raw_line in path.read_text(encoding="utf-8").splitlines():
+        line = raw_line.rstrip()
+        stripped = line.strip()
+
+        if not stripped or stripped.startswith("#"):
+            continue
+
+        if not in_dependencies:
+            if stripped == "dependencies:":
+                in_dependencies = True
+            continue
+
+        if not line.startswith("  - "):
+            break
+
+        dependencies.append(line.split("- ", 1)[1].strip())
+
+    if not dependencies:
+        raise RuntimeError(f"Could not parse dependencies from {path}")
+
+    return dependencies
+
+
+def normalize_for_pip(spec: str) -> str | None:
+    normalized = spec.split("::", 1)[-1]
+    package_name = normalized
+
+    for operator in ("<=", ">=", "==", "!=", "~=", "=", "<", ">"):
+        if operator in package_name:
+            package_name = package_name.split(operator, 1)[0]
+            break
+
+    package_name = package_name.strip()
+
+    if package_name in {"python", "pytorch"}:
+        return None
+
+    if "=" in normalized and not any(op in normalized for op in (">=", "<=", "==", "!=", "~=")):
+        name, version = normalized.split("=", 1)
+        normalized = f"{name}=={version}"
+
+    return normalized
+
+
+extra_pip_specs = [
+    "earthengine-api",
+    "geopandas",
+    "pandas",
+    "PyYAML",
+    "requests",
+    "tqdm",
+]
+
+
+env_file = Path("/app/env.yml")
+pip_specs: list[str] = []
+seen_specs: set[str] = set()
+
+for dependency in load_env_dependencies(env_file):
+    normalized = normalize_for_pip(dependency)
+    if normalized is None or normalized in seen_specs:
+        continue
+    pip_specs.append(normalized)
+    seen_specs.add(normalized)
+
+for spec in extra_pip_specs:
+    if spec in seen_specs:
+        continue
+    pip_specs.append(spec)
+    seen_specs.add(spec)
+
+subprocess.check_call([sys.executable, "-m", "pip", "install", "--upgrade", "pip", "setuptools", "wheel"])
+subprocess.check_call([sys.executable, "-m", "pip", "install", *pip_specs])
+PY
+
+RUN Rscript - <<'RS'
+options(
+  repos = c(CRAN = "https://packagemanager.posit.co/cran/__linux__/jammy/latest"),
+  pkgType = "binary"
+)
+required_packages <- c(
+  "CoordinateCleaner",
+  "arrow",
+  "tidyverse",
+  "terra",
+  "rnaturalearth",
+  "glue",
+  "spThin",
+  "parallel",
+  "logger"
+)
+
+install_one <- function(pkg) {
+  if (requireNamespace(pkg, quietly = TRUE)) {
+    return(invisible(TRUE))
+  }
+
+  tryCatch(
+    {
+      install.packages(pkg, Ncpus = max(1L, parallel::detectCores() - 1L), type = "binary")
+    },
+    error = function(binary_error) {
+      message(sprintf("Binary install failed for %s, retrying from source: %s", pkg, conditionMessage(binary_error)))
+      install.packages(pkg, Ncpus = max(1L, parallel::detectCores() - 1L), type = "source")
+    }
+  )
+}
+
+invisible(lapply(required_packages, install_one))
+RS
+
+ENTRYPOINT ["/bin/bash"]
+CMD ["-l"]

@@ -1,0 +1,7 @@
+*
+!.dockerignore
+!Dockerfile
+!env.yml
+!test/
+!test/test_container_python_env.py
+!test/test_container_r_env.R
