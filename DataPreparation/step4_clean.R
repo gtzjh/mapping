@@ -73,7 +73,7 @@ OUTPUT_FILE_PREFIX <- "global"  # 年度全球输出文件前缀
 TEST_DATASET <- c("ddmm", "periodicity")  # 数据集检查测试：可选 "ddmm"、"periodicity" 或两者都选
 DATASET_CHECK_MIN_RECORDS <- 10  # 仅对 complete-case 记录数 > 10 的 datasetKey 执行数据集检查
 DATASET_CHECK_MIN_UNIQUE_COORDS <- 4  # 仅对唯一坐标点数 >= 4 的 datasetKey 执行 cd_round，绕过 CoordinateCleaner 3.0.1 的内部 rbind 缺陷
-SEA_REF_SCALE <- 50  # cc_sea 参考陆地数据的 Natural Earth 分辨率
+SEA_REF_SCALE <- 10  # cc_sea 参考陆地数据的 Natural Earth 分辨率
 AOHI_TAXA <- c("Aves", "Insecta", "Mammalia", "Plantae")  # cc_aohi 官方默认 taxa
 AOHI_BUFFER <- 10000  # cc_aohi 官方默认缓冲半径（米）
 CENTROIDS_BUFFER <- 1000  # cc_cen 官方默认缓冲半径（米）
@@ -88,11 +88,11 @@ ZERO_BUFFER <- 0.5  # cc_zero 官方默认缓冲半径（decimal degrees）
 YEAR_COL        <- "year"        # 记录年份信息对应的列
 SPTHIN_LAT_COL  <- "Latitude"    # spThin 返回列名（包内固定，不用改）
 SPTHIN_LONG_COL <- "Longitude"   # spThin 返回列名（包内固定，不用改）
-N_WORKERS       <- 10             # 并行工作进程数
+N_WORKERS       <- 16             # 并行工作进程数
 THIN_PAR        <- 0.01          # spThin 核心参数：点位间的最小距离（单位：KM）
-REPS            <- 10            # spThin 算法重复次数
+REPS            <- 50            # spThin 算法重复次数
 MAX_DELETION_RATIO <- 0.5        # 删除告警阈值；超过该比例时记录 warning，但不回退结果
-QUANTILE_PROB   <- 0.99          # 用于计算稀疏化阈值的分位数概率
+QUANTILE_PROB   <- 0.95          # 用于计算稀疏化阈值的分位数概率
 
 
 # =================================================================================================
@@ -1447,11 +1447,11 @@ thin_species_year <- function(df_full, y, s, thin_par, reps, lat_col, long_col, 
       # 删除比例过高时仅记录告警；结果仍然保留
       if (deletion_ratio > max_deletion_ratio) {
         log_warn(
-          "[{y}] spThin removed {round(deletion_ratio * 100, 2)}% of deduplicated unique-coordinate rows for {s} (exceeds warning threshold {round(max_deletion_ratio * 100, 2)}%). Keeping thinned result for this group."
+          "[{y}] spThin removed {round(deletion_ratio * 100, 2)}% for {s} (exceeds {round(max_deletion_ratio * 100, 2)}%)."
         )
       } else {
         log_info(
-          "[{y}] spThin removed {round(deletion_ratio * 100, 2)}% of deduplicated unique-coordinate rows for {s}; remaining unique-coordinate rows: {nrow(thinned_df_joined)}"
+          "[{y}] spThin removed {round(deletion_ratio * 100, 2)}% for {s}; remaining: {nrow(thinned_df_joined)}"
         )
       }
       thinned_df_joined
