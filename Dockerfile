@@ -18,43 +18,16 @@ COPY test/test_container_r_env.R /app/test/test_container_r_env.R
 RUN set -euxo pipefail && \
     apt-get update && \
     apt-get install -y --no-install-recommends \
-      software-properties-common \
-      dirmngr \
-      gnupg \
-      wget \
-      ca-certificates \
-      lsb-release
-
-RUN set -euxo pipefail && \
-    wget -O /etc/apt/trusted.gpg.d/cran_ubuntu_key.asc \
-      https://cloud.r-project.org/bin/linux/ubuntu/marutter_pubkey.asc && \
-    test -s /etc/apt/trusted.gpg.d/cran_ubuntu_key.asc
-
-RUN set -euxo pipefail && \
-    add-apt-repository "deb https://cloud.r-project.org/bin/linux/ubuntu $(lsb_release -cs)-cran40/" && \
-    grep -R "cloud.r-project.org" /etc/apt/sources.list /etc/apt/sources.list.d
-
-RUN set -euxo pipefail && \
-    apt-get update && \
-    apt-cache madison r-base && \
-    apt-cache madison r-base-dev && \
-    R_BASE_VERSION="$(apt-cache madison r-base | awk '$3 ~ /^4\\.5\\./ { print $3; exit }')" && \
-    R_BASE_DEV_VERSION="$(apt-cache madison r-base-dev | awk '$3 ~ /^4\\.5\\./ { print $3; exit }')" && \
-    test -n "$R_BASE_VERSION" && \
-    test -n "$R_BASE_DEV_VERSION" && \
-    printf 'R_BASE_VERSION=%s\nR_BASE_DEV_VERSION=%s\n' "$R_BASE_VERSION" "$R_BASE_DEV_VERSION" > /tmp/r-versions.env && \
-    cat /tmp/r-versions.env
-
-RUN set -euxo pipefail && \
-    source /tmp/r-versions.env && \
-    echo "Installing r-base ${R_BASE_VERSION} and r-base-dev ${R_BASE_DEV_VERSION}" && \
-    apt-get install -y --no-install-recommends \
-      "r-base=${R_BASE_VERSION}" \
-      "r-base-dev=${R_BASE_DEV_VERSION}" \
       build-essential \
+      ca-certificates \
+      dirmngr \
       gfortran \
+      gnupg \
       cmake \
       pkg-config \
+      software-properties-common \
+      wget \
+      lsb-release \
       libbz2-dev \
       libcairo2-dev \
       libcurl4-openssl-dev \
@@ -66,8 +39,12 @@ RUN set -euxo pipefail && \
       libharfbuzz-dev \
       libicu-dev \
       libjpeg-dev \
+      liblapack-dev \
+      libpango1.0-dev \
+      libpcre2-dev \
       libpng-dev \
       libproj-dev \
+      libreadline-dev \
       libsqlite3-dev \
       libssl-dev \
       libtiff5-dev \
@@ -75,6 +52,49 @@ RUN set -euxo pipefail && \
       libxml2-dev \
       liblzma-dev \
       zlib1g-dev && \
+    rm -rf /var/lib/apt/lists/*
+
+RUN set -euxo pipefail && \
+    wget -O /etc/apt/trusted.gpg.d/cran_ubuntu_key.asc \
+      https://cloud.r-project.org/bin/linux/ubuntu/marutter_pubkey.asc && \
+    test -s /etc/apt/trusted.gpg.d/cran_ubuntu_key.asc
+
+RUN set -euxo pipefail && \
+    add-apt-repository "deb https://cloud.r-project.org/bin/linux/ubuntu $(lsb_release -cs)-cran40/" && \
+    grep -R "cloud.r-project.org" /etc/apt/sources.list /etc/apt/sources.list.d
+
+RUN set -euxo pipefail && \
+    pick_latest_version() { \
+      local pkg="$1"; \
+      local latest=""; \
+      while read -r version; do \
+        if [[ -z "$version" ]]; then \
+          continue; \
+        fi; \
+        if [[ -z "$latest" ]] || dpkg --compare-versions "$version" gt "$latest"; then \
+          latest="$version"; \
+        fi; \
+      done < <(apt-cache madison "$pkg" | awk '{print $3}'); \
+      test -n "$latest"; \
+      printf '%s' "$latest"; \
+    }; \
+    apt-get update && \
+    apt-cache madison r-base && \
+    apt-cache madison r-base-dev && \
+    R_BASE_VERSION="$(pick_latest_version r-base)" && \
+    R_BASE_DEV_VERSION="$(pick_latest_version r-base-dev)" && \
+    R_VERSION_PLAIN="${R_BASE_VERSION%%-*}" && \
+    printf 'R_BASE_VERSION=%s\nR_BASE_DEV_VERSION=%s\nR_VERSION_PLAIN=%s\n' \
+      "$R_BASE_VERSION" "$R_BASE_DEV_VERSION" "$R_VERSION_PLAIN" > /tmp/r-versions.env && \
+    cat /tmp/r-versions.env
+
+RUN set -euxo pipefail && \
+    source /tmp/r-versions.env && \
+    echo "Installing r-base ${R_BASE_VERSION} and r-base-dev ${R_BASE_DEV_VERSION}" && \
+    apt-get install -y --no-install-recommends \
+      "r-base=${R_BASE_VERSION}" \
+      "r-base-dev=${R_BASE_DEV_VERSION}" && \
+    printf '%s\n' "$R_VERSION_PLAIN" > /app/test/expected_r_version.txt && \
     R --version | head -n 1 && \
     rm -rf /var/lib/apt/lists/*
 

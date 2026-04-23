@@ -10,12 +10,25 @@ required_packages <- c(
   "logger"
 )
 
-r_version <- getRversion()
-if (r_version < "4.5.0" || r_version >= "4.6.0") {
-  stop(sprintf("Expected R 4.5.x, but found R %s", as.character(r_version)))
+script_arg <- grep("^--file=", commandArgs(trailingOnly = FALSE), value = TRUE)
+script_path <- normalizePath(sub("^--file=", "", script_arg[[1]]))
+expected_version_path <- file.path(dirname(script_path), "expected_r_version.txt")
+
+r_version <- as.character(getRversion())
+if (!file.exists(expected_version_path)) {
+  stop(sprintf("Expected version marker file not found: %s", expected_version_path))
 }
 
-message(sprintf("Detected R version: %s", as.character(r_version)))
+expected_r_version <- trimws(readLines(expected_version_path, warn = FALSE, n = 1))
+if (!nzchar(expected_r_version)) {
+  stop(sprintf("Expected version marker file is empty: %s", expected_version_path))
+}
+
+if (!identical(r_version, expected_r_version)) {
+  stop(sprintf("Expected R %s, but found R %s", expected_r_version, r_version))
+}
+
+message(sprintf("Detected R version: %s", r_version))
 
 for (pkg in required_packages) {
   suppressPackageStartupMessages(
