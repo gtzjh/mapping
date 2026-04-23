@@ -19,7 +19,7 @@ from openai import OpenAI
 
 PROJECT_ROOT = Path(__file__).resolve().parent.parent
 DATA_DIR = PROJECT_ROOT / "data"
-LOG_DIR = PROJECT_ROOT / ".logs"
+LOG_DIR = PROJECT_ROOT / "data" / ".logs"
 ALLERGEN_DATA_PATH = DATA_DIR / "allergen_data.csv"
 SPECIES_CATALOG_PATH = DATA_DIR / "candidate_species.parquet"
 EXPLICIT_OUTPUT_PATH = DATA_DIR / "allergen_data_explicit.csv"

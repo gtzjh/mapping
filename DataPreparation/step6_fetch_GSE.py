@@ -11,7 +11,7 @@
 #
 # 默认输出：
 #   结果目录：data/GSE/
-#   进度日志：.logs/step6_fetch_GSE_progress.csv
+#   进度日志：data/.logs/step6_fetch_GSE_progress.csv
 
 # =================================================================================================
 # 用户可直接修改的运行参数
@@ -37,7 +37,7 @@
 #   BATCH_FLUSH_CHUNKS / MAX_WORKERS / TILE_SCALE
 #
 # 如果重试，需要删除
-# - .logs/step6_fetch_GSE_progress.csv
+# - data/.logs/step6_fetch_GSE_progress.csv
 # - data/GSE/ 目录
 
 
@@ -65,7 +65,7 @@ INPUT_PATH = PROJECT_ROOT / "data" / "GBIF_formatted"
 OUTPUT_DIR = PROJECT_ROOT / "data" / "GSE"
 
 # 断点续传与处理状态日志文件路径。
-PROGRESS_LOG_PATH = PROJECT_ROOT / ".logs" / "step6_fetch_GSE_progress.csv"
+PROGRESS_LOG_PATH = PROJECT_ROOT / "data" / ".logs" / "step6_fetch_GSE_progress.csv"
 
 # 输入表的列名映射。
 INDEX_COLUMN = "id"

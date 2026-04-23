@@ -1,8 +1,8 @@
 """Merge WCVP and Pollination species lists and output candidate species.
 
 Workflow:
-1. Read WCVP data: data/wcvp/selected_species_from_wcvp_and_GIFT.csv
-2. Read Pollination data: data/list_species.parquet
+1. Read WCVP data: `data/wcvp/selected_species_from_wcvp_and_GIFT.csv`
+2. Read Pollination data: `data/.cache/expand_species.parquet`
 3. Filter WCVP: keep only gbif_status == ACCEPTED and non-null speciesKey
 4. Filter Pollination: keep only non-null speciesKey
 5. Concat with Pollination first (priority)
@@ -20,9 +20,9 @@ import pandas as pd
 
 
 PROJECT_ROOT = Path(__file__).resolve().parent.parent
-LOG_DIR = PROJECT_ROOT / ".logs"
+LOG_DIR = PROJECT_ROOT / "data" / ".logs"
 WCVP_INPUT = PROJECT_ROOT / "data" / "wcvp" / "selected_species_from_wcvp_and_GIFT.csv"
-POLL_INPUT = PROJECT_ROOT / ".cache" / "expand_species.parquet"
+POLL_INPUT = PROJECT_ROOT / "data" / ".cache" / "expand_species.parquet"
 OUTPUT = PROJECT_ROOT / "data" / "candidate_species.parquet"
 LOG_FILE = LOG_DIR / "step1-3_combine_species.log"
 OUTPUT_COLUMNS = ["family", "genus", "species", "speciesKey"]

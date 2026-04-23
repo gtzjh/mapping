@@ -72,7 +72,7 @@
 输出：
 
 - `data/allergen_data.csv`
-- `.logs/step2-1_allergen_query_progress.csv`
+- `data/.logs/step2-1_allergen_query_progress.csv`
 
 ### 2.2 判定明确致敏证据并映射 speciesKey
 
@@ -146,7 +146,7 @@
 输出：
 
 - `data/GSE/batch_*.parquet`
-- `.logs/step6_fetch_GSE_progress.csv`
+- `data/.logs/step6_fetch_GSE_progress.csv`
 
 ## 7. 新旧 GSE 结果一致性校验
 

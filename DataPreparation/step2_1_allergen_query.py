@@ -25,7 +25,7 @@ from utils.Proxy import get_proxies
 # 全局变量
 PROJECT_ROOT = Path(__file__).resolve().parent.parent
 DATA_DIR = PROJECT_ROOT / "data"
-LOG_DIR = PROJECT_ROOT / ".logs"
+LOG_DIR = PROJECT_ROOT / "data" / ".logs"
 CANDIDATE_SPECIES_PATH = DATA_DIR / "candidate_species.parquet"
 
 MAX_WORKERS = 350  # 最大并行线程数量

@@ -25,6 +25,8 @@
 # 输出数据：data/GBIF_cleaned/global_[year].parquet
 #   命名规则：每个年份输出一个全年全球清洗结果文件
 #   例如：2020 年六个大洲输入 → global_2020.parquet
+# 日志输出：
+#   data/.logs/step4_clean.log
 #
 # 注意：
 # - IUCN检查先不做
@@ -51,6 +53,12 @@ INPUT_DIR <- "data/GBIF_download"         # 输入目录
 SPTHIN_OUTPUT_DIR <- "data/GBIF_cleaned"  # 输出目录
 # IUCN_DATA_DIR <- "data/GISData/PLANTS"  # IUCN shapefile 数据目录
 CANDIDATE_SPECIES_FILE <- "data/candidate_species.parquet"  # 候选物种文件
+
+# 日志文件路径
+LOG_FILE <- "data/.logs/step4_clean.log"
+dir.create(dirname(LOG_FILE), showWarnings = FALSE, recursive = TRUE)
+log_appender(appender_tee(LOG_FILE))
+
 
 LON <- "decimalLongitude"  # 经度列名
 LAT <- "decimalLatitude"  # 纬度列名
@@ -80,16 +88,12 @@ ZERO_BUFFER <- 0.5  # cc_zero 官方默认缓冲半径（decimal degrees）
 YEAR_COL        <- "year"        # 记录年份信息对应的列
 SPTHIN_LAT_COL  <- "Latitude"    # spThin 返回列名（包内固定，不用改）
 SPTHIN_LONG_COL <- "Longitude"   # spThin 返回列名（包内固定，不用改）
-N_WORKERS       <- 4             # 并行工作进程数
+N_WORKERS       <- 10             # 并行工作进程数
 THIN_PAR        <- 0.01          # spThin 核心参数：点位间的最小距离（单位：KM）
 REPS            <- 10            # spThin 算法重复次数
 MAX_DELETION_RATIO <- 0.5        # 删除告警阈值；超过该比例时记录 warning，但不回退结果
 QUANTILE_PROB   <- 0.99          # 用于计算稀疏化阈值的分位数概率
 
-LOG_FILE <- ".logs/step4_clean2.log"  # 日志文件路径
-
-dir.create(dirname(LOG_FILE), showWarnings = FALSE, recursive = TRUE)
-log_appender(appender_tee(LOG_FILE))
 
 # =================================================================================================
 # 加载 IUCN 物种范围
@@ -594,6 +598,50 @@ run_serial_cleaning_step <- function(df, step_name, cleaner) {
   result
 }
 
+format_label_preview <- function(labels, max_labels = 5L) {
+  labels <- unique(as.character(labels))
+  if (length(labels) == 0) {
+    return("none")
+  }
+
+  preview <- utils::head(labels, max_labels)
+  suffix <- if (length(labels) > max_labels) {
+    glue::glue(" ... (+{length(labels) - max_labels} more)")
+  } else {
+    ""
+  }
+
+  paste0(paste(preview, collapse = ", "), suffix)
+}
+
+describe_parallel_result_issue <- function(result, empty_is_error = FALSE) {
+  if (inherits(result, "try-error")) {
+    condition_obj <- attr(result, "condition")
+    message <- if (!is.null(condition_obj)) {
+      conditionMessage(condition_obj)
+    } else {
+      as.character(result)
+    }
+    return(trimws(message))
+  }
+
+  if (is.null(result)) {
+    return("returned NULL")
+  }
+
+  if (!is.data.frame(result)) {
+    return(glue::glue(
+      "returned class {paste(class(result), collapse = '/')} instead of a data.frame"
+    ))
+  }
+
+  if (empty_is_error && nrow(result) == 0) {
+    return("returned 0 rows")
+  }
+
+  NA_character_
+}
+
 run_parallel_cleaning_step <- function(df, step_name, cleaner, workers = 1L) {
   n_in <- nrow(df)
   if (n_in == 0) {
@@ -631,12 +679,41 @@ run_parallel_cleaning_step <- function(df, step_name, cleaner, workers = 1L) {
     mc.cores = workers_eff
   )
 
-  error_idx <- which(vapply(chunk_results, inherits, logical(1), "try-error"))
-  if (length(error_idx) > 0) {
-    stop(as.character(chunk_results[[error_idx[1]]]))
+  if (length(chunk_results) != length(index_chunks)) {
+    stop(glue::glue(
+      "{step_name} returned {length(chunk_results)} chunk results for {length(index_chunks)} input chunks."
+    ))
   }
 
-  result <- dplyr::bind_rows(chunk_results)
+  chunk_issues <- vapply(
+    chunk_results,
+    describe_parallel_result_issue,
+    character(1),
+    empty_is_error = FALSE,
+    USE.NAMES = FALSE
+  )
+  invalid_chunk_idx <- which(!is.na(chunk_issues) & nzchar(chunk_issues))
+  if (length(invalid_chunk_idx) > 0) {
+    invalid_labels <- paste0(
+      "chunk ",
+      invalid_chunk_idx,
+      " (",
+      chunk_issues[invalid_chunk_idx],
+      ")"
+    )
+    stop(glue::glue(
+      "{step_name} failed for {length(invalid_chunk_idx)} parallel chunks: {format_label_preview(invalid_labels)}"
+    ))
+  }
+
+  result <- tryCatch(
+    dplyr::bind_rows(chunk_results),
+    error = function(e) {
+      stop(glue::glue(
+        "{step_name} failed while combining parallel chunk results: {e$message}"
+      ))
+    }
+  )
   log_filter_step(step_name, n_in, nrow(result))
   result
 }
@@ -1315,8 +1392,45 @@ thin_species_year <- function(df_full, y, s, thin_par, reps, lat_col, long_col, 
         )
       )
 
-      best_idx <- which.max(sapply(thinned_results, nrow))
-      thinned_df <- thinned_results[[best_idx]]
+      if (!is.list(thinned_results) || length(thinned_results) == 0) {
+        stop("spThin::thin returned no thinning candidates.")
+      }
+
+      candidate_sizes <- vapply(
+        thinned_results,
+        function(result) {
+          if (is.data.frame(result)) {
+            nrow(result)
+          } else {
+            NA_integer_
+          }
+        },
+        integer(1)
+      )
+
+      if (all(is.na(candidate_sizes))) {
+        stop("spThin::thin did not return any data.frame candidates.")
+      }
+
+      best_idx <- which.max(candidate_sizes)
+      if (length(best_idx) != 1 || is.na(best_idx) || is.na(candidate_sizes[[best_idx]])) {
+        stop("Failed to select a valid best thinning candidate.")
+      }
+
+      if (candidate_sizes[[best_idx]] <= 0) {
+        stop("Best thinning candidate is empty.")
+      }
+
+      thinned_df <- thinned_results[[best_idx]] |>
+        tibble::as_tibble()
+
+      required_spthin_cols <- c(spthin_lat_col, spthin_long_col)
+      missing_spthin_cols <- setdiff(required_spthin_cols, names(thinned_df))
+      if (length(missing_spthin_cols) > 0) {
+        stop(glue::glue(
+          "Best thinning candidate is missing required columns: {paste(missing_spthin_cols, collapse = ', ')}"
+        ))
+      }
 
       thinned_df[[spec_col]] <- s
 
@@ -1328,6 +1442,11 @@ thin_species_year <- function(df_full, y, s, thin_par, reps, lat_col, long_col, 
           c(spec_col, lat_col, long_col)
         )
       )
+      thinned_df_joined <- tibble::as_tibble(thinned_df_joined)
+
+      if (nrow(thinned_df_joined) == 0) {
+        stop("Joined thinning result is empty.")
+      }
 
       # 计算删除比例；这里的分母和分子都基于去重后的唯一坐标点
       deletion_ratio <- (nrow(df_species_year) - nrow(thinned_df_joined)) / nrow(df_species_year)
@@ -1345,8 +1464,9 @@ thin_species_year <- function(df_full, y, s, thin_par, reps, lat_col, long_col, 
       thinned_df_joined
     },
     error = function(e) {
-      log_warn("Error processing year {y}, species {s}: {e$message}. Keeping original data for this group.")
-      df_species_year
+      stop(glue::glue(
+        "spThin task failed for year {y}, species {s}: {e$message}"
+      ))
     }
   )
 }
@@ -1448,14 +1568,82 @@ run_spatial_thinning <- function(
     mc.cores = n_workers
   )
 
-  valid_chunk_results <- Filter(
-    function(x) is.data.frame(x) && nrow(x) > 0,
-    chunk_results
+  if (length(chunk_results) != nrow(task_queue)) {
+    stop(glue::glue(
+      "run_spatial_thinning returned {length(chunk_results)} task results for {nrow(task_queue)} input tasks."
+    ))
+  }
+
+  task_issues <- vapply(
+    chunk_results,
+    describe_parallel_result_issue,
+    character(1),
+    empty_is_error = TRUE,
+    USE.NAMES = FALSE
   )
-  thinned_data <- if (length(valid_chunk_results) > 0) {
-    dplyr::bind_rows(valid_chunk_results)
-  } else {
-    NULL
+  invalid_task_idx <- which(!is.na(task_issues) & nzchar(task_issues))
+  if (length(invalid_task_idx) > 0) {
+    invalid_labels <- task_queue |>
+      dplyr::slice(invalid_task_idx) |>
+      dplyr::transmute(
+        label = glue::glue("{year}-{species} ({task_issues[invalid_task_idx]})")
+      ) |>
+      dplyr::pull(label)
+    stop(glue::glue(
+      "run_spatial_thinning failed for {length(invalid_task_idx)} spThin tasks: {format_label_preview(invalid_labels)}"
+    ))
+  }
+
+  thinned_data <- tryCatch(
+    dplyr::bind_rows(chunk_results),
+    error = function(e) {
+      stop(glue::glue(
+        "run_spatial_thinning failed while combining spThin task results: {e$message}"
+      ))
+    }
+  )
+
+  returned_tasks <- thinned_data |>
+    dplyr::distinct(.data[[year_col]], .data[[species_col]]) |>
+    dplyr::rename(
+      year = !!rlang::sym(year_col),
+      species = !!rlang::sym(species_col)
+    )
+
+  missing_tasks <- dplyr::anti_join(
+    task_queue,
+    returned_tasks,
+    by = c("year", "species")
+  )
+  unexpected_tasks <- dplyr::anti_join(
+    returned_tasks,
+    task_queue,
+    by = c("year", "species")
+  )
+
+  if (
+    nrow(returned_tasks) != nrow(task_queue) ||
+    nrow(missing_tasks) > 0 ||
+    nrow(unexpected_tasks) > 0
+  ) {
+    missing_labels <- if (nrow(missing_tasks) > 0) {
+      missing_tasks |>
+        dplyr::transmute(label = glue::glue("{year}-{species}")) |>
+        dplyr::pull(label)
+    } else {
+      character()
+    }
+    unexpected_labels <- if (nrow(unexpected_tasks) > 0) {
+      unexpected_tasks |>
+        dplyr::transmute(label = glue::glue("{year}-{species}")) |>
+        dplyr::pull(label)
+    } else {
+      character()
+    }
+
+    stop(glue::glue(
+      "run_spatial_thinning task coverage mismatch: expected {nrow(task_queue)} tasks but received {nrow(returned_tasks)}. Missing: {format_label_preview(missing_labels)}. Unexpected: {format_label_preview(unexpected_labels)}"
+    ))
   }
 
   # 合并稀疏化后的唯一坐标点数据与被跳过的低频物种唯一坐标点数据
@@ -1464,14 +1652,12 @@ run_spatial_thinning <- function(
     skipped_data
   )
 
-  # 若无有效结果则回退到去重后的唯一坐标点数据并清理内存
-  if (is.null(result) || nrow(result) == 0) {
-    log_warn("No valid data after spThin, returning deduplicated unique-coordinate data as fallback")
-    return(df_thin)
+  if (nrow(result) == 0) {
+    stop("run_spatial_thinning produced 0 rows after combining thinned and skipped data.")
   }
 
   # 释放中间变量占用的内存
-  rm(df_thin, chunk_results, valid_chunk_results, thinned_data, skipped_data)
+  rm(df_thin, chunk_results, thinned_data, skipped_data)
   gc()
   result
 }
