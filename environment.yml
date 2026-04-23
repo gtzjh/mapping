@@ -1,0 +1,22 @@
+channels:
+  - conda-forge
+  - defaults
+dependencies:
+  - python=3.11
+  - tqdm
+  - numpy
+  - pandas
+  - requests
+  - tenacity
+  - openpyxl
+  - fake-useragent
+  - pyaml
+  - beautifulsoup4
+  - geopandas
+  - geemap
+  - pyarrow
+  - optuna
+  - catboost
+  - mamba
+  - openai
+  - duckdb=1.4.1

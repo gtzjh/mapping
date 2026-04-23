@@ -52,6 +52,7 @@ library(logger)
 INPUT_DIR <- "data/GBIF_download"         # 输入目录
 SPTHIN_OUTPUT_DIR <- "data/GBIF_cleaned"  # 输出目录
 # IUCN_DATA_DIR <- "data/GISData/PLANTS"  # IUCN shapefile 数据目录
+SEA_REF_DATA_DIR <- "data/GISData/ne_10m_land/"  # cc_sea 陆地范围数据目录
 CANDIDATE_SPECIES_FILE <- "data/candidate_species.parquet"  # 候选物种文件
 
 # 日志文件路径
@@ -128,16 +129,9 @@ load_iucn_ranges <- function(data_dir) {
 #
 # 返回：
 #   terra::SpatVector 对象，包含全球陆地范围信息
-load_seas_reference <- function(scale = SEA_REF_SCALE) {
+load_seas_reference <- function(data_dir) {
   log_info("Loading seas reference data from Natural Earth...")
-  seas_ref <- terra::vect(
-    rnaturalearth::ne_download(
-      scale       = scale,
-      type        = "land",
-      category    = "physical",
-      returnclass = "sf"
-    )
-  )
+  seas_ref <- terra::vect(file.path(data_dir, "ne_10m_land.shp"))
   log_info("Seas reference loaded.")
   return(seas_ref)
 }
@@ -1687,7 +1681,7 @@ dir.create(SPTHIN_OUTPUT_DIR, recursive = TRUE, showWarnings = FALSE)
 # 加载候选物种 speciesKey、IUCN 物种范围、海洋范围（均只加载一次，所有文件共用）
 candidate_species_keys <- load_candidate_species_keys(CANDIDATE_SPECIES_FILE)
 # iucn_ranges <- load_iucn_ranges(IUCN_DATA_DIR)
-seas_ref_preloaded <- load_seas_reference(scale = SEA_REF_SCALE)
+seas_ref_preloaded <- load_seas_reference(SEA_REF_DATA_DIR)
 
 # 按年份组织输入文件
 year_groups <- build_year_file_groups(parquet_files)
