@@ -22,6 +22,8 @@ RUN set -euxo pipefail && \
       software-properties-common \
       sudo \
       wget \
+      gdal-bin \
+      pandoc \
       lsb-release \
       libbz2-dev \
       libcairo2-dev \
