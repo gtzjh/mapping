@@ -14,18 +14,22 @@ WORKDIR /app
 COPY env.yml /app/env.yml
 COPY test/test_container_python_env.py /app/test/test_container_python_env.py
 COPY test/test_container_r_env.R /app/test/test_container_r_env.R
+COPY docker-entrypoint.sh /usr/local/bin/docker-entrypoint.sh
 
 RUN set -euxo pipefail && \
     apt-get update && \
     apt-get install -y --no-install-recommends \
       build-essential \
       ca-certificates \
+      curl \
       dirmngr \
       gfortran \
       gnupg \
       cmake \
+      openssh-server \
       pkg-config \
       software-properties-common \
+      sudo \
       wget \
       lsb-release \
       libbz2-dev \
@@ -52,6 +56,18 @@ RUN set -euxo pipefail && \
       libxml2-dev \
       liblzma-dev \
       zlib1g-dev && \
+    mkdir -p /var/run/sshd && \
+    chmod 0755 /var/run/sshd && \
+    useradd --create-home --shell /bin/bash --user-group mapping && \
+    echo 'mapping:mapping' | chpasswd && \
+    usermod -aG sudo mapping && \
+    printf '%%sudo ALL=(ALL) NOPASSWD:ALL\n' > /etc/sudoers.d/90-sudo-nopasswd && \
+    chmod 0440 /etc/sudoers.d/90-sudo-nopasswd && \
+    sed -i 's/^#\\?PermitRootLogin.*/PermitRootLogin no/' /etc/ssh/sshd_config && \
+    sed -i 's/^#\\?PasswordAuthentication.*/PasswordAuthentication yes/' /etc/ssh/sshd_config && \
+    sed -i 's/^#\\?PubkeyAuthentication.*/PubkeyAuthentication no/' /etc/ssh/sshd_config && \
+    grep -q '^UsePAM ' /etc/ssh/sshd_config || printf 'UsePAM yes\n' >> /etc/ssh/sshd_config && \
+    chmod +x /usr/local/bin/docker-entrypoint.sh && \
     rm -rf /var/lib/apt/lists/*
 
 RUN set -euxo pipefail && \
@@ -183,41 +199,10 @@ subprocess.check_call([sys.executable, "-m", "pip", "install", "--upgrade", "pip
 subprocess.check_call([sys.executable, "-m", "pip", "install", *pip_specs])
 PY
 
-RUN Rscript - <<'RS'
-options(
-  repos = c(CRAN = "https://packagemanager.posit.co/cran/__linux__/jammy/latest"),
-  pkgType = "binary"
-)
-required_packages <- c(
-  "CoordinateCleaner",
-  "arrow",
-  "tidyverse",
-  "terra",
-  "rnaturalearth",
-  "glue",
-  "spThin",
-  "parallel",
-  "logger"
-)
+EXPOSE 22
 
-install_one <- function(pkg) {
-  if (requireNamespace(pkg, quietly = TRUE)) {
-    return(invisible(TRUE))
-  }
+HEALTHCHECK --interval=30s --timeout=10s --start-period=20s --retries=3 \
+  CMD ["bash", "-lc", "exec 3<>/dev/tcp/127.0.0.1/22"]
 
-  tryCatch(
-    {
-      install.packages(pkg, Ncpus = max(1L, parallel::detectCores() - 1L), type = "binary")
-    },
-    error = function(binary_error) {
-      message(sprintf("Binary install failed for %s, retrying from source: %s", pkg, conditionMessage(binary_error)))
-      install.packages(pkg, Ncpus = max(1L, parallel::detectCores() - 1L), type = "source")
-    }
-  )
-}
-
-invisible(lapply(required_packages, install_one))
-RS
-
-ENTRYPOINT ["/bin/bash"]
-CMD ["-l"]
+ENTRYPOINT ["/usr/local/bin/docker-entrypoint.sh"]
+CMD ["sleep", "infinity"]
