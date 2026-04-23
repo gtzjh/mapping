@@ -15,8 +15,5 @@ dependencies:
   - geopandas
   - geemap
   - pyarrow
-  - optuna
-  - catboost
-  - mamba
   - openai
   - duckdb=1.4.1
