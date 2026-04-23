@@ -112,10 +112,6 @@ RUN set -euxo pipefail && \
     R --version | head -n 1 && \
     rm -rf /var/lib/apt/lists/*
 
-COPY environment.yml /app/environment.yml
-RUN conda env update -n base -f /app/environment.yml && \
-    conda clean -afy
-
 COPY docker-entrypoint.sh /usr/local/bin/docker-entrypoint.sh
 
 RUN chmod +x /usr/local/bin/docker-entrypoint.sh && \
