@@ -15,21 +15,38 @@ COPY env.yml /app/env.yml
 COPY test/test_container_python_env.py /app/test/test_container_python_env.py
 COPY test/test_container_r_env.R /app/test/test_container_r_env.R
 
-RUN apt-get update -qq && \
+RUN set -euxo pipefail && \
+    apt-get update && \
     apt-get install -y --no-install-recommends \
       software-properties-common \
       dirmngr \
       gnupg \
       wget \
       ca-certificates \
-      lsb-release && \
-    wget -qO- https://cloud.r-project.org/bin/linux/ubuntu/marutter_pubkey.asc | tee /etc/apt/trusted.gpg.d/cran_ubuntu_key.asc >/dev/null && \
+      lsb-release
+
+RUN set -euxo pipefail && \
+    wget -O /etc/apt/trusted.gpg.d/cran_ubuntu_key.asc \
+      https://cloud.r-project.org/bin/linux/ubuntu/marutter_pubkey.asc && \
+    test -s /etc/apt/trusted.gpg.d/cran_ubuntu_key.asc
+
+RUN set -euxo pipefail && \
     add-apt-repository "deb https://cloud.r-project.org/bin/linux/ubuntu $(lsb_release -cs)-cran40/" && \
-    apt-get update -qq && \
+    grep -R "cloud.r-project.org" /etc/apt/sources.list /etc/apt/sources.list.d
+
+RUN set -euxo pipefail && \
+    apt-get update && \
+    apt-cache madison r-base && \
+    apt-cache madison r-base-dev && \
     R_BASE_VERSION="$(apt-cache madison r-base | awk '$3 ~ /^4\\.5\\./ { print $3; exit }')" && \
     R_BASE_DEV_VERSION="$(apt-cache madison r-base-dev | awk '$3 ~ /^4\\.5\\./ { print $3; exit }')" && \
     test -n "$R_BASE_VERSION" && \
     test -n "$R_BASE_DEV_VERSION" && \
+    printf 'R_BASE_VERSION=%s\nR_BASE_DEV_VERSION=%s\n' "$R_BASE_VERSION" "$R_BASE_DEV_VERSION" > /tmp/r-versions.env && \
+    cat /tmp/r-versions.env
+
+RUN set -euxo pipefail && \
+    source /tmp/r-versions.env && \
     echo "Installing r-base ${R_BASE_VERSION} and r-base-dev ${R_BASE_DEV_VERSION}" && \
     apt-get install -y --no-install-recommends \
       "r-base=${R_BASE_VERSION}" \
