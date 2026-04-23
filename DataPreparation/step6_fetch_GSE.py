@@ -83,7 +83,7 @@ CHUNK_SIZE = 5000
 # 后台累计多少个 chunk 结果后写出一个 parquet。
 BATCH_FLUSH_CHUNKS = 50
 
-# 若切回注释中的并行分支，可直接修改这里。
+# 并行线程数
 MAX_WORKERS = 10
 
 # 传给 GEE sampleRegions 的 tileScale 参数。

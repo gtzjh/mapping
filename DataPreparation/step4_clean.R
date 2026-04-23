@@ -5,7 +5,7 @@
 # 功能说明：
 #   - 按候选物种 speciesKey 提前过滤，缩减后续处理的数据量
 #   - 对 GBIF 物种分布点位进行多阶段坐标质量检查与清洗
-#   - 批量处理 parquet 格式的 GBIF 原始数据文件
+#   - 按年份聚合同年各大洲 parquet，处理全年全球 GBIF 原始数据
 #   - 对清洗后的数据进行空间稀疏化处理
 #
 # 清洗流程：
@@ -13,25 +13,25 @@
 #   1. 数据预处理：剔除缺失经纬度、无效坐标、过大不确定性的记录 cc_val
 #   2. 独立坐标检查：依次执行 cc_aohi、cc_dupl、cc_equ、cc_gbif、cc_inst、cc_zero、cc_sea、cc_cen
 #   3. IUCN 范围检查：验证坐标是否落在物种已知分布范围内
-#   4. 数据集异常检查：识别周期性错误模式与数据采集异常
+#   4. 数据集异常检查：分别执行 ddmm 转换错误检测与 periodicity 检测
 #   5. spThin 空间稀疏化：按年份×物种进行空间稀疏化，去除空间冗余
 #
 # 参考文档：
 #   https://cran.r-project.org/web/packages/CoordinateCleaner/refman/CoordinateCleaner.html
 #   https://cran.r-project.org/web/packages/spThin/refman/spThin.html
 #
-# 输入数据：data/GBIF_download/*.parquet
+# 输入数据：data/GBIF_download/[continent]_[year].parquet
 #           data/candidate_species.parquet（候选物种列表）
-# 输出数据：data/GBIF_cleaned/*.parquet
-#   命名规则：保留输入文件的基础名称，输出格式为 .parquet
-#   例如：input.parquet → input.parquet（内容已筛选、清洗并进行了 spThin 稀疏化） 
+# 输出数据：data/GBIF_cleaned/global_[year].parquet
+#   命名规则：每个年份输出一个全年全球清洗结果文件
+#   例如：2020 年六个大洲输入 → global_2020.parquet
 #
 # 注意：
 # - IUCN检查先不做
-# - 数据集检查中的 periodicity 先不做，因为如果某一些数据集的记录数量非常少。更加建议对庞大的数据集（比如全球的某个年份的数据）来做
+# - 数据集检查中的 periodicity 现在按全年全球数据执行；对于记录过少或空间跨度不足的数据集，会保留并记录告警
 # - "seas" 和 "centroids" 这两个检查的处理效率很低，建议改为分批次，并调用多核心进行
 # - spThin如果并行的进程数设置太高，容易被系统杀掉，导致失败。
-# - spThin最好还是对全球的数据来做，不要像现在这样只对 99% 分位数以上的物种来做，现在只是妥协
+# - spThin 现在按全年全球数据执行，但仍仅对记录数达到动态阈值的物种启用
 # - "seas" 检查可以考虑用 10m 的空间要素，但是可能要考虑运行时间
 ################################################################################
 
@@ -58,8 +58,13 @@ SPECIES_COL <- "species"  # 物种列名
 DATASET_COL <- "datasetKey"  # 数据集列名
 UNCERTAINTY_COL <- "coordinateUncertaintyInMeters"  # 坐标不确定性列名
 MAX_UNCERTAINTY <- 10  # 最大坐标不确定性（米）
+EXPECTED_CONTINENTS <- c("africa", "asia", "europe", "north_america", "oceania", "south_america")
+INPUT_FILE_REGEX <- "^(.+)_([0-9]{4})\\.parquet$"  # 输入文件命名模式：[continent]_[year].parquet
+OUTPUT_FILE_PREFIX <- "global"  # 年度全球输出文件前缀
 
-TEST_DATASET <- c("ddmm")  # 数据集检查测试：可选 "ddmm"、"periodicity" 或两者都选
+TEST_DATASET <- c("ddmm", "periodicity")  # 数据集检查测试：可选 "ddmm"、"periodicity" 或两者都选
+DATASET_CHECK_MIN_RECORDS <- 10  # 仅对 complete-case 记录数 > 10 的 datasetKey 执行数据集检查
+DATASET_CHECK_MIN_UNIQUE_COORDS <- 4  # 仅对唯一坐标点数 >= 4 的 datasetKey 执行 cd_round，绕过 CoordinateCleaner 3.0.1 的内部 rbind 缺陷
 SEA_REF_SCALE <- 50  # cc_sea 参考陆地数据的 Natural Earth 分辨率
 AOHI_TAXA <- c("Aves", "Insecta", "Mammalia", "Plantae")  # cc_aohi 官方默认 taxa
 AOHI_BUFFER <- 10000  # cc_aohi 官方默认缓冲半径（米）
@@ -71,17 +76,17 @@ INSTITUTIONS_GEOD <- FALSE  # cc_inst 用法区给出的官方默认 geod
 INSTITUTIONS_VERIFY_MULTPL <- 10  # cc_inst 官方默认 verify_mltpl
 ZERO_BUFFER <- 0.5  # cc_zero 官方默认缓冲半径（decimal degrees）
 
-# spThin 相关参数
+# spThin / 删除告警相关参数
 YEAR_COL        <- "year"        # 记录年份信息对应的列
 SPTHIN_LAT_COL  <- "Latitude"    # spThin 返回列名（包内固定，不用改）
 SPTHIN_LONG_COL <- "Longitude"   # spThin 返回列名（包内固定，不用改）
-N_WORKERS       <- 6             # 并行工作进程数
+N_WORKERS       <- 4             # 并行工作进程数
 THIN_PAR        <- 0.01          # spThin 核心参数：点位间的最小距离（单位：KM）
 REPS            <- 10            # spThin 算法重复次数
-MAX_DELETION_RATIO <- 0.5        # 最大允许删除比例
+MAX_DELETION_RATIO <- 0.5        # 删除告警阈值；超过该比例时记录 warning，但不回退结果
 QUANTILE_PROB   <- 0.99          # 用于计算稀疏化阈值的分位数概率
 
-LOG_FILE <- ".logs/step4_clean.log"  # 日志文件路径
+LOG_FILE <- ".logs/step4_clean2.log"  # 日志文件路径
 
 dir.create(dirname(LOG_FILE), showWarnings = FALSE, recursive = TRUE)
 log_appender(appender_tee(LOG_FILE))
@@ -156,6 +161,124 @@ load_candidate_species_keys <- function(candidate_file) {
 }
 
 # =================================================================================================
+# 解析输入文件并按年份分组
+# =================================================================================================
+# 从 [continent]_[year].parquet 命名中提取大洲和年份，并验证每个年份都包含六个大洲。
+#
+# 参数：
+#   parquet_files: 输入 parquet 文件路径向量
+#   expected_continents: 期望出现的 6 个大洲名称
+#
+# 返回：
+#   tibble，包含 path / file / continent / year 四列
+parse_input_file_info <- function(
+  parquet_files,
+  expected_continents = EXPECTED_CONTINENTS
+) {
+  file_info <- tibble::tibble(
+    path = parquet_files,
+    file = basename(parquet_files)
+  ) |>
+    dplyr::mutate(
+      match = stringr::str_match(file, INPUT_FILE_REGEX),
+      continent = match[, 2],
+      year = as.integer(match[, 3])
+    ) |>
+    dplyr::select(-match)
+
+  invalid_files <- file_info |>
+    dplyr::filter(is.na(continent) | is.na(year))
+
+  if (nrow(invalid_files) > 0) {
+    stop(glue::glue(
+      "Input files do not match pattern '[continent]_[year].parquet': {paste(invalid_files$file, collapse = ', ')}"
+    ))
+  }
+
+  unexpected_continents <- setdiff(sort(unique(file_info$continent)), expected_continents)
+  if (length(unexpected_continents) > 0) {
+    stop(glue::glue(
+      "Unexpected continent names in input files: {paste(unexpected_continents, collapse = ', ')}"
+    ))
+  }
+
+  duplicate_entries <- file_info |>
+    dplyr::count(year, continent, name = "n_files") |>
+    dplyr::filter(n_files > 1)
+
+  if (nrow(duplicate_entries) > 0) {
+    duplicate_labels <- duplicate_entries |>
+      dplyr::mutate(label = glue::glue("{continent}_{year} ({n_files} files)")) |>
+      dplyr::pull(label)
+    stop(glue::glue(
+      "Duplicate continent-year inputs found: {paste(duplicate_labels, collapse = ', ')}"
+    ))
+  }
+
+  completeness <- file_info |>
+    dplyr::group_by(year) |>
+    dplyr::summarise(
+      missing_continents = list(setdiff(expected_continents, continent)),
+      .groups = "drop"
+    )
+
+  incomplete_years <- completeness |>
+    dplyr::filter(lengths(missing_continents) > 0)
+
+  if (nrow(incomplete_years) > 0) {
+    missing_labels <- incomplete_years |>
+      dplyr::mutate(
+        missing_label = purrr::map_chr(
+          missing_continents,
+          ~ paste(.x, collapse = ", ")
+        ),
+        label = glue::glue("{year}: missing {missing_label}")
+      ) |>
+      dplyr::pull(label)
+    stop(glue::glue(
+      "Incomplete yearly global inputs detected: {paste(missing_labels, collapse = '; ')}"
+    ))
+  }
+
+  file_info |>
+    dplyr::arrange(year, match(continent, expected_continents))
+}
+
+build_year_file_groups <- function(
+  parquet_files,
+  expected_continents = EXPECTED_CONTINENTS
+) {
+  file_info <- parse_input_file_info(
+    parquet_files = parquet_files,
+    expected_continents = expected_continents
+  )
+
+  year_groups <- split(
+    file_info$path,
+    factor(file_info$year, levels = sort(unique(file_info$year)))
+  )
+
+  log_info("Prepared {length(year_groups)} yearly global groups from {nrow(file_info)} parquet files")
+  year_groups
+}
+
+load_year_data <- function(year, year_files) {
+  log_info("[{year}] Loading global yearly dataset from {length(year_files)} continent files")
+  log_info("[{year}] Source files: {paste(basename(year_files), collapse = ', ')}")
+
+  df <- arrow::open_dataset(
+    sources = year_files,
+    format = "parquet",
+    unify_schemas = TRUE
+  ) |>
+    dplyr::collect() |>
+    tibble::as_tibble()
+
+  log_info("[{year}] Loaded {nrow(df)} rows before candidate species filtering")
+  df
+}
+
+# =================================================================================================
 # 按候选物种 speciesKey 过滤
 # =================================================================================================
 # 保留 speciesKey 在候选集合内的记录，提前缩减数据量以降低后续清洗和 spThin 的开销。
@@ -180,7 +303,7 @@ filter_by_species_key <- function(df, candidate_keys) {
 }
 
 # =================================================================================================
-# 幂等性检查：检查输出文件的有效性
+# 检查输出文件的有效性
 # =================================================================================================
 
 check_output_file <- function(path) {
@@ -209,10 +332,33 @@ check_output_file <- function(path) {
 # =================================================================================================
 # 处理前后对比日志
 # =================================================================================================
-log_filter_step <- function(step_name, n_in, n_out) {
+validate_warn_threshold <- function(warn_threshold, context = "log_filter_step") {
+  if (is.null(warn_threshold)) {
+    return(NULL)
+  }
+
+  warn_threshold <- as.numeric(warn_threshold)
+  if (length(warn_threshold) != 1 || is.na(warn_threshold) || warn_threshold < 0 || warn_threshold > 1) {
+    stop(glue::glue(
+      "{context} requires warn_threshold to be a single numeric value between 0 and 1."
+    ))
+  }
+
+  warn_threshold
+}
+
+log_filter_step <- function(step_name, n_in, n_out, warn_threshold = NULL) {
   n_removed <- n_in - n_out
-  pct_removed <- if (n_in > 0) round(100 * n_removed / n_in, 2) else 0
+  deletion_ratio <- if (n_in > 0) n_removed / n_in else 0
+  pct_removed <- if (n_in > 0) round(100 * deletion_ratio, 2) else 0
   log_info("[{step_name}] Input: {n_in} | Output: {n_out} | Removed: {n_removed} ({pct_removed}%)")
+
+  warn_threshold <- validate_warn_threshold(warn_threshold, context = step_name)
+  if (!is.null(warn_threshold) && n_in > 0 && n_removed > 0 && deletion_ratio > warn_threshold) {
+    log_warn(
+      "[{step_name}] Removal ratio {pct_removed}% exceeds warning threshold {round(100 * warn_threshold, 2)}%"
+    )
+  }
 }
 
 assert_required_columns <- function(df, required_cols, context) {
@@ -224,34 +370,126 @@ assert_required_columns <- function(df, required_cols, context) {
   }
 }
 
-extract_dataset_flags <- function(ds_flags, n_expected) {
-  flags <- NULL
-
-  if (is.logical(ds_flags)) {
-    flags <- ds_flags
-  } else if (is.data.frame(ds_flags) && "summary" %in% names(ds_flags)) {
-    flags <- ds_flags$summary
-  } else {
-    stop("clean_dataset(..., value = 'flagged') returned an unsupported result type.")
+column_has_nonempty_values <- function(x) {
+  if (length(x) == 0) {
+    return(FALSE)
   }
 
-  if (!is.logical(flags)) {
-    stop("clean_dataset(..., value = 'flagged') did not return logical flags.")
+  if (is.factor(x)) {
+    x <- as.character(x)
   }
 
-  if (length(flags) != n_expected) {
+  if (is.character(x)) {
+    return(any(!is.na(x) & nzchar(trimws(x))))
+  }
+
+  any(!is.na(x))
+}
+
+validate_module_input_columns <- function(
+  df,
+  required_cols = c(SPECIES_COL, LON, LAT, DATASET_COL, UNCERTAINTY_COL, YEAR_COL),
+  context = "module input"
+) {
+  assert_required_columns(df, required_cols = required_cols, context = context)
+
+  if (nrow(df) == 0) {
+    stop(glue::glue("{context} contains 0 rows; required columns cannot be validated."))
+  }
+
+  empty_cols <- required_cols[
+    !vapply(required_cols, function(col) column_has_nonempty_values(df[[col]]), logical(1))
+  ]
+
+  if (length(empty_cols) > 0) {
     stop(glue::glue(
-      "clean_dataset(..., value = 'flagged') returned {length(flags)} flags for {n_expected} rows."
+      "{context} has required columns with no non-empty values: {paste(empty_cols, collapse = ', ')}"
     ))
   }
 
-  if (anyNA(flags)) {
-    n_na <- sum(is.na(flags))
-    log_warn("clean_dataset returned {n_na} NA flags; preserving those rows.")
-    flags[is.na(flags)] <- TRUE
+  log_info(
+    "[{context}] Required module input columns validated: {paste(required_cols, collapse = ', ')}"
+  )
+
+  invisible(TRUE)
+}
+
+dataset_summary_to_flags <- function(summary_df, dataset_col, pass_col, step_name) {
+  if (!is.data.frame(summary_df)) {
+    stop(glue::glue("{step_name} must return a data.frame for dataset-level summaries."))
   }
 
-  flags
+  if (!pass_col %in% names(summary_df)) {
+    stop(glue::glue(
+      "{step_name} dataset summary is missing required column '{pass_col}'."
+    ))
+  }
+
+  dataset_values <- NULL
+  if (dataset_col %in% names(summary_df)) {
+    dataset_values <- summary_df[[dataset_col]]
+  } else if ("dataset" %in% names(summary_df)) {
+    dataset_values <- summary_df[["dataset"]]
+  } else {
+    summary_rownames <- rownames(summary_df)
+    if (!is.null(summary_rownames) && length(summary_rownames) == nrow(summary_df)) {
+      dataset_values <- summary_rownames
+    }
+  }
+
+  if (is.null(dataset_values)) {
+    stop(glue::glue(
+      "{step_name} dataset summary does not expose dataset identifiers via '{dataset_col}', 'dataset', or row names."
+    ))
+  }
+
+  flags_tbl <- tibble::tibble(
+    !!dataset_col := as.character(dataset_values),
+    pass = as.logical(summary_df[[pass_col]])
+  )
+
+  duplicate_datasets <- flags_tbl |>
+    dplyr::count(.data[[dataset_col]], name = "n_rows") |>
+    dplyr::filter(n_rows > 1)
+
+  if (nrow(duplicate_datasets) > 0) {
+    stop(glue::glue(
+      "{step_name} produced duplicate dataset summaries for: {paste(duplicate_datasets[[dataset_col]], collapse = ', ')}"
+    ))
+  }
+
+  flags_tbl
+}
+
+log_dataset_flag_summary <- function(step_name, flags) {
+  n_pass <- sum(flags %in% TRUE)
+  n_fail <- sum(flags %in% FALSE)
+  n_undetermined <- sum(is.na(flags))
+  log_info(
+    "[{step_name}] Datasets passing: {n_pass} | failing: {n_fail} | undetermined: {n_undetermined}"
+  )
+}
+
+combine_dataset_test_flags <- function(flag_tbl, pass_cols) {
+  if (length(pass_cols) == 0) {
+    stop("combine_dataset_test_flags requires at least one active pass column.")
+  }
+
+  flag_tbl |>
+    dplyr::rowwise() |>
+    dplyr::mutate(
+      combined_pass = {
+        pass_values <- c_across(dplyr::all_of(pass_cols))
+        if (any(!is.na(pass_values) & !pass_values)) {
+          FALSE
+        } else if (all(!is.na(pass_values)) && all(pass_values)) {
+          TRUE
+        } else {
+          NA
+        }
+      }
+    ) |>
+    dplyr::ungroup()
 }
 
 write_parquet_safely <- function(df, path) {
@@ -320,7 +558,7 @@ prepare_input <- function(
   result <- CoordinateCleaner::cc_val(x = prepared, lon = lon, lat = lat,
                        value = "clean", verbose = FALSE) |>
     tibble::as_tibble()
-  
+
   # 输出坐标校验后的行数变化
   log_filter_step("cc_val", nrow(prepared), nrow(result))
 
@@ -707,8 +945,8 @@ run_coordinate_cleaning_pipeline <- function(
 # =================================================================================================
 # 数据集属性检查
 # =================================================================================================
-# 使用 CoordinateCleaner::clean_dataset 对数据集中的周期性/异常模式进行检测
-# 基于 dataset 字段进行分组检测，标记可疑的非人工观测数据
+# 使用 CoordinateCleaner 的 dataset-level 函数分别执行 ddmm 与 periodicity 检测。
+# 注意：当前环境的 CoordinateCleaner 3.0.1 导出的真实函数名为 cd_ddmm() 与 cd_round()。
 #
 # 参数：
 #   df: 输入数据框
@@ -719,6 +957,8 @@ run_coordinate_cleaning_pipeline <- function(
 #     - "ddmm": 测试 degree-minute 到 decimal-degree 的转换错误
 #     - "periodicity": 识别数据中由于栅格化采样导致的坐标出现周期性模式
 #     - c("ddmm", "periodicity"): 同时运行两种测试（默认）
+#   min_dataset_records: 仅对记录数严格大于该阈值的 datasetKey 执行数据集检查
+#   min_unique_coords: 仅对唯一坐标点数达到该阈值的 datasetKey 执行 cd_round
 #
 # 返回：
 #   经过数据集属性检查的数据框（仅保留通过检查的记录）
@@ -727,9 +967,12 @@ run_dataset_check <- function(
   lon = "decimalLongitude",
   lat = "decimalLatitude",
   dataset_col = "datasetKey",
-  test_dataset = c("ddmm", "periodicity")
+  test_dataset = c("ddmm", "periodicity"),
+  min_dataset_records = DATASET_CHECK_MIN_RECORDS,
+  min_unique_coords = DATASET_CHECK_MIN_UNIQUE_COORDS,
+  warn_threshold = MAX_DELETION_RATIO
 ) {
-  log_info("Start: Dataset attribute check (clean_dataset)")
+  log_info("Start: Dataset attribute check (cd_ddmm + cd_round)")
   assert_required_columns(
     df,
     required_cols = c(lon, lat, dataset_col),
@@ -760,35 +1003,216 @@ run_dataset_check <- function(
     return(tibble::as_tibble(df))
   }
 
+  valid_tests <- c("ddmm", "periodicity")
+  test_dataset <- unique(test_dataset)
+  invalid_tests <- setdiff(test_dataset, valid_tests)
+  if (length(invalid_tests) > 0) {
+    stop(glue::glue(
+      "Unsupported dataset tests requested: {paste(invalid_tests, collapse = ', ')}"
+    ))
+  }
+
+  if (length(test_dataset) == 0) {
+    log_info("No dataset tests configured; returning input unchanged")
+    return(tibble::as_tibble(df))
+  }
+
+  min_dataset_records <- as.numeric(min_dataset_records)
+  if (length(min_dataset_records) != 1 || is.na(min_dataset_records) || min_dataset_records < 0) {
+    stop("run_dataset_check requires min_dataset_records to be a single non-negative numeric value.")
+  }
+
+  min_unique_coords <- as.numeric(min_unique_coords)
+  if (length(min_unique_coords) != 1 || is.na(min_unique_coords) || min_unique_coords < 1) {
+    stop("run_dataset_check requires min_unique_coords to be a single numeric value >= 1.")
+  }
+
   df_complete <- df_with_row_id[complete_idx, , drop = FALSE]
   df_incomplete <- df_with_row_id[!complete_idx, , drop = FALSE]
 
-  ds_flags <- CoordinateCleaner::clean_dataset(
-    x = df_complete,
-    lon = lon,
-    lat = lat,
-    ds = dataset_col,
-    tests = test_dataset,
-    value = "flagged",
-    verbose = FALSE
-    # graphs = FALSE
+  dataset_sizes <- df_complete |>
+    dplyr::count(.data[[dataset_col]], name = "n_dataset_records") |>
+    dplyr::arrange(.data[[dataset_col]])
+
+  eligible_datasets <- dataset_sizes |>
+    dplyr::filter(n_dataset_records > min_dataset_records)
+
+  skipped_datasets <- dataset_sizes |>
+    dplyr::filter(n_dataset_records <= min_dataset_records)
+
+  if (nrow(skipped_datasets) > 0) {
+    log_info(
+      "Skipping dataset-level checks for {nrow(skipped_datasets)} datasets with <= {min_dataset_records} complete records; preserving {sum(skipped_datasets$n_dataset_records)} rows as-is"
+    )
+  }
+
+  if (nrow(eligible_datasets) == 0) {
+    log_warn(
+      "No datasetKey groups exceed {min_dataset_records} complete records; returning input unchanged"
+    )
+    return(tibble::as_tibble(df))
+  }
+
+  df_complete_checked_input <- df_complete |>
+    dplyr::semi_join(
+      eligible_datasets |>
+        dplyr::select(dplyr::all_of(dataset_col)),
+      by = dataset_col
+    ) |>
+    dplyr::mutate("{dataset_col}" := as.character(.data[[dataset_col]]))
+
+  df_complete_skipped <- df_complete |>
+    dplyr::anti_join(
+      eligible_datasets |>
+        dplyr::select(dplyr::all_of(dataset_col)),
+      by = dataset_col
+    )
+
+  df_complete_checked_base <- as.data.frame(df_complete_checked_input)
+
+  dataset_flags <- df_complete_checked_input |>
+    dplyr::distinct(.data[[dataset_col]]) |>
+    dplyr::arrange(.data[[dataset_col]])
+  pass_cols <- character()
+
+  if ("ddmm" %in% test_dataset) {
+    ddmm_summary <- CoordinateCleaner::cd_ddmm(
+      x = df_complete_checked_base,
+      lon = lon,
+      lat = lat,
+      ds = dataset_col,
+      value = "dataset",
+      verbose = FALSE
+    )
+
+    ddmm_flags <- dataset_summary_to_flags(
+      summary_df = ddmm_summary,
+      dataset_col = dataset_col,
+      pass_col = "pass",
+      step_name = "CoordinateCleaner::cd_ddmm"
+    ) |>
+      dplyr::rename(pass_ddmm = pass)
+
+    log_dataset_flag_summary("CoordinateCleaner::cd_ddmm", ddmm_flags$pass_ddmm)
+    dataset_flags <- dplyr::left_join(dataset_flags, ddmm_flags, by = dataset_col)
+    pass_cols <- c(pass_cols, "pass_ddmm")
+  }
+
+  if ("periodicity" %in% test_dataset) {
+    periodicity_dataset_sizes <- df_complete_checked_input |>
+      dplyr::distinct(
+        .data[[dataset_col]],
+        .data[[lon]],
+        .data[[lat]]
+      ) |>
+      dplyr::count(.data[[dataset_col]], name = "n_unique_coords") |>
+      dplyr::arrange(.data[[dataset_col]])
+
+    periodicity_eligible_datasets <- periodicity_dataset_sizes |>
+      dplyr::filter(n_unique_coords >= min_unique_coords)
+
+    periodicity_skipped_datasets <- periodicity_dataset_sizes |>
+      dplyr::filter(n_unique_coords < min_unique_coords)
+
+    if (nrow(periodicity_skipped_datasets) > 0) {
+      log_info(
+        "Skipping CoordinateCleaner::cd_round for {nrow(periodicity_skipped_datasets)} datasets with < {min_unique_coords} unique coordinate pairs; preserving those rows as-is"
+      )
+    }
+
+    if (nrow(periodicity_eligible_datasets) == 0) {
+      log_warn(
+        "No datasetKey groups meet the unique-coordinate threshold for CoordinateCleaner::cd_round; preserving all rows for periodicity."
+      )
+    } else {
+      periodicity_input <- df_complete_checked_input |>
+        dplyr::semi_join(
+          periodicity_eligible_datasets |>
+            dplyr::select(dplyr::all_of(dataset_col)),
+          by = dataset_col
+        ) |>
+        as.data.frame()
+
+      periodicity_summary <- CoordinateCleaner::cd_round(
+        x = periodicity_input,
+        lon = lon,
+        lat = lat,
+        ds = dataset_col,
+        value = "dataset",
+        graphs = FALSE,
+        verbose = FALSE
+      )
+
+      periodicity_flags <- dataset_summary_to_flags(
+        summary_df = periodicity_summary,
+        dataset_col = dataset_col,
+        pass_col = "summary",
+        step_name = "CoordinateCleaner::cd_round"
+      ) |>
+        dplyr::rename(pass_periodicity = pass)
+
+      log_dataset_flag_summary(
+        "CoordinateCleaner::cd_round",
+        periodicity_flags$pass_periodicity
+      )
+      dataset_flags <- dplyr::left_join(
+        dataset_flags,
+        periodicity_flags,
+        by = dataset_col
+      )
+      pass_cols <- c(pass_cols, "pass_periodicity")
+    }
+  }
+
+  dataset_flags <- combine_dataset_test_flags(
+    flag_tbl = dataset_flags,
+    pass_cols = pass_cols
+  ) |>
+    dplyr::mutate(.has_dataset_summary = TRUE)
+
+  log_dataset_flag_summary("run_dataset_check combined", dataset_flags$combined_pass)
+
+  df_complete_checked <- dplyr::left_join(
+    df_complete_checked_input,
+    dataset_flags |>
+      dplyr::select(dplyr::all_of(dataset_col), combined_pass, .has_dataset_summary),
+    by = dataset_col
   )
 
-  keep_flags <- extract_dataset_flags(ds_flags, nrow(df_complete))
+  n_missing_summary <- sum(is.na(df_complete_checked$.has_dataset_summary))
+  if (n_missing_summary > 0) {
+    log_warn(
+      "Dataset check did not return summaries for {n_missing_summary} complete rows; preserving those rows."
+    )
+  }
+
+  n_undetermined_rows <- sum(
+    is.na(df_complete_checked$combined_pass) &
+      !is.na(df_complete_checked$.has_dataset_summary)
+  )
+  if (n_undetermined_rows > 0) {
+    log_warn(
+      "Dataset check returned undetermined results for {n_undetermined_rows} complete rows; preserving those rows."
+    )
+  }
+
+  keep_flags <- is.na(df_complete_checked$combined_pass) | df_complete_checked$combined_pass
 
   df_checked <- dplyr::bind_rows(
-    df_complete[keep_flags, , drop = FALSE],
+    df_complete_checked[keep_flags, , drop = FALSE],
+    df_complete_skipped,
     df_incomplete
   ) |>
     dplyr::arrange(.row_id) |>
-    dplyr::select(-.row_id) |>
+    dplyr::select(-.row_id, -combined_pass, -.has_dataset_summary) |>
     tibble::as_tibble()
 
   n_after <- nrow(df_checked)
   log_filter_step(
     step_name = "run_dataset_check",
     n_in = n_before,
-    n_out = n_after
+    n_out = n_after,
+    warn_threshold = warn_threshold
   )
   return(df_checked)
 }
@@ -907,14 +1331,17 @@ thin_species_year <- function(df_full, y, s, thin_par, reps, lat_col, long_col, 
 
       # 计算删除比例；这里的分母和分子都基于去重后的唯一坐标点
       deletion_ratio <- (nrow(df_species_year) - nrow(thinned_df_joined)) / nrow(df_species_year)
-      
-      # 如果删除的比例过高，将被判定为异常，就不保留结果
-      if (deletion_ratio > max_deletion_ratio) {
-        log_warn("[{y}] spThin removed {round(deletion_ratio * 100, 2)}% of deduplicated unique-coordinate rows for {s} (exceeds threshold {round(max_deletion_ratio * 100, 2)}%). Keeping original deduplicated data for this group.")
-        return(df_species_year)
-      }
 
-      log_info("[{y}] spThin removed {round(deletion_ratio * 100, 2)}% of deduplicated unique-coordinate rows for {s}; remaining unique-coordinate rows: {nrow(thinned_df_joined)}")
+      # 删除比例过高时仅记录告警；结果仍然保留
+      if (deletion_ratio > max_deletion_ratio) {
+        log_warn(
+          "[{y}] spThin removed {round(deletion_ratio * 100, 2)}% of deduplicated unique-coordinate rows for {s} (exceeds warning threshold {round(max_deletion_ratio * 100, 2)}%). Keeping thinned result for this group."
+        )
+      } else {
+        log_info(
+          "[{y}] spThin removed {round(deletion_ratio * 100, 2)}% of deduplicated unique-coordinate rows for {s}; remaining unique-coordinate rows: {nrow(thinned_df_joined)}"
+        )
+      }
       thinned_df_joined
     },
     error = function(e) {
@@ -966,7 +1393,12 @@ run_spatial_thinning <- function(
     .data[[year_col]], .data[[species_col]], .data[[lon]], .data[[lat]],
     .keep_all = TRUE
   )
-  log_filter_step("deduplicate_year_species_lon_lat", nrow(df_clean), nrow(df_thin))
+  log_filter_step(
+    "deduplicate_year_species_lon_lat",
+    nrow(df_clean),
+    nrow(df_thin),
+    warn_threshold = max_deletion_ratio
+  )
   log_info("Deduplication keeps the first row for each unique year-species-lon-lat key; all subsequent spThin metrics in this function are based on deduplicated unique-coordinate rows.")
 
   if (nrow(df_thin) == 0) {
@@ -1045,14 +1477,14 @@ run_spatial_thinning <- function(
 }
 
 # =================================================================================================
-# 主流程：处理 GBIF_download 目录下的 parquet 文件
+# 主流程：按年份聚合处理 GBIF_download 目录下的全球 parquet 数据
 # =================================================================================================
 #
 # 整个流程分为以下步骤：
 # 1. 定义常量：输入目录、输出目录、IUCN 数据目录
-# 2. 获取输入目录中所有的 parquet 文件
-# 3. 加载 IUCN 物种范围（仅一次，所有文件共用）
-# 4. 逐个文件读取、处理、输出
+# 2. 获取输入目录中所有的 parquet 文件，并按年份分组
+# 3. 加载 IUCN 物种范围（仅一次，所有年份共用）
+# 4. 对每个年份聚合同年六个大洲文件，统一读取、处理、输出
 
 log_info("Starting GBIF data cleaning using CoordinateCleaner...")
 
@@ -1071,14 +1503,16 @@ candidate_species_keys <- load_candidate_species_keys(CANDIDATE_SPECIES_FILE)
 # iucn_ranges <- load_iucn_ranges(IUCN_DATA_DIR)
 seas_ref_preloaded <- load_seas_reference(scale = SEA_REF_SCALE)
 
-# 计算总文件数，打印处理计划
-n_files <- length(parquet_files)
-log_info("Total files to process: {n_files}")
+# 按年份组织输入文件
+year_groups <- build_year_file_groups(parquet_files)
+n_years <- length(year_groups)
+log_info("Total yearly global datasets to process: {n_years}")
 
-# 逐文件处理
-for (i in seq_len(n_files)) {
-  input_file <- parquet_files[i]
-  base_name <- tools::file_path_sans_ext(basename(input_file))
+# 逐年处理
+for (i in seq_len(n_years)) {
+  year <- names(year_groups)[i]
+  year_files <- unname(year_groups[[i]])
+  base_name <- glue::glue("{OUTPUT_FILE_PREFIX}_{year}")
   out_path <- file.path(SPTHIN_OUTPUT_DIR, paste0(base_name, ".parquet"))
 
   # 检查输出文件是否已存在且有效
@@ -1088,11 +1522,16 @@ for (i in seq_len(n_files)) {
   }
 
   cat("\n")
-  log_info("Processing file {i} / {n_files} : {basename(input_file)}")
+  log_info("Processing year {i} / {n_years} : {year}")
 
-  # 读取 parquet 文件，先按候选物种过滤，再预处理
-  df <- arrow::read_parquet(input_file) |>
-    tibble::as_tibble() |>
+  # 读取全年全球 parquet 数据，先按候选物种过滤，再预处理
+  df_raw <- load_year_data(year = year, year_files = year_files)
+  validate_module_input_columns(
+    df_raw,
+    context = glue::glue("[{year}] module input")
+  )
+
+  df <- df_raw |>
     filter_by_species_key(candidate_species_keys) |>
     prepare_input(
         lon = LON,
@@ -1101,7 +1540,7 @@ for (i in seq_len(n_files)) {
         species_col = SPECIES_COL,
         max_uncertainty_m = MAX_UNCERTAINTY
     )
-  log_info("Input records after species filter: {nrow(df)}")
+  log_info("[{year}] Input records after species filter and preprocessing: {nrow(df)}")
 
   # 执行清洗步骤 1: 8 个独立坐标清洗函数
   df_clean <- run_coordinate_cleaning_pipeline(
@@ -1128,7 +1567,9 @@ for (i in seq_len(n_files)) {
     lon = LON,
     lat = LAT,
     dataset_col = DATASET_COL,
-    test_dataset = TEST_DATASET
+    test_dataset = TEST_DATASET,
+    min_dataset_records = DATASET_CHECK_MIN_RECORDS,
+    warn_threshold = MAX_DELETION_RATIO
   )
 
   # 执行清洗步骤 4: spThin 空间稀疏化
@@ -1149,18 +1590,14 @@ for (i in seq_len(n_files)) {
   )
 
   # 对比清洗前后数据的差异
-  n_before_clean <- nrow(df)  # 清洗前的行数
-  n_after_clean <- nrow(df_output)  # 清洗后的行数
-  n_difference <- n_before_clean - n_after_clean
-  pct_difference <- if (n_before_clean > 0) round(100 * n_difference / n_before_clean, 2) else 0
-  
-  log_info("[{basename(input_file)}] Data cleaning summary: Before: {n_before_clean} | After: {n_after_clean} | Removed: {n_difference} ({pct_difference}%)")
-  
-  if (pct_difference > 75) {
-    log_warn("[{basename(input_file)}] WARNING: Data loss exceeds 75% ({pct_difference}% removed). Please review the cleaning process!")
-  }
+  log_filter_step(
+    step_name = glue::glue("{base_name}_overall_cleaning"),
+    n_in = nrow(df),
+    n_out = nrow(df_output),
+    warn_threshold = MAX_DELETION_RATIO
+  )
   cat("\n")
-  
+
   # 写出结果（out_path 已在循环开头定义）
   write_parquet_safely(df_output, out_path)
 }
