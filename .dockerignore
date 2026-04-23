@@ -1,8 +1,16 @@
 *
 !.dockerignore
 !Dockerfile
+!.Rprofile
 !env.yml
 !docker-entrypoint.sh
+!renv.lock
+!renv/
+renv/*
+!renv/activate.R
+!renv/settings.json
+!renv/cellar/
+!renv/cellar/**
 !test/
 !test/test_container_python_env.py
 !test/test_container_r_env.R

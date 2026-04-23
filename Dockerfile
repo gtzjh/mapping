@@ -6,15 +6,13 @@ ENV DEBIAN_FRONTEND=noninteractive \
     R_INSTALL_STAGED=false \
     NOT_CRAN=true \
     LIBARROW_BINARY=true \
-    ARROW_USE_PKG_CONFIG=false
+    ARROW_USE_PKG_CONFIG=false \
+    RENV_CONFIG_PPM_ENABLED=false \
+    RENV_CONFIG_CONNECT_TIMEOUT=60 \
+    RENV_CONFIG_CONNECT_RETRY=5
 
 SHELL ["/bin/bash", "-lc"]
 WORKDIR /app
-
-COPY env.yml /app/env.yml
-COPY test/test_container_python_env.py /app/test/test_container_python_env.py
-COPY test/test_container_r_env.R /app/test/test_container_r_env.R
-COPY docker-entrypoint.sh /usr/local/bin/docker-entrypoint.sh
 
 RUN set -euxo pipefail && \
     apt-get update && \
@@ -52,11 +50,12 @@ RUN set -euxo pipefail && \
       libsqlite3-dev \
       libssl-dev \
       libtiff5-dev \
+      libwebp-dev \
       libudunits2-dev \
       libxml2-dev \
       liblzma-dev \
       zlib1g-dev && \
-    mkdir -p /var/run/sshd && \
+    mkdir -p /var/run/sshd /app/renv /app/test && \
     chmod 0755 /var/run/sshd && \
     useradd --create-home --shell /bin/bash --user-group mapping && \
     echo 'mapping:mapping' | chpasswd && \
@@ -67,7 +66,6 @@ RUN set -euxo pipefail && \
     sed -i 's/^#\\?PasswordAuthentication.*/PasswordAuthentication yes/' /etc/ssh/sshd_config && \
     sed -i 's/^#\\?PubkeyAuthentication.*/PubkeyAuthentication no/' /etc/ssh/sshd_config && \
     grep -q '^UsePAM ' /etc/ssh/sshd_config || printf 'UsePAM yes\n' >> /etc/ssh/sshd_config && \
-    chmod +x /usr/local/bin/docker-entrypoint.sh && \
     rm -rf /var/lib/apt/lists/*
 
 RUN set -euxo pipefail && \
@@ -79,12 +77,18 @@ RUN set -euxo pipefail && \
     add-apt-repository "deb https://cloud.r-project.org/bin/linux/ubuntu $(lsb_release -cs)-cran40/" && \
     grep -R "cloud.r-project.org" /etc/apt/sources.list /etc/apt/sources.list.d
 
+ARG R_VERSION_PLAIN=4.5.2
+
 RUN set -euxo pipefail && \
-    pick_latest_version() { \
+    pick_matching_version() { \
       local pkg="$1"; \
+      local prefix="$2"; \
       local latest=""; \
       while read -r version; do \
         if [[ -z "$version" ]]; then \
+          continue; \
+        fi; \
+        if [[ "$version" != "${prefix}"* ]]; then \
           continue; \
         fi; \
         if [[ -z "$latest" ]] || dpkg --compare-versions "$version" gt "$latest"; then \
@@ -97,9 +101,8 @@ RUN set -euxo pipefail && \
     apt-get update && \
     apt-cache madison r-base && \
     apt-cache madison r-base-dev && \
-    R_BASE_VERSION="$(pick_latest_version r-base)" && \
-    R_BASE_DEV_VERSION="$(pick_latest_version r-base-dev)" && \
-    R_VERSION_PLAIN="${R_BASE_VERSION%%-*}" && \
+    R_BASE_VERSION="$(pick_matching_version r-base "$R_VERSION_PLAIN")" && \
+    R_BASE_DEV_VERSION="$(pick_matching_version r-base-dev "$R_VERSION_PLAIN")" && \
     printf 'R_BASE_VERSION=%s\nR_BASE_DEV_VERSION=%s\nR_VERSION_PLAIN=%s\n' \
       "$R_BASE_VERSION" "$R_BASE_DEV_VERSION" "$R_VERSION_PLAIN" > /tmp/r-versions.env && \
     cat /tmp/r-versions.env
@@ -110,10 +113,57 @@ RUN set -euxo pipefail && \
     apt-get install -y --no-install-recommends \
       "r-base=${R_BASE_VERSION}" \
       "r-base-dev=${R_BASE_DEV_VERSION}" && \
-    printf '%s\n' "$R_VERSION_PLAIN" > /app/test/expected_r_version.txt && \
     R --version | head -n 1 && \
     rm -rf /var/lib/apt/lists/*
 
+RUN R --vanilla -s -e "options(timeout = 300); install.packages('renv', repos = c(CRAN = 'https://cloud.r-project.org'))"
+
+COPY .Rprofile /app/.Rprofile
+COPY renv.lock /app/renv.lock
+COPY renv/activate.R /app/renv/activate.R
+COPY renv/settings.json /app/renv/settings.json
+
+# Restore the project library during image build so runtime containers start ready to use.
+RUN R --vanilla -s <<'RSCRIPT'
+options(
+  timeout = 300,
+  renv.config.ppm.enabled = FALSE,
+  renv.config.cache.symlinks = FALSE
+)
+
+coalesce_chr <- function(value, default = "") {
+  if (is.null(value) || length(value) == 0L || is.na(value)) {
+    return(default)
+  }
+
+  value
+}
+
+lockfile <- renv::lockfile_read("renv.lock")
+repositories <- lockfile$R$Repositories
+
+if (is.null(repositories)) {
+  repositories <- list()
+}
+
+repos <- if (length(repositories)) {
+  urls <- vapply(repositories, function(repo) coalesce_chr(repo$URL), character(1))
+  names(urls) <- vapply(repositories, function(repo) coalesce_chr(repo$Name), character(1))
+  urls[nzchar(urls) & nzchar(names(urls))]
+} else {
+  c(CRAN = "https://cloud.r-project.org")
+}
+
+repos["CRAN"] <- "https://cloud.r-project.org"
+
+renv::restore(
+  project = "/app",
+  prompt = FALSE,
+  repos = repos
+)
+RSCRIPT
+
+COPY env.yml /app/env.yml
 RUN python - <<'PY'
 from pathlib import Path
 import subprocess
@@ -198,6 +248,13 @@ for spec in extra_pip_specs:
 subprocess.check_call([sys.executable, "-m", "pip", "install", "--upgrade", "pip", "setuptools", "wheel"])
 subprocess.check_call([sys.executable, "-m", "pip", "install", *pip_specs])
 PY
+
+COPY test/test_container_python_env.py /app/test/test_container_python_env.py
+COPY test/test_container_r_env.R /app/test/test_container_r_env.R
+COPY docker-entrypoint.sh /usr/local/bin/docker-entrypoint.sh
+
+RUN chmod +x /usr/local/bin/docker-entrypoint.sh && \
+    chown -R mapping:mapping /app
 
 EXPOSE 22
 
