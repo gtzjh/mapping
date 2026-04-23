@@ -25,7 +25,7 @@ RUN set -euxo pipefail && \
       gnupg \
       cmake \
       openssh-server \
-      pkg-config \
+      pkgconf \
       software-properties-common \
       sudo \
       wget \
@@ -74,10 +74,11 @@ RUN set -euxo pipefail && \
     test -s /etc/apt/trusted.gpg.d/cran_ubuntu_key.asc
 
 RUN set -euxo pipefail && \
+    add-apt-repository universe && \
     add-apt-repository "deb https://cloud.r-project.org/bin/linux/ubuntu $(lsb_release -cs)-cran40/" && \
     grep -R "cloud.r-project.org" /etc/apt/sources.list /etc/apt/sources.list.d
 
-ARG R_VERSION_PLAIN=4.5.2
+ARG R_VERSION_PREFIX=4.5
 
 RUN set -euxo pipefail && \
     pick_matching_version() { \
@@ -100,19 +101,21 @@ RUN set -euxo pipefail && \
     }; \
     apt-get update && \
     apt-cache madison r-base && \
+    apt-cache madison r-base-core && \
     apt-cache madison r-base-dev && \
-    R_BASE_VERSION="$(pick_matching_version r-base "$R_VERSION_PLAIN")" && \
-    R_BASE_DEV_VERSION="$(pick_matching_version r-base-dev "$R_VERSION_PLAIN")" && \
-    printf 'R_BASE_VERSION=%s\nR_BASE_DEV_VERSION=%s\nR_VERSION_PLAIN=%s\n' \
-      "$R_BASE_VERSION" "$R_BASE_DEV_VERSION" "$R_VERSION_PLAIN" > /tmp/r-versions.env && \
-    cat /tmp/r-versions.env
-
-RUN set -euxo pipefail && \
-    source /tmp/r-versions.env && \
-    echo "Installing r-base ${R_BASE_VERSION} and r-base-dev ${R_BASE_DEV_VERSION}" && \
+    apt-cache madison r-recommended && \
+    R_BASE_CORE_VERSION="$(pick_matching_version r-base-core "$R_VERSION_PREFIX")" && \
+    R_BASE_VERSION="$(pick_matching_version r-base "$R_VERSION_PREFIX")" && \
+    R_BASE_DEV_VERSION="$(pick_matching_version r-base-dev "$R_VERSION_PREFIX")" && \
+    R_RECOMMENDED_VERSION="$(pick_matching_version r-recommended "$R_VERSION_PREFIX")" && \
+    printf 'R_BASE_CORE_VERSION=%s\nR_BASE_VERSION=%s\nR_BASE_DEV_VERSION=%s\nR_RECOMMENDED_VERSION=%s\nR_VERSION_PREFIX=%s\n' \
+      "$R_BASE_CORE_VERSION" "$R_BASE_VERSION" "$R_BASE_DEV_VERSION" "$R_RECOMMENDED_VERSION" "$R_VERSION_PREFIX" && \
+    echo "Installing R ${R_VERSION_PREFIX}.x package set" && \
     apt-get install -y --no-install-recommends \
+      "r-base-core=${R_BASE_CORE_VERSION}" \
       "r-base=${R_BASE_VERSION}" \
-      "r-base-dev=${R_BASE_DEV_VERSION}" && \
+      "r-base-dev=${R_BASE_DEV_VERSION}" \
+      "r-recommended=${R_RECOMMENDED_VERSION}" && \
     R --version | head -n 1 && \
     rm -rf /var/lib/apt/lists/*
 
