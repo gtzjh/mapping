@@ -250,7 +250,6 @@ subprocess.check_call([sys.executable, "-m", "pip", "install", *pip_specs])
 PY
 
 COPY test/test_container_python_env.py /app/test/test_container_python_env.py
-COPY test/test_container_r_env.R /app/test/test_container_r_env.R
 COPY docker-entrypoint.sh /usr/local/bin/docker-entrypoint.sh
 
 RUN chmod +x /usr/local/bin/docker-entrypoint.sh && \
