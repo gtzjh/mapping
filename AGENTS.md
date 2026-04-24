@@ -1,10 +1,23 @@
-# Project Rules
+# Project-Specific Agent Rules
+
+This file defines repository-specific rules for `/home/junhong/mapping`.
+
+If this file conflicts with higher-priority system or runtime instructions, the higher-priority instructions win.
 
 ## Scope
 
 - These rules apply to the entire repository.
+- These rules apply to all new code, refactors, and documentation updates unless the user explicitly asks otherwise.
 - `DataPreparation/` is the data preprocessing directory and follows stricter module-organization rules.
 - The `step6*` modules may collaborate across files, but they must still follow the rule of not hardcoding configurable constants inside function bodies.
+
+## Command-Line Argument Policy
+
+- Unless the user explicitly requests command-line arguments, do not add, expose, or rely on command-line parameter input.
+- When designing or refactoring modules, do not provide command-line argument parsing by default.
+- Do not introduce new uses of `argparse`, `sys.argv`, `commandArgs()`, `click`, or similar command-line parsing mechanisms unless the user explicitly asks for them.
+- Prefer direct function parameters, configuration files, or in-module constants that match existing repository practice.
+- If the user explicitly requests command-line support, keep it minimal, document it clearly, and avoid changing unrelated module interfaces.
 
 ## General Function Rules
 

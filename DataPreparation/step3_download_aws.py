@@ -48,8 +48,8 @@ logger = logging.getLogger(__name__)
 
 
 # 关键变量
-YEAR_MIN = 2020
-YEAR_MAX = 2024
+YEAR_MIN = 2019
+YEAR_MAX = 2025
 MAX_COORDINATE_UNCERTAINTY = 10
 CONTINENT_LIST = [
     "europe",

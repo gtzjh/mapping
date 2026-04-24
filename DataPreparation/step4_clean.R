@@ -2,7 +2,7 @@
 # 清洗流程：
 #   0. 候选物种过滤：仅保留 candidate_species.parquet 中的目标物种记录
 #   1. 数据预处理：剔除缺失经纬度、无效坐标、以及坐标不确定性 > 10m 的记录 cc_val
-#   2. 独立坐标检查：依次执行 cc_aohi、cc_dupl、cc_equ、cc_gbif、cc_inst、cc_zero、cc_cen、cc_sea
+#   2. 独立坐标检查：依次执行 cc_aohi、cc_dupl、cc_equ、cc_gbif、cc_inst、cc_zero、cc_cen
 #   3. 数据集异常检查：分别执行 ddmm 转换错误检测与 periodicity 检测
 #   4. spThin 空间稀疏化：按年份×物种进行空间稀疏化，去除空间冗余
 #
@@ -22,8 +22,8 @@
 # 注意：
 # - MAX_UNCERTAINTY 固定为 10m，不再修改
 # - IUCN检查不做，因为发现没有用
+# - cc_sea 检查也不做，因为后续还会根据GEE上下载的数据进行地表覆被信息的筛选
 # - 数据集检查中的 periodicity 现在按全年全球数据执行；对于记录过少或空间跨度不足的数据集，会保留并记录告警
-# - "seas" 处理效率很低，建议改为分批次，并调用多核心进行
 # - spThin如果并行的进程数设置太高，容易被系统杀掉，导致失败。
 # - spThin 现在按全年全球数据执行，但仍仅对记录数达到动态阈值的物种启用
 # =================================================================================================
@@ -32,7 +32,6 @@
 library(CoordinateCleaner)
 library(arrow)
 library(tidyverse)
-library(terra)
 library(glue)
 library(spThin)
 library(parallel)
@@ -43,7 +42,6 @@ library(logger)
 # 输入目录
 INPUT_DIR <- "data/GBIF_download"         # 输入目录
 SPTHIN_OUTPUT_DIR <- "data/GBIF_cleaned"  # 输出目录
-SEA_REF_SHAPEFILE <- "data/GISData/ne_50m_land/ne_50m_land.shp"  # cc_sea 陆地范围 shapefile 路径
 CANDIDATE_SPECIES_FILE <- "data/candidate_species.parquet"  # 候选物种文件
 
 # 输入输出命名参数
@@ -52,7 +50,7 @@ INPUT_FILE_REGEX <- "^(.+)_([0-9]{4})\\.parquet$"  # 输入文件命名模式：
 OUTPUT_FILE_PREFIX <- "global"  # 年度全球输出文件前缀
 
 # 并行工作进程数
-N_WORKERS <- 40
+N_WORKERS <- 5
 
 # 删除告警阈值；超过该比例时记录 warning，但不回退结果
 MAX_DELETION_RATIO <- 0.5
@@ -72,7 +70,6 @@ LOG_FILE <- "data/.logs/step4_clean.log"
 dir.create(dirname(LOG_FILE), showWarnings = FALSE, recursive = TRUE)
 log_appender(appender_tee(LOG_FILE))
 
-
 # =================================================================================================
 # 通用字段参数
 # =================================================================================================
@@ -83,18 +80,15 @@ DATASET_COL <- "datasetKey"  # 数据集列名
 UNCERTAINTY_COL <- "coordinateUncertaintyInMeters"  # 坐标不确定性列名
 YEAR_COL <- "year"  # 记录年份信息对应的列
 
-
 # =================================================================================================
 # 数据集异常检查参数
 # =================================================================================================
 DATASET_CHECK_MIN_RECORDS <- 10  # 仅对 complete-case 记录数 > 10 的 datasetKey 执行数据集检查
 DATASET_CHECK_MIN_UNIQUE_COORDS <- 4  # 仅对唯一坐标点数 >= 4 的 datasetKey 执行 cd_round，绕过 CoordinateCleaner 3.0.1 的内部 rbind 缺陷
 
-
 # =================================================================================================
 # 独立坐标检查参数
 # =================================================================================================
-SEA_REF_SCALE <- 50  # cc_sea 参考陆地数据的 Natural Earth 分辨率
 AOHI_TAXA <- c("Aves", "Insecta", "Mammalia", "Plantae")  # cc_aohi 官方默认 taxa
 AOHI_BUFFER <- 10000  # cc_aohi 官方默认缓冲半径（米）
 CENTROIDS_BUFFER <- 1000  # cc_cen 官方默认缓冲半径（米）
@@ -105,7 +99,6 @@ INSTITUTIONS_GEOD <- FALSE  # cc_inst 用法区给出的官方默认 geod
 INSTITUTIONS_VERIFY_MULTPL <- 10  # cc_inst 官方默认 verify_mltpl
 ZERO_BUFFER <- 0.5  # cc_zero 官方默认缓冲半径（decimal degrees）
 
-
 # =================================================================================================
 # 空间稀疏化参数
 # =================================================================================================
@@ -113,29 +106,7 @@ SPTHIN_LAT_COL <- "Latitude"  # spThin 返回列名（包内固定，不用改�
 SPTHIN_LONG_COL <- "Longitude"  # spThin 返回列名（包内固定，不用改）
 THIN_PAR <- 0.01  # spThin 核心参数：点位间的最小距离（单位：KM）
 REPS <- 50  # spThin 算法重复次数
-QUANTILE_PROB <- 0.95  # 用于计算稀疏化阈值的分位数概率
-
-
-# =================================================================================================
-# 加载海陆参考数据
-# =================================================================================================
-# 加载 Natural Earth 全球陆地 shapefile，用于 CoordinateCleaner::cc_sea 测试
-# 将 shapefile 转换为 terra::SpatVector 对象供所有 chunk 共用，避免重复读取
-#
-# 参数：
-#   shapefile_path: Natural Earth 陆地 shapefile 的完整路径
-#
-# 返回：
-#   terra::SpatVector 对象，包含全球陆地范围信息
-load_seas_reference <- function(shapefile_path) {
-  # 记录海陆参考数据的加载起点。
-  log_info("Loading seas reference data from {shapefile_path}...")
-  # 读取全球陆地矢量边界，供 cc_sea 复用。
-  seas_ref <- terra::vect(shapefile_path)
-  # 记录加载完成并返回预加载对象。
-  log_info("Seas reference loaded.")
-  return(seas_ref)
-}
+QUANTILE_PROB <- 0.99  # 用于计算稀疏化阈值的分位数概率
 
 # =================================================================================================
 # 加载候选物种 speciesKey
@@ -642,7 +613,7 @@ prepare_input <- function(
 # 坐标清洗通用包装
 # =================================================================================================
 # CoordinateCleaner 的各个 cc_* 函数均使用 value = "clean" 返回过滤后的数据框。
-# 这里统一封装日志、空输入处理，以及 seas/centroids 所需的可选并行切块逻辑。
+# 这里统一封装日志、空输入处理，以及部分步骤所需的可选并行切块逻辑。
 
 # 规范化并行 worker 数，保证至少返回 1。
 normalize_workers <- function(workers) {
@@ -990,51 +961,6 @@ run_cc_zero <- function(
 }
 
 # =================================================================================================
-# 坐标清洗：cc_sea
-# =================================================================================================
-run_cc_sea <- function(
-  df,
-  seas_ref = NULL,
-  lon = "decimalLongitude",
-  lat = "decimalLatitude",
-  scale = SEA_REF_SCALE,
-  workers = 1L
-) {
-  # 剔除落在海洋中的坐标，可按块并行执行。
-  log_info("Start: Sea coordinate check (cc_sea)")
-  run_parallel_cleaning_step(
-    df = df,
-    step_name = "run_cc_sea",
-    workers = workers,
-    cleaner = function(data) {
-      # 未预加载海陆参考时回退到 CoordinateCleaner 内置参考。
-      if (is.null(seas_ref)) {
-        CoordinateCleaner::cc_sea(
-          x = data,
-          lon = lon,
-          lat = lat,
-          scale = scale,
-          speedup = TRUE,
-          value = "clean",
-          verbose = FALSE
-        )
-      } else {
-        # 使用预加载的陆地矢量参考减少重复读取。
-        CoordinateCleaner::cc_sea(
-          x = data,
-          lon = lon,
-          lat = lat,
-          ref = seas_ref,
-          speedup = TRUE,
-          value = "clean",
-          verbose = FALSE
-        )
-      }
-    }
-  )
-}
-
-# =================================================================================================
 # 坐标清洗：cc_cen
 # =================================================================================================
 run_cc_cen <- function(
@@ -1071,11 +997,10 @@ run_cc_cen <- function(
 }
 
 # =================================================================================================
-# 坐标清洗流水线：按固定顺序执行 8 个独立清洗函数
+# 坐标清洗流水线：按固定顺序执行 7 个独立清洗函数
 # =================================================================================================
 run_coordinate_cleaning_pipeline <- function(
   df,
-  seas_ref = NULL,
   lon = "decimalLongitude",
   lat = "decimalLatitude",
   species_col = "species",
@@ -1122,13 +1047,6 @@ run_coordinate_cleaning_pipeline <- function(
       lon = lon,
       lat = lat,
       species_col = species_col,
-      workers = workers
-    ) |>
-    # 删除落海记录。
-    run_cc_sea(
-      seas_ref = seas_ref,
-      lon = lon,
-      lat = lat,
       workers = workers
     )
 }
@@ -1776,9 +1694,8 @@ if (length(parquet_files) == 0) {
 # 创建输出目录
 dir.create(SPTHIN_OUTPUT_DIR, recursive = TRUE, showWarnings = FALSE)
 
-# 加载候选物种 speciesKey、海洋范围（均只加载一次，所有文件共用）
+# 加载候选物种 speciesKey（只加载一次，所有文件共用）
 candidate_species_keys <- load_candidate_species_keys(CANDIDATE_SPECIES_FILE)
-seas_ref_preloaded <- load_seas_reference(SEA_REF_SHAPEFILE)
 
 # 按年份组织输入文件
 year_groups <- build_year_file_groups(
@@ -1823,10 +1740,9 @@ for (i in seq_len(n_years)) {
     )
   log_info("[{year}] Input records after species filter and preprocessing: {nrow(df)}")
 
-  # 执行清洗步骤 1: 8 个独立坐标清洗函数
+  # 执行清洗步骤 1: 7 个独立坐标清洗函数
   df_clean <- run_coordinate_cleaning_pipeline(
     df = df,
-    seas_ref = seas_ref_preloaded,
     lon = LON,
     lat = LAT,
     species_col = SPECIES_COL,
