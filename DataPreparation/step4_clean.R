@@ -1,29 +1,38 @@
 # =================================================================================================
 # 清洗流程：
 #   0. 候选物种过滤：仅保留 candidate_species.parquet 中的目标物种记录
-#   1. 数据预处理：剔除缺失经纬度、无效坐标、以及坐标不确定性 > 10m 的记录 cc_val
-#   2. 独立坐标检查：依次执行 cc_aohi、cc_dupl、cc_equ、cc_gbif、cc_inst、cc_zero、cc_cen
-#   3. 数据集异常检查：分别执行 ddmm 转换错误检测与 periodicity 检测
+#   1. 数据预处理：剔除缺失经纬度、无效坐标，以及坐标不确定性 > 10m 的记录；随后执行 cc_val
+#   2. 独立坐标检查：依次串行执行 cc_aohi、cc_dupl、cc_equ、cc_gbif、cc_inst、cc_zero、cc_cen
+#   3. 数据集异常检查：分别执行 cd_ddmm 与 cd_round（periodicity）检测
 #   4. spThin 空间稀疏化：按年份×物种进行空间稀疏化，去除空间冗余
 #
 # 参考文档：
 #   https://cran.r-project.org/web/packages/CoordinateCleaner/refman/CoordinateCleaner.html
 #   https://cran.r-project.org/web/packages/spThin/refman/spThin.html
 #
-# 输入数据：data/GBIF_download/[continent]_[year].parquet
-#           data/candidate_species.parquet（候选物种列表）
+# 输入数据：
+#   data/GBIF_download/[continent]_[year].parquet
+#   data/candidate_species.parquet（候选物种列表）
+# 
 # 输出数据：data/GBIF_cleaned/global_[year].parquet
 #   命名规则：每个年份输出一个全年全球清洗结果文件
 #   例如：2020 年六个大洲输入 → global_2020.parquet
+# 
 # 可配置参数：
 #   MIN_YEAR / MAX_YEAR：处理年份区间，必须填写四位整数
+#   N_WORKERS：spThin 并行工作进程数
+#   THIN_PAR / REPS / QUANTILE_PROB：spThin 的距离阈值、重复次数与动态阈值分位数
+#   DATASET_CHECK_MIN_RECORDS / DATASET_CHECK_MIN_UNIQUE_COORDS：dataset-level 检查的最小记录数与最小唯一坐标数
+#   MAX_DELETION_RATIO：各步骤删除比例超过该阈值时记录 warning
+# 
 # 日志输出：
 #   data/.logs/step4_clean.log
+# 
 # 注意：
 # - MAX_UNCERTAINTY 固定为 10m，不再修改
 # - IUCN检查不做，因为发现没有用
-# - cc_sea 检查也不做，因为后续还会根据GEE上下载的数据进行地表覆被信息的筛选
-# - 数据集检查中的 periodicity 现在按全年全球数据执行；对于记录过少或空间跨度不足的数据集，会保留并记录告警
+# - cc_sea 检查不做，因为后续还会根据GEE上下载的数据进行地表覆被信息的筛选
+# - 数据集检查中的 cd_round（periodicity）现在按全年全球数据执行；对于记录过少或空间跨度不足的数据集，会保留并记录告警
 # - spThin如果并行的进程数设置太高，容易被系统杀掉，导致失败。
 # - spThin 现在按全年全球数据执行，但仍仅对记录数达到动态阈值的物种启用
 # =================================================================================================
@@ -49,8 +58,8 @@ EXPECTED_CONTINENTS <- c("africa", "asia", "europe", "north_america", "oceania",
 INPUT_FILE_REGEX <- "^(.+)_([0-9]{4})\\.parquet$"  # 输入文件命名模式：[continent]_[year].parquet
 OUTPUT_FILE_PREFIX <- "global"  # 年度全球输出文件前缀
 
-# 并行工作进程数
-N_WORKERS <- 5
+# spThin 并行工作进程数
+N_WORKERS <- 3
 
 # 删除告警阈值；超过该比例时记录 warning，但不回退结果
 MAX_DELETION_RATIO <- 0.5
@@ -105,7 +114,7 @@ ZERO_BUFFER <- 0.5  # cc_zero 官方默认缓冲半径（decimal degrees）
 SPTHIN_LAT_COL <- "Latitude"  # spThin 返回列名（包内固定，不用改）
 SPTHIN_LONG_COL <- "Longitude"  # spThin 返回列名（包内固定，不用改）
 THIN_PAR <- 0.01  # spThin 核心参数：点位间的最小距离（单位：KM）
-REPS <- 50  # spThin 算法重复次数
+REPS <- 10  # spThin 算法重复次数
 QUANTILE_PROB <- 0.99  # 用于计算稀疏化阈值的分位数概率
 
 # =================================================================================================
@@ -121,7 +130,7 @@ QUANTILE_PROB <- 0.99  # 用于计算稀疏化阈值的分位数概率
 #   整数向量，包含所有候选物种的 speciesKey
 load_candidate_species_keys <- function(candidate_file) {
   # 读取并整理候选物种的 speciesKey 列。
-  log_info("Loading candidate species keys from {candidate_file}...")
+  log_info("Load candidate species keys: {candidate_file}")
   keys <- arrow::read_parquet(candidate_file, col_select = "speciesKey") |>
     dplyr::pull(speciesKey) |>
     as.integer() |>
@@ -260,7 +269,7 @@ build_year_file_groups <- function(
   )
 
   # 记录生成的年份分组规模。
-  log_info("Prepared {length(year_groups)} yearly global groups from {nrow(file_info)} parquet files")
+  log_info("Built {length(year_groups)} yearly groups from {nrow(file_info)} parquet files")
   year_groups
 }
 
@@ -291,7 +300,7 @@ filter_file_info_by_year <- function(file_info, min_year = MIN_YEAR, max_year = 
 
   # 记录最终命中的年份集合。
   log_info(
-    "Selected year range: {format_year_range_label(min_year, max_year)}; matched years: {paste(sort(unique(filtered_file_info$year)), collapse = ', ')}"
+    "Year range {format_year_range_label(min_year, max_year)}; matched {paste(sort(unique(filtered_file_info$year)), collapse = ', ')}"
   )
 
   filtered_file_info
@@ -300,8 +309,8 @@ filter_file_info_by_year <- function(file_info, min_year = MIN_YEAR, max_year = 
 # 将同一年份的多个大洲 parquet 合并读取为一个数据框。
 load_year_data <- function(year, year_files) {
   # 记录当前年份及其来源文件。
-  log_info("[{year}] Loading global yearly dataset from {length(year_files)} continent files")
-  log_info("[{year}] Source files: {paste(basename(year_files), collapse = ', ')}")
+  log_info("[{year}] Load {length(year_files)} continent files")
+  log_info("[{year}] Files: {paste(basename(year_files), collapse = ', ')}")
 
   # 利用 Arrow 数据集统一读取并收集到内存。
   df <- arrow::open_dataset(
@@ -313,7 +322,7 @@ load_year_data <- function(year, year_files) {
     tibble::as_tibble()
 
   # 记录合并后的原始行数。
-  log_info("[{year}] Loaded {nrow(df)} rows before candidate species filtering")
+  log_info("[{year}] Loaded {nrow(df)} rows before species filter")
   df
 }
 
@@ -358,10 +367,10 @@ check_output_file <- function(path) {
     {
       data <- arrow::read_parquet(path)
       if (nrow(data) == 0) {
-        log_info("Output file valid but empty, skipping: {path}")
+        log_info("Valid empty output; skip: {path}")
         return("skip")
       }
-      log_info("Output file valid, skipping: {path}")
+      log_info("Valid output; skip: {path}")
       return("skip")
     },
     error = function(e) {
@@ -380,7 +389,7 @@ log_filter_step <- function(step_name, n_in, n_out, warn_threshold = NULL) {
   n_removed <- n_in - n_out
   deletion_ratio <- if (n_in > 0) n_removed / n_in else 0
   pct_removed <- if (n_in > 0) round(100 * deletion_ratio, 2) else 0
-  log_info("[{step_name}] Input: {n_in} | Output: {n_out} | Removed: {n_removed} ({pct_removed}%)")
+  log_info("[{step_name}] In {n_in} | Out {n_out} | Removed {n_removed} ({pct_removed}%)")
 
   # 超过阈值时额外输出 warning。
   if (!is.null(warn_threshold)) {
@@ -437,7 +446,7 @@ validate_module_input_columns <- function(
 
   # 记录关键输入列校验通过。
   log_info(
-    "[{context}] Required module input columns validated: {paste(required_cols, collapse = ', ')}"
+    "[{context}] Required columns OK: {paste(required_cols, collapse = ', ')}"
   )
 
   invisible(TRUE)
@@ -502,7 +511,7 @@ log_dataset_flag_summary <- function(step_name, flags) {
   n_fail <- sum(flags %in% FALSE)
   n_undetermined <- sum(is.na(flags))
   log_info(
-    "[{step_name}] Datasets passing: {n_pass} | failing: {n_fail} | undetermined: {n_undetermined}"
+    "[{step_name}] Pass {n_pass} | Fail {n_fail} | NA {n_undetermined}"
   )
 }
 
@@ -582,7 +591,7 @@ prepare_input <- function(
   max_uncertainty_m = 10
 ) {
   # 统一完成基础字段筛选和坐标合法性检查。
-  log_info("Start: Input data preprocessing")
+  log_info("Start: preprocess input")
 
   # 记录预处理前的行数，供后续日志对比
   n_in <- nrow(df)
@@ -613,24 +622,14 @@ prepare_input <- function(
 # 坐标清洗通用包装
 # =================================================================================================
 # CoordinateCleaner 的各个 cc_* 函数均使用 value = "clean" 返回过滤后的数据框。
-# 这里统一封装日志、空输入处理，以及部分步骤所需的可选并行切块逻辑。
-
-# 规范化并行 worker 数，保证至少返回 1。
-normalize_workers <- function(workers) {
-  # 将输入安全地转为整数 worker 数。
-  workers <- as.integer(workers)
-  if (is.na(workers) || workers < 1L) {
-    return(1L)
-  }
-  workers
-}
+# 这里统一封装日志与空输入处理。
 
 # 串行执行单个 CoordinateCleaner 步骤并记录行数变化。
 run_serial_cleaning_step <- function(df, step_name, cleaner) {
   # 空输入时直接返回，避免无意义调用底层清洗函数。
   n_in <- nrow(df)
   if (n_in == 0) {
-    log_info("{step_name} skipped: input is empty")
+    log_info("{step_name} skip: empty input")
     return(tibble::as_tibble(df))
   }
 
@@ -693,90 +692,6 @@ describe_parallel_result_issue <- function(result, empty_is_error = FALSE) {
   NA_character_
 }
 
-# 按需以串行或并行方式执行坐标清洗步骤。
-run_parallel_cleaning_step <- function(df, step_name, cleaner, workers = 1L) {
-  # 空输入直接跳过，保持返回类型稳定。
-  n_in <- nrow(df)
-  if (n_in == 0) {
-    log_info("{step_name} skipped: input is empty")
-    return(tibble::as_tibble(df))
-  }
-
-  # 根据输入规模和 worker 数决定是否启用并行。
-  workers <- normalize_workers(workers)
-  use_parallel <- workers > 1L && n_in > 1L
-
-  if (!use_parallel) {
-    # 串行模式下直接运行清洗函数。
-    result <- cleaner(df) |>
-      tibble::as_tibble()
-    log_filter_step(step_name, n_in, nrow(result))
-    return(result)
-  }
-
-  # 将输入数据按行切块后分发到多个进程。
-  workers_eff <- min(workers, n_in)
-  index_chunks <- parallel::splitIndices(n_in, workers_eff)
-  log_info("{step_name}: parallel mode with {workers_eff} workers and {length(index_chunks)} chunks")
-
-  chunk_results <- parallel::mclapply(
-    seq_along(index_chunks),
-    function(i) {
-      idx <- index_chunks[[i]]
-      chunk_df <- df[idx, , drop = FALSE]
-      tryCatch(
-        cleaner(chunk_df) |>
-          tibble::as_tibble(),
-        error = function(e) {
-          stop(glue::glue("{step_name} chunk {i} failed: {e$message}"))
-        }
-      )
-    },
-    mc.cores = workers_eff
-  )
-
-  # 先检查返回块数量是否与输入块一致。
-  if (length(chunk_results) != length(index_chunks)) {
-    stop(glue::glue(
-      "{step_name} returned {length(chunk_results)} chunk results for {length(index_chunks)} input chunks."
-    ))
-  }
-
-  # 再逐块识别异常、空值或类型错误。
-  chunk_issues <- vapply(
-    chunk_results,
-    describe_parallel_result_issue,
-    character(1),
-    empty_is_error = FALSE,
-    USE.NAMES = FALSE
-  )
-  invalid_chunk_idx <- which(!is.na(chunk_issues) & nzchar(chunk_issues))
-  if (length(invalid_chunk_idx) > 0) {
-    invalid_labels <- paste0(
-      "chunk ",
-      invalid_chunk_idx,
-      " (",
-      chunk_issues[invalid_chunk_idx],
-      ")"
-    )
-    stop(glue::glue(
-      "{step_name} failed for {length(invalid_chunk_idx)} parallel chunks: {format_label_preview(invalid_labels)}"
-    ))
-  }
-
-  # 合并所有块结果并记录整体过滤效果。
-  result <- tryCatch(
-    dplyr::bind_rows(chunk_results),
-    error = function(e) {
-      stop(glue::glue(
-        "{step_name} failed while combining parallel chunk results: {e$message}"
-      ))
-    }
-  )
-  log_filter_step(step_name, n_in, nrow(result))
-  result
-}
-
 # =================================================================================================
 # 坐标清洗：cc_aohi
 # =================================================================================================
@@ -789,7 +704,7 @@ run_cc_aohi <- function(
   buffer = AOHI_BUFFER
 ) {
   # 清除位于高观测热点附近的可疑坐标。
-  log_info("Start: Areas of high observation intensity check (cc_aohi)")
+  log_info("Start: cc_aohi hotspot check")
   run_serial_cleaning_step(
     df = df,
     step_name = "run_cc_aohi",
@@ -820,7 +735,7 @@ run_cc_dupl <- function(
   species_col = "species"
 ) {
   # 删除同物种在同一坐标上的重复记录。
-  log_info("Start: Duplicate coordinate check (cc_dupl)")
+  log_info("Start: cc_dupl")
   run_serial_cleaning_step(
     df = df,
     step_name = "run_cc_dupl",
@@ -847,7 +762,7 @@ run_cc_equ <- function(
   lat = "decimalLatitude"
 ) {
   # 识别经纬度数值完全相同的可疑坐标。
-  log_info("Start: Equal latitude/longitude check (cc_equ)")
+  log_info("Start: cc_equ")
   run_serial_cleaning_step(
     df = df,
     step_name = "run_cc_equ",
@@ -876,7 +791,7 @@ run_cc_gbif <- function(
   buffer = GBIF_BUFFER
 ) {
   # 剔除靠近 GBIF 总部坐标的可疑记录。
-  log_info("Start: GBIF headquarters check (cc_gbif)")
+  log_info("Start: cc_gbif")
   run_serial_cleaning_step(
     df = df,
     step_name = "run_cc_gbif",
@@ -910,7 +825,7 @@ run_cc_inst <- function(
   verify_mltpl = INSTITUTIONS_VERIFY_MULTPL
 ) {
   # 剔除靠近生物标本机构坐标的可疑记录。
-  log_info("Start: Biodiversity institution check (cc_inst)")
+  log_info("Start: cc_inst")
   run_serial_cleaning_step(
     df = df,
     step_name = "run_cc_inst",
@@ -942,7 +857,7 @@ run_cc_zero <- function(
   buffer = ZERO_BUFFER
 ) {
   # 剔除位于零点附近的可疑坐标。
-  log_info("Start: Zero coordinate check (cc_zero)")
+  log_info("Start: cc_zero")
   run_serial_cleaning_step(
     df = df,
     step_name = "run_cc_zero",
@@ -969,15 +884,13 @@ run_cc_cen <- function(
   lat = "decimalLatitude",
   species_col = "species",
   buffer = CENTROIDS_BUFFER,
-  test = CENTROIDS_TEST,
-  workers = 1L
+  test = CENTROIDS_TEST
 ) {
   # 剔除落在国家或省级质心附近的可疑坐标。
-  log_info("Start: Political centroid check (cc_cen)")
-  run_parallel_cleaning_step(
+  log_info("Start: cc_cen")
+  run_serial_cleaning_step(
     df = df,
     step_name = "run_cc_cen",
-    workers = workers,
     cleaner = function(data) {
       # 调用 CoordinateCleaner 执行政治质心检测。
       CoordinateCleaner::cc_cen(
@@ -1003,8 +916,7 @@ run_coordinate_cleaning_pipeline <- function(
   df,
   lon = "decimalLongitude",
   lat = "decimalLatitude",
-  species_col = "species",
-  workers = 1L
+  species_col = "species"
 ) {
   # 按预设顺序串联独立坐标清洗步骤。
   df |>
@@ -1046,8 +958,7 @@ run_coordinate_cleaning_pipeline <- function(
     run_cc_cen(
       lon = lon,
       lat = lat,
-      species_col = species_col,
-      workers = workers
+      species_col = species_col
     )
 }
 
@@ -1077,13 +988,13 @@ run_dataset_check <- function(
   warn_threshold = MAX_DELETION_RATIO
 ) {
   # 对 datasetKey 级别的坐标模式异常做二次过滤。
-  log_info("Start: Dataset attribute check (cd_ddmm + cd_round)")
+  log_info("Start: dataset check (cd_ddmm + cd_round)")
   checkmate::assert_names(names(df), must.include = c(lon, lat, dataset_col), .var.name = "run_dataset_check columns")
 
   # 空输入直接返回，避免下游统计报错。
   n_before <- nrow(df)
   if (n_before == 0) {
-    log_info("run_dataset_check skipped: input is empty")
+    log_info("run_dataset_check skip: empty input")
     return(tibble::as_tibble(df))
   }
 
@@ -1099,7 +1010,7 @@ run_dataset_check <- function(
   n_incomplete <- sum(!complete_idx)
 
   if (n_incomplete > 0) {
-    log_info("Note: {n_incomplete} rows skipped by dataset check due to missing lon/lat/dataset_col; these rows will be preserved")
+    log_info("{n_incomplete} rows skip dataset check (missing {lon}/{lat}/{dataset_col}); kept")
   }
 
   # 没有 complete case 时不做 dataset-level 检查。
@@ -1134,7 +1045,7 @@ run_dataset_check <- function(
 
   if (nrow(skipped_datasets) > 0) {
     log_info(
-      "Skipping dataset-level checks for {nrow(skipped_datasets)} datasets with <= {min_dataset_records} complete records; preserving {sum(skipped_datasets$n_dataset_records)} rows as-is"
+      "Skip dataset check for {nrow(skipped_datasets)} datasets (<= {min_dataset_records} complete rows); keep {sum(skipped_datasets$n_dataset_records)} rows"
     )
   }
 
@@ -1209,7 +1120,7 @@ run_dataset_check <- function(
 
   if (nrow(periodicity_skipped_datasets) > 0) {
     log_info(
-      "Skipping CoordinateCleaner::cd_round for {nrow(periodicity_skipped_datasets)} datasets with < {min_unique_coords} unique coordinate pairs; preserving those rows as-is"
+      "Skip cd_round for {nrow(periodicity_skipped_datasets)} datasets (< {min_unique_coords} unique coords); keep rows"
     )
   }
 
@@ -1334,7 +1245,7 @@ get_thin_threshold <- function(df, spec_col = SPECIES_COL, quantile_prob = QUANT
     num_species_above = sum(counts >= threshold)
   )
 
-  log_info("Dynamic threshold (99th pct): {threshold} records ({species_stats$num_species_above} / {species_stats$total_species} species will be thinned)")
+  log_info("Thin threshold (99th pct): {threshold}; {species_stats$num_species_above}/{species_stats$total_species} species selected")
 
   threshold
 }
@@ -1447,7 +1358,7 @@ thin_species_year <- function(df_full, y, s, thin_par, reps, lat_col, long_col, 
         )
       } else {
         log_info(
-          "[{y}] spThin removed {round(deletion_ratio * 100, 2)}% for {s}; remaining: {nrow(thinned_df_joined)}"
+          "[{y}] spThin {s}: removed {round(deletion_ratio * 100, 2)}%; kept {nrow(thinned_df_joined)}"
         )
       }
       thinned_df_joined
@@ -1487,12 +1398,12 @@ run_spatial_thinning <- function(
   quantile_prob     = QUANTILE_PROB
 ) {
   # 对高密度物种执行按 year × species 的空间稀疏化。
-  log_info("Start: spatial thinning (spThin)...")
+  log_info("Start: spThin")
   checkmate::assert_names(names(df_clean), must.include = c(year_col, species_col, lon, lat), .var.name = "run_spatial_thinning columns")
 
   # 空输入直接返回，避免创建空任务队列。
   if (nrow(df_clean) == 0) {
-    log_info("run_spatial_thinning skipped: input is empty")
+    log_info("run_spatial_thinning skip: empty input")
     return(tibble::as_tibble(df_clean))
   }
 
@@ -1519,12 +1430,12 @@ run_spatial_thinning <- function(
     nrow(df_thin),
     warn_threshold = max_deletion_ratio
   )
-  log_info("Deduplication keeps the first row for each unique year-species-lon-lat key; all subsequent spThin metrics in this function are based on deduplicated unique-coordinate rows.")
+  log_info("Dedup by year-species-lon-lat; later spThin counts use unique coords")
   thin_input_rows <- nrow(df_thin)
 
   # 去重后若为空，直接结束当前流程。
   if (nrow(df_thin) == 0) {
-    log_info("No data remaining after deduplication")
+    log_info("No rows left after dedup")
     return(finalize_spatial_thinning(df_thin, input_rows = thin_input_rows))
   }
 
@@ -1537,7 +1448,7 @@ run_spatial_thinning <- function(
     dplyr::filter(record_count >= threshold)
 
   if (nrow(species_counts) == 0) {
-    log_info("No species meet threshold, returning deduplicated unique-coordinate data as-is")
+    log_info("No species meet threshold; return deduplicated rows")
     return(finalize_spatial_thinning(df_thin, input_rows = thin_input_rows))
   }
 
@@ -1547,7 +1458,7 @@ run_spatial_thinning <- function(
     dplyr::count(.data[[year_col]], .data[[species_col]]) |>
     dplyr::rename(year = !!rlang::sym(year_col), species = !!rlang::sym(species_col))
 
-  log_info("Task queue: {nrow(task_queue)} year-species combinations")
+  log_info("spThin tasks: {nrow(task_queue)} year-species pairs")
 
   # 低记录数物种不参与稀疏化，后续直接拼回结果。
   skipped_data <- df_thin |>
@@ -1555,13 +1466,13 @@ run_spatial_thinning <- function(
 
   if (nrow(skipped_data) > 0) {
     n_skipped_sp <- dplyr::n_distinct(skipped_data[[species_col]])
-    log_info("Skipped {nrow(skipped_data)} deduplicated unique-coordinate rows from {n_skipped_sp} low-record species")
+    log_info("Skipped {nrow(skipped_data)} dedup rows from {n_skipped_sp} low-record species")
   } else {
     skipped_data <- NULL
   }
 
   # 并行执行每个 year × species 的 spThin 任务。
-  log_info("Parallel processing {nrow(task_queue)} tasks with {n_workers} workers...")
+  log_info("Run {nrow(task_queue)} spThin tasks on {n_workers} workers")
   chunk_results <- parallel::mclapply(
     seq_len(nrow(task_queue)),
     function(j) {
@@ -1682,7 +1593,7 @@ run_spatial_thinning <- function(
 # 2. 获取输入目录中所有的 parquet 文件，并按年份分组
 # 3. 对每个年份聚合同年六个大洲文件，统一读取、处理、输出
 
-log_info("Starting GBIF data cleaning using CoordinateCleaner...")
+log_info("Start GBIF cleaning")
 
 parquet_files <- list.files(INPUT_DIR, pattern = "\\.parquet$", full.names = TRUE)
 log_info("Found {length(parquet_files)} parquet files in {INPUT_DIR}")
@@ -1704,7 +1615,7 @@ year_groups <- build_year_file_groups(
   max_year = MAX_YEAR
 )
 n_years <- length(year_groups)
-log_info("Total yearly global datasets to process: {n_years}")
+log_info("Years to process: {n_years}")
 
 # 逐年处理
 for (i in seq_len(n_years)) {
@@ -1720,7 +1631,7 @@ for (i in seq_len(n_years)) {
   }
 
   cat("\n")
-  log_info("Processing year {i} / {n_years} : {year}")
+  log_info("Year {i}/{n_years}: {year}")
 
   # 读取全年全球 parquet 数据，先按候选物种过滤，再预处理
   df_raw <- load_year_data(year = year, year_files = year_files)
@@ -1738,15 +1649,14 @@ for (i in seq_len(n_years)) {
         species_col = SPECIES_COL,
         max_uncertainty_m = MAX_UNCERTAINTY
     )
-  log_info("[{year}] Input records after species filter and preprocessing: {nrow(df)}")
+  log_info("[{year}] Rows after species filter + preprocessing: {nrow(df)}")
 
   # 执行清洗步骤 1: 7 个独立坐标清洗函数
   df_clean <- run_coordinate_cleaning_pipeline(
     df = df,
     lon = LON,
     lat = LAT,
-    species_col = SPECIES_COL,
-    workers = N_WORKERS
+    species_col = SPECIES_COL
   )
 
   # 执行清洗步骤 2: 数据集属性检查
