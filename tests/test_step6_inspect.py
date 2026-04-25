@@ -27,7 +27,7 @@ def main() -> None:
     sentinel_counts = sentinel_counts[sentinel_counts > 0].sort_values(ascending=False)
 
     if not sentinel_counts.empty:
-        print("\nColumns containing -9999:")
+        print(f"\nColumns containing {MISSING_SENTINEL}:")
         print(sentinel_counts)
 
     df = df.replace(MISSING_SENTINEL, np.nan)
