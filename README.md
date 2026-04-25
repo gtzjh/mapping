@@ -105,34 +105,45 @@
 
 - `data/GBIF_download/{continent}_{year}.parquet`
 
-## 4. 坐标清洗 + 数据集检查 + 空间稀疏化
+## 4. 坐标清洗 + 数据集检查
 
-`DataPreparation/step4_clean.R`（单脚本完成）：
+`DataPreparation/step4_clean.R`：
 
 - 输入目录：`data/GBIF_download/`
 - 候选物种过滤：仅保留 `data/candidate_species.parquet` 中的 `speciesKey`
 - 坐标预处理：缺失值、坐标范围、不确定性阈值过滤（默认 10m）
 - CoordinateCleaner 流程：
   - `aohi`、`dupl`、`equal`、`gbif`、`institutions`、`zeros`
-  - `seas`、`centroids`
-  - `clean_dataset`（周期性与格式异常检查）
-- `spThin` 稀疏化：按 `year × species` 执行，并行处理
+  - `centroids`
+  - `cd_ddmm` 与 `cd_round`（周期性与格式异常检查）
 
 输出目录：
 
-- `data/GBIF_cleaned/*.parquet`
+- `data/GBIF_clean/*.parquet`
+
+## 4b. 空间稀疏化
+
+`DataPreparation/step4_spThin.R`：
+
+- 读取 `data/GBIF_clean/global_[year].parquet`
+- `spThin` 稀疏化：按 `year × species` 执行，并行处理
+- 低记录数物种按动态阈值跳过稀疏化并拼回结果
+
+输出目录：
+
+- `data/GBIF_thinned/*.parquet`
 
 ## 5. 清洗结果格式化并生成稳定 ID
 
 `DataPreparation/step5_format.py`：
 
-- 读取 `data/GBIF_cleaned`
+- 读取 `data/GBIF_thinned`
 - 为每条记录生成稳定哈希 ID（列名：`id`）
 - 按批次导出并用文件内容哈希命名，便于去重和复用
 
 输出目录：
 
-- `data/GBIF_cleaned_formatted/*.parquet`
+- `data/GBIF_formatted/*.parquet`
 
 ## 6. GEE 特征提取
 
@@ -170,4 +181,3 @@
 # 致敏树种制图模型1 GeoTreeCLIP
 
 > 参考慕尼黑工业 Mu Yang 的 GlobalGeoTree 项目
-

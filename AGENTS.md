@@ -27,6 +27,15 @@ If this file conflicts with higher-priority system or runtime instructions, the 
 4. If multiple functions share the same parameters, define them at a higher-level entry point and pass them down explicitly through function arguments.
 5. Built-in sentinel values such as `None`, `True`, and `False` are not considered business constants under this rule.
 
+## Country And Region Code Policy
+
+- Some datasets contain country or region code columns where the string `"NA"` is a valid ISO 3166-1 alpha-2 code for Namibia, not a missing value.
+- 项目数据中的国家或地区代码列可能包含字符串 `"NA"`；它代表 Namibia 的 ISO 国家代码，不是空值。
+- When using R, Python, shell tools, spreadsheets, databases, or any other software to read, write, convert, or filter country/region codes, preserve `"NA"` as a literal string unless the data source explicitly marks the cell as missing.
+- In Python/pandas, avoid default NA parsing for country code lookup tables; use options such as `keep_default_na=False` or an equivalent explicit NA policy.
+- In R, avoid default CSV NA parsing that treats `"NA"` as missing for country code lookup tables; set `na.strings` explicitly so only true blanks or documented sentinels become missing.
+- Do not use generic `dropna()`, `na.omit()`, `complete.cases()`, or similar operations on country/region code columns without first confirming they will not remove valid `"NA"` country code values.
+
 ## `DataPreparation/` Rules
 
 1. Modules in `DataPreparation/` should be treated as independent preprocessing scripts by default. Except for the `step6*` series, do not rely on file-local variables from other modules.

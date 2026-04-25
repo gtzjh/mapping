@@ -1,4 +1,14 @@
-"""为清洗后的 GBIF 数据每行生成稳定 id，再分批导出为 parquet（文件名按内容哈希命名）。"""
+# =============================================================================
+# 模块目的：为稀疏化后的 GBIF 数据生成稳定 id，并按批次导出 parquet。
+# 核心流程：读取 data/GBIF_thinned，删除无用列，压缩文本列，生成 id，分批写出。
+# 参考文档：pandas read_parquet/to_parquet 与 hash_pandas_object。
+# 输入目录与命名：data/GBIF_thinned/*.parquet，由 step4_spThin.R 生成。
+# 输出目录与命名：data/GBIF_formatted/[sha1].parquet，文件名由内容哈希生成。
+# 可配置参数：TARGET_DIR、OUTPUT_DIR、ID_COLUMN、BATCH_SIZE、DROP_COLUMNS。
+# 重要说明：导出先写临时文件，再按内容哈希重命名，避免重复批次与半写入文件。
+# =============================================================================
+
+"""为稀疏化后的 GBIF 数据每行生成稳定 id，再分批导出为 parquet（文件名按内容哈希命名）。"""
 
 from pathlib import Path
 import logging
@@ -9,7 +19,7 @@ import pandas as pd
 
 
 PROJECT_ROOT = Path(__file__).resolve().parent.parent
-TARGET_DIR = PROJECT_ROOT / "data" / "GBIF_cleaned"
+TARGET_DIR = PROJECT_ROOT / "data" / "GBIF_thinned"
 OUTPUT_DIR = PROJECT_ROOT / "data" / "GBIF_formatted"
 ID_COLUMN = "id"
 BATCH_SIZE = 4_000_000  # 导出的文件差不多就是100-200MB之间

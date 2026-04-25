@@ -4,24 +4,20 @@
 #   1. 数据预处理：剔除缺失经纬度、无效坐标，以及坐标不确定性 > 10m 的记录；随后执行 cc_val
 #   2. 独立坐标检查：依次串行执行 cc_aohi、cc_dupl、cc_equ、cc_gbif、cc_inst、cc_zero、cc_cen
 #   3. 数据集异常检查：分别执行 cd_ddmm 与 cd_round（periodicity）检测
-#   4. spThin 空间稀疏化：按年份×物种进行空间稀疏化，去除空间冗余
 #
 # 参考文档：
 #   https://cran.r-project.org/web/packages/CoordinateCleaner/refman/CoordinateCleaner.html
-#   https://cran.r-project.org/web/packages/spThin/refman/spThin.html
 #
 # 输入数据：
 #   data/GBIF_download/[continent]_[year].parquet
 #   data/candidate_species.parquet（候选物种列表）
 # 
-# 输出数据：data/GBIF_cleaned/global_[year].parquet
-#   命名规则：每个年份输出一个全年全球清洗结果文件
+# 输出数据：data/GBIF_clean/global_[year].parquet
+#   命名规则：每个年份输出一个全年全球坐标与数据集清洗结果文件
 #   例如：2020 年六个大洲输入 → global_2020.parquet
 # 
 # 可配置参数：
 #   MIN_YEAR / MAX_YEAR：处理年份区间，必须填写四位整数
-#   N_WORKERS：spThin 并行工作进程数
-#   THIN_PAR / REPS / QUANTILE_PROB：spThin 的距离阈值、重复次数与动态阈值分位数
 #   DATASET_CHECK_MIN_RECORDS / DATASET_CHECK_MIN_UNIQUE_COORDS：dataset-level 检查的最小记录数与最小唯一坐标数
 #   MAX_DELETION_RATIO：各步骤删除比例超过该阈值时记录 warning
 # 
@@ -33,8 +29,7 @@
 # - IUCN检查不做，因为发现没有用
 # - cc_sea 检查不做，因为后续还会根据GEE上下载的数据进行地表覆被信息的筛选
 # - 数据集检查中的 cd_round（periodicity）现在按全年全球数据执行；对于记录过少或空间跨度不足的数据集，会保留并记录告警
-# - spThin如果并行的进程数设置太高，容易被系统杀掉，导致失败。
-# - spThin 现在按全年全球数据执行，但仍仅对记录数达到动态阈值的物种启用
+# - 空间稀疏化已拆分到 DataPreparation/step4_spThin.R，读取本模块输出后再处理
 # =================================================================================================
 
 
@@ -42,24 +37,19 @@ library(CoordinateCleaner)
 library(arrow)
 library(tidyverse)
 library(glue)
-library(spThin)
-library(parallel)
 library(logger)
 
 
 # =================================================================================================
 # 输入目录
-INPUT_DIR <- "data/GBIF_download"         # 输入目录
-SPTHIN_OUTPUT_DIR <- "data/GBIF_cleaned"  # 输出目录
+INPUT_DIR <- "data/GBIF_download"  # 输入目录
+OUTPUT_DIR <- "data/GBIF_clean"  # 输出目录
 CANDIDATE_SPECIES_FILE <- "data/candidate_species.parquet"  # 候选物种文件
 
 # 输入输出命名参数
 EXPECTED_CONTINENTS <- c("africa", "asia", "europe", "north_america", "oceania", "south_america")
 INPUT_FILE_REGEX <- "^(.+)_([0-9]{4})\\.parquet$"  # 输入文件命名模式：[continent]_[year].parquet
 OUTPUT_FILE_PREFIX <- "global"  # 年度全球输出文件前缀
-
-# spThin 并行工作进程数
-N_WORKERS <- 3
 
 # 删除告警阈值；超过该比例时记录 warning，但不回退结果
 MAX_DELETION_RATIO <- 0.5
@@ -68,7 +58,7 @@ MAX_DELETION_RATIO <- 0.5
 MAX_UNCERTAINTY <- 10
 
 # 处理的年份
-MIN_YEAR <- 2020L  # 最小处理年份（含），必须为四位整数且不能为空
+MIN_YEAR <- 2018L  # 最小处理年份（含），必须为四位整数且不能为空
 MAX_YEAR <- 2025L  # 最大处理年份（含），必须为四位整数且不能为空
 
 
@@ -107,15 +97,6 @@ INSTITUTIONS_BUFFER <- 100  # cc_inst 官方默认缓冲半径
 INSTITUTIONS_GEOD <- FALSE  # cc_inst 用法区给出的官方默认 geod
 INSTITUTIONS_VERIFY_MULTPL <- 10  # cc_inst 官方默认 verify_mltpl
 ZERO_BUFFER <- 0.5  # cc_zero 官方默认缓冲半径（decimal degrees）
-
-# =================================================================================================
-# 空间稀疏化参数
-# =================================================================================================
-SPTHIN_LAT_COL <- "Latitude"  # spThin 返回列名（包内固定，不用改）
-SPTHIN_LONG_COL <- "Longitude"  # spThin 返回列名（包内固定，不用改）
-THIN_PAR <- 0.01  # spThin 核心参数：点位间的最小距离（单位：KM）
-REPS <- 10  # spThin 算法重复次数
-QUANTILE_PROB <- 0.99  # 用于计算稀疏化阈值的分位数概率
 
 # =================================================================================================
 # 加载候选物种 speciesKey
@@ -329,7 +310,7 @@ load_year_data <- function(year, year_files) {
 # =================================================================================================
 # 按候选物种 speciesKey 过滤
 # =================================================================================================
-# 保留 speciesKey 在候选集合内的记录，提前缩减数据量以降低后续清洗和 spThin 的开销。
+# 保留 speciesKey 在候选集合内的记录，提前缩减数据量以降低后续清洗开销。
 # 兼容 GBIF 历史数据中 specieskey / speciesKey 两种列名风格。
 #
 # 参数：
@@ -640,56 +621,6 @@ run_serial_cleaning_step <- function(df, step_name, cleaner) {
   # 记录该步骤的过滤效果。
   log_filter_step(step_name, n_in, nrow(result))
   result
-}
-
-# 生成用于日志展示的标签预览字符串。
-format_label_preview <- function(labels, max_labels = 5L) {
-  # 先去重并统一转成字符，便于拼接日志。
-  labels <- unique(as.character(labels))
-  if (length(labels) == 0) {
-    return("none")
-  }
-
-  # 仅展示前几个标签，避免日志过长。
-  preview <- utils::head(labels, max_labels)
-  suffix <- if (length(labels) > max_labels) {
-    glue::glue(" ... (+{length(labels) - max_labels} more)")
-  } else {
-    ""
-  }
-
-  paste0(paste(preview, collapse = ", "), suffix)
-}
-
-# 将并行结果对象统一解释为可读的问题描述。
-describe_parallel_result_issue <- function(result, empty_is_error = FALSE) {
-  # 捕获 try-error 的具体错误信息。
-  if (inherits(result, "try-error")) {
-    condition_obj <- attr(result, "condition")
-    message <- if (!is.null(condition_obj)) {
-      conditionMessage(condition_obj)
-    } else {
-      as.character(result)
-    }
-    return(trimws(message))
-  }
-
-  # 逐步检查 NULL、类型错误和空结果。
-  if (is.null(result)) {
-    return("returned NULL")
-  }
-
-  if (!is.data.frame(result)) {
-    return(glue::glue(
-      "returned class {paste(class(result), collapse = '/')} instead of a data.frame"
-    ))
-  }
-
-  if (empty_is_error && nrow(result) == 0) {
-    return("returned 0 rows")
-  }
-
-  NA_character_
 }
 
 # =================================================================================================
@@ -1227,371 +1158,13 @@ run_dataset_check <- function(
 }
 
 # =================================================================================================
-# 计算动态阈值：基于 species 列的分位数
-# =================================================================================================
-
-get_thin_threshold <- function(df, spec_col = SPECIES_COL, quantile_prob = QUANTILE_PROB) {
-  # 统计每个物种当前保留的记录数。
-  counts <- df |>
-    dplyr::count(.data[[spec_col]], name = "record_count") |>
-    dplyr::pull(record_count)
-
-  # 使用分位数生成需要做稀疏化的动态阈值。
-  threshold <- as.numeric(stats::quantile(counts, probs = quantile_prob, names = FALSE))
-
-  # 汇总阈值对应的物种覆盖范围并写入日志。
-  species_stats <- dplyr::tibble(
-    total_species = length(counts),
-    num_species_above = sum(counts >= threshold)
-  )
-
-  log_info("Thin threshold (99th pct): {threshold}; {species_stats$num_species_above}/{species_stats$total_species} species selected")
-
-  threshold
-}
-
-
-# =================================================================================================
-# 核心函数：对单个 year × species 组合进行空间稀疏化
-# =================================================================================================
-
-thin_species_year <- function(df_full, y, s, thin_par, reps, lat_col, long_col, spec_col, year_col, out_dir, spthin_lat_col, spthin_long_col, max_deletion_ratio) {
-  # 先切出单个年份和单个物种的数据子集。
-  df_species_year <- df_full |>
-    dplyr::filter(.data[[year_col]] == y, .data[[spec_col]] == s)
-
-  # 单条记录无需稀疏化，直接返回。
-  if (nrow(df_species_year) <= 1) {
-    return(df_species_year)
-  }
-
-  tryCatch(
-    {
-      # 调用 spThin 生成多组候选稀疏化结果。
-      thinned_results <- suppressMessages(
-        spThin::thin(
-          loc.data = df_species_year,
-          lat.col = lat_col,
-          long.col = long_col,
-          spec.col = spec_col,
-          thin.par = thin_par,
-          reps = reps,
-          locs.thinned.list.return = TRUE,
-          write.files = FALSE,
-          out.dir = out_dir,
-          out.base = glue::glue("{y}_{s}"),
-          write.log.file = FALSE,
-          verbose = FALSE
-        )
-      )
-
-      # 要求 spThin 至少返回一组候选结果。
-      if (!is.list(thinned_results) || length(thinned_results) == 0) {
-        stop("spThin::thin returned no thinning candidates.")
-      }
-
-      # 计算每组候选结果保留的记录数。
-      candidate_sizes <- vapply(
-        thinned_results,
-        function(result) {
-          if (is.data.frame(result)) {
-            nrow(result)
-          } else {
-            NA_integer_
-          }
-        },
-        integer(1)
-      )
-
-      # 所有候选都不是有效数据框时直接报错。
-      if (all(is.na(candidate_sizes))) {
-        stop("spThin::thin did not return any data.frame candidates.")
-      }
-
-      # 选择保留记录数最多的那组结果。
-      best_idx <- which.max(candidate_sizes)
-      if (length(best_idx) != 1 || is.na(best_idx) || is.na(candidate_sizes[[best_idx]])) {
-        stop("Failed to select a valid best thinning candidate.")
-      }
-
-      if (candidate_sizes[[best_idx]] <= 0) {
-        stop("Best thinning candidate is empty.")
-      }
-
-      thinned_df <- thinned_results[[best_idx]] |>
-        tibble::as_tibble()
-
-      # 校验 spThin 返回了用于回连原始数据的坐标列。
-      required_spthin_cols <- c(spthin_lat_col, spthin_long_col)
-      missing_spthin_cols <- setdiff(required_spthin_cols, names(thinned_df))
-      if (length(missing_spthin_cols) > 0) {
-        stop(glue::glue(
-          "Best thinning candidate is missing required columns: {paste(missing_spthin_cols, collapse = ', ')}"
-        ))
-      }
-
-      # 补回物种列，便于与原始子集做半连接。
-      thinned_df[[spec_col]] <- s
-
-      # 用物种与坐标把 spThin 结果映射回原始完整行。
-      thinned_df_joined <- dplyr::semi_join(
-        df_species_year,
-        thinned_df,
-        by = setNames(
-          c(spec_col, spthin_lat_col, spthin_long_col),
-          c(spec_col, lat_col, long_col)
-        )
-      )
-      thinned_df_joined <- tibble::as_tibble(thinned_df_joined)
-
-      if (nrow(thinned_df_joined) == 0) {
-        stop("Joined thinning result is empty.")
-      }
-
-      # 计算删除比例；这里的分母和分子都基于去重后的唯一坐标点
-      deletion_ratio <- (nrow(df_species_year) - nrow(thinned_df_joined)) / nrow(df_species_year)
-
-      # 删除比例过高时仅记录告警；结果仍然保留
-      if (deletion_ratio > max_deletion_ratio) {
-        log_warn(
-          "[{y}] spThin removed {round(deletion_ratio * 100, 2)}% for {s} (exceeds {round(max_deletion_ratio * 100, 2)}%)."
-        )
-      } else {
-        log_info(
-          "[{y}] spThin {s}: removed {round(deletion_ratio * 100, 2)}%; kept {nrow(thinned_df_joined)}"
-        )
-      }
-      thinned_df_joined
-    },
-    error = function(e) {
-      # 为报错补充 year 与 species 上下文，便于定位失败任务。
-      stop(glue::glue(
-        "spThin task failed for year {y}, species {s}: {e$message}"
-      ))
-    }
-  )
-}
-
-# =================================================================================================
-# 空间稀疏化：对清洗后的数据框执行 spThin
-# =================================================================================================
-#
-# 参数：
-#   df_clean: 已完成坐标清洗的数据框
-#   其余参数均使用全局常量默认值，也可显式覆盖
-#
-# 返回：
-#   稀疏化后的数据框；若无符合阈值的物种则原样返回去重后的数据
-run_spatial_thinning <- function(
-  df_clean,
-  year_col          = YEAR_COL,
-  species_col       = SPECIES_COL,
-  lon               = LON,
-  lat               = LAT,
-  thin_par          = THIN_PAR,
-  reps              = REPS,
-  n_workers         = N_WORKERS,
-  out_dir           = SPTHIN_OUTPUT_DIR,
-  spthin_lat_col    = SPTHIN_LAT_COL,
-  spthin_long_col   = SPTHIN_LONG_COL,
-  max_deletion_ratio = MAX_DELETION_RATIO,
-  quantile_prob     = QUANTILE_PROB
-) {
-  # 对高密度物种执行按 year × species 的空间稀疏化。
-  log_info("Start: spThin")
-  checkmate::assert_names(names(df_clean), must.include = c(year_col, species_col, lon, lat), .var.name = "run_spatial_thinning columns")
-
-  # 空输入直接返回，避免创建空任务队列。
-  if (nrow(df_clean) == 0) {
-    log_info("run_spatial_thinning skip: empty input")
-    return(tibble::as_tibble(df_clean))
-  }
-
-  finalize_spatial_thinning <- function(result_df, input_rows) {
-    # 统一记录稀疏化前后行数变化并返回 tibble。
-    log_filter_step(
-      step_name = "run_spatial_thinning",
-      n_in = input_rows,
-      n_out = nrow(result_df),
-      warn_threshold = max_deletion_ratio
-    )
-    tibble::as_tibble(result_df)
-  }
-
-  # 先按 year-species-lon-lat 去重，避免重复点干扰阈值与 thinning。
-  df_thin <- dplyr::distinct(
-    df_clean,
-    .data[[year_col]], .data[[species_col]], .data[[lon]], .data[[lat]],
-    .keep_all = TRUE
-  )
-  log_filter_step(
-    "deduplicate_year_species_lon_lat",
-    nrow(df_clean),
-    nrow(df_thin),
-    warn_threshold = max_deletion_ratio
-  )
-  log_info("Dedup by year-species-lon-lat; later spThin counts use unique coords")
-  thin_input_rows <- nrow(df_thin)
-
-  # 去重后若为空，直接结束当前流程。
-  if (nrow(df_thin) == 0) {
-    log_info("No rows left after dedup")
-    return(finalize_spatial_thinning(df_thin, input_rows = thin_input_rows))
-  }
-
-  # 根据当前物种分布计算稀疏化触发阈值。
-  threshold <- get_thin_threshold(df_thin, quantile_prob = quantile_prob)
-
-  # 选出记录数达到阈值、需要做稀疏化的物种。
-  species_counts <- df_thin |>
-    dplyr::count(.data[[species_col]], name = "record_count") |>
-    dplyr::filter(record_count >= threshold)
-
-  if (nrow(species_counts) == 0) {
-    log_info("No species meet threshold; return deduplicated rows")
-    return(finalize_spatial_thinning(df_thin, input_rows = thin_input_rows))
-  }
-
-  # 构造待处理的 year × species 任务队列。
-  task_queue <- df_thin |>
-    dplyr::filter(.data[[species_col]] %in% species_counts[[species_col]]) |>
-    dplyr::count(.data[[year_col]], .data[[species_col]]) |>
-    dplyr::rename(year = !!rlang::sym(year_col), species = !!rlang::sym(species_col))
-
-  log_info("spThin tasks: {nrow(task_queue)} year-species pairs")
-
-  # 低记录数物种不参与稀疏化，后续直接拼回结果。
-  skipped_data <- df_thin |>
-    dplyr::filter(!.data[[species_col]] %in% species_counts[[species_col]])
-
-  if (nrow(skipped_data) > 0) {
-    n_skipped_sp <- dplyr::n_distinct(skipped_data[[species_col]])
-    log_info("Skipped {nrow(skipped_data)} dedup rows from {n_skipped_sp} low-record species")
-  } else {
-    skipped_data <- NULL
-  }
-
-  # 并行执行每个 year × species 的 spThin 任务。
-  log_info("Run {nrow(task_queue)} spThin tasks on {n_workers} workers")
-  chunk_results <- parallel::mclapply(
-    seq_len(nrow(task_queue)),
-    function(j) {
-      row <- task_queue[j, ]
-      thin_species_year(
-        df_thin, row$year, row$species,
-        thin_par, reps, lat, lon, species_col, year_col,
-        out_dir, spthin_lat_col, spthin_long_col, max_deletion_ratio
-      )
-    },
-    mc.cores = n_workers
-  )
-
-  # 先校验返回任务数是否与任务队列一致。
-  if (length(chunk_results) != nrow(task_queue)) {
-    stop(glue::glue(
-      "run_spatial_thinning returned {length(chunk_results)} task results for {nrow(task_queue)} input tasks."
-    ))
-  }
-
-  # 识别失败、空结果或类型异常的任务。
-  task_issues <- vapply(
-    chunk_results,
-    describe_parallel_result_issue,
-    character(1),
-    empty_is_error = TRUE,
-    USE.NAMES = FALSE
-  )
-  invalid_task_idx <- which(!is.na(task_issues) & nzchar(task_issues))
-  if (length(invalid_task_idx) > 0) {
-    invalid_labels <- task_queue |>
-      dplyr::slice(invalid_task_idx) |>
-      dplyr::transmute(
-        label = glue::glue("{year}-{species} ({task_issues[invalid_task_idx]})")
-      ) |>
-      dplyr::pull(label)
-    stop(glue::glue(
-      "run_spatial_thinning failed for {length(invalid_task_idx)} spThin tasks: {format_label_preview(invalid_labels)}"
-    ))
-  }
-
-  # 合并所有成功返回的稀疏化结果。
-  thinned_data <- tryCatch(
-    dplyr::bind_rows(chunk_results),
-    error = function(e) {
-      stop(glue::glue(
-        "run_spatial_thinning failed while combining spThin task results: {e$message}"
-      ))
-    }
-  )
-
-  # 检查返回任务覆盖是否与输入任务完全一致。
-  returned_tasks <- thinned_data |>
-    dplyr::distinct(.data[[year_col]], .data[[species_col]]) |>
-    dplyr::rename(
-      year = !!rlang::sym(year_col),
-      species = !!rlang::sym(species_col)
-    )
-
-  missing_tasks <- dplyr::anti_join(
-    task_queue,
-    returned_tasks,
-    by = c("year", "species")
-  )
-  unexpected_tasks <- dplyr::anti_join(
-    returned_tasks,
-    task_queue,
-    by = c("year", "species")
-  )
-
-  if (
-    nrow(returned_tasks) != nrow(task_queue) ||
-    nrow(missing_tasks) > 0 ||
-    nrow(unexpected_tasks) > 0
-  ) {
-    missing_labels <- if (nrow(missing_tasks) > 0) {
-      missing_tasks |>
-        dplyr::transmute(label = glue::glue("{year}-{species}")) |>
-        dplyr::pull(label)
-    } else {
-      character()
-    }
-    unexpected_labels <- if (nrow(unexpected_tasks) > 0) {
-      unexpected_tasks |>
-        dplyr::transmute(label = glue::glue("{year}-{species}")) |>
-        dplyr::pull(label)
-    } else {
-      character()
-    }
-
-    stop(glue::glue(
-      "run_spatial_thinning task coverage mismatch: expected {nrow(task_queue)} tasks but received {nrow(returned_tasks)}. Missing: {format_label_preview(missing_labels)}. Unexpected: {format_label_preview(unexpected_labels)}"
-    ))
-  }
-
-  # 合并稀疏化后的唯一坐标点数据与被跳过的低频物种唯一坐标点数据。
-  result <- dplyr::bind_rows(
-    thinned_data,
-    skipped_data
-  )
-
-  if (nrow(result) == 0) {
-    stop("run_spatial_thinning produced 0 rows after combining thinned and skipped data.")
-  }
-
-  # 释放中间变量占用的内存并返回结果。
-  rm(df_thin, chunk_results, thinned_data, skipped_data)
-  gc()
-  finalize_spatial_thinning(result, input_rows = thin_input_rows)
-}
-
-# =================================================================================================
 # 主流程：按年份聚合处理 GBIF_download 目录下的全球 parquet 数据
 # =================================================================================================
 #
 # 整个流程分为以下步骤：
 # 1. 定义常量：输入目录、输出目录
 # 2. 获取输入目录中所有的 parquet 文件，并按年份分组
-# 3. 对每个年份聚合同年六个大洲文件，统一读取、处理、输出
+# 3. 对每个年份聚合同年六个大洲文件，统一读取、清洗并输出
 
 log_info("Start GBIF cleaning")
 
@@ -1603,7 +1176,7 @@ if (length(parquet_files) == 0) {
 }
 
 # 创建输出目录
-dir.create(SPTHIN_OUTPUT_DIR, recursive = TRUE, showWarnings = FALSE)
+dir.create(OUTPUT_DIR, recursive = TRUE, showWarnings = FALSE)
 
 # 加载候选物种 speciesKey（只加载一次，所有文件共用）
 candidate_species_keys <- load_candidate_species_keys(CANDIDATE_SPECIES_FILE)
@@ -1622,7 +1195,7 @@ for (i in seq_len(n_years)) {
   year <- names(year_groups)[i]
   year_files <- unname(year_groups[[i]])
   base_name <- glue::glue("{OUTPUT_FILE_PREFIX}_{year}")
-  out_path <- file.path(SPTHIN_OUTPUT_DIR, paste0(base_name, ".parquet"))
+  out_path <- file.path(OUTPUT_DIR, paste0(base_name, ".parquet"))
 
   # 检查输出文件是否已存在且有效
   check_status <- check_output_file(out_path)
@@ -1641,7 +1214,9 @@ for (i in seq_len(n_years)) {
   )
 
   df <- df_raw |>
+    # 筛选目标物种：维管植物中的乔灌草
     filter_by_species_key(candidate_species_keys) |>
+    # 数据清洗
     prepare_input(
         lon = LON,
         lat = LAT,
@@ -1651,7 +1226,7 @@ for (i in seq_len(n_years)) {
     )
   log_info("[{year}] Rows after species filter + preprocessing: {nrow(df)}")
 
-  # 执行清洗步骤 1: 7 个独立坐标清洗函数
+  # 执行清洗步骤
   df_clean <- run_coordinate_cleaning_pipeline(
     df = df,
     lon = LON,
@@ -1669,32 +1244,15 @@ for (i in seq_len(n_years)) {
     warn_threshold = MAX_DELETION_RATIO
   )
 
-  # 执行清洗步骤 3: spThin 空间稀疏化
-  df_output <- run_spatial_thinning(
-    df_clean = df_clean,
-    year_col = YEAR_COL,
-    species_col = SPECIES_COL,
-    lon = LON,
-    lat = LAT,
-    thin_par = THIN_PAR,
-    reps = REPS,
-    n_workers = N_WORKERS,
-    out_dir = SPTHIN_OUTPUT_DIR,
-    spthin_lat_col = SPTHIN_LAT_COL,
-    spthin_long_col = SPTHIN_LONG_COL,
-    max_deletion_ratio = MAX_DELETION_RATIO,
-    quantile_prob = QUANTILE_PROB
-  )
-
   # 对比清洗前后数据的差异
   log_filter_step(
     step_name = glue::glue("{base_name}_overall_cleaning"),
     n_in = nrow(df),
-    n_out = nrow(df_output),
+    n_out = nrow(df_clean),
     warn_threshold = MAX_DELETION_RATIO
   )
   cat("\n")
 
   # 写出结果（out_path 已在循环开头定义）
-  write_parquet_safely(df_output, out_path)
+  write_parquet_safely(df_clean, out_path)
 }

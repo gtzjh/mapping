@@ -1,31 +1,39 @@
 """
-从 AWS S3 GBIF 数据源下载并筛选维管植物出现记录。
+用途：
+    从 AWS S3 GBIF 开放快照读取 occurrence Parquet，按年份和大洲筛选维管植物出现记录并导出本地文件。
 
-模块功能：
-    从 AWS S3 GBIF 开放数据中下载指定年份和大陆的维管植物（Tracheophyta）出现记录，
-    按年份和大陆并行处理，输出为 Parquet 文件。
-    筛选条件：维管植物、人类观测、坐标精度≤MAX_COORDINATE_UNCERTAINTY、无地理位置错误。
+核心流程：
+    1. 检测或使用指定快照日期。
+    2. 加载 ISO 国家代码表并构建大洲映射。
+    3. 逐个执行“年份 + 大洲” DuckDB 查询并导出 Parquet。
+    4. 查询失败时按策略重试；若单次查询超时则中断后再进入重试或后续任务。
 
-主要参数调整（代码第25-62行）：
-    - YEAR_MIN, YEAR_MAX: 数据年份范围（默认 2020-2024）
-    - SNAPSHOT_DATE: GBIF 快照日期（格式 YYYY-MM-DD，None 则自动检测最新快照）
-    - CONTINENT_LIST: 处理的大陆列表（默认全6个大陆）
-    - MAX_COORDINATE_UNCERTAINTY: 坐标精度阈值（默认 10 米）
-    - THREADS: DuckDB 并行线程数（默认 16）
-    - MEMORY_LIMIT: 内存限制（默认 "12GB"）
-    - USE_PROXY, PROXY_URL: 代理设置（网络受限时调整）
+参考文档：
+    - GBIF AWS Open Data: s3://gbif-open-data-ap-southeast-2/occurrence/YYYY-MM-DD/
+    - DuckDB httpfs / S3 读取与 HTTP 超时配置
 
-输出：
-    所有结果存储在 data/GBIF_download/ 目录，格式为 {continent}_{year}.parquet。
+输入目录与命名：
+    - GBIF 源数据：s3://{BUCKET}/occurrence/{SNAPSHOT_DATE}/occurrence.parquet/*
+    - 国家代码表：data/ISO_3166-1_alpha-2.csv
 
-建议：
-    使用AWS的悉尼存储桶，挂日本的节点，速度最快最稳
-    因为日本的节点相对稳定，同时日本拥有亚洲地区通往悉尼最快的海底光缆
+输出目录与命名：
+    - 输出目录：data/GBIF_download/
+    - 输出文件：{continent}_{year}.parquet
+
+需配置参数：
+    - YEAR_MIN, YEAR_MAX, CONTINENT_LIST, MAX_COORDINATE_UNCERTAINTY
+    - SNAPSHOT_DATE, THREADS, MEMORY_LIMIT, USE_PROXY, PROXY_URL
+    - HTTP_TIMEOUT_SECONDS, QUERY_WALL_TIMEOUT_SECONDS, QUERY_RETRY_ATTEMPTS
+
+注意：
+    - 任务按“年份 + 大洲”顺序逐个执行，DuckDB 内部可并行扫描。
+    - 代理或网络持续异常时，超时会中断当前查询并进入重试或后续任务。
 """
 
 import logging
 import os
 import re
+import threading
 import time
 from itertools import product
 from pathlib import Path
@@ -48,7 +56,7 @@ logger = logging.getLogger(__name__)
 
 
 # 关键变量
-YEAR_MIN = 2019
+YEAR_MIN = 2016
 YEAR_MAX = 2025
 MAX_COORDINATE_UNCERTAINTY = 10
 CONTINENT_LIST = [
@@ -80,8 +88,9 @@ PROXY_URL = "http://localhost:7890"
 HTTP_RETRIES = 10
 HTTP_RETRY_WAIT_MS = 1000
 HTTP_RETRY_BACKOFF = 4
-HTTP_TIMEOUT_MS = 120000
-QUERY_RETRY_ATTEMPTS = 6
+HTTP_TIMEOUT_SECONDS = 120
+QUERY_WALL_TIMEOUT_SECONDS = 600
+QUERY_RETRY_ATTEMPTS = 3
 QUERY_RETRY_MULTIPLIER = 1
 QUERY_RETRY_MIN_SECONDS = 30
 QUERY_RETRY_MAX_SECONDS = 300
@@ -249,6 +258,7 @@ def execute_query(
     year: int,
     country_codes: list[str],
     output_path: Path,
+    query_wall_timeout_seconds: int,
 ) -> None:
     """Execute one year-continent query with retry and export to parquet."""
     sql = build_query_sql(
@@ -257,7 +267,35 @@ def execute_query(
         country_codes=country_codes,
         output_path=output_path.as_posix(),
     )
-    con.execute(sql)
+    finished = threading.Event()
+
+    def _interrupt_query_if_needed() -> None:
+        if finished.is_set():
+            return
+        logger.error(
+            "Query exceeded wall timeout (%ss), interrupting: year=%s output=%s",
+            query_wall_timeout_seconds,
+            year,
+            output_path.name,
+        )
+        try:
+            con.interrupt()
+        except Exception as exc:
+            logger.warning(
+                "Failed to interrupt timed out query: year=%s output=%s error=%s",
+                year,
+                output_path.name,
+                exc,
+            )
+
+    timer = threading.Timer(query_wall_timeout_seconds, _interrupt_query_if_needed)
+    timer.daemon = True
+    timer.start()
+    try:
+        con.execute(sql)
+    finally:
+        finished.set()
+        timer.cancel()
 
 
 def should_skip_existing_output(path: Path) -> bool:
@@ -301,6 +339,12 @@ def main() -> None:
         raise ValueError("SNAPSHOT_DATE must match YYYY-MM-DD")
     if THREADS < 1:
         raise ValueError("THREADS must be >= 1")
+    if HTTP_TIMEOUT_SECONDS < 1:
+        raise ValueError("HTTP_TIMEOUT_SECONDS must be >= 1")
+    if QUERY_WALL_TIMEOUT_SECONDS < 1:
+        raise ValueError("QUERY_WALL_TIMEOUT_SECONDS must be >= 1")
+    if QUERY_RETRY_ATTEMPTS < 1:
+        raise ValueError("QUERY_RETRY_ATTEMPTS must be >= 1")
 
     # 初始化全局代理设置，并启动任务计时。
     active_proxy = initialize_global_proxy(PROXY_URL)
@@ -359,7 +403,7 @@ def main() -> None:
         con.execute(f"SET http_retries={HTTP_RETRIES};")
         con.execute(f"SET http_retry_wait_ms={HTTP_RETRY_WAIT_MS};")
         con.execute(f"SET http_retry_backoff={HTTP_RETRY_BACKOFF};")
-        con.execute(f"SET http_timeout={HTTP_TIMEOUT_MS};")
+        con.execute(f"SET http_timeout={HTTP_TIMEOUT_SECONDS};")
         if active_proxy:
             con.execute(f"SET http_proxy='{_sql_quote(active_proxy)}';")
 
@@ -396,6 +440,7 @@ def main() -> None:
                     year=year,
                     country_codes=continent_codes[continent],
                     output_path=output_path,
+                    query_wall_timeout_seconds=QUERY_WALL_TIMEOUT_SECONDS,
                 )
                 if not output_path.exists():
                     logger.warning("No output produced for year=%s continent=%s", year, continent)
