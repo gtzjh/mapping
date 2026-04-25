@@ -7,7 +7,7 @@ import ee
 
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
-DATA_PREPARATION_DIR = REPO_ROOT / "DataPreparation"
+DATA_PREPARATION_DIR = REPO_ROOT / "datapreparation"
 if str(DATA_PREPARATION_DIR) not in sys.path:
     sys.path.insert(0, str(DATA_PREPARATION_DIR))
 
@@ -225,6 +225,26 @@ class TestStep6SubGeeCompositeRealEE(unittest.TestCase):
                         actual_properties[band_name],
                         expected_value,
                         label=f"{case['record_id']}:{band_name}",
+                    )
+
+                for terrain_band_name, lower_bound, upper_bound in (
+                    ("SLOPE", 0.0, 90.0),
+                    ("ASPECT", 0.0, 360.0),
+                ):
+                    self.assertIn(
+                        terrain_band_name,
+                        actual_properties,
+                        msg=f"{case['record_id']} 缺少波段 {terrain_band_name}",
+                    )
+                    terrain_value = actual_properties[terrain_band_name]
+                    if terrain_value == -9999:
+                        continue
+                    self.assertTrue(
+                        lower_bound <= float(terrain_value) <= upper_bound,
+                        msg=(
+                            f"{case['record_id']}:{terrain_band_name} 超出范围: "
+                            f"{terrain_value}"
+                        ),
                     )
 
 

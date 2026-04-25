@@ -1,3 +1,13 @@
+# 本模块用于在 GEE 中构建多源年度合成影像，并对 chunk 点位执行 sampleRegions。
+# 核心流程：按年份加载 GSE、Landsat EVI/BAI、Dynamic World 和 SRTM 地形因子，
+#          统一投影、尺度、填充值和数据类型后合并采样。
+# 参考文档：Google Earth Engine ImageCollection、sampleRegions、ee.Terrain.products。
+# 输入：调用方传入 chunk_bounds、FeatureCollection、年份、UTM EPSG、tileScale 等参数。
+# 输出：sampleRegions.getInfo() 的 FeatureCollection 字典，properties 中包含各特征 band。
+# 可配置参数：sample_scale、fill_value、fallback_scalar_value、landsat_percentiles、
+#            各数据源 ID、输出 band 名、DEM 尺度等函数参数。
+# 注意：DEM 的坡度和坡向先在 chunk 对应 UTM 投影下计算，再进入统一输出处理。
+
 from collections.abc import Sequence
 import math
 from typing import Any
@@ -72,7 +82,7 @@ def sample_composite(
         fill_value=normalized_fill_value,
         fallback_scalar_value=normalized_fallback_scalar_value,
     )
-    # 加载 DEM 高程
+    # 加载 DEM 高程、坡度和坡向
     dem = _load_DEM(
         chunk_bounds,
         utm_epsg,
@@ -341,16 +351,21 @@ def _load_DEM(
     image_id: str = "USGS/SRTMGL1_003",
     source_band: str = "elevation",
     output_band: str = "DEM",
+    slope_band: str = "SLOPE",
+    aspect_band: str = "ASPECT",
 ) -> ee.Image:
-    """加载 SRTM DEM 高程影像。"""
+    """加载 SRTM DEM 高程、坡度和坡向影像。"""
     validated_dem_scale = _validate_positive_int(dem_scale, name="dem_scale")
-    image = (
-        ee.Image(image_id)
-        .select(source_band)
-        .rename(output_band)
+    projection = _build_projection(utm_epsg, validated_dem_scale)
+    elevation = ee.Image(image_id).select(source_band).rename(output_band)
+    terrain_source = ee.Image(image_id).select(source_band).reproject(projection)
+    terrain = ee.Terrain.products(terrain_source)
+    terrain_bands = terrain.select(
+        ["slope", "aspect"],
+        [slope_band, aspect_band],
     )
     return _build_output_image(
-        image,
+        elevation.addBands(terrain_bands),
         utm_epsg=utm_epsg,
         scale=validated_dem_scale,
         fill_value=fill_value,

@@ -59,7 +59,7 @@ PROJECT_ROOT = Path(__file__).resolve().parent.parent
 
 
 # 输入数据位置。可指向单个 parquet 文件，或包含 parquet 文件的数据目录。
-INPUT_PATH = PROJECT_ROOT / "data" / "GBIF_formatted"
+INPUT_PATH = PROJECT_ROOT / "data" / "GBIF_format"
 
 # GSE 结果 parquet 输出目录。
 OUTPUT_DIR = PROJECT_ROOT / "data" / "GSE"
@@ -74,14 +74,14 @@ LATITUDE_COLUMN = "decimalLatitude"
 LONGITUDE_COLUMN = "decimalLongitude"
 
 # 合法年份范围；超出范围的记录会在运行前被过滤。
-VALID_YEAR_MIN = 2020
+VALID_YEAR_MIN = 2023
 VALID_YEAR_MAX = 2024
 
 # 每个 chunk 最多包含的点位数；过大可能增加单次 GEE 采样压力。
 CHUNK_SIZE = 5000
 
 # 后台累计多少个 chunk 结果后写出一个 parquet。
-BATCH_FLUSH_CHUNKS = 50
+BATCH_FLUSH_CHUNKS = 100
 
 # 并行线程数
 MAX_WORKERS = 10

@@ -137,13 +137,16 @@
 
 `DataPreparation/step5_format.py`：
 
-- 读取 `data/GBIF_thinned`
+- 遍历 `INPUT_DIR` 下的 parquet 文件（默认 `data/GBIF_clean/*.parquet`）
+- 每次只读取一个输入文件，并写出一个同名格式化文件
+- 通过 `DATA_SCHEMA` 统一控制输出列名、列顺序和数据类型
+- 不在 `DATA_SCHEMA` 的列会自动丢弃
 - 为每条记录生成稳定哈希 ID（列名：`id`）
-- 按批次导出并用文件内容哈希命名，便于去重和复用
+- 不再一次读取整个目录的数据，也不再分块导出
 
-输出目录：
+默认输出目录：
 
-- `data/GBIF_formatted/*.parquet`
+- `data/GBIF_format/*.parquet`
 
 ## 6. GEE 特征提取
 
