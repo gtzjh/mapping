@@ -1,17 +1,20 @@
 # 本模块用于集中定义 step6 GEE 运行配置模型。
-# 核心流程：校验输入列名、输入路径、parquet 匹配模式、年份范围、chunk 参数和 UTM 纬度范围。
+# 核心流程：校验输入列名、输出 schema、输入路径、parquet 匹配模式、年份列表、chunk 参数和 UTM 纬度范围。
 # 参考文档：Pydantic BaseModel、field_validator、model_validator。
-# 输入：step6_fetch_GEE2.py 根据脚本顶部默认参数构造的配置字段。
+# 输入：step6_fetch_GEE.py 根据脚本顶部默认参数构造的配置字段。
 # 输出：冻结的 ColumnConfig 与 RunConfig 实例，供 DuckDB 读取、chunk 构造和 GEE 采样主流程使用。
-# 可配置参数：RunConfig 的路径、列名、年份范围、chunk_size、batch_flush_chunks、max_workers、tile_scale、lat_bin_degrees 和 UTM 纬度边界。
+# 可配置参数：RunConfig 的路径、列名、输出 schema、年份列表、chunk_size、batch_flush_chunks、max_workers、tile_scale、lat_bin_degrees 和 UTM 纬度边界。
 # 注意：本模块只保存配置结构和校验规则，不保存具体 pipeline 的默认输入输出路径。
 
 from __future__ import annotations
 
+from numbers import Integral
 from pathlib import Path
 from typing import Any
 
 from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
+
+from .schema import normalize_output_schema, validate_required_schema_columns
 
 
 class ColumnConfig(BaseModel):
@@ -57,8 +60,8 @@ class RunConfig(BaseModel):
     output_dir: Path
     progress_log_path: Path
     columns: ColumnConfig
-    valid_year_min: int
-    valid_year_max: int
+    output_schema: dict[str, str]
+    year_list: tuple[int, ...]
     chunk_size: int = Field(gt=0)
     batch_flush_chunks: int = Field(gt=0)
     max_workers: int = Field(gt=0)
@@ -85,11 +88,40 @@ class RunConfig(BaseModel):
         assert normalized, "parquet_file_pattern 不能为空字符串"
         return normalized
 
+    @field_validator("output_schema", mode="before")
+    @classmethod
+    def validate_output_schema(cls, value: Any) -> dict[str, str]:
+        return normalize_output_schema(value)
+
+    @field_validator("year_list", mode="before")
+    @classmethod
+    def validate_year_list(cls, value: Any) -> tuple[int, ...]:
+        assert isinstance(value, (list, tuple)), "year_list 必须是年份 list 或 tuple"
+        assert value, "year_list 不能为空"
+
+        normalized_years: list[int] = []
+        for year in value:
+            assert not isinstance(year, bool), f"year_list 包含非法年份: {year!r}"
+            assert isinstance(year, Integral), f"year_list 中的年份必须是整数: {year!r}"
+            normalized_years.append(int(year))
+
+        assert len(set(normalized_years)) == len(normalized_years), (
+            "year_list 不允许包含重复年份: "
+            f"{normalized_years}"
+        )
+        return tuple(normalized_years)
+
     @model_validator(mode="after")
     def validate_ranges(self) -> RunConfig:
-        assert self.valid_year_min <= self.valid_year_max, (
-            "valid_year_min 不能大于 valid_year_max: "
-            f"{self.valid_year_min} > {self.valid_year_max}"
+        # 校验输出 schema 至少覆盖主流程拼接需要的基础字段。
+        validate_required_schema_columns(
+            self.output_schema,
+            (
+                self.columns.index_col,
+                self.columns.year_col,
+                self.columns.latitude_col,
+                self.columns.longitude_col,
+            ),
         )
 
         assert self.utm_latitude_min < self.utm_latitude_max, (

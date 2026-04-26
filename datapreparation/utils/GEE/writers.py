@@ -1,22 +1,30 @@
 # 本模块用于集中 step6 GEE 结果数据落盘。
-# 核心流程：后台消费 chunk 结果队列，并按固定 chunk 数合并结果后写出 parquet。
-# 参考文档：pandas to_parquet、Queue、Thread。
-# 输入：主流程传入的输出目录、批量 flush 大小、progress 回调和 ChunkResult 兼容对象。
+# 核心流程：后台消费 chunk 结果队列，按输出 schema 校验并合并结果后写出 parquet。
+# 参考文档：PyArrow parquet writer、Queue、Thread。
+# 输入：主流程传入的输出目录、输出 schema、批量 flush 大小、progress 回调和 ChunkResult 兼容对象。
 # 输出：parquet 结果文件；progress CSV 由主流程通过回调自行写入。
-# 可配置参数：Step6BatchWriter 的 output_dir 与 batch_flush_chunks。
-# 注意：默认路径、progress 日志文件和主流程日志配置仍由 step6_fetch_GEE2.py 管理。
+# 可配置参数：Step6BatchWriter 的 output_dir、output_schema 与 batch_flush_chunks。
+# 注意：默认路径、progress 日志文件和主流程日志配置仍由 step6_fetch_GEE.py 管理。
 
 from __future__ import annotations
 
 import hashlib
 import logging
 from collections.abc import Callable
+from collections.abc import Mapping
 from pathlib import Path
 from queue import Empty, Queue
 from threading import Event, Lock, Thread
 from typing import Protocol
 
 import pandas as pd
+
+from .schema import (
+    dataframe_to_arrow_ipc_bytes,
+    normalize_output_schema,
+    prepare_dataframe_for_output_schema,
+    write_dataframe_to_parquet,
+)
 
 
 class ChunkResultLike(Protocol):
@@ -35,10 +43,17 @@ ProgressCallback = Callable[
 ]
 
 
-def compute_dataframe_sha1(df: pd.DataFrame) -> str:
+def compute_dataframe_sha1(
+    df: pd.DataFrame,
+    output_schema: Mapping[str, object] | None = None,
+) -> str:
     """基于 DataFrame 当前内容计算稳定的 SHA1。"""
 
     hasher = hashlib.sha1()
+    if output_schema is not None:
+        hasher.update(dataframe_to_arrow_ipc_bytes(df, output_schema))
+        return hasher.hexdigest()
+
     hasher.update(f"rows={len(df)};cols={len(df.columns)}".encode("utf-8"))
     hasher.update(b"\x00")
 
@@ -53,10 +68,14 @@ def compute_dataframe_sha1(df: pd.DataFrame) -> str:
     return hasher.hexdigest()
 
 
-def build_output_file_path(output_dir: Path, df: pd.DataFrame) -> Path:
+def build_output_file_path(
+    output_dir: Path,
+    df: pd.DataFrame,
+    output_schema: Mapping[str, object] | None = None,
+) -> Path:
     """为即将写出的 DataFrame 构造基于内容哈希的 parquet 路径。"""
 
-    return output_dir / f"{compute_dataframe_sha1(df)}.parquet"
+    return output_dir / f"{compute_dataframe_sha1(df, output_schema)}.parquet"
 
 
 class Step6BatchWriter:
@@ -66,10 +85,12 @@ class Step6BatchWriter:
         self,
         *,
         output_dir: Path,
+        output_schema: dict[str, str],
         batch_flush_chunks: int,
         progress_callback: ProgressCallback,
     ) -> None:
         self.output_dir = output_dir
+        self.output_schema = normalize_output_schema(output_schema)
         self.batch_flush_chunks = batch_flush_chunks
         self.progress_callback = progress_callback
         self._result_queue: Queue[ChunkResultLike] = Queue()
@@ -127,6 +148,10 @@ class Step6BatchWriter:
             output_file,
         )
 
+    def _prepare_result_dataframe(self, df: pd.DataFrame) -> pd.DataFrame:
+        """按 writer 输出 schema 校验并重排 chunk 结果。"""
+        return prepare_dataframe_for_output_schema(df, self.output_schema)
+
     def _batch_writer_worker(self, stats: dict[str, int], stats_lock: Lock) -> None:
         """消费结果队列，并在累计到固定 chunk 数后批量写入 parquet。"""
 
@@ -142,9 +167,17 @@ class Step6BatchWriter:
             output_file_path = self.output_dir / "uncomputed.parquet"
             try:
                 batch_df = pd.concat(buffered_frames, ignore_index=True)
-                output_file_path = build_output_file_path(self.output_dir, batch_df)
+                output_file_path = build_output_file_path(
+                    self.output_dir,
+                    batch_df,
+                    self.output_schema,
+                )
                 if not output_file_path.exists() or output_file_path.stat().st_size == 0:
-                    batch_df.to_parquet(output_file_path, index=False)
+                    write_dataframe_to_parquet(
+                        batch_df,
+                        output_file_path,
+                        self.output_schema,
+                    )
                     logging.info(
                         "flush 成功: file=%s, chunk=%s, rows=%s",
                         output_file_path.name,
@@ -223,11 +256,29 @@ class Step6BatchWriter:
                     )
                     continue
 
+                prepared_df = self._prepare_result_dataframe(chunk_result.result_df)
                 buffered_chunks.append(chunk_result)
-                buffered_frames.append(chunk_result.result_df)
-                buffered_rows += len(chunk_result.result_df)
+                buffered_frames.append(prepared_df)
+                buffered_rows += len(prepared_df)
                 if len(buffered_chunks) >= self.batch_flush_chunks:
                     flush_buffer()
+            except Exception as exc:
+                error_message = f"{type(exc).__name__}: {exc}"
+                self._append_progress_row(
+                    chunk_id=chunk_result.chunk_id,
+                    year=chunk_result.year,
+                    num_points=chunk_result.num_points,
+                    status="failed",
+                    error_message=error_message,
+                    output_file="",
+                )
+                with stats_lock:
+                    stats["failed"] += 1
+                logging.warning(
+                    "chunk=%s schema 校验失败，按失败处理，错误=%s",
+                    chunk_result.chunk_id,
+                    error_message,
+                )
             finally:
                 self._result_queue.task_done()
 
