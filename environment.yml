@@ -11,6 +11,7 @@ dependencies:
   - openpyxl
   - fake-useragent
   - pyaml
+  - pydantic
   - beautifulsoup4
   - geopandas
   - geemap
