@@ -50,8 +50,8 @@ SCRIPT_DIR = Path(__file__).resolve().parent
 if str(SCRIPT_DIR) not in sys.path:
     sys.path.insert(0, str(SCRIPT_DIR))
 
-from step6_sub_process_chunk import process_chunk  # noqa: E402
-from utils.GEE import initialize_gee_client  # noqa: E402
+from step6_sub_process_chunk import process_chunk
+from utils.GEE import initialize_gee_client
 
 PROJECT_ROOT = SCRIPT_DIR.parent
 
@@ -768,6 +768,8 @@ def main(config: RunConfig | None = None) -> None:
     )
 
     filtered_df = load_filtered_source_points(config)
+
+    print(filtered_df)
 
     chunk_tasks = build_chunk_tasks(
         filtered_df,

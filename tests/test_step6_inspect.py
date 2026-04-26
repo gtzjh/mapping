@@ -34,9 +34,7 @@ def main() -> None:
     print("\nData overview:")
     print(df.info(show_counts=True))
 
-    print("\nDescriptive statistics:")
-    with pd.option_context("display.float_format", "{:.3f}".format):
-        print(df.describe())
+    print(df[["id", "BAI", "A00", "DEM"]])
 
 
 if __name__ == "__main__":

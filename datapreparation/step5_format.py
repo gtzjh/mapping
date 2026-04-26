@@ -1,20 +1,18 @@
 # =============================================================================
-# 模块目的：逐个格式化 GBIF parquet 文件，并按国家/地区边界过滤样点。
-# 核心流程：遍历 INPUT_DIR 下的 parquet 文件；每个文件单独打开 DuckDB 连接；
-#   用 DuckDB 校验输入列、转换输出类型、执行空间链接和 countryCode 校验；
-#   基于行内容生成稳定 UUID；最后用 DuckDB COPY 直接写出 parquet。
-# 参考文档：DuckDB read_parquet/COPY、DuckDB CAST/UUID、DuckDB spatial ST_Read/ST_Intersects。
-# 输入目录与命名：默认读取 data/GBIF_clean/*.parquet。
-# 空间数据输入：默认读取 data/GISData/regions/ISO3166A2_4326.shp，并使用 ISO_A2_EH 字段。
-# 输出目录与命名：默认写入 data/GBIF_format/[input_name].parquet，与输入文件一一对应。
-# 可配置参数：INPUT_DIR、OUTPUT_DIR、INPUT_FILE_PATTERN、DATA_SCHEMA、ID_COLUMN、
-#   ID_HASH_FUNCTION、REGION_SHAPEFILE、COUNTRY_CODE_COLUMN、REGION_COUNTRY_CODE_FIELD、
-#   LONGITUDE_COLUMN、LATITUDE_COLUMN。
-# 重要说明：DATA_SCHEMA 的 key 决定输出列和顺序；不在 key 中的列会被丢弃；
-#   id 由 DuckDB 生成；"NA" 是 Namibia 国家代码，不是缺失值。
+# 用途
+#   格式化 GBIF 清洗结果，按国家/地区边界过滤样点，并生成稳定文本 ID。
+#
+# 流程
+#   1. 遍历 data/GBIF_clean/*.parquet，每个文件单独打开 DuckDB 连接。
+#   2. 校验输入列，按 DATA_SCHEMA 指定的输出列名、顺序和类型转换。
+#   3. 用 data/GISData/regions/ISO3166A2_4326.shp 做空间匹配，并校验 countryCode。
+#   4. 基于行内容生成字符串 id，再用 DuckDB COPY 写入 data/GBIF_format/[input_name].parquet。
+#
+# 注意
+#   DATA_SCHEMA 之外的列会被丢弃；id 是 为每一条数据构建唯一的字符串索引；
+#   "NA" 是 Namibia 国家代码，不是缺失值。
 # =============================================================================
 
-"""逐个格式化 GBIF parquet 文件，按国家/地区边界过滤样点，并生成稳定 UUID。"""
 
 import logging
 from pathlib import Path
@@ -63,45 +61,26 @@ REGION_FILTER_ROW_ID_COLUMN = "_step5_region_filter_row_id"
 # DuckDB 查询中临时使用的行内容摘要列名。
 ROW_HASH_COLUMN = "_step5_row_hash"
 
+# 稳定 ID 允许使用的 DuckDB 文本类型；输出 parquet 应保持 pandas 直接可读。
+ID_TEXT_DUCKDB_TYPES = {"STRING", "VARCHAR"}
+
 # 输出列与 DuckDB SQL 类型的统一定义；这些类型决定最终 parquet schema。
 DATA_SCHEMA = {
     "specieskey": "INTEGER",
-    "countryCode": "VARCHAR",
+    "countryCode": "STRING",
     "decimalLatitude": "DOUBLE",
     "decimalLongitude": "DOUBLE",
     "coordinateUncertaintyInMeters": "DOUBLE",
-    "datasetKey": "VARCHAR",
-    "phylum": "VARCHAR",
-    "class": "VARCHAR",
-    "order": "VARCHAR",
-    "family": "VARCHAR",
-    "genus": "VARCHAR",
-    "species": "VARCHAR",
-    "scientificName": "VARCHAR",
+    "datasetKey": "STRING",
+    "phylum": "STRING",
+    "class": "STRING",
+    "order": "STRING",
+    "family": "STRING",
+    "genus": "STRING",
+    "species": "STRING",
+    "scientificName": "STRING",
     "year": "SMALLINT",
-    ID_COLUMN: "UUID",
-}
-
-# 允许在 DATA_SCHEMA 中直接使用的 DuckDB 基础类型。
-ALLOWED_DUCKDB_TYPES = {
-    "BOOLEAN",
-    "TINYINT",
-    "SMALLINT",
-    "INTEGER",
-    "INT",
-    "BIGINT",
-    "UBIGINT",
-    "FLOAT",
-    "REAL",
-    "DOUBLE",
-    "DECIMAL",
-    "VARCHAR",
-    "STRING",
-    "DATE",
-    "TIME",
-    "TIMESTAMP",
-    "TIMESTAMP_TZ",
-    "UUID",
+    ID_COLUMN: "STRING",
 }
 
 LOGGER = logging.getLogger(__name__)
@@ -126,18 +105,9 @@ def qualified_duckdb_identifier(table_alias: str, identifier: str) -> str:
     )
 
 
-def normalize_duckdb_type(
-    duckdb_type: object,
-    allowed_duckdb_types: set[str] = ALLOWED_DUCKDB_TYPES,
-) -> str:
-    """校验并规范化 DATA_SCHEMA 中的 DuckDB 类型名。"""
-    normalized_type = str(duckdb_type).strip().upper()
-    base_type = normalized_type.split("(", maxsplit=1)[0].strip()
-    assert base_type in allowed_duckdb_types, (
-        "DATA_SCHEMA contains an unsupported DuckDB type: "
-        f"{duckdb_type}"
-    )
-    return normalized_type
+def normalize_duckdb_type(duckdb_type: object) -> str:
+    """规范化 DATA_SCHEMA 中用户指定的 DuckDB 类型名。"""
+    return str(duckdb_type).strip().upper()
 
 
 def load_duckdb_spatial_extension(
@@ -145,14 +115,17 @@ def load_duckdb_spatial_extension(
     spatial_extension: str = DUCKDB_SPATIAL_EXTENSION,
 ) -> None:
     """加载 DuckDB spatial 扩展；本地未安装时先安装再加载。"""
+    # 先校验扩展名格式，避免拼接 SQL 时出现非法标识符。
     assert spatial_extension.isidentifier(), (
         "DuckDB extension name must be a simple identifier: "
         f"{spatial_extension}"
     )
 
+    # 优先直接加载已安装的扩展。
     try:
         con.execute(f"LOAD {spatial_extension}")
     except duckdb.Error:
+        # 加载失败时尝试安装后再加载。
         try:
             con.execute(f"INSTALL {spatial_extension}")
             con.execute(f"LOAD {spatial_extension}")
@@ -167,10 +140,13 @@ def create_duckdb_connection(
     spatial_extension: str = DUCKDB_SPATIAL_EXTENSION,
 ) -> duckdb.DuckDBPyConnection:
     """创建已加载 spatial 扩展的 DuckDB 内存连接。"""
+    # 创建内存连接，避免落地临时数据库文件。
     con = duckdb.connect(database=":memory:")
     try:
+        # 连接初始化时确保 spatial 扩展可用。
         load_duckdb_spatial_extension(con, spatial_extension=spatial_extension)
     except Exception:
+        # 初始化失败时主动关闭连接，避免资源泄漏。
         con.close()
         raise
     return con
@@ -181,27 +157,26 @@ def get_input_schema_columns(
     id_column: str = ID_COLUMN,
 ) -> list[str]:
     """返回输入 parquet 中需要读取的 schema 列，不包含后续生成的 id 列。"""
+    # 校验 DATA_SCHEMA 必须包含后续写出的 id 列。
     assert id_column in data_schema, (
         f"DATA_SCHEMA must include the id column: {id_column}"
     )
+    # 输入阶段只读取非 id 列，id 在后续步骤生成。
     return [column for column in data_schema.keys() if column != id_column]
 
 
 def validate_data_schema(
     data_schema: dict[str, object] = DATA_SCHEMA,
     id_column: str = ID_COLUMN,
-    allowed_duckdb_types: set[str] = ALLOWED_DUCKDB_TYPES,
 ) -> None:
-    """校验输出 schema 具备 id 列且所有 DuckDB 类型可用。"""
+    """校验输出 schema 具备 id 列且列名非空。"""
+    # 校验 schema 中存在输出 id 列。
     assert id_column in data_schema, (
         f"DATA_SCHEMA must include the id column: {id_column}"
     )
-    for column, duckdb_type in data_schema.items():
+    # 校验所有列名非空，避免生成非法 SQL。
+    for column in data_schema:
         assert column, "DATA_SCHEMA contains an empty column name"
-        normalize_duckdb_type(
-            duckdb_type,
-            allowed_duckdb_types=allowed_duckdb_types,
-        )
 
 
 def duckdb_type_for_column(
@@ -219,6 +194,7 @@ def build_duckdb_select_expressions(
 ) -> list[str]:
     """按 DATA_SCHEMA 顺序构造 DuckDB SELECT cast 表达式。"""
     select_expressions = []
+    # 逐列按 schema 类型生成 CAST 语句，保持列顺序稳定。
     for column in get_input_schema_columns(data_schema, id_column=id_column):
         quoted_column = quote_duckdb_identifier(column)
         duckdb_type = duckdb_type_for_column(column, data_schema=data_schema)
@@ -236,6 +212,7 @@ def build_duckdb_row_json_expression(
     assert columns, "At least one column is required to build a row id"
 
     json_arguments = []
+    # 按列顺序拼接 JSON 键值参数，保证同一行内容哈希稳定。
     for column in columns:
         json_arguments.append(quote_duckdb_string_literal(column))
         json_arguments.append(qualified_duckdb_identifier(table_alias, column))
@@ -248,10 +225,12 @@ def build_duckdb_row_hash_expression(
     id_hash_function: str = ID_HASH_FUNCTION,
 ) -> str:
     """构造基于行内容的 DuckDB 十六进制摘要表达式。"""
+    # 限制哈希函数名为标识符，避免拼接 SQL 时注入风险。
     assert id_hash_function.isidentifier(), (
         "DuckDB ID hash function must be a simple identifier: "
         f"{id_hash_function}"
     )
+    # 先构造行 JSON，再统一转文本参与哈希。
     row_json_expression = build_duckdb_row_json_expression(
         columns=columns,
         table_alias=table_alias,
@@ -259,16 +238,21 @@ def build_duckdb_row_hash_expression(
     return f"{id_hash_function}(CAST({row_json_expression} AS VARCHAR))"
 
 
-def build_duckdb_uuid_from_hash_expression(
+def build_duckdb_text_id_from_hash_expression(
     row_hash_expression: str,
     id_column: str = ID_COLUMN,
     id_type: str = DATA_SCHEMA[ID_COLUMN],
+    id_text_duckdb_types: set[str] = ID_TEXT_DUCKDB_TYPES,
 ) -> str:
-    """把 32 位十六进制摘要格式化为 DuckDB UUID 输出列。"""
-    assert normalize_duckdb_type(id_type) == "UUID", (
-        "The DuckDB-only step5 id generator currently expects UUID id type"
+    """把 32 位十六进制摘要格式化为普通文本 ID 输出列。"""
+    normalized_id_type = normalize_duckdb_type(id_type)
+    # 限制 id 输出类型为文本，确保 pandas 读取行为稳定。
+    assert normalized_id_type in id_text_duckdb_types, (
+        "The step5 id generator expects a pandas-readable text id type: "
+        f"{id_type}"
     )
-    uuid_text_expression = (
+    # 将 32 位哈希切分为 UUID 风格的文本格式。
+    text_id_expression = (
         f"substr({row_hash_expression}, 1, 8) || '-' || "
         f"substr({row_hash_expression}, 9, 4) || '-' || "
         f"substr({row_hash_expression}, 13, 4) || '-' || "
@@ -276,7 +260,7 @@ def build_duckdb_uuid_from_hash_expression(
         f"substr({row_hash_expression}, 21, 12)"
     )
     return (
-        f"CAST({uuid_text_expression} AS UUID) "
+        f"CAST({text_id_expression} AS {normalized_id_type}) "
         f"AS {quote_duckdb_identifier(id_column)}"
     )
 
@@ -299,6 +283,7 @@ def validate_parquet_columns(
     required_columns: list[str],
 ) -> None:
     """使用 DuckDB 读取 parquet 元数据并校验必需列。"""
+    # 读取输入 parquet 的实际列集合。
     available_columns = {
         row[0]
         for row in con.execute(
@@ -306,6 +291,7 @@ def validate_parquet_columns(
             [input_file.as_posix()],
         ).fetchall()
     }
+    # 对比缺失列并给出明确报错。
     missing_columns = [
         column for column in required_columns if column not in available_columns
     ]
@@ -321,6 +307,7 @@ def validate_region_columns(
     required_columns: list[str],
 ) -> None:
     """使用 DuckDB 读取 shapefile 元数据并校验必需属性字段。"""
+    # 读取边界文件属性字段集合。
     available_columns = {
         row[0]
         for row in con.execute(
@@ -328,6 +315,7 @@ def validate_region_columns(
             [region_shapefile.as_posix()],
         ).fetchall()
     }
+    # 对比缺失字段并直接中断流程。
     missing_columns = [
         column for column in required_columns if column not in available_columns
     ]
@@ -345,7 +333,9 @@ def validate_region_filter_schema(
     latitude_col: str = LATITUDE_COLUMN,
 ) -> None:
     """校验 DATA_SCHEMA 包含空间过滤所需输入列。"""
+    # 获取参与输入读取的列集合。
     input_columns = get_input_schema_columns(data_schema, id_column=id_column)
+    # 校验空间过滤依赖的经纬度和国家代码列是否齐全。
     missing_filter_columns = [
         column
         for column in (country_code_col, longitude_col, latitude_col)
@@ -370,17 +360,20 @@ def build_formatted_parquet_query(
     row_hash_column: str = ROW_HASH_COLUMN,
     id_hash_function: str = ID_HASH_FUNCTION,
 ) -> str:
-    """构造 DuckDB 查询，完成类型转换、空间过滤和稳定 UUID 生成。"""
+    """构造 DuckDB 查询，完成类型转换、空间过滤和稳定文本 ID 生成。"""
+    # 预先定义查询中反复使用的输入列和别名。
     input_columns = get_input_schema_columns(data_schema, id_column=id_column)
     formatted_alias = "formatted"
     filtered_alias = "filtered"
     hashed_alias = "hashed"
+    # 统一转义标识符，避免列名中的特殊字符影响 SQL。
     quoted_row_id = quote_duckdb_identifier(row_id_column)
     quoted_row_hash = quote_duckdb_identifier(row_hash_column)
     quoted_country_code = quote_duckdb_identifier(country_code_col)
     quoted_region_country_code = quote_duckdb_identifier(region_country_code_field)
     quoted_longitude = quote_duckdb_identifier(longitude_col)
     quoted_latitude = quote_duckdb_identifier(latitude_col)
+    # 构造各阶段 SELECT 片段，保持 schema 顺序稳定。
     select_sql = ",\n                ".join(
         build_duckdb_select_expressions(
             data_schema=data_schema,
@@ -399,12 +392,13 @@ def build_formatted_parquet_query(
         qualified_duckdb_identifier(hashed_alias, column)
         for column in input_columns
     )
+    # 构造行哈希表达式与最终文本 id 表达式。
     row_hash_expression = build_duckdb_row_hash_expression(
         columns=input_columns,
         table_alias=filtered_alias,
         id_hash_function=id_hash_function,
     )
-    id_expression = build_duckdb_uuid_from_hash_expression(
+    id_expression = build_duckdb_text_id_from_hash_expression(
         row_hash_expression=qualified_duckdb_identifier(
             hashed_alias,
             row_hash_column,
@@ -490,6 +484,7 @@ def process_file(
     id_hash_function: str = ID_HASH_FUNCTION,
 ) -> Path:
     """处理一个 parquet 文件并写出 DuckDB 生成的 parquet。"""
+    # 先做输入文件与核心 schema 的前置校验。
     assert input_file.is_file(), f"Input parquet file does not exist: {input_file}"
     assert region_shapefile.is_file(), (
         f"Region shapefile does not exist: {region_shapefile}"
@@ -503,13 +498,20 @@ def process_file(
         latitude_col=latitude_col,
     )
 
+    # 初始化输出目录和 DuckDB 连接，并执行主处理流程。
     output_file.parent.mkdir(parents=True, exist_ok=True)
     con = create_duckdb_connection()
     try:
+        # 读取数据
         input_columns = get_input_schema_columns(data_schema, id_column=id_column)
         input_rows = count_parquet_rows(con, input_file)
+        LOGGER.info(f"Read {input_rows} rows from {input_file}")
+        
+        # 校验读取的数据
         validate_parquet_columns(con, input_file, input_columns)
         validate_region_columns(con, region_shapefile, [region_country_code_field])
+
+        # 构建数据查询SQL表达式
         query_sql = build_formatted_parquet_query(
             input_file=input_file,
             region_shapefile=region_shapefile,
@@ -521,100 +523,62 @@ def process_file(
             latitude_col=latitude_col,
             id_hash_function=id_hash_function,
         )
+
+        # 输出数据
         copy_query_to_parquet(con, query_sql=query_sql, output_file=output_file)
         output_rows = count_parquet_rows(con, output_file)
     finally:
+        # 无论成功失败都关闭连接。
         con.close()
 
+    # 校验过滤后行数关系并记录统计日志。
     assert output_rows <= input_rows, (
         "Region filter output rows cannot exceed input rows: "
         f"input={input_rows}, output={output_rows}"
     )
-    removed_ratio = (input_rows - output_rows) / input_rows if input_rows else 0.0
+    removed_rows = input_rows - output_rows
+    removed_ratio = removed_rows / input_rows if input_rows else 0.0
     LOGGER.info(
-        "Region filter for %s: input rows=%s, output rows=%s, removed ratio=%.2f%%",
-        input_file,
-        input_rows,
-        output_rows,
-        removed_ratio * 100,
+        f"Input rows={input_rows}, "
+        f"output rows={output_rows}, removed rows={removed_rows}, "
+        f"removed ratio={removed_ratio * 100:.2f}%"
     )
-    LOGGER.info("Wrote %s rows to %s", output_rows, output_file)
     return output_file
 
 
-def process_directory(
-    input_dir: Path = INPUT_DIR,
-    output_dir: Path = OUTPUT_DIR,
-    input_file_pattern: str = INPUT_FILE_PATTERN,
-    data_schema: dict[str, object] = DATA_SCHEMA,
-    id_column: str = ID_COLUMN,
-    region_shapefile: Path = REGION_SHAPEFILE,
-    country_code_col: str = COUNTRY_CODE_COLUMN,
-    region_country_code_field: str = REGION_COUNTRY_CODE_FIELD,
-    longitude_col: str = LONGITUDE_COLUMN,
-    latitude_col: str = LATITUDE_COLUMN,
-    id_hash_function: str = ID_HASH_FUNCTION,
-) -> list[Path]:
-    """遍历输入目录，按文件逐个调用单文件 DuckDB 处理流程。"""
-    assert input_dir.is_dir(), f"Input directory does not exist: {input_dir}"
+def main() -> list[Path]:
+    """使用模块顶部配置遍历输入目录，并逐个格式化 parquet 文件。"""
+    # 启动前确认输入目录存在。
+    assert INPUT_DIR.is_dir(), f"Input directory does not exist: {INPUT_DIR}"
 
+    # 遍历匹配文件并逐个写出对应结果。
     output_paths: list[Path] = []
-    for input_file in sorted(input_dir.glob(input_file_pattern)):
+    for input_file in sorted(INPUT_DIR.glob(INPUT_FILE_PATTERN)):
         if not input_file.is_file():
             continue
 
         output_paths.append(
             process_file(
                 input_file=input_file,
-                output_file=output_dir / input_file.name,
-                data_schema=data_schema,
-                id_column=id_column,
-                region_shapefile=region_shapefile,
-                country_code_col=country_code_col,
-                region_country_code_field=region_country_code_field,
-                longitude_col=longitude_col,
-                latitude_col=latitude_col,
-                id_hash_function=id_hash_function,
+                output_file=OUTPUT_DIR / input_file.name,
+                data_schema=DATA_SCHEMA,
+                id_column=ID_COLUMN,
+                region_shapefile=REGION_SHAPEFILE,
+                country_code_col=COUNTRY_CODE_COLUMN,
+                region_country_code_field=REGION_COUNTRY_CODE_FIELD,
+                longitude_col=LONGITUDE_COLUMN,
+                latitude_col=LATITUDE_COLUMN,
+                id_hash_function=ID_HASH_FUNCTION,
             )
         )
 
-    assert output_paths, f"No input files matched {input_file_pattern} in {input_dir}"
+    # 校验至少处理了一个文件并输出汇总信息。
+    assert output_paths, f"No input files matched {INPUT_FILE_PATTERN} in {INPUT_DIR}"
     LOGGER.info(
-        "Finished formatting %s files from %s to %s",
-        len(output_paths),
-        input_dir,
-        output_dir,
+        f"Finished formatting {len(output_paths)} files "
+        f"from {INPUT_DIR} to {OUTPUT_DIR}"
     )
     return output_paths
-
-
-def main(
-    input_dir: Path = INPUT_DIR,
-    output_dir: Path = OUTPUT_DIR,
-    input_file_pattern: str = INPUT_FILE_PATTERN,
-    data_schema: dict[str, object] = DATA_SCHEMA,
-    id_column: str = ID_COLUMN,
-    region_shapefile: Path = REGION_SHAPEFILE,
-    country_code_col: str = COUNTRY_CODE_COLUMN,
-    region_country_code_field: str = REGION_COUNTRY_CODE_FIELD,
-    longitude_col: str = LONGITUDE_COLUMN,
-    latitude_col: str = LATITUDE_COLUMN,
-    id_hash_function: str = ID_HASH_FUNCTION,
-) -> None:
-    """使用模块顶部配置的输入目录和输出目录运行。"""
-    process_directory(
-        input_dir=input_dir,
-        output_dir=output_dir,
-        input_file_pattern=input_file_pattern,
-        data_schema=data_schema,
-        id_column=id_column,
-        region_shapefile=region_shapefile,
-        country_code_col=country_code_col,
-        region_country_code_field=region_country_code_field,
-        longitude_col=longitude_col,
-        latitude_col=latitude_col,
-        id_hash_function=id_hash_function,
-    )
 
 
 if __name__ == "__main__":
