@@ -11,8 +11,7 @@ DATA_PREPARATION_DIR = REPO_ROOT / "datapreparation"
 if str(DATA_PREPARATION_DIR) not in sys.path:
     sys.path.insert(0, str(DATA_PREPARATION_DIR))
 
-from step6_sub_gee_composite import sample_composite
-from utils.GEE import initialize_gee_client
+from utils.GEE import initialize_gee_client, sample_composite
 
 
 BUFFER_DEGREES = 0.1

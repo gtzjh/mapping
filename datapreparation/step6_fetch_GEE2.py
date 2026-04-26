@@ -6,8 +6,8 @@
 # 流程概览：
 #   1. 通过 Pydantic 校验输入路径、列名、年份范围、chunk 参数与 UTM 纬度范围。
 #   2. 使用 DuckDB 只读取 id、year、经纬度列，并在读取阶段完成类型转换和筛选。
-#   3. 在本模块内完成 year/UTM/纬度网格 chunk 构造、GEE 采样与批量落盘逻辑。
-#   4. 将结果批量写出为 Parquet，并记录 progress 供断点续传。
+#   3. 在本模块内完成 year/UTM/纬度网格 chunk 构造与 GEE 采样任务调度。
+#   4. 调用 utils/GEE batch writer 将结果批量写出为 Parquet，本模块记录 progress 供断点续传。
 #
 # 默认输入：
 #   输入目录：data/GBIF_format/
@@ -32,7 +32,6 @@
 from __future__ import annotations
 
 import csv
-import hashlib
 import logging
 import sys
 from concurrent.futures import ThreadPoolExecutor, as_completed
@@ -44,14 +43,19 @@ from typing import Any
 
 import duckdb
 import pandas as pd
-from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
 
 SCRIPT_DIR = Path(__file__).resolve().parent
 if str(SCRIPT_DIR) not in sys.path:
     sys.path.insert(0, str(SCRIPT_DIR))
 
-from step6_sub_process_chunk import process_chunk
-from utils.GEE import initialize_gee_client
+from utils.GEE import (
+    ColumnConfig,
+    RunConfig,
+    Step6BatchWriter,
+    compute_utm_epsg,
+    initialize_gee_client,
+    process_chunk,
+)
 
 PROJECT_ROOT = SCRIPT_DIR.parent
 
@@ -129,98 +133,6 @@ class ChunkResult:
     error_message: str
 
 
-class ColumnConfig(BaseModel):
-    """输入表使用的列名配置。"""
-
-    model_config = ConfigDict(frozen=True)
-
-    index_col: str
-    year_col: str
-    latitude_col: str
-    longitude_col: str
-
-    @field_validator("index_col", "year_col", "latitude_col", "longitude_col", mode="before")
-    @classmethod
-    def normalize_column_name(cls, value: Any) -> str:
-        assert isinstance(value, str), "列名必须是字符串"
-        normalized = value.strip()
-        assert normalized, "列名不能为空字符串"
-        return normalized
-
-    @model_validator(mode="after")
-    def ensure_distinct_column_names(self) -> ColumnConfig:
-        configured_columns = (
-            self.index_col,
-            self.year_col,
-            self.latitude_col,
-            self.longitude_col,
-        )
-        assert len(set(configured_columns)) == len(configured_columns), (
-            "index/year/latitude/longitude 列名必须互不相同: "
-            f"{configured_columns}"
-        )
-        return self
-
-
-class RunConfig(BaseModel):
-    """step6 运行时配置。"""
-
-    model_config = ConfigDict(frozen=True, arbitrary_types_allowed=True)
-
-    input_path: Path
-    parquet_file_pattern: str
-    output_dir: Path
-    progress_log_path: Path
-    columns: ColumnConfig
-    valid_year_min: int
-    valid_year_max: int
-    chunk_size: int = Field(gt=0)
-    batch_flush_chunks: int = Field(gt=0)
-    max_workers: int = Field(gt=0)
-    tile_scale: int = Field(gt=0)
-    lat_bin_degrees: float = Field(gt=0)
-    utm_latitude_min: float
-    utm_latitude_max: float
-
-    @field_validator("input_path")
-    @classmethod
-    def validate_input_path(cls, value: Path) -> Path:
-        input_path = Path(value)
-        assert input_path.exists(), f"输入路径不存在: {input_path}"
-        assert not input_path.is_dir() or any(input_path.iterdir()), (
-            f"输入目录为空: {input_path}"
-        )
-        return input_path
-
-    @field_validator("parquet_file_pattern", mode="before")
-    @classmethod
-    def validate_parquet_file_pattern(cls, value: Any) -> str:
-        assert isinstance(value, str), "parquet_file_pattern 必须是字符串"
-        normalized = value.strip()
-        assert normalized, "parquet_file_pattern 不能为空字符串"
-        return normalized
-
-    @model_validator(mode="after")
-    def validate_ranges(self) -> RunConfig:
-        assert self.valid_year_min <= self.valid_year_max, (
-            "valid_year_min 不能大于 valid_year_max: "
-            f"{self.valid_year_min} > {self.valid_year_max}"
-        )
-
-        assert self.utm_latitude_min < self.utm_latitude_max, (
-            "utm_latitude_min 必须小于 utm_latitude_max: "
-            f"{self.utm_latitude_min} >= {self.utm_latitude_max}"
-        )
-
-        if self.input_path.is_dir():
-            parquet_files = list(self.input_path.glob(self.parquet_file_pattern))
-            assert parquet_files, (
-                "输入目录中没有匹配的 parquet 文件: "
-                f"{self.input_path / self.parquet_file_pattern}"
-            )
-        return self
-
-
 def build_default_config() -> RunConfig:
     """基于模块顶部的全局变量构建运行配置。"""
     return RunConfig(
@@ -247,7 +159,7 @@ def build_default_config() -> RunConfig:
 
 
 # =================================================================================================
-# 初始化输出目录与进度日志文件
+# 初始化进度日志文件
 # =================================================================================================
 PROGRESS_COLUMNS = [
     "chunk_id",
@@ -259,9 +171,12 @@ PROGRESS_COLUMNS = [
     "timestamp",
 ]
 
+PROGRESS_QUEUE: Queue[list[str | int]] = Queue()
+PROGRESS_STOP_EVENT = Event()
 
-def initialize_paths(*, output_dir: Path, progress_log_path: Path) -> None:
-    output_dir.mkdir(parents=True, exist_ok=True)
+
+def initialize_progress_log(progress_log_path: Path) -> None:
+    """初始化 progress CSV 文件。"""
     progress_log_path.parent.mkdir(parents=True, exist_ok=True)
     if not progress_log_path.exists() or progress_log_path.stat().st_size == 0:
         pd.DataFrame(columns=PROGRESS_COLUMNS).to_csv(
@@ -285,6 +200,7 @@ def _is_materialized_output(output_file: str) -> bool:
 
 
 def load_progress(progress_log_path: Path) -> set[str]:
+    """从 progress CSV 读取可断点续传的已完成 chunk。"""
     if not progress_log_path.exists() or progress_log_path.stat().st_size == 0:
         return set()
 
@@ -322,6 +238,44 @@ def load_progress(progress_log_path: Path) -> set[str]:
         )
     logging.info("已记录完成 chunk 数: %s", len(completed_ids))
     return completed_ids
+
+
+def progress_writer_worker(progress_log_path: Path) -> None:
+    """单线程消费进度队列并串行写入 CSV。"""
+
+    with open(progress_log_path, "a", newline="", encoding="utf-8") as file:
+        writer = csv.writer(file)
+        while not PROGRESS_STOP_EVENT.is_set() or not PROGRESS_QUEUE.empty():
+            try:
+                row = PROGRESS_QUEUE.get(timeout=1.0)
+            except Empty:
+                continue
+            try:
+                writer.writerow(row)
+                file.flush()
+            finally:
+                PROGRESS_QUEUE.task_done()
+
+
+def append_progress_row(
+    chunk_id: str,
+    year: int,
+    num_points: int,
+    status: str,
+    error_message: str,
+    output_file: str,
+) -> None:
+    """将 chunk progress 记录放入主流程 progress 写入队列。"""
+    row = [
+        chunk_id,
+        year,
+        num_points,
+        status,
+        error_message,
+        output_file,
+        pd.Timestamp.now("UTC").isoformat(),
+    ]
+    PROGRESS_QUEUE.put(row)
 
 
 # =================================================================================================
@@ -413,37 +367,6 @@ def load_filtered_source_points(config: RunConfig) -> pd.DataFrame:
     return filtered_df
 
 
-def _compute_utm_epsg(
-    latitude: float | pd.Series,
-    longitude: float | pd.Series,
-    *,
-    utm_latitude_min: float,
-    utm_latitude_max: float,
-) -> int | pd.Series:
-    """根据经纬度计算 UTM EPSG 编码。"""
-
-    if isinstance(latitude, pd.Series) and isinstance(longitude, pd.Series):
-        invalid_mask = ~latitude.between(utm_latitude_min, utm_latitude_max)
-        invalid_count = int(invalid_mask.sum())
-        assert not invalid_mask.any(), (
-            f"存在 {invalid_count} 条记录超出 UTM 适用纬度范围 "
-            f"[{utm_latitude_min}, {utm_latitude_max}]"
-        )
-        zone = (((longitude + 180.0) // 6.0) + 1).astype(int).clip(lower=1, upper=60)
-        northern_epsg = zone + 32600
-        southern_epsg = zone + 32700
-        return northern_epsg.where(latitude >= 0, southern_epsg).astype(int)
-
-    latitude_value = float(latitude)
-    assert utm_latitude_min <= latitude_value <= utm_latitude_max, (
-        f"纬度 {latitude_value} 超出 UTM 适用范围 "
-        f"[{utm_latitude_min}, {utm_latitude_max}]"
-    )
-    zone = int((float(longitude) + 180.0) // 6.0) + 1
-    zone = max(1, min(60, zone))
-    return 32600 + zone if latitude_value >= 0 else 32700 + zone
-
-
 def build_chunk_tasks(
     df: pd.DataFrame,
     *,
@@ -459,7 +382,7 @@ def build_chunk_tasks(
     chunk_tasks: list[ChunkTask] = []
     spatial_df = df.copy()
     spatial_df["_lat_bin"] = (spatial_df[latitude_col] // lat_bin_degrees).astype(int)
-    spatial_df["_utm_epsg"] = _compute_utm_epsg(
+    spatial_df["_utm_epsg"] = compute_utm_epsg(
         spatial_df[latitude_col],
         spatial_df[longitude_col],
         utm_latitude_min=utm_latitude_min,
@@ -569,187 +492,6 @@ def process_chunk_task(
     )
 
 
-PROGRESS_QUEUE: Queue[list[str | int]] = Queue()
-PROGRESS_STOP_EVENT = Event()
-RESULT_QUEUE: Queue[ChunkResult] = Queue()
-WRITER_STOP_EVENT = Event()
-
-
-def progress_writer_worker(progress_log_path: Path) -> None:
-    """单线程消费进度队列并串行写入 CSV。"""
-
-    with open(progress_log_path, "a", newline="", encoding="utf-8") as file:
-        writer = csv.writer(file)
-        while not PROGRESS_STOP_EVENT.is_set() or not PROGRESS_QUEUE.empty():
-            try:
-                row = PROGRESS_QUEUE.get(timeout=1.0)
-            except Empty:
-                continue
-            try:
-                writer.writerow(row)
-                file.flush()
-            finally:
-                PROGRESS_QUEUE.task_done()
-
-
-def append_progress_row(
-    *,
-    chunk_id: str,
-    year: int,
-    num_points: int,
-    status: str,
-    error_message: str,
-    output_file: str,
-) -> None:
-    row = [
-        chunk_id,
-        year,
-        num_points,
-        status,
-        error_message,
-        output_file,
-        pd.Timestamp.now("UTC").isoformat(),
-    ]
-    PROGRESS_QUEUE.put(row)
-
-
-def compute_dataframe_sha1(df: pd.DataFrame) -> str:
-    """基于 DataFrame 当前内容计算稳定的 SHA1。"""
-
-    hasher = hashlib.sha1()
-    hasher.update(f"rows={len(df)};cols={len(df.columns)}".encode("utf-8"))
-    hasher.update(b"\x00")
-
-    for column_name, dtype in zip(df.columns, df.dtypes.astype(str), strict=False):
-        hasher.update(str(column_name).encode("utf-8"))
-        hasher.update(b"\x1f")
-        hasher.update(str(dtype).encode("utf-8"))
-        hasher.update(b"\x1e")
-
-    row_hashes = pd.util.hash_pandas_object(df, index=False, categorize=False)
-    hasher.update(row_hashes.to_numpy(dtype="uint64", copy=False).tobytes())
-    return hasher.hexdigest()
-
-
-def build_output_file_path(output_dir: Path, df: pd.DataFrame) -> Path:
-    """为即将写出的 DataFrame 构造基于内容哈希的 parquet 路径。"""
-
-    return output_dir / f"{compute_dataframe_sha1(df)}.parquet"
-
-
-def batch_writer_worker(
-    stats: dict[str, int],
-    stats_lock: Lock,
-    *,
-    output_dir: Path,
-    batch_flush_chunks: int,
-) -> None:
-    """消费结果队列，并在累计到固定 chunk 数后批量写入 parquet。"""
-
-    buffered_chunks: list[ChunkResult] = []
-    buffered_frames: list[pd.DataFrame] = []
-    buffered_rows = 0
-
-    def flush_buffer() -> None:
-        nonlocal buffered_rows, buffered_chunks, buffered_frames
-        if not buffered_chunks:
-            return
-
-        output_file_path = output_dir / "uncomputed.parquet"
-        try:
-            batch_df = pd.concat(buffered_frames, ignore_index=True)
-            output_file_path = build_output_file_path(output_dir, batch_df)
-            if not output_file_path.exists() or output_file_path.stat().st_size == 0:
-                batch_df.to_parquet(output_file_path, index=False)
-                logging.info(
-                    "flush 成功: file=%s, chunk=%s, rows=%s",
-                    output_file_path.name,
-                    len(buffered_chunks),
-                    buffered_rows,
-                )
-            else:
-                logging.info(
-                    "flush 复用已存在文件: file=%s, chunk=%s, rows=%s",
-                    output_file_path.name,
-                    len(buffered_chunks),
-                    buffered_rows,
-                )
-            output_file = str(output_file_path)
-            for chunk_result in buffered_chunks:
-                append_progress_row(
-                    chunk_id=chunk_result.chunk_id,
-                    year=chunk_result.year,
-                    num_points=chunk_result.num_points,
-                    status="completed",
-                    error_message="",
-                    output_file=output_file,
-                )
-            with stats_lock:
-                stats["completed"] += len(buffered_chunks)
-        except Exception as exc:
-            error_message = f"{type(exc).__name__}: {exc}"
-            logging.warning(
-                "flush 失败: file=%s, chunk=%s, rows=%s, error=%s",
-                output_file_path.name,
-                len(buffered_chunks),
-                buffered_rows,
-                error_message,
-            )
-            for chunk_result in buffered_chunks:
-                append_progress_row(
-                    chunk_id=chunk_result.chunk_id,
-                    year=chunk_result.year,
-                    num_points=chunk_result.num_points,
-                    status="failed",
-                    error_message=error_message,
-                    output_file="",
-                )
-            with stats_lock:
-                stats["failed"] += len(buffered_chunks)
-        finally:
-            buffered_chunks = []
-            buffered_frames = []
-            buffered_rows = 0
-
-    while not WRITER_STOP_EVENT.is_set() or not RESULT_QUEUE.empty():
-        try:
-            chunk_result = RESULT_QUEUE.get(timeout=1.0)
-        except Empty:
-            continue
-        try:
-            if chunk_result.result_df is None:
-                error_message = (
-                    chunk_result.error_message
-                    or "Chunk result is empty; expected a complete sampled dataframe"
-                )
-                append_progress_row(
-                    chunk_id=chunk_result.chunk_id,
-                    year=chunk_result.year,
-                    num_points=chunk_result.num_points,
-                    status="failed",
-                    error_message=error_message,
-                    output_file="",
-                )
-                with stats_lock:
-                    stats["failed"] += 1
-                logging.warning(
-                    "chunk=%s 返回空结果，按失败处理，错误=%s",
-                    chunk_result.chunk_id,
-                    error_message,
-                )
-                continue
-
-            buffered_chunks.append(chunk_result)
-            buffered_frames.append(chunk_result.result_df)
-            buffered_rows += len(chunk_result.result_df)
-            if len(buffered_chunks) >= batch_flush_chunks:
-                flush_buffer()
-        finally:
-            RESULT_QUEUE.task_done()
-
-    flush_buffer()
-
-
 # =================================================================================================
 # 主流程
 # =================================================================================================
@@ -762,10 +504,13 @@ def main(config: RunConfig | None = None) -> None:
 
     columns = config.columns
 
-    initialize_paths(
+    initialize_progress_log(config.progress_log_path)
+    batch_writer = Step6BatchWriter(
         output_dir=config.output_dir,
-        progress_log_path=config.progress_log_path,
+        batch_flush_chunks=config.batch_flush_chunks,
+        progress_callback=append_progress_row,
     )
+    batch_writer.initialize_output_dir()
 
     filtered_df = load_filtered_source_points(config)
 
@@ -807,23 +552,21 @@ def main(config: RunConfig | None = None) -> None:
     stats_lock = Lock()
 
     PROGRESS_STOP_EVENT.clear()
-    WRITER_STOP_EVENT.clear()
-    writer_thread = Thread(
+    progress_thread = Thread(
         target=progress_writer_worker,
         args=(config.progress_log_path,),
         name="step6-progress-writer",
     )
-    batch_writer_thread = Thread(
-        target=batch_writer_worker,
-        args=(stats, stats_lock),
-        kwargs={
-            "output_dir": config.output_dir,
-            "batch_flush_chunks": config.batch_flush_chunks,
-        },
-        name="step6-batch-writer",
-    )
-    writer_thread.start()
-    batch_writer_thread.start()
+    writer_started = False
+    progress_thread.start()
+    try:
+        batch_writer.start(stats, stats_lock)
+        writer_started = True
+    except Exception:
+        PROGRESS_QUEUE.join()
+        PROGRESS_STOP_EVENT.set()
+        progress_thread.join()
+        raise
 
     try:
         for year in sorted(by_year_tasks):
@@ -859,7 +602,7 @@ def main(config: RunConfig | None = None) -> None:
                     task = future_map[future]
                     try:
                         chunk_result = future.result()
-                        RESULT_QUEUE.put(chunk_result)
+                        batch_writer.submit_result(chunk_result)
                         output_file = (
                             "Pending batch write"
                             if chunk_result.result_df is not None
@@ -880,22 +623,21 @@ def main(config: RunConfig | None = None) -> None:
                             error_message,
                         )
                         append_progress_row(
-                            chunk_id=task.chunk_id,
-                            year=task.year,
-                            num_points=len(task.data),
-                            status="failed",
-                            error_message=error_message,
-                            output_file="",
+                            task.chunk_id,
+                            task.year,
+                            len(task.data),
+                            "failed",
+                            error_message,
+                            "",
                         )
                         with stats_lock:
                             stats["failed"] += 1
     finally:
-        RESULT_QUEUE.join()
-        WRITER_STOP_EVENT.set()
-        batch_writer_thread.join()
+        if writer_started:
+            batch_writer.close()
         PROGRESS_QUEUE.join()
         PROGRESS_STOP_EVENT.set()
-        writer_thread.join()
+        progress_thread.join()
 
     logging.info(
         "处理结束: completed=%s, failed=%s, resumed=%s",

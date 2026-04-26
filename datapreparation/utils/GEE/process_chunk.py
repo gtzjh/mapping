@@ -1,10 +1,18 @@
+# 本模块用于处理 step6 的单个点位 chunk，并调用 GEE 合成影像采样。
+# 核心流程：校验并标准化 chunk 输入列，构造 chunk 边界和 FeatureCollection，调用 sample_composite，并校验采样结果完整性。
+# 参考文档：Google Earth Engine FeatureCollection、sampleRegions、pandas merge 与索引校验。
+# 输入：包含唯一 ID、经纬度和年份上下文的 chunk DataFrame，以及 UTM EPSG、tileScale 等采样参数。
+# 输出：仅包含索引列和 GEE 特征列的 DataFrame，由调用方再合并 year/latitude/longitude 元数据。
+# 可配置参数：process_chunk 的列名、year、utm_epsg、tile_scale，以及 CHUNK_BOUNDS_BUFFER_DEGREES。
+# 注意：非空 chunk 必须完整返回采样结果；漏点、未知索引或缺失特征都会抛出 ValueError。
+
 import math
 from typing import Any
 
 import ee
 import pandas as pd
 
-from step6_sub_gee_composite import sample_composite
+from .composite import sample_composite
 
 
 CHUNK_BOUNDS_BUFFER_DEGREES = 0.1

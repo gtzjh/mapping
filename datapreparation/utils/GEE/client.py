@@ -1,4 +1,10 @@
-"""Initialize the Earth Engine client from module-level default settings."""
+# 本模块用于初始化 Google Earth Engine 客户端。
+# 核心流程：设置 HTTP/HTTPS 代理，尝试按项目初始化 GEE，遇到认证错误时触发 Authenticate 后重试。
+# 参考文档：Google Earth Engine Python API 的 Authenticate 与 Initialize。
+# 输入：模块级默认 GEE project、代理地址，以及认证错误关键字。
+# 输出：完成 ee.Initialize；函数不返回业务数据。
+# 可配置参数：DEFAULT_GEE_PROJECT、DEFAULT_GEE_PROXY、AUTH_RETRY_KEYWORDS、initialize_gee_client 参数。
+# 注意：代理通过环境变量暴露给 ee 客户端；非认证类异常会原样抛出。
 
 import logging
 import os
