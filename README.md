@@ -1,186 +1,193 @@
-# 数据准备：DataPreparation
+# Mapping 项目说明
 
-## 当前模块总览（不含已废弃脚本）
+本仓库当前包含两部分：
 
-`DataPreparation` 目前的主流程由以下模块构成（按推荐执行顺序）：
+1. `datapreparation/`：致敏植物制图数据准备主流程（GBIF + WCVP + allergen.org + GEE）。
+2. `model0/`：基于表格特征的分类实验代码（AutoGluon）。
 
-1. `step1_1_standardize_taxon.py`
-2. `step1_2_expand_species.py`
-3. `step1_3_combine_species.py`
-4. `step2_1_allergen_query.py`
-5. `step2_2_fetch_allergenic_speciesKey.py`
-6. `step3_download_aws.py`
-7. `step4_clean.R`
-8. `step5_format.py`
-9. `step6_fetch_GSE.py`
-10. `validate.py`
+---
 
-另有 `multimodality.py` 用于后续多模态建模的数据源与预处理约定说明。
+## 目录结构（当前）
 
-## 1. 候选致敏植物分类单元标准化与扩展
+```text
+mapping/
+├── datapreparation/          # 数据准备主流程
+├── model0/                   # 建模实验
+├── data/                     # 数据输入与中间/输出结果
+├── tests/                    # 主要是检查脚本与 step6 采样对比测试
+├── Results/                  # 历史实验结果
+├── environment.yml
+├── Dockerfile
+└── README.md
+```
 
-输入文件为 `data/Pollination.xlsx`（`Family` 与 `Genus` 两个 sheet）。
+---
 
-### 1.1 标准化与科级扩展到属
+## 环境与依赖
 
-`DataPreparation/step1_1_standardize_taxon.py`：
+### Python
 
-- 使用 GBIF `/species/match` 标准化名称
-- 对 `FAMILY` 调用 `/species/{usageKey}/childrenAll` 展开到 `GENUS`
-- 写出标准化结果
+```bash
+conda env create -f environment.yml
+conda activate <你的环境名>
+```
 
-输出：
+`datapreparation` 里还会用到 `boto3`、`earthengine-api` 等包；`model0` 依赖 `autogluon`、`scikit-learn`、`matplotlib`、`pyyaml`。请按脚本实际 `import` 补齐。
 
-- `.cache/expand_standardized_taxon.csv`
+### R
 
-### 1.2 属级扩展到种
+`step4_clean.R`、`step4_spThin.R` 依赖 `CoordinateCleaner`、`arrow`、`tidyverse`、`spThin`、`checkmate`、`logger` 等 R 包。仓库内有 `renv.lock`，建议按本机 R 环境恢复。
 
-`DataPreparation/step1_2_expand_species.py`：
+### 外部服务
 
-- 读取 `.cache/expand_standardized_taxon.csv`
-- 并行调用 GBIF `/species/search` 扩展 `GENUS -> SPECIES`
-- 写出扩展结果
+- GBIF API（step1）
+- allergen.org（step2_1）
+- DeepSeek API（step2_2）
+- AWS GBIF Open Data（step3）
+- Google Earth Engine（step6）
 
-输出：
+---
 
-- `.cache/expand_species.parquet`
+## 数据准备主流程（`datapreparation/`）
 
-### 1.3 合并 WCVP 生成候选物种库
+推荐顺序如下。
 
-`DataPreparation/step1_3_combine_species.py`：
+### Step1: 候选物种库构建
 
-- 输入：
-  - `.cache/expand_species.parquet`
-  - `data/wcvp/selected_species_from_wcvp_and_GIFT.csv`
-- 过滤 WCVP 中 `gbif_status == ACCEPTED`
-- 以 `speciesKey` 去重（优先保留 Pollination 扩展结果）
+1. `step1_1_standardize_taxon.py`  
+   输入：`data/Pollination.xlsx`  
+   输出：`data/.cache/expand_standardized_taxon.csv`
 
-输出：
+2. `step1_2_expand_species.py`  
+   输入：`data/.cache/expand_standardized_taxon.csv`  
+   输出：`data/.cache/expand_species.parquet`
 
-- `data/candidate_species.parquet`
+3. `step1_3_combine_species.py`  
+   输入：`data/.cache/expand_species.parquet`、`data/wcvp/selected_species_from_wcvp_and_GIFT.csv`  
+   输出：`data/candidate_species.parquet`
 
-## 2. 根据致敏蛋白确定致敏物种
+运行：
 
-### 2.1 抓取致敏蛋白信息
+```bash
+python datapreparation/step1_1_standardize_taxon.py
+python datapreparation/step1_2_expand_species.py
+python datapreparation/step1_3_combine_species.py
+```
 
-`DataPreparation/step2_1_allergen_query.py`：
+### Step2: 致敏物种筛选
 
-- 遍历 `data/candidate_species.parquet` 中的物种
-- 从 [allergen.org](https://www.allergen.org/) 抓取致敏蛋白信息
-- 支持并发抓取与进度续跑
+1. `step2_1_allergen_query.py`  
+   输出：`data/allergen_data.csv`  
+   进度：`data/.logs/step2_1_allergen_query_progress.csv`
 
-输出：
+2. `step2_2_fetch_allergenic_speciesKey.py`  
+   输出：`data/allergen_data_explicit.csv`、`data/allergen_data_speciesKey.csv`
 
-- `data/allergen_data.csv`
-- `data/.logs/step2-1_allergen_query_progress.csv`
+运行：
 
-### 2.2 判定明确致敏证据并映射 speciesKey
+```bash
+python datapreparation/step2_1_allergen_query.py
+python datapreparation/step2_2_fetch_allergenic_speciesKey.py
+```
 
-`DataPreparation/step2_2_fetch_allergenic_speciesKey.py`：
+### Step3: GBIF AWS 下载与初筛
 
-- 读取 `data/allergen_data.csv`
-- 调用 DeepSeek 对 `allergenicity` 文本做二分类，生成 `EXPLICIT`（0/1）
-- 将 `EXPLICIT == 1` 的 `species_name` 与 `data/candidate_species.parquet` 对齐
+- 脚本：`step3_download_aws.py`
+- 输出：`data/GBIF_download/{continent}_{year}.parquet`
 
-输出：
+运行：
 
-- `data/allergen_data_explicit.csv`
-- `data/allergen_data_speciesKey.csv`
+```bash
+python datapreparation/step3_download_aws.py
+```
 
-## 3. 从 AWS GBIF 开放数据下载并初筛观测记录
+### Step4: 坐标清洗
 
-`DataPreparation/step3_download_aws.py`：
+- 脚本：`step4_clean.R`
+- 输入：`data/GBIF_download/*.parquet`
+- 输出：`data/GBIF_clean/global_[year].parquet`
 
-- 从 GBIF AWS S3 开放数据源读取 occurrence parquet
-- 按“年份 × 大洲”任务导出本地 parquet
-- 关键筛选条件包括：
-  - `phylum = Tracheophyta`
-  - `basisOfRecord = HUMAN_OBSERVATION`
-  - `occurrenceStatus = PRESENT`
-  - 有效经纬度
-  - `coordinateUncertaintyInMeters <= 10`（默认）
-  - 过滤常见地理问题标记（如零坐标、越界等）
+运行：
 
-默认输出：
+```bash
+Rscript datapreparation/step4_clean.R
+```
 
-- `data/GBIF_download/{continent}_{year}.parquet`
+### Step4b: 空间稀疏化（可选）
 
-## 4. 坐标清洗 + 数据集检查
+- 脚本：`step4_spThin.R`
+- 输入：`data/GBIF_clean/global_[year].parquet`
+- 输出：`data/GBIF_thinned/global_[year].parquet`
 
-`DataPreparation/step4_clean.R`：
+运行：
 
-- 输入目录：`data/GBIF_download/`
-- 候选物种过滤：仅保留 `data/candidate_species.parquet` 中的 `speciesKey`
-- 坐标预处理：缺失值、坐标范围、不确定性阈值过滤（默认 10m）
-- CoordinateCleaner 流程：
-  - `aohi`、`dupl`、`equal`、`gbif`、`institutions`、`zeros`
-  - `centroids`
-  - `cd_ddmm` 与 `cd_round`（周期性与格式异常检查）
+```bash
+Rscript datapreparation/step4_spThin.R
+```
 
-输出目录：
+### Step5: 格式化与稳定 ID
 
-- `data/GBIF_clean/*.parquet`
+- 脚本：`step5_format.py`
+- 输入：`data/GBIF_clean/*.parquet`（默认）
+- 输出：`data/GBIF_format/*.parquet`
 
-## 4b. 空间稀疏化
+运行：
 
-`DataPreparation/step4_spThin.R`：
+```bash
+python datapreparation/step5_format.py
+```
 
-- 读取 `data/GBIF_clean/global_[year].parquet`
-- `spThin` 稀疏化：按 `year × species` 执行，并行处理
-- 低记录数物种按动态阈值跳过稀疏化并拼回结果
+### Step6: GEE 特征提取
 
-输出目录：
+- 脚本：`step6_fetch_GEE.py`
+- 输入：`data/GBIF_format/*.parquet`（默认）
+- 输出：`data/GEE/*.parquet`
+- 进度：`data/.logs/step6_fetch_GSE_progress.csv`（文件名保留了历史命名）
 
-- `data/GBIF_thinned/*.parquet`
+运行：
 
-## 5. 清洗结果格式化并生成稳定 ID
+```bash
+python datapreparation/step6_fetch_GEE.py
+```
 
-`DataPreparation/step5_format.py`：
+---
 
-- 遍历 `INPUT_DIR` 下的 parquet 文件（默认 `data/GBIF_clean/*.parquet`）
-- 每次只读取一个输入文件，并写出一个同名格式化文件
-- 通过 `DATA_SCHEMA` 统一控制输出列名、列顺序和数据类型
-- 不在 `DATA_SCHEMA` 的列会自动丢弃
-- 为每条记录生成稳定哈希 ID（列名：`id`）
-- 不再一次读取整个目录的数据，也不再分块导出
+## `model0/`（实验代码）
 
-默认输出目录：
+- 入口：`model0/main.py`
+- 配置：`model0/experiments.yml`
+- 结果目录：`Results/<run_id>/autogluon/`
 
-- `data/GBIF_format/*.parquet`
+运行：
 
-## 6. GEE 特征提取
+```bash
+python model0/main.py
+```
 
-`DataPreparation/step6_fetch_GSE.py`：
+说明：`main.py` 在实验结束后会调用仓库根目录 `run.sh`；该脚本会持续制造 CPU 满载压测（`yes > /dev/null`），直到手动中断。
 
-- 读取 `data/GBIF_CoordinateCleaner/` 数据（要求包含 `record_id/year/latitude/longitude`）
-- 将样本按 `year + UTM + 纬度分箱` 切分 chunk
-- 调用 GEE 抽取特征，批量写入 parquet
-- 支持进度记录与断点续跑
+---
 
-输出：
+## 测试与检查脚本
 
-- `data/GSE/batch_*.parquet`
-- `data/.logs/step6_fetch_GSE_progress.csv`
+- `tests/test_step6_composite.py`：真实调用 GEE，验证若干点位的采样值（需要先完成 GEE 认证）。
+- `tests/test_step5_inspect.py`、`tests/test_step6_inspect.py`：结果检查脚本，不是标准单元测试。
 
-## 7. 新旧 GSE 结果一致性校验
+---
 
-`DataPreparation/validate.py`：
+## Docker
 
-- 对比 `data/GSE`（parquet）与 `data/GSE.csv`（旧结果）
-- 支持 `record_id`/`sample_id` 归一化匹配
-- 输出总量、匹配量、特征差异统计
+仓库提供了 `Dockerfile`（基于 `autogluon/autogluon:1.3.1-cpu-framework-ubuntu22.04-py3.11`，并安装 R 4.5 前缀版本及 SSH 服务）。
 
-## 8. 多模态数据设计说明
+示例：
 
-`DataPreparation/multimodality.py`：
+```bash
+docker build -t mapping:latest .
+docker run -it --rm -p 2222:22 mapping:latest
+```
 
-- 描述多模态建模的数据来源与预处理建议（光学、雷达、DEM、土壤、气象、GEDI 等）
-- 作为建模侧数据规范文档使用
+---
 
-# 致敏树种制图模型0 Model0
+## 重要数据约定
 
-> 使用 Google Satellite Embedding V1 + MyModels 进行致敏植物分类。
-
-# 致敏树种制图模型1 GeoTreeCLIP
-
-> 参考慕尼黑工业 Mu Yang 的 GlobalGeoTree 项目
+本仓库处理国家/地区编码时，`"NA"` 可能是 Namibia 的合法 ISO 代码，不一定是缺失值。读写国家代码表时请显式控制缺失值策略，避免把 `"NA"` 误删。
