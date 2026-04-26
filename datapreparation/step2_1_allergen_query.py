@@ -31,7 +31,7 @@ CANDIDATE_SPECIES_PATH = DATA_DIR / "candidate_species.parquet"
 MAX_WORKERS = 350  # 最大并行线程数量
 UA = UserAgent()   # 随机User-Agent
 USE_PROXY = True   # 是否使用代理
-PROGRESS_FILE = LOG_DIR / "step2-1_allergen_query_progress.csv"
+PROGRESS_FILE = LOG_DIR / "step2_1_allergen_query_progress.csv"
 
 # 存储数据的dict
 DATA_DICT = dict({
@@ -63,7 +63,7 @@ formatter = logging.Formatter(
 
 # 创建文件处理器（写入日志文件）
 file_handler = logging.FileHandler(
-    LOG_DIR / "step2-1_allergen_query.log",
+    LOG_DIR / "step2_1_allergen_query.log",
     mode='a',
     encoding='utf-8'
 )

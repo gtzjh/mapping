@@ -32,7 +32,7 @@ OUTPUT_COLUMNS = ["family", "genus", "speciesKey", "species"]
 
 # =================================================================================================
 LOG_DIR.mkdir(parents=True, exist_ok=True)
-LOG_FILE_PATH = LOG_DIR / "step2-2_fetch_allergenic_speciesKey.log"
+LOG_FILE_PATH = LOG_DIR / "step2_2_fetch_allergenic_speciesKey.log"
 
 logging.basicConfig(
     level=logging.INFO,

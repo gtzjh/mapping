@@ -24,7 +24,7 @@ LOG_DIR = PROJECT_ROOT / "data" / ".logs"
 WCVP_INPUT = PROJECT_ROOT / "data" / "wcvp" / "selected_species_from_wcvp_and_GIFT.csv"
 POLL_INPUT = PROJECT_ROOT / "data" / ".cache" / "expand_species.parquet"
 OUTPUT = PROJECT_ROOT / "data" / "candidate_species.parquet"
-LOG_FILE = LOG_DIR / "step1-3_combine_species.log"
+LOG_FILE = LOG_DIR / "step1_3_combine_species.log"
 OUTPUT_COLUMNS = ["family", "genus", "species", "speciesKey"]
 
 

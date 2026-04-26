@@ -73,7 +73,7 @@ INPUT_PATH = PROJECT_ROOT / "data" / "GBIF_format"
 PARQUET_FILE_PATTERN = "*.parquet"
 
 # GSE 结果 parquet 输出目录。
-OUTPUT_DIR = PROJECT_ROOT / "data" / "GSE"
+OUTPUT_DIR = PROJECT_ROOT / "data" / "GEE"
 
 # 断点续传与处理状态日志文件路径。
 PROGRESS_LOG_PATH = PROJECT_ROOT / "data" / ".logs" / "step6_fetch_GSE_progress.csv"
@@ -85,7 +85,7 @@ LATITUDE_COLUMN = "decimalLatitude"
 LONGITUDE_COLUMN = "decimalLongitude"
 
 # 要处理的年份列表；DuckDB 会在读取阶段筛选，重复年份会在配置校验时报错。
-YEAR_LIST = [2023, 2024]
+YEAR_LIST = [2024,]
 
 # 每个 chunk 最多包含的点位数；过大可能增加单次 GEE 采样压力。
 CHUNK_SIZE = 5000
