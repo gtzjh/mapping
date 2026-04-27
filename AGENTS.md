@@ -11,6 +11,10 @@ If this file conflicts with higher-priority system or runtime instructions, the 
 - `datapreparation/` is the data preprocessing directory and follows stricter module-organization rules.
 - The `step6*` modules may collaborate across files through explicit interfaces or shared configuration when needed.
 
+## Project Python Mode
+
+- Python mode: data-science.
+
 ## Country And Region Code Policy
 
 - Some datasets contain country or region code columns where the string `"NA"` is a valid ISO 3166-1 alpha-2 code for Namibia, not a missing value.
@@ -18,6 +22,11 @@ If this file conflicts with higher-priority system or runtime instructions, the 
 - In Python/pandas, avoid default NA parsing for country code lookup tables; use options such as `keep_default_na=False` or an equivalent explicit NA policy.
 - In R, avoid default CSV NA parsing that treats `"NA"` as missing for country code lookup tables; set `na.strings` explicitly so only true blanks or documented sentinels become missing.
 - Do not use generic `dropna()`, `na.omit()`, `complete.cases()`, or similar operations on country/region code columns without first confirming they will not remove valid `"NA"` country code values.
+
+## Coding Style
+
+- Use f-strings for all string output; do not use placeholder-based formatting such as `%` interpolation or `.format()`.
+- For any function body longer than 10 lines, add single-line comments that separate or explain distinct steps or functional blocks.
 
 ## `datapreparation/` Rules
 

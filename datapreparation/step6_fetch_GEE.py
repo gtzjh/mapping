@@ -14,13 +14,18 @@
 #   输入文件：目录内 *.parquet，或 INPUT_PATH 指向的单个 parquet 文件
 #
 # 默认输出：
-#   结果目录：data/GSE/
+#   结果目录：data/GEE/
 #   进度日志：data/.logs/step6_fetch_GSE_progress.csv
 #
 # 重要说明：
-#   Pydantic 只用于配置校验，不对千万级输入数据逐行建模。
-#   DuckDB 负责大数据量的列裁剪、类型转换、年份列表筛选和经纬度筛选。
-#   OUTPUT_SCHEMA 控制所有输出 parquet 的字段顺序和物理类型。
+#   progress 以 chunk_id 为断点键；chunk_id 由 year、UTM 分区、纬度桶和组内切片序号组成。
+# 
+#   **通常不会影响已有进度的设置**：在 YEAR_LIST 中追加新年份、调整 MAX_WORKERS、TILE_SCALE、BATCH_FLUSH_CHUNKS 
+#   或日志详细程度；已有 completed chunk 会在输出 parquet 存在且 schema 匹配时跳过。
+# 
+#   **会导致已有进度失效或大量重跑的修改**：改变 INPUT_PATH/PARQUET_FILE_PATTERN 指向的数据内容、
+#   CHUNK_SIZE、LAT_BIN_DEGREES、UTM_LATITUDE_MIN/UTM_LATITUDE_MAX、INDEX/YEAR/LATITUDE/LONGITUDE 列含义、
+#   OUTPUT_SCHEMA、OUTPUT_DIR、PROGRESS_LOG_PATH，或删除/移动已写出的 parquet 文件。
 # =================================================================================================
 
 from __future__ import annotations

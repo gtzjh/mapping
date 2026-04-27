@@ -10,7 +10,7 @@ import numpy as np
 import pandas as pd
 
 
-GSE_PATH = Path("data/GSE")
+GSE_PATH = Path("data/GEE")
 MISSING_SENTINEL = -9999
 
 

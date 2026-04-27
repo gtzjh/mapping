@@ -5,8 +5,9 @@
 核心流程：
     1. 检测或使用指定快照日期。
     2. 加载 ISO 国家代码表并构建大洲映射。
-    3. 逐个执行“年份 + 大洲” DuckDB 查询并导出 Parquet。
-    4. 查询失败时按策略重试；若单次查询超时则中断后再进入重试或后续任务。
+    3. 逐个执行“年份 + 大洲” DuckDB 查询，先导出临时 Parquet。
+    4. 临时文件验证和统计通过后，再原子替换为最终输出文件。
+    5. 查询失败时按策略重试；若单次查询超时则中断后再进入重试或后续任务。
 
 参考文档：
     - GBIF AWS Open Data: s3://gbif-open-data-ap-southeast-2/occurrence/YYYY-MM-DD/
@@ -19,14 +20,20 @@
 输出目录与命名：
     - 输出目录：data/GBIF_download/
     - 输出文件：{continent}_{year}.parquet
+    - 临时文件：.{continent}_{year}.tmp.parquet
+    - 日志文件：data/.logs/step3_download_aws.log
 
 需配置参数：
-    - YEAR_MIN, YEAR_MAX, CONTINENT_LIST, MAX_COORDINATE_UNCERTAINTY
+    - YEAR_MIN, YEAR_MAX, CONTINENT_LIST
+    - PHYLUM_FILTER, OCCURRENCE_STATUS_FILTER, BASIS_OF_RECORD_FILTER
+    - MAX_COORDINATE_UNCERTAINTY, GEO_ISSUES, ALLOW_EMPTY_OUTPUT
     - SNAPSHOT_DATE, THREADS, MEMORY_LIMIT, USE_PROXY, PROXY_URL
-    - HTTP_TIMEOUT_SECONDS, QUERY_WALL_TIMEOUT_SECONDS, QUERY_RETRY_ATTEMPTS
+    - HTTP_RETRIES, HTTP_TIMEOUT_SECONDS, QUERY_WALL_TIMEOUT_SECONDS, QUERY_RETRY_ATTEMPTS
 
 注意：
     - 任务按“年份 + 大洲”顺序逐个执行，DuckDB 内部可并行扫描。
+    - 本模块不支持多个进程同时写同一输出目录。
+    - 任务失败只清理临时文件，不删除已有最终输出文件。
     - 代理或网络持续异常时，超时会中断当前查询并进入重试或后续任务。
 """
 
@@ -41,24 +48,32 @@ from pathlib import Path
 import boto3
 import duckdb
 import pandas as pd
+import pyarrow.parquet as pq
 from botocore import UNSIGNED
 from botocore.config import Config
 from tenacity import RetryCallState, retry, stop_after_attempt, wait_exponential
 
 
+LOG_FORMAT = "%(asctime)s - %(levelname)s - %(message)s"
+LOG_DATE_FORMAT = "%Y-%m-%d %H:%M:%S"
+
 logging.basicConfig(
     level=logging.INFO,
-    format="%(asctime)s - %(levelname)s - %(message)s",
-    datefmt="%Y-%m-%d %H:%M:%S",
+    format=LOG_FORMAT,
+    datefmt=LOG_DATE_FORMAT,
     force=True,
 )
 logger = logging.getLogger(__name__)
 
 
-# 关键变量
+# 用户可配置：下载年份范围，闭区间。
 YEAR_MIN = 2016
 YEAR_MAX = 2025
+
+# 用户可配置：允许保留的最大坐标不确定性，单位为米。
 MAX_COORDINATE_UNCERTAINTY = 10
+
+# 用户可配置：按顺序下载的大洲 slug，必须存在于 ISO 国家代码表的 Continent 列映射中。
 CONTINENT_LIST = [
     "europe",
     "north_america",
@@ -68,65 +83,145 @@ CONTINENT_LIST = [
     "south_america",
 ]
 
-# 文件存储路径
-PROJECT_ROOT = Path(__file__).resolve().parent.parent
-DATA_DIR = PROJECT_ROOT / "data"
-OUTPUT_DIR = DATA_DIR / "GBIF_download"
-ISO_COUNTRY_CSV = DATA_DIR / "ISO_3166-1_alpha-2.csv"
+# 用户可配置：GBIF 物种门类筛选值。
+PHYLUM_FILTER = "Tracheophyta"
 
-# S3存储桶链接
-REGION = "ap-southeast-2"
-BUCKET = "gbif-open-data-ap-southeast-2"
-OCCURRENCE_PREFIX = "occurrence/"
+# 用户可配置：GBIF occurrenceStatus 筛选值。
+OCCURRENCE_STATUS_FILTER = "PRESENT"
 
-# 运行设置
-SNAPSHOT_DATE: str | None = None
-THREADS = 16
-MEMORY_LIMIT = "12GB"
-USE_PROXY = True
-PROXY_URL = "http://localhost:7890"
-HTTP_RETRIES = 10
-HTTP_RETRY_WAIT_MS = 1000
-HTTP_RETRY_BACKOFF = 4
-HTTP_TIMEOUT_SECONDS = 120
-QUERY_WALL_TIMEOUT_SECONDS = 600
-QUERY_RETRY_ATTEMPTS = 3
-QUERY_RETRY_MULTIPLIER = 1
-QUERY_RETRY_MIN_SECONDS = 30
-QUERY_RETRY_MAX_SECONDS = 300
+# 用户可配置：GBIF basisOfRecord 筛选值。
+BASIS_OF_RECORD_FILTER = "HUMAN_OBSERVATION"
 
+# 用户可配置：需要排除的 GBIF 地理问题标记。
 GEO_ISSUES = [
     "ZERO_COORDINATE",
     "COORDINATE_INVALID",
     "COORDINATE_OUT_OF_RANGE",
     "COUNTRY_COORDINATE_MISMATCH",
 ]
-_GEO_ISSUE_LIST = ", ".join(f"'{item}'" for item in GEO_ISSUES)
+
+# 用户可配置：项目根目录，默认取本脚本上级目录的上级目录。
+PROJECT_ROOT = Path(__file__).resolve().parent.parent
+
+# 用户可配置：项目数据目录。
+DATA_DIR = PROJECT_ROOT / "data"
+
+# 用户可配置：下载结果输出目录。
+OUTPUT_DIR = DATA_DIR / "GBIF_download"
+
+# 用户可配置：ISO 3166-1 alpha-2 国家代码表路径。
+ISO_COUNTRY_CSV = DATA_DIR / "ISO_3166-1_alpha-2.csv"
+
+# 用户可配置：日志目录。
+LOG_DIR = DATA_DIR / ".logs"
+
+# 用户可配置：本模块运行日志文件路径。
+LOG_FILE = LOG_DIR / "step3_download_aws.log"
+
+# 用户可配置：是否接受 0 行任务输出。
+ALLOW_EMPTY_OUTPUT = False
+
+# 用户可配置：最终替换前的临时 parquet 后缀。
+TEMP_OUTPUT_SUFFIX = ".tmp.parquet"
+
+# 用户可配置：输出 parquet 必须包含的列名。
+EXPECTED_OUTPUT_COLUMNS = [
+    "specieskey",
+    "countryCode",
+    "decimalLatitude",
+    "decimalLongitude",
+    "coordinateUncertaintyInMeters",
+    "datasetKey",
+    "phylum",
+    "class",
+    "order",
+    "family",
+    "genus",
+    "species",
+    "scientificName",
+    "year",
+    "month",
+    "day",
+]
+
+# 用户可配置：GBIF 开放数据 S3 区域。
+REGION = "ap-southeast-2"
+
+# 用户可配置：GBIF 开放数据 S3 bucket。
+BUCKET = "gbif-open-data-ap-southeast-2"
+
+# 用户可配置：GBIF occurrence 快照目录前缀。
+OCCURRENCE_PREFIX = "occurrence/"
+
+# 用户可配置：固定快照日期，格式为 YYYY-MM-DD；None 表示自动检测最新快照。
+SNAPSHOT_DATE: str | None = None
+
+# 用户可配置：DuckDB 并发线程数。
+THREADS = 16
+
+# 用户可配置：DuckDB 内存限制。
+MEMORY_LIMIT = "12GB"
+
+# 用户可配置：是否启用本地代理。
+USE_PROXY = True
+
+# 用户可配置：本地代理 URL。
+PROXY_URL = "http://localhost:7890"
+
+# 用户可配置：DuckDB HTTP 读取重试次数。
+HTTP_RETRIES = 30
+
+# 用户可配置：DuckDB HTTP 重试初始等待时间，单位毫秒。
+HTTP_RETRY_WAIT_MS = 1000
+
+# 用户可配置：DuckDB HTTP 重试退避倍数。
+HTTP_RETRY_BACKOFF = 2
+
+# 用户可配置：DuckDB HTTP 请求超时时间，单位秒。
+HTTP_TIMEOUT_SECONDS = 60 * 6
+
+# 用户可配置：单个 DuckDB 查询的墙钟超时时间，单位秒。
+QUERY_WALL_TIMEOUT_SECONDS = 60 * 60 * 2
+
+# 用户可配置：单个查询失败后的 tenacity 重试次数。
+QUERY_RETRY_ATTEMPTS = 10
+
+# 用户可配置：查询重试指数退避的乘数。
+QUERY_RETRY_MULTIPLIER = 1
+
+# 用户可配置：查询重试最短等待时间，单位秒。
+QUERY_RETRY_MIN_SECONDS = 60
+
+# 用户可配置：查询重试最长等待时间，单位秒。
+QUERY_RETRY_MAX_SECONDS = 300
 
 DATE_PATTERN = re.compile(r"^\d{4}-\d{2}-\d{2}$")
 
 
 def _sql_quote(value: str) -> str:
-    """Escape a Python string for DuckDB SQL literal usage."""
+    """转义 Python 字符串，供 DuckDB SQL 字符串字面量使用。"""
     return value.replace("'", "''")
 
 
 def load_continent_country_codes(csv_path: Path) -> dict[str, list[str]]:
-    """Load ISO 3166-1 alpha-2 CSV and return a mapping of continent slug to country codes.
+    """读取 ISO 3166-1 alpha-2 CSV，返回大洲 slug 到国家代码列表的映射。
 
-    Continent slugs match CONTINENT_LIST format (lowercase, spaces replaced by underscores),
-    e.g. "North America" -> "north_america".
+    大洲 slug 与 CONTINENT_LIST 格式一致，例如 "North America" -> "north_america"。
     """
     df = pd.read_csv(csv_path, dtype=str, encoding="utf-8", keep_default_na=False)
+
+    # 显式过滤真正的空字符串，保留 Namibia 的合法国家代码 "NA"。
     mapping: dict[str, list[str]] = {}
     for continent_name, group in df.groupby("Continent"):
         slug = continent_name.lower().replace(" ", "_")
-        mapping[slug] = sorted(group["Code"].dropna().tolist())
+        country_codes = group["Code"].loc[group["Code"].str.strip() != ""]
+        mapping[slug] = sorted(country_codes.tolist())
     return mapping
 
 
 def initialize_global_proxy(proxy_url: str | None) -> str | None:
-    """Apply module-level proxy settings and return active proxy."""
+    """应用模块级代理设置，并返回实际启用的代理 URL。"""
+    # 代理关闭或 URL 为空时，不修改进程环境变量。
     if not USE_PROXY:
         logger.info("Proxy disabled for this run.")
         return None
@@ -134,19 +229,41 @@ def initialize_global_proxy(proxy_url: str | None) -> str | None:
         logger.info("USE_PROXY is enabled but PROXY_URL is empty; continuing without proxy.")
         return None
 
+    # 同时设置大小写代理变量，兼容 boto3、DuckDB 和底层 HTTP 客户端。
     os.environ["http_proxy"] = proxy_url
     os.environ["https_proxy"] = proxy_url
     os.environ["HTTP_PROXY"] = proxy_url
     os.environ["HTTPS_PROXY"] = proxy_url
-    # Keep S3 traffic proxied when local proxy is explicitly requested.
+    # 显式启用本地代理时，保持 S3 流量走代理。
     os.environ.pop("NO_PROXY", None)
     os.environ.pop("no_proxy", None)
-    logger.info("Using local proxy: %s", proxy_url)
+    logger.info(f"Using local proxy: {proxy_url}")
     return proxy_url
 
 
+def configure_file_logging(log_file: Path) -> None:
+    """为当前脚本添加一个追加写入的文件日志 handler。"""
+    # 创建日志目录，并避免重复添加同一路径的 FileHandler。
+    log_file.parent.mkdir(parents=True, exist_ok=True)
+    resolved_log_file = log_file.resolve()
+    root_logger = logging.getLogger()
+    for handler in root_logger.handlers:
+        if not isinstance(handler, logging.FileHandler):
+            continue
+        if Path(handler.baseFilename).resolve() == resolved_log_file:
+            return
+
+    # 使用与控制台一致的日志格式写入文件。
+    file_handler = logging.FileHandler(resolved_log_file, mode="a", encoding="utf-8")
+    file_handler.setLevel(logging.INFO)
+    file_handler.setFormatter(logging.Formatter(LOG_FORMAT, datefmt=LOG_DATE_FORMAT))
+    root_logger.addHandler(file_handler)
+    logger.info(f"Logging to file: {resolved_log_file}")
+
+
 def detect_latest_snapshot_date(region: str, bucket: str, proxy_url: str | None) -> str:
-    """Detect latest YYYY-MM-DD snapshot under occurrence/ prefix."""
+    """检测 occurrence/ 前缀下最新的 YYYY-MM-DD 快照日期。"""
+    # 根据是否启用代理构造匿名 S3 客户端配置。
     client_config = Config(signature_version=UNSIGNED)
     if proxy_url:
         client_config = Config(
@@ -161,12 +278,13 @@ def detect_latest_snapshot_date(region: str, bucket: str, proxy_url: str | None)
     paginator = client.get_paginator("list_objects_v2")
     pages = paginator.paginate(Bucket=bucket, Prefix=OCCURRENCE_PREFIX, Delimiter="/")
 
+    # 只接受 occurrence/YYYY-MM-DD/ 形式的快照目录。
     candidates: list[str] = []
     for page in pages:
         prefixes = page.get("CommonPrefixes", [])
         for item in prefixes:
             raw_prefix = item.get("Prefix", "")
-            # expected: occurrence/YYYY-MM-DD/
+            # 期望格式：occurrence/YYYY-MM-DD/
             parts = raw_prefix.strip("/").split("/")
             if len(parts) != 2:
                 continue
@@ -180,7 +298,7 @@ def detect_latest_snapshot_date(region: str, bucket: str, proxy_url: str | None)
         )
 
     snapshot_date = max(candidates)
-    logger.info("Detected latest snapshot: %s", snapshot_date)
+    logger.info(f"Detected latest snapshot: {snapshot_date}")
     return snapshot_date
 
 
@@ -189,11 +307,30 @@ def build_query_sql(
     year: int,
     country_codes: list[str],
     output_path: str,
+    phylum_filter: str,
+    occurrence_status_filter: str,
+    basis_of_record_filter: str,
+    max_coordinate_uncertainty: int | float,
+    excluded_geo_issues: list[str],
 ) -> str:
-    """Build DuckDB SQL that exports one year-continent task into one parquet file."""
+    """构建将单个“年份 + 大洲”任务导出为 parquet 的 DuckDB SQL。"""
+    # 校验内部调用假设，避免生成空国家列表或无效数值的 SQL。
     assert isinstance(year, int), "year must be int"
     assert country_codes, "country_codes must not be empty"
+    assert max_coordinate_uncertainty >= 0, "max_coordinate_uncertainty must be >= 0"
+
+    # 构造 SQL 字面量，所有外部字符串都先转义。
     codes_literal = ", ".join(f"'{_sql_quote(c)}'" for c in country_codes)
+    issues_literal = ", ".join(f"'{_sql_quote(item)}'" for item in excluded_geo_issues)
+    issue_filter_sql = ""
+    if excluded_geo_issues:
+        issue_filter_sql = f"""
+        AND (
+          src.issue IS NULL
+          OR NOT list_has_any(src.issue, [{issues_literal}])
+        )"""
+
+    # DuckDB COPY 直接将筛选结果写入单个 parquet 文件。
     return f"""
     COPY (
       SELECT
@@ -213,33 +350,85 @@ def build_query_sql(
         src.year,
         src.month,
         src.day
-      FROM read_parquet('{s3_glob_path}', hive_partitioning=false) AS src
-      WHERE src.phylum = 'Tracheophyta'
+      FROM read_parquet('{_sql_quote(s3_glob_path)}', hive_partitioning=false) AS src
+      WHERE src.phylum = '{_sql_quote(phylum_filter)}'
         AND src.countrycode IN ({codes_literal})
-        AND src.occurrencestatus = 'PRESENT'
-        AND src.basisofrecord = 'HUMAN_OBSERVATION'
+        AND src.occurrencestatus = '{_sql_quote(occurrence_status_filter)}'
+        AND src.basisofrecord = '{_sql_quote(basis_of_record_filter)}'
         AND src.year = {year}
         AND src.decimallatitude IS NOT NULL
         AND src.decimallongitude IS NOT NULL
-        AND src.coordinateuncertaintyinmeters BETWEEN 0 AND {MAX_COORDINATE_UNCERTAINTY}
-        AND (
-          src.issue IS NULL
-          OR NOT list_has_any(src.issue, [{_GEO_ISSUE_LIST}])
-        )
-    ) TO '{output_path}' (FORMAT PARQUET);
+        AND src.coordinateuncertaintyinmeters BETWEEN 0 AND {max_coordinate_uncertainty}
+        {issue_filter_sql}
+    ) TO '{_sql_quote(output_path)}' (FORMAT PARQUET);
     """
 
 
 def _log_query_retry(retry_state: RetryCallState) -> None:
-    """Log query retries with attempt index and root error."""
+    """记录查询重试次数和根因错误。"""
     error = ""
     if retry_state.outcome and retry_state.outcome.failed:
         error = str(retry_state.outcome.exception())
     logger.warning(
-        "Query failed at attempt %s: %s. Retrying...",
-        retry_state.attempt_number,
-        error,
+        f"Query failed at attempt {retry_state.attempt_number}: {error}. Retrying..."
     )
+
+
+def temporary_output_path(output_path: Path) -> Path:
+    """返回单个最终输出文件对应的临时 parquet 路径。"""
+    return output_path.with_name(f".{output_path.stem}{TEMP_OUTPUT_SUFFIX}")
+
+
+def is_temporary_output_path(path: Path) -> bool:
+    """判断 parquet 路径是否符合本模块的临时文件命名。"""
+    return path.name.startswith(".") and path.name.endswith(TEMP_OUTPUT_SUFFIX)
+
+
+def remove_temporary_output(path: Path) -> None:
+    """删除临时输出文件；文件不存在时不报错。"""
+    try:
+        path.unlink(missing_ok=True)
+    except Exception as exc:
+        logger.warning(f"Failed to remove temporary output: {path.name} error={exc}")
+
+
+def cleanup_stale_temporary_outputs(output_dir: Path) -> None:
+    """清理上次中断运行遗留的临时输出文件。"""
+    temp_paths = sorted(output_dir.glob(f".*{TEMP_OUTPUT_SUFFIX}"))
+    for temp_path in temp_paths:
+        remove_temporary_output(temp_path)
+    if temp_paths:
+        logger.info(f"Removed stale temporary outputs: count={len(temp_paths)}")
+
+
+def validate_parquet_output(path: Path, *, allow_empty: bool) -> int:
+    """校验单个 parquet 输出文件并返回行数。"""
+    # 先检查文件存在性与基础大小，避免把明显损坏文件交给 pyarrow。
+    if not path.exists():
+        raise FileNotFoundError(f"Output file does not exist: {path}")
+    if path.stat().st_size == 0:
+        raise RuntimeError(f"Output file is empty: {path}")
+
+    # 使用 parquet metadata 校验 schema，不把完整数据读入内存。
+    try:
+        parquet_file = pq.ParquetFile(path)
+    except Exception as exc:
+        raise RuntimeError(f"Failed to read parquet output: {path}") from exc
+
+    columns = list(parquet_file.schema_arrow.names)
+    missing_columns = [
+        column for column in EXPECTED_OUTPUT_COLUMNS if column not in columns
+    ]
+    if missing_columns:
+        raise RuntimeError(
+            f"Output file is missing expected columns: {path} missing={missing_columns}"
+        )
+
+    # 根据运行参数决定是否接受合法但 0 行的 parquet 输出。
+    row_count = parquet_file.metadata.num_rows
+    if row_count == 0 and not allow_empty:
+        raise RuntimeError(f"Output file contains no rows: {path}")
+    return row_count
 
 
 @retry(
@@ -260,12 +449,19 @@ def execute_query(
     output_path: Path,
     query_wall_timeout_seconds: int,
 ) -> None:
-    """Execute one year-continent query with retry and export to parquet."""
+    """执行单个“年份 + 大洲”查询，并导出到临时 parquet。"""
+    # 每次尝试前清理同名临时文件，并重新生成 SQL。
+    remove_temporary_output(output_path)
     sql = build_query_sql(
         s3_glob_path=s3_glob_path,
         year=year,
         country_codes=country_codes,
         output_path=output_path.as_posix(),
+        phylum_filter=PHYLUM_FILTER,
+        occurrence_status_filter=OCCURRENCE_STATUS_FILTER,
+        basis_of_record_filter=BASIS_OF_RECORD_FILTER,
+        max_coordinate_uncertainty=MAX_COORDINATE_UNCERTAINTY,
+        excluded_geo_issues=GEO_ISSUES,
     )
     finished = threading.Event()
 
@@ -273,78 +469,88 @@ def execute_query(
         if finished.is_set():
             return
         logger.error(
-            "Query exceeded wall timeout (%ss), interrupting: year=%s output=%s",
-            query_wall_timeout_seconds,
-            year,
-            output_path.name,
+            f"Query exceeded wall timeout ({query_wall_timeout_seconds}s), "
+            f"interrupting: year={year} output={output_path.name}"
         )
         try:
             con.interrupt()
         except Exception as exc:
             logger.warning(
-                "Failed to interrupt timed out query: year=%s output=%s error=%s",
-                year,
-                output_path.name,
-                exc,
+                f"Failed to interrupt timed out query: year={year} "
+                f"output={output_path.name} error={exc}"
             )
 
+    # 用独立 timer 限制单次查询墙钟时间，超时后中断 DuckDB 查询。
     timer = threading.Timer(query_wall_timeout_seconds, _interrupt_query_if_needed)
     timer.daemon = True
     timer.start()
     try:
         con.execute(sql)
+    except Exception:
+        remove_temporary_output(output_path)
+        raise
     finally:
         finished.set()
         timer.cancel()
 
 
 def should_skip_existing_output(path: Path) -> bool:
-    """Return True when a valid existing output should be kept and skipped.
-    
-    Uses pandas to read parquet files and verify they contain valid data.
-    Deletes files that cannot be read or are empty.
+    """判断已有输出是否有效且应跳过重跑。
+
+    使用 parquet metadata 校验文件，不把完整数据读入内存。无法读取或为空的文件会被删除。
     """
+    # 不存在最终输出时，当前任务需要正常执行。
     if not path.exists():
         return False
 
-    if path.stat().st_size == 0:
-        logger.warning("Found empty output file, removing and rerunning: %s", path.name)
-        path.unlink()
-        return False
-
+    # 已有文件必须通过 schema 与行数校验，否则删除后重跑。
     try:
-        df = pd.read_parquet(path)
-        if df.empty:
-            logger.warning("Found empty parquet file (no rows), removing and rerunning: %s", path.name)
-            path.unlink()
-            return False
-        logger.info("Verified valid parquet file: %s (rows=%d)", path.name, len(df))
+        row_count = validate_parquet_output(path, allow_empty=ALLOW_EMPTY_OUTPUT)
+        logger.info(f"Verified valid parquet file: {path.name} (rows={row_count})")
         return True
-    except Exception as e:
-        logger.warning("Failed to read parquet file, removing and rerunning: %s - error: %s", path.name, str(e))
+    except Exception as exc:
+        logger.warning(
+            f"Invalid parquet file, removing and rerunning: {path.name} - error: {exc}"
+        )
         path.unlink()
         return False
 
 
 def _slugify_continent(continent: str) -> str:
-    """Convert continent label to safe output file stem."""
+    """将大洲标签转换为安全的输出文件 stem。"""
     normalized = re.sub(r"[^a-z0-9]+", "_", continent.lower()).strip("_")
     return normalized or "unknown"
 
 
+def count_distinct_species(
+    con: duckdb.DuckDBPyConnection,
+    output_path: Path,
+) -> int:
+    """统计单个 parquet 输出中的去重 specieskey 数量。"""
+    count_sql = f"""
+    SELECT COUNT(DISTINCT specieskey) AS species_count
+    FROM read_parquet('{_sql_quote(output_path.as_posix())}');
+    """
+    return con.execute(count_sql).fetchone()[0]
+
+
 def main() -> None:
-    """Execute AWS filtering pipeline by year and continent tasks."""
+    """按年份和大洲执行 AWS GBIF 筛选下载流程。"""
+    configure_file_logging(LOG_FILE)
+
     # 校验运行参数，避免无效配置进入主流程。
-    if SNAPSHOT_DATE is not None and DATE_PATTERN.match(SNAPSHOT_DATE) is None:
-        raise ValueError("SNAPSHOT_DATE must match YYYY-MM-DD")
-    if THREADS < 1:
-        raise ValueError("THREADS must be >= 1")
-    if HTTP_TIMEOUT_SECONDS < 1:
-        raise ValueError("HTTP_TIMEOUT_SECONDS must be >= 1")
-    if QUERY_WALL_TIMEOUT_SECONDS < 1:
-        raise ValueError("QUERY_WALL_TIMEOUT_SECONDS must be >= 1")
-    if QUERY_RETRY_ATTEMPTS < 1:
-        raise ValueError("QUERY_RETRY_ATTEMPTS must be >= 1")
+    assert SNAPSHOT_DATE is None or DATE_PATTERN.match(SNAPSHOT_DATE) is not None, (
+        "SNAPSHOT_DATE must match YYYY-MM-DD"
+    )
+    assert YEAR_MIN <= YEAR_MAX, "YEAR_MIN must be <= YEAR_MAX"
+    assert MAX_COORDINATE_UNCERTAINTY >= 0, "MAX_COORDINATE_UNCERTAINTY must be >= 0"
+    assert THREADS >= 1, "THREADS must be >= 1"
+    assert HTTP_TIMEOUT_SECONDS >= 1, "HTTP_TIMEOUT_SECONDS must be >= 1"
+    assert QUERY_WALL_TIMEOUT_SECONDS >= 1, "QUERY_WALL_TIMEOUT_SECONDS must be >= 1"
+    assert QUERY_RETRY_ATTEMPTS >= 1, "QUERY_RETRY_ATTEMPTS must be >= 1"
+    assert 0 <= QUERY_RETRY_MIN_SECONDS <= QUERY_RETRY_MAX_SECONDS, (
+        "QUERY_RETRY_MAX_SECONDS must be >= QUERY_RETRY_MIN_SECONDS >= 0"
+    )
 
     # 初始化全局代理设置，并启动任务计时。
     active_proxy = initialize_global_proxy(PROXY_URL)
@@ -353,6 +559,7 @@ def main() -> None:
 
     # 准备输出目录，并确定本次要读取的 GBIF 快照路径。
     OUTPUT_DIR.mkdir(parents=True, exist_ok=True)
+    cleanup_stale_temporary_outputs(OUTPUT_DIR)
 
     # 从 ISO CSV 加载大洲 -> 国家代码映射
     continent_codes = load_continent_country_codes(ISO_COUNTRY_CSV)
@@ -363,7 +570,7 @@ def main() -> None:
                 f"Available: {sorted(continent_codes)}"
             )
         logger.info(
-            "Continent %s: %d country codes", continent, len(continent_codes[continent])
+            f"Continent {continent}: {len(continent_codes[continent])} country codes"
         )
 
     # 构建任务队列
@@ -380,7 +587,7 @@ def main() -> None:
     )
     s3_glob_path = f"s3://{BUCKET}/occurrence/{snapshot_date}/occurrence.parquet/*"
 
-    logger.info("using snapshot path: %s", s3_glob_path)
+    logger.info(f"Using snapshot path: {s3_glob_path}")
 
     # 初始化 DuckDB 与 S3 访问参数，为后续筛选导出做准备。
     con = duckdb.connect()
@@ -407,30 +614,26 @@ def main() -> None:
         if active_proxy:
             con.execute(f"SET http_proxy='{_sql_quote(active_proxy)}';")
 
-        logger.info("Start exporting tasks: total=%s", len(tasks))
+        logger.info(f"Start exporting tasks: total={len(tasks)}")
         # 逐个执行“年份 + 大洲”任务，按文件粒度输出结果。
         for task_index, (year, continent) in enumerate(tasks, start=1):
+            output_path = OUTPUT_DIR / f"{_slugify_continent(continent)}_{year}.parquet"
+            temp_output_path = temporary_output_path(output_path)
             try:
-                output_path = OUTPUT_DIR / f"{_slugify_continent(continent)}_{year}.parquet"
-                
+                remove_temporary_output(temp_output_path)
+
                 # 已有有效文件则跳过，空文件会在检查函数中被删除后重跑。
                 if should_skip_existing_output(output_path):
                     logger.info(
-                        "Task %s/%s skipped: output already exists (%s)",
-                        task_index,
-                        len(tasks),
-                        output_path.name,
+                        f"Task {task_index}/{len(tasks)} skipped: "
+                        f"output already exists ({output_path.name})"
                     )
                     continue
-                
+
                 # 打印任务信息
                 logger.info(
-                    "Task %s/%s: year=%s continent=%s output=%s",
-                    task_index,
-                    len(tasks),
-                    year,
-                    continent,
-                    output_path.name,
+                    f"Task {task_index}/{len(tasks)}: year={year} "
+                    f"continent={continent} output={output_path.name}"
                 )
 
                 # 执行筛选查询并导出单个任务 parquet 文件。
@@ -439,45 +642,40 @@ def main() -> None:
                     s3_glob_path=s3_glob_path,
                     year=year,
                     country_codes=continent_codes[continent],
-                    output_path=output_path,
+                    output_path=temp_output_path,
                     query_wall_timeout_seconds=QUERY_WALL_TIMEOUT_SECONDS,
                 )
-                if not output_path.exists():
-                    logger.warning("No output produced for year=%s continent=%s", year, continent)
-                    continue
 
-                # 统计当前任务输出行数与物种数，累加到总计指标。
-                count_sql = f"""
-                SELECT
-                  COUNT(*) AS row_count,
-                  COUNT(DISTINCT specieskey) AS species_count
-                FROM read_parquet('{output_path.as_posix()}');
-                """
-                row_count, species_count = con.execute(count_sql).fetchone()
+                # 验证临时输出并统计物种数，全部通过后才替换最终文件。
+                row_count = validate_parquet_output(
+                    temp_output_path,
+                    allow_empty=ALLOW_EMPTY_OUTPUT,
+                )
+                species_count = count_distinct_species(con, temp_output_path)
+                temp_output_path.replace(output_path)
+
                 total_rows += row_count
                 total_species += species_count
                 completed_tasks += 1
                 logger.info(
-                    "Completed year=%s continent=%s rows=%s species=%s",
-                    year,
-                    continent,
-                    row_count,
-                    species_count,
+                    f"Completed year={year} continent={continent} "
+                    f"rows={row_count} species={species_count}"
                 )
-            except Exception as e:
+            except Exception as exc:
+                remove_temporary_output(temp_output_path)
                 logger.error(
-                    "Task %s/%s failed: year=%s continent=%s error=%s",
-                    task_index,
-                    len(tasks),
-                    year,
-                    continent,
-                    str(e),
+                    f"Task {task_index}/{len(tasks)} failed: year={year} "
+                    f"continent={continent} error={exc}",
                     exc_info=True,
                 )
                 continue
 
         # 基于所有输出文件重新计算全局去重物种数。
-        all_parquet = sorted(OUTPUT_DIR.glob("*.parquet"))
+        all_parquet = [
+            parquet_path
+            for parquet_path in sorted(OUTPUT_DIR.glob("*.parquet"))
+            if not is_temporary_output_path(parquet_path)
+        ]
         if all_parquet:
             files_expr = ", ".join(
                 f"'{_sql_quote(parquet_path.as_posix())}'" for parquet_path in all_parquet
@@ -491,9 +689,7 @@ def main() -> None:
             total_species = 0
 
         logger.info(
-            "Completed task exports: completed=%s total_tasks=%s",
-            completed_tasks,
-            len(tasks),
+            f"Completed task exports: completed={completed_tasks} total_tasks={len(tasks)}"
         )
     finally:
         # 无论成功或失败，都确保关闭 DuckDB 连接。
@@ -502,21 +698,15 @@ def main() -> None:
     # 记录输出位置与汇总信息，便于后续检查运行结果。
     elapsed_seconds = round(time.monotonic() - start_monotonic, 3)
 
-    logger.info("Output directory: %s", OUTPUT_DIR)
+    logger.info(f"Output directory: {OUTPUT_DIR}")
     logger.info(
-        "Completed snapshot=%s tasks=%s completed_tasks=%s total_rows=%s total_species_global=%s elapsed=%ss",
-        snapshot_date,
-        len(tasks),
-        completed_tasks,
-        total_rows,
-        total_species,
-        elapsed_seconds,
+        f"Completed snapshot={snapshot_date} tasks={len(tasks)} "
+        f"completed_tasks={completed_tasks} total_rows={total_rows} "
+        f"total_species_global={total_species} elapsed={elapsed_seconds}s"
     )
     logger.info(
-        "Configured filters: phylum=Tracheophyta years=%s-%s max_coordinate_uncertainty=%s",
-        YEAR_MIN,
-        YEAR_MAX,
-        MAX_COORDINATE_UNCERTAINTY,
+        f"Configured filters: phylum={PHYLUM_FILTER} years={YEAR_MIN}-{YEAR_MAX} "
+        f"max_coordinate_uncertainty={MAX_COORDINATE_UNCERTAINTY}"
     )
 
 
