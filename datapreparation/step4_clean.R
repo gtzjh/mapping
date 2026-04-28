@@ -57,7 +57,7 @@ MAX_DELETION_RATIO <- 0.5
 MAX_UNCERTAINTY <- 10
 
 # 处理的年份
-MIN_YEAR <- 2018L  # 最小处理年份（含），必须为四位整数且不能为空
+MIN_YEAR <- 2016L  # 最小处理年份（含），必须为四位整数且不能为空
 MAX_YEAR <- 2025L  # 最大处理年份（含），必须为四位整数且不能为空
 
 

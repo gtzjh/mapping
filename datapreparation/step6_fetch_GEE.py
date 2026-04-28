@@ -90,7 +90,7 @@ LATITUDE_COLUMN = "decimalLatitude"
 LONGITUDE_COLUMN = "decimalLongitude"
 
 # 要处理的年份列表；DuckDB 会在读取阶段筛选，重复年份会在配置校验时报错。
-YEAR_LIST = [2024,]
+YEAR_LIST = [2022, 2023]
 
 # 每个 chunk 最多包含的点位数；过大可能增加单次 GEE 采样压力。
 CHUNK_SIZE = 5000
