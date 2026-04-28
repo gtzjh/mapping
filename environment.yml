@@ -19,3 +19,4 @@ dependencies:
   - openai
   - duckdb=1.4.1
   - boto3
+  - ruff

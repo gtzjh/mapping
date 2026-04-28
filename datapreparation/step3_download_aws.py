@@ -23,13 +23,6 @@
     - 临时文件：.{continent}_{year}.tmp.parquet
     - 日志文件：data/.logs/step3_download_aws.log
 
-需配置参数：
-    - YEAR_MIN, YEAR_MAX, CONTINENT_LIST
-    - PHYLUM_FILTER, OCCURRENCE_STATUS_FILTER, BASIS_OF_RECORD_FILTER
-    - MAX_COORDINATE_UNCERTAINTY, GEO_ISSUES, ALLOW_EMPTY_OUTPUT
-    - SNAPSHOT_DATE, THREADS, MEMORY_LIMIT, USE_PROXY, PROXY_URL
-    - HTTP_RETRIES, HTTP_TIMEOUT_SECONDS, QUERY_WALL_TIMEOUT_SECONDS, QUERY_RETRY_ATTEMPTS
-
 注意：
     - 任务按“年份 + 大洲”顺序逐个执行，DuckDB 内部可并行扫描。
     - 本模块不支持多个进程同时写同一输出目录。
@@ -66,13 +59,19 @@ logging.basicConfig(
 logger = logging.getLogger(__name__)
 
 
-# 用户可配置：下载年份范围，闭区间。
-YEAR_MIN = 2016
-YEAR_MAX = 2025
-
-# 用户可配置：允许保留的最大坐标不确定性，单位为米。
-MAX_COORDINATE_UNCERTAINTY = 10
-
+# 用户可配置（常用）
+YEAR_MIN = 2016                               # 下载年份起点，闭区间
+YEAR_MAX = 2025                               # 下载年份终点，闭区间
+MAX_COORDINATE_UNCERTAINTY = 10               # 允许保留的最大坐标不确定性（米）
+PHYLUM_FILTER = "Tracheophyta"                # GBIF phylum 筛选值
+OCCURRENCE_STATUS_FILTER = "PRESENT"          # GBIF occurrenceStatus 筛选值
+BASIS_OF_RECORD_FILTER = "HUMAN_OBSERVATION"  # GBIF basisOfRecord 筛选值
+SNAPSHOT_DATE: str | None = None              # 固定快照日期（YYYY-MM-DD）；None 表示自动检测最新快照
+THREADS = 16                                   # DuckDB 并发线程数
+MEMORY_LIMIT = "12GB"                         # DuckDB 内存限制
+USE_PROXY = True                              # 是否启用本地代理
+PROXY_URL = "http://localhost:7890"           # 本地代理 URL
+ALLOW_EMPTY_OUTPUT = False                    # 是否接受 0 行任务输出
 # 用户可配置：按顺序下载的大洲 slug，必须存在于 ISO 国家代码表的 Continent 列映射中。
 CONTINENT_LIST = [
     "europe",
@@ -82,16 +81,6 @@ CONTINENT_LIST = [
     "oceania",
     "south_america",
 ]
-
-# 用户可配置：GBIF 物种门类筛选值。
-PHYLUM_FILTER = "Tracheophyta"
-
-# 用户可配置：GBIF occurrenceStatus 筛选值。
-OCCURRENCE_STATUS_FILTER = "PRESENT"
-
-# 用户可配置：GBIF basisOfRecord 筛选值。
-BASIS_OF_RECORD_FILTER = "HUMAN_OBSERVATION"
-
 # 用户可配置：需要排除的 GBIF 地理问题标记。
 GEO_ISSUES = [
     "ZERO_COORDINATE",
@@ -100,31 +89,28 @@ GEO_ISSUES = [
     "COUNTRY_COORDINATE_MISMATCH",
 ]
 
-# 用户可配置：项目根目录，默认取本脚本上级目录的上级目录。
-PROJECT_ROOT = Path(__file__).resolve().parent.parent
-
-# 用户可配置：项目数据目录。
-DATA_DIR = PROJECT_ROOT / "data"
-
-# 用户可配置：下载结果输出目录。
-OUTPUT_DIR = DATA_DIR / "GBIF_download"
-
-# 用户可配置：ISO 3166-1 alpha-2 国家代码表路径。
-ISO_COUNTRY_CSV = DATA_DIR / "ISO_3166-1_alpha-2.csv"
-
-# 用户可配置：日志目录。
-LOG_DIR = DATA_DIR / ".logs"
-
-# 用户可配置：本模块运行日志文件路径。
-LOG_FILE = LOG_DIR / "step3_download_aws.log"
-
-# 用户可配置：是否接受 0 行任务输出。
-ALLOW_EMPTY_OUTPUT = False
-
-# 用户可配置：最终替换前的临时 parquet 后缀。
-TEMP_OUTPUT_SUFFIX = ".tmp.parquet"
-
-# 用户可配置：输出 parquet 必须包含的列名。
+# 一般情况下不需要用户配置（高级/内部参数）
+PROJECT_ROOT = Path(__file__).resolve().parent.parent    # 项目根目录，默认取本脚本上级目录的上级目录
+DATA_DIR = PROJECT_ROOT / "data"                         # 项目数据目录
+OUTPUT_DIR = DATA_DIR / "GBIF_download"                  # 下载结果输出目录
+ISO_COUNTRY_CSV = DATA_DIR / "ISO_3166-1_alpha-2.csv"    # ISO 3166-1 alpha-2 国家代码表路径
+LOG_DIR = DATA_DIR / ".logs"                             # 日志目录
+LOG_FILE = LOG_DIR / "step3_download_aws.log"            # 本模块运行日志文件路径
+TEMP_OUTPUT_SUFFIX = ".tmp.parquet"                      # 最终替换前的临时 parquet 后缀
+REGION = "ap-southeast-2"                                # GBIF 开放数据 S3 区域
+BUCKET = "gbif-open-data-ap-southeast-2"                 # GBIF 开放数据 S3 bucket
+OCCURRENCE_PREFIX = "occurrence/"                        # GBIF occurrence 快照目录前缀
+HTTP_RETRIES = 30                                        # DuckDB HTTP 读取重试次数
+HTTP_RETRY_WAIT_MS = 1000                                # DuckDB HTTP 重试初始等待时间（毫秒）
+HTTP_RETRY_BACKOFF = 2                                   # DuckDB HTTP 重试退避倍数
+HTTP_TIMEOUT_SECONDS = 60 * 6                            # DuckDB HTTP 请求超时时间（秒）
+QUERY_WALL_TIMEOUT_SECONDS = 60 * 60 * 2                 # 单个 DuckDB 查询的墙钟超时时间（秒）
+QUERY_RETRY_ATTEMPTS = 10                                # 单个查询失败后的 tenacity 重试次数
+QUERY_RETRY_MULTIPLIER = 1                               # 查询重试指数退避乘数
+QUERY_RETRY_MIN_SECONDS = 60                             # 查询重试最短等待时间（秒）
+QUERY_RETRY_MAX_SECONDS = 300                            # 查询重试最长等待时间（秒）
+DATE_PATTERN = re.compile(r"^\d{4}-\d{2}-\d{2}$")        # 日期格式校验：YYYY-MM-DD
+# 一般不需要用户调整：输出 parquet 必须包含的列名。
 EXPECTED_OUTPUT_COLUMNS = [
     "specieskey",
     "countryCode",
@@ -143,59 +129,6 @@ EXPECTED_OUTPUT_COLUMNS = [
     "month",
     "day",
 ]
-
-# 用户可配置：GBIF 开放数据 S3 区域。
-REGION = "ap-southeast-2"
-
-# 用户可配置：GBIF 开放数据 S3 bucket。
-BUCKET = "gbif-open-data-ap-southeast-2"
-
-# 用户可配置：GBIF occurrence 快照目录前缀。
-OCCURRENCE_PREFIX = "occurrence/"
-
-# 用户可配置：固定快照日期，格式为 YYYY-MM-DD；None 表示自动检测最新快照。
-SNAPSHOT_DATE: str | None = None
-
-# 用户可配置：DuckDB 并发线程数。
-THREADS = 16
-
-# 用户可配置：DuckDB 内存限制。
-MEMORY_LIMIT = "12GB"
-
-# 用户可配置：是否启用本地代理。
-USE_PROXY = True
-
-# 用户可配置：本地代理 URL。
-PROXY_URL = "http://localhost:7890"
-
-# 用户可配置：DuckDB HTTP 读取重试次数。
-HTTP_RETRIES = 30
-
-# 用户可配置：DuckDB HTTP 重试初始等待时间，单位毫秒。
-HTTP_RETRY_WAIT_MS = 1000
-
-# 用户可配置：DuckDB HTTP 重试退避倍数。
-HTTP_RETRY_BACKOFF = 2
-
-# 用户可配置：DuckDB HTTP 请求超时时间，单位秒。
-HTTP_TIMEOUT_SECONDS = 60 * 6
-
-# 用户可配置：单个 DuckDB 查询的墙钟超时时间，单位秒。
-QUERY_WALL_TIMEOUT_SECONDS = 60 * 60 * 2
-
-# 用户可配置：单个查询失败后的 tenacity 重试次数。
-QUERY_RETRY_ATTEMPTS = 10
-
-# 用户可配置：查询重试指数退避的乘数。
-QUERY_RETRY_MULTIPLIER = 1
-
-# 用户可配置：查询重试最短等待时间，单位秒。
-QUERY_RETRY_MIN_SECONDS = 60
-
-# 用户可配置：查询重试最长等待时间，单位秒。
-QUERY_RETRY_MAX_SECONDS = 300
-
-DATE_PATTERN = re.compile(r"^\d{4}-\d{2}-\d{2}$")
 
 
 def _sql_quote(value: str) -> str:
