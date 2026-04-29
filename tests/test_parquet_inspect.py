@@ -4,7 +4,7 @@ import pandas as pd
 
 
 def main() -> None:
-    parquet_path = Path("data/GBIF_after_GEE/")
+    parquet_path = Path("data/GBIF_download_v2/global_2020.parquet")
     df = pd.read_parquet(parquet_path)
     print(df)
     df.dropna(inplace=True)
