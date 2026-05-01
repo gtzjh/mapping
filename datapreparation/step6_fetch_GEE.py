@@ -20,8 +20,11 @@
 # 重要说明：
 #   progress 以 chunk_id 为断点键；chunk_id 由 year、UTM 分区、纬度桶和组内切片序号组成。
 # 
-#   **通常不会影响已有进度的设置**：在 YEAR_LIST 中追加新年份、调整 MAX_WORKERS、TILE_SCALE、BATCH_FLUSH_CHUNKS 
-#   或日志详细程度；已有 completed chunk 会在输出 parquet 存在且 schema 匹配时跳过。
+#   **通常不会影响已有进度的设置**：
+#    - 在 YEAR_LIST 中追加新年份
+#    - 调整 MAX_WORKERS、TILE_SCALE、BATCH_FLUSH_CHUNKS 
+#    - 日志详细程度；
+#    已有 completed chunk 会在输出 parquet 存在且 schema 匹配时跳过。
 # 
 #   **会导致已有进度失效或大量重跑的修改**：改变 INPUT_PATH/PARQUET_FILE_PATTERN 指向的数据内容、
 #   CHUNK_SIZE、LAT_BIN_DEGREES、UTM_LATITUDE_MIN/UTM_LATITUDE_MAX、INDEX/YEAR/LATITUDE/LONGITUDE 列含义、
@@ -99,10 +102,10 @@ CHUNK_SIZE = 5000
 BATCH_FLUSH_CHUNKS = 100
 
 # 并行线程数。
-MAX_WORKERS = 10
+MAX_WORKERS = 3
 
 # 传给 GEE sampleRegions 的 tileScale 参数。
-TILE_SCALE = 2
+TILE_SCALE = 4
 
 # 按纬度分桶切 chunk 的步长（单位：度）。
 LAT_BIN_DEGREES = 10.0

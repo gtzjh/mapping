@@ -5,7 +5,7 @@
 # 流程
 #   1. 遍历 data/GBIF_clean/*.parquet，每个文件单独打开 DuckDB 连接。
 #   2. 校验输入列，按 DATA_SCHEMA 指定的输出列名、顺序和类型转换。
-#   3. 用 data/GISData/regions/ISO3166A2_4326.shp 做空间匹配，并校验 countryCode。
+#   3. 用 data/GISData/regions/ISO3166A2_4326.shp 做空间匹配，提出不在陆地范围内的点，并提出国家代码与实际所在国家不符的点
 #   4. 基于行内容生成字符串 id，再用 DuckDB COPY 写入 data/GBIF_format/[input_name].parquet。
 #
 # 注意

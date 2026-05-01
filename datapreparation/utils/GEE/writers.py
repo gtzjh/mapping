@@ -1,15 +1,18 @@
 # 本模块用于集中 step6 GEE 结果数据落盘。
-# 核心流程：后台消费 chunk 结果队列，按输出 schema 校验并合并结果后写出 parquet。
-# 参考文档：PyArrow parquet writer、Queue、Thread。
+# 核心流程：后台消费 chunk 结果队列，按输出 schema 校验并合并结果后先写出临时 parquet，
+#          再按实际文件字节计算 SHA256，并用 hash 命名最终 parquet。
+# 参考文档：PyArrow parquet writer、hashlib、Queue、Thread。
 # 输入：主流程传入的输出目录、输出 schema、批量 flush 大小、progress 回调和 ChunkResult 兼容对象。
-# 输出：parquet 结果文件；progress CSV 由主流程通过回调自行写入。
-# 可配置参数：Step6BatchWriter 的 output_dir、output_schema 与 batch_flush_chunks。
+# 输出：以文件字节 SHA256 命名的 parquet 结果文件；progress CSV 由主流程通过回调自行写入。
+# 可配置参数：Step6BatchWriter 的 output_dir、output_schema 与 batch_flush_chunks；
+#            本模块内的 FILE_HASH_CHUNK_BYTES 控制文件 hash 的流式读取块大小。
 # 注意：默认路径、progress 日志文件和主流程日志配置仍由 step6_fetch_GEE.py 管理。
 
 from __future__ import annotations
 
 import hashlib
 import logging
+import uuid
 from collections.abc import Callable
 from collections.abc import Mapping
 from pathlib import Path
@@ -20,11 +23,22 @@ from typing import Protocol
 import pandas as pd
 
 from .schema import (
-    dataframe_to_arrow_ipc_bytes,
     normalize_output_schema,
+    parquet_schema_matches,
     prepare_dataframe_for_output_schema,
     write_dataframe_to_parquet,
 )
+
+
+# 计算输出文件 SHA256 时每次读取的字节数，默认 1 MiB。
+FILE_HASH_CHUNK_BYTES = 1024 * 1024
+
+# 临时 parquet 文件名格式，隐藏文件避免被正常 parquet glob 误读。
+TEMP_PARQUET_PREFIX = ".step6-"
+TEMP_PARQUET_SUFFIX = ".parquet.tmp"
+
+# 最终 parquet 文件扩展名。
+PARQUET_SUFFIX = ".parquet"
 
 
 class ChunkResultLike(Protocol):
@@ -43,39 +57,76 @@ ProgressCallback = Callable[
 ]
 
 
-def compute_dataframe_sha1(
-    df: pd.DataFrame,
-    output_schema: Mapping[str, object] | None = None,
+def compute_file_sha256(
+    file_path: Path,
+    chunk_size: int = FILE_HASH_CHUNK_BYTES,
 ) -> str:
-    """基于 DataFrame 当前内容计算稳定的 SHA1。"""
-
-    hasher = hashlib.sha1()
-    if output_schema is not None:
-        hasher.update(dataframe_to_arrow_ipc_bytes(df, output_schema))
-        return hasher.hexdigest()
-
-    hasher.update(f"rows={len(df)};cols={len(df.columns)}".encode("utf-8"))
-    hasher.update(b"\x00")
-
-    for column_name, dtype in zip(df.columns, df.dtypes.astype(str), strict=False):
-        hasher.update(str(column_name).encode("utf-8"))
-        hasher.update(b"\x1f")
-        hasher.update(str(dtype).encode("utf-8"))
-        hasher.update(b"\x1e")
-
-    row_hashes = pd.util.hash_pandas_object(df, index=False, categorize=False)
-    hasher.update(row_hashes.to_numpy(dtype="uint64", copy=False).tobytes())
+    """基于文件实际字节计算 SHA256。"""
+    assert chunk_size > 0, f"chunk_size 必须为正整数: {chunk_size}"
+    hasher = hashlib.sha256()
+    with file_path.open("rb") as file:
+        for chunk in iter(lambda: file.read(chunk_size), b""):
+            hasher.update(chunk)
     return hasher.hexdigest()
 
 
-def build_output_file_path(
-    output_dir: Path,
-    df: pd.DataFrame,
-    output_schema: Mapping[str, object] | None = None,
-) -> Path:
-    """为即将写出的 DataFrame 构造基于内容哈希的 parquet 路径。"""
+def build_temporary_parquet_path(output_dir: Path) -> Path:
+    """构造同目录临时 parquet 路径。"""
+    return output_dir / f"{TEMP_PARQUET_PREFIX}{uuid.uuid4().hex}{TEMP_PARQUET_SUFFIX}"
 
-    return output_dir / f"{compute_dataframe_sha1(df, output_schema)}.parquet"
+
+def build_hashed_parquet_path(output_dir: Path, file_hash: str) -> Path:
+    """基于文件 hash 构造最终 parquet 路径。"""
+    normalized_hash = file_hash.strip().lower()
+    assert normalized_hash, "file_hash 不能为空"
+    return output_dir / f"{normalized_hash}{PARQUET_SUFFIX}"
+
+
+def _validate_hashed_parquet_file(
+    output_path: Path,
+    expected_hash: str,
+    output_schema: Mapping[str, object],
+) -> None:
+    """校验 hash 命名 parquet 文件的字节 hash 与 schema。"""
+    actual_hash = compute_file_sha256(output_path)
+    if actual_hash != expected_hash:
+        raise ValueError(
+            "parquet 文件名 hash 与实际文件 SHA256 不一致: "
+            f"file={output_path}, expected={expected_hash}, actual={actual_hash}"
+        )
+    if not parquet_schema_matches(output_path, output_schema):
+        raise ValueError(f"parquet 文件 schema 与 OUTPUT_SCHEMA 不一致: {output_path}")
+
+
+def write_dataframe_to_hashed_parquet(
+    df: pd.DataFrame,
+    output_dir: Path,
+    output_schema: Mapping[str, object],
+) -> Path:
+    """先写临时 parquet，再按实际文件字节 SHA256 命名最终文件。"""
+    output_dir.mkdir(parents=True, exist_ok=True)
+    temp_path = build_temporary_parquet_path(output_dir)
+
+    try:
+        # 先写临时文件，避免未完成 parquet 暴露为正式输出。
+        write_dataframe_to_parquet(df, temp_path, output_schema)
+        file_hash = compute_file_sha256(temp_path)
+        output_path = build_hashed_parquet_path(output_dir, file_hash)
+
+        # 同 hash 文件已存在时，验证字节 hash 和 schema 后复用。
+        if output_path.exists():
+            _validate_hashed_parquet_file(output_path, file_hash, output_schema)
+            temp_path.unlink()
+            return output_path
+
+        # 同目录切换为最终路径，随后校验最终文件。
+        temp_path.replace(output_path)
+        _validate_hashed_parquet_file(output_path, file_hash, output_schema)
+        return output_path
+    except Exception:
+        if temp_path.exists():
+            temp_path.unlink()
+        raise
 
 
 class Step6BatchWriter:
@@ -167,30 +218,17 @@ class Step6BatchWriter:
             output_file_path = self.output_dir / "uncomputed.parquet"
             try:
                 batch_df = pd.concat(buffered_frames, ignore_index=True)
-                output_file_path = build_output_file_path(
-                    self.output_dir,
+                output_file_path = write_dataframe_to_hashed_parquet(
                     batch_df,
+                    self.output_dir,
                     self.output_schema,
                 )
-                if not output_file_path.exists() or output_file_path.stat().st_size == 0:
-                    write_dataframe_to_parquet(
-                        batch_df,
-                        output_file_path,
-                        self.output_schema,
-                    )
-                    logging.info(
-                        "flush 成功: file=%s, chunk=%s, rows=%s",
-                        output_file_path.name,
-                        len(buffered_chunks),
-                        buffered_rows,
-                    )
-                else:
-                    logging.info(
-                        "flush 复用已存在文件: file=%s, chunk=%s, rows=%s",
-                        output_file_path.name,
-                        len(buffered_chunks),
-                        buffered_rows,
-                    )
+                logging.info(
+                    "flush 成功: file=%s, chunk=%s, rows=%s",
+                    output_file_path.name,
+                    len(buffered_chunks),
+                    buffered_rows,
+                )
                 output_file = str(output_file_path)
                 for chunk_result in buffered_chunks:
                     self._append_progress_row(
