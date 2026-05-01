@@ -521,18 +521,32 @@ combine_dataset_test_flags <- function(flag_tbl, pass_cols) {
 }
 
 build_undetermined_cd_round_summary <- function(dataset_id) {
-  # 构造与 CoordinateCleaner::cd_round(value = "dataset", test = "both") 兼容的未定结果。
+  # 构造 run_cd_round_by_dataset 需要的稳定摘要格式。
   data.frame(
     dataset = as.character(dataset_id),
-    lon.n.outliers = NA_integer_,
-    lon.n.regular.outliers = NA_integer_,
-    lon.regular.distance = NA_real_,
-    lon.flag = NA,
-    lat.n.outliers = NA_integer_,
-    lat.n.regular.outliers = NA_integer_,
-    lat.regular.distance = NA_real_,
-    lat.flag = NA,
     summary = NA
+  )
+}
+
+build_cd_round_summary <- function(result, dataset_id) {
+  # 将 CoordinateCleaner::cd_round 的输出收敛为稳定的两列摘要。
+  if (!is.data.frame(result) || nrow(result) != 1) {
+    return(build_undetermined_cd_round_summary(dataset_id))
+  }
+
+  summary_value <- NA
+  if ("summary" %in% names(result)) {
+    summary_value <- as.logical(result[["summary"]][1])
+  }
+
+  dataset_value <- dataset_id
+  if ("dataset" %in% names(result) && !is.na(result[["dataset"]][1])) {
+    dataset_value <- as.character(result[["dataset"]][1])
+  }
+
+  data.frame(
+    dataset = dataset_value,
+    summary = summary_value
   )
 }
 
@@ -571,7 +585,7 @@ run_cd_round_single_dataset <- function(data, lon, lat, dataset_col) {
     return(build_undetermined_cd_round_summary(dataset_id))
   }
 
-  result
+  build_cd_round_summary(result, dataset_id)
 }
 
 run_cd_round_by_dataset <- function(data, lon, lat, dataset_col) {
