@@ -28,6 +28,7 @@
 # - MAX_UNCERTAINTY 固定为 10m，不再修改
 # - IUCN检查不做，因为发现没有用
 # - cc_sea 和 cc_coun 不做，将会在 step5_format 模块中以更高效率的方式完成
+# - cd_round 若遇到底层 quantile/NaN 缺陷，会将对应 datasetKey 标为未定并保留记录
 # - 空间稀疏化已放弃，因内存占用太高
 # =================================================================================================
 
@@ -517,6 +518,80 @@ combine_dataset_test_flags <- function(flag_tbl, pass_cols) {
       }
     ) |>
     dplyr::ungroup()
+}
+
+build_undetermined_cd_round_summary <- function(dataset_id) {
+  # 构造与 CoordinateCleaner::cd_round(value = "dataset", test = "both") 兼容的未定结果。
+  data.frame(
+    dataset = as.character(dataset_id),
+    lon.n.outliers = NA_integer_,
+    lon.n.regular.outliers = NA_integer_,
+    lon.regular.distance = NA_real_,
+    lon.flag = NA,
+    lat.n.outliers = NA_integer_,
+    lat.n.regular.outliers = NA_integer_,
+    lat.regular.distance = NA_real_,
+    lat.flag = NA,
+    summary = NA
+  )
+}
+
+run_cd_round_single_dataset <- function(data, lon, lat, dataset_col) {
+  # 单个 datasetKey 运行 cd_round，避免一个异常数据集终止全年处理。
+  dataset_id <- unique(as.character(data[[dataset_col]]))
+  if (length(dataset_id) != 1) {
+    stop("run_cd_round_single_dataset requires exactly one datasetKey.")
+  }
+
+  # 捕获 CoordinateCleaner 3.0.1 在退化坐标分布上可能触发的 quantile/NaN 错误。
+  result <- tryCatch(
+    CoordinateCleaner::cd_round(
+      x = data,
+      lon = lon,
+      lat = lat,
+      ds = dataset_col,
+      value = "dataset",
+      graphs = FALSE,
+      verbose = FALSE
+    ),
+    error = function(err) {
+      error_message <- conditionMessage(err)
+      log_warn(
+        "CoordinateCleaner::cd_round failed for datasetKey {dataset_id}; preserving rows as undetermined. Error: {error_message}"
+      )
+      build_undetermined_cd_round_summary(dataset_id)
+    }
+  )
+
+  # 非标准输出也按未定处理，保证下游合并逻辑稳定。
+  if (!is.data.frame(result) || nrow(result) != 1) {
+    log_warn(
+      "CoordinateCleaner::cd_round returned a non-standard summary for datasetKey {dataset_id}; preserving rows as undetermined."
+    )
+    return(build_undetermined_cd_round_summary(dataset_id))
+  }
+
+  result
+}
+
+run_cd_round_by_dataset <- function(data, lon, lat, dataset_col) {
+  # 按 datasetKey 拆分后逐个运行 cd_round，以隔离 CoordinateCleaner 内部异常。
+  dataset_splits <- split(
+    x = data,
+    f = data[[dataset_col]],
+    drop = TRUE
+  )
+
+  # 汇总所有 datasetKey 的周期性检查结果。
+  summaries <- lapply(
+    dataset_splits,
+    run_cd_round_single_dataset,
+    lon = lon,
+    lat = lat,
+    dataset_col = dataset_col
+  )
+
+  do.call("rbind.data.frame", summaries)
 }
 
 write_parquet_safely <- function(df, path) {
@@ -1068,14 +1143,11 @@ run_dataset_check <- function(
       ) |>
       as.data.frame()
 
-    periodicity_summary <- CoordinateCleaner::cd_round(
-      x = periodicity_input,
+    periodicity_summary <- run_cd_round_by_dataset(
+      data = periodicity_input,
       lon = lon,
       lat = lat,
-      ds = dataset_col,
-      value = "dataset",
-      graphs = FALSE,
-      verbose = FALSE
+      dataset_col = dataset_col
     )
 
     periodicity_flags <- dataset_summary_to_flags(
