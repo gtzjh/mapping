@@ -36,7 +36,7 @@ conda activate <你的环境名>
 
 ### R
 
-`step4_clean.R`、`step4_spThin.R` 依赖 `CoordinateCleaner`、`arrow`、`tidyverse`、`spThin`、`checkmate`、`logger` 等 R 包。仓库内有 `renv.lock`，建议按本机 R 环境恢复。
+`step4_clean.R`、`step8_spThin.R` 依赖 `CoordinateCleaner`、`arrow`、`tidyverse`、`spThin`、`checkmate`、`logger` 等 R 包。仓库内有 `renv.lock`，建议按本机 R 环境恢复。
 
 ### 外部服务
 
@@ -113,16 +113,17 @@ python datapreparation/step3_download_aws.py
 Rscript datapreparation/step4_clean.R
 ```
 
-### Step4b: 空间稀疏化（可选）
+### Step8: GEE 后空间稀疏化
 
-- 脚本：`step4_spThin.R`
-- 输入：`data/GBIF_clean/global_[year].parquet`
-- 输出：`data/GBIF_thinned/global_[year].parquet`
+- 脚本：`step8_spThin.R`
+- 输入：`data/GBIF_after_GEE/*.parquet`
+- 输出：`data/GBIF_spThin/*.parquet`
+- 说明：每个输入文件内部按物种记录数排序，仅对前 1% 物种串行执行 `spThin`；重复坐标先折叠为一条代表记录。
 
 运行：
 
 ```bash
-Rscript datapreparation/step4_spThin.R
+Rscript datapreparation/step8_spThin.R
 ```
 
 ### Step5: 格式化与稳定 ID
