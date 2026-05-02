@@ -113,19 +113,6 @@ python datapreparation/step3_download_aws.py
 Rscript datapreparation/step4_clean.R
 ```
 
-### Step8: GEE 后空间稀疏化
-
-- 脚本：`step8_spThin.R`
-- 输入：`data/GBIF_after_GEE/*.parquet`
-- 输出：`data/GBIF_spThin/*.parquet`
-- 说明：每个输入文件内部按物种记录数排序，仅对前 1% 物种串行执行 `spThin`；重复坐标先折叠为一条代表记录。
-
-运行：
-
-```bash
-Rscript datapreparation/step8_spThin.R
-```
-
 ### Step5: 格式化与稳定 ID
 
 - 脚本：`step5_format.py`
@@ -149,6 +136,31 @@ python datapreparation/step5_format.py
 
 ```bash
 python datapreparation/step6_fetch_GEE.py
+```
+
+### Step7: GEE 结果质量筛选与合并
+
+- 脚本：`step7_after_GEE.py`
+- 输入：`data/GEE/*.parquet`、`data/GBIF_format/*.parquet`
+- 输出：`data/GBIF_after_GEE/*.parquet`
+
+运行：
+
+```bash
+python datapreparation/step7_after_GEE.py
+```
+
+### Step8: GEE 后空间稀疏化
+
+- 脚本：`step8_spThin.R`
+- 输入：`data/GBIF_after_GEE/*.parquet`
+- 输出：`data/GBIF_spThin/*.parquet`
+- 说明：每个输入文件内部按物种记录数排序，仅对前 1% 物种串行执行 `spThin`；重复坐标先折叠为一条代表记录。
+
+运行：
+
+```bash
+Rscript datapreparation/step8_spThin.R
 ```
 
 ---
