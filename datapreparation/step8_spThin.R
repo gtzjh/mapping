@@ -24,7 +24,7 @@
 #   随机种子，以及 species/经纬度/内部行号列名。
 #
 # 重要说明：
-#   本文件当前仅提供模块骨架和纯辅助函数；主处理逻辑将在后续任务补齐。
+#   本文件提供 step8 模块骨架、物种选择、重复坐标折叠、spThin 调用和文件内数据重组辅助函数。
 #   .step8_row_id 是内部稳定行号列，折叠重复坐标时用于确定代表记录。
 # =================================================================================================
 
@@ -168,6 +168,158 @@ run_spthin <- function(
     write.log.file = FALSE,
     verbose = verbose
   )[[1]]
+}
+
+pick_thinned_representatives <- function(representatives, thinned_coordinates, lon_col, lat_col) {
+  if (nrow(thinned_coordinates) == 0) {
+    return(representatives[0, , drop = FALSE])
+  }
+
+  # spThin 通常返回 Longitude/Latitude；兼容已重命名经纬度列以便测试注入。
+  coordinate_columns <- c("Longitude", "Latitude")
+  if (!all(coordinate_columns %in% names(thinned_coordinates))) {
+    coordinate_columns <- c(lon_col, lat_col)
+  }
+  validate_required_columns(thinned_coordinates, coordinate_columns)
+
+  # 仅用唯一坐标回连代表记录，避免 spThin 返回重复坐标导致重复行。
+  coordinate_lookup <- thinned_coordinates |>
+    dplyr::select(
+      Longitude = dplyr::all_of(coordinate_columns[[1]]),
+      Latitude = dplyr::all_of(coordinate_columns[[2]])
+    ) |>
+    dplyr::distinct() |>
+    dplyr::rename(
+      "{lon_col}" := Longitude,
+      "{lat_col}" := Latitude
+    )
+
+  dplyr::inner_join(representatives, coordinate_lookup, by = c(lon_col, lat_col))
+}
+
+process_species_data <- function(
+  species_data,
+  species_name,
+  species_col,
+  lat_col,
+  lon_col,
+  thin_distance_km = THIN_DISTANCE_KM,
+  reps = THIN_REPS,
+  thin_runner = run_spthin,
+  log_function = log_step8
+) {
+  input_rows <- nrow(species_data)
+
+  # 先折叠同物种精确重复坐标，保留每个坐标最早出现的代表记录。
+  collapsed <- collapse_duplicate_coordinates(
+    species_data,
+    lon_col = lon_col,
+    lat_col = lat_col,
+    species_col = species_col
+  )
+  representatives <- collapsed$representatives
+  duplicate_deleted <- nrow(collapsed$duplicates)
+
+  # 代表记录少于 2 条时 spThin 没有可稀疏化空间，直接保留代表记录。
+  if (nrow(representatives) < 2L) {
+    kept_data <- representatives
+    spthin_deleted <- 0L
+  } else {
+    thinned_coordinates <- thin_runner(
+      representatives,
+      species_col = species_col,
+      lat_col = lat_col,
+      lon_col = lon_col,
+      thin_distance_km = thin_distance_km,
+      reps = reps
+    )
+    kept_data <- pick_thinned_representatives(
+      representatives,
+      thinned_coordinates,
+      lon_col = lon_col,
+      lat_col = lat_col
+    )
+    spthin_deleted <- nrow(representatives) - nrow(kept_data)
+  }
+
+  # 汇总删除数量和比例，供文件级处理统计与日志追踪。
+  deleted_rows <- as.integer(duplicate_deleted + spthin_deleted)
+  delete_ratio <- if (input_rows == 0) {
+    0
+  } else {
+    deleted_rows / input_rows
+  }
+  log_function(glue::glue(
+    "species={species_name} input_rows={input_rows} duplicate_deleted={duplicate_deleted} ",
+    "spthin_deleted={spthin_deleted} total_deleted={deleted_rows} ",
+    "delete_ratio={round(delete_ratio * 100, 2)}%"
+  ))
+
+  list(
+    data = kept_data,
+    input_rows = input_rows,
+    deleted_rows = deleted_rows,
+    delete_ratio = delete_ratio
+  )
+}
+
+process_file_data <- function(
+  data,
+  selected_species = NULL,
+  species_col,
+  lat_col,
+  lon_col,
+  thin_distance_km = THIN_DISTANCE_KM,
+  reps = THIN_REPS,
+  thin_runner = run_spthin,
+  log_function = log_step8,
+  target_species = NULL
+) {
+  if (is.null(selected_species) && !is.null(target_species)) {
+    selected_species <- target_species
+  }
+  selected_species <- as.character(selected_species)
+
+  # 校验输入字段，并添加内部行号用于处理后恢复文件原始顺序。
+  validate_required_columns(data, c(species_col, lat_col, lon_col))
+  data_with_row_id <- data |>
+    dplyr::mutate("{INTERNAL_ROW_ID_COL}" := dplyr::row_number())
+
+  # 显式保留 NA 物种和非目标物种，避免 dplyr 过滤时把 NA 当作未知条件丢弃。
+  selected_rows <- data_with_row_id |>
+    dplyr::filter(!is.na(.data[[species_col]]) & .data[[species_col]] %in% selected_species)
+  unchanged_rows <- data_with_row_id |>
+    dplyr::filter(is.na(.data[[species_col]]) | !(.data[[species_col]] %in% selected_species))
+
+  # 按物种串行处理，便于日志定位并保持可重复的文件内重组行为。
+  selected_species_present <- selected_rows |>
+    dplyr::distinct(.data[[species_col]]) |>
+    dplyr::pull(.data[[species_col]]) |>
+    as.character()
+  processed_species <- lapply(selected_species_present, function(current_species) {
+    species_rows <- selected_rows |>
+      dplyr::filter(.data[[species_col]] == current_species)
+    process_species_data(
+      species_rows,
+      species_name = current_species,
+      species_col = species_col,
+      lat_col = lat_col,
+      lon_col = lon_col,
+      thin_distance_km = thin_distance_km,
+      reps = reps,
+      thin_runner = thin_runner,
+      log_function = log_function
+    )
+  })
+
+  # 合并未处理行和已处理行，按内部行号恢复顺序后删除内部列。
+  processed_rows <- dplyr::bind_rows(lapply(processed_species, `[[`, "data"))
+  output_data <- dplyr::bind_rows(unchanged_rows, processed_rows) |>
+    dplyr::arrange(.data[[INTERNAL_ROW_ID_COL]]) |>
+    dplyr::select(-dplyr::all_of(INTERNAL_ROW_ID_COL))
+  deleted_rows <- nrow(data) - nrow(output_data)
+
+  list(data = output_data, deleted_rows = as.integer(deleted_rows))
 }
 
 run_step8_spthin <- function() {
