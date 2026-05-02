@@ -155,8 +155,8 @@ run_spthin <- function(
   reps,
   verbose = FALSE
 ) {
-  # 仅封装 spThin 调用参数，实际输入契约由调用方在主流程中控制。
-  spThin::thin(
+  # 运行 spThin 的多次重复，并从返回列表中选择保留记录数最多的一次。
+  thinned_results <- spThin::thin(
     loc.data = data,
     spec.col = species_col,
     lat.col = lat_col,
@@ -167,7 +167,13 @@ run_spthin <- function(
     write.files = FALSE,
     write.log.file = FALSE,
     verbose = verbose
-  )[[1]]
+  )
+  if (length(thinned_results) == 0L) {
+    return(data.frame(Longitude = numeric(), Latitude = numeric()))
+  }
+
+  kept_counts <- vapply(thinned_results, nrow, integer(1L))
+  thinned_results[[which.max(kept_counts)]]
 }
 
 pick_thinned_representatives <- function(representatives, thinned_coordinates, lon_col, lat_col) {
@@ -300,19 +306,26 @@ process_file_data <- function(
     dplyr::pull(.data[[species_col]]) |>
     as.character()
   processed_species <- lapply(selected_species_present, function(current_species) {
-    species_rows <- selected_rows |>
-      dplyr::filter(.data[[species_col]] == current_species)
-    process_species_data(
-      species_rows,
-      species_name = current_species,
-      species_col = species_col,
-      lat_col = lat_col,
-      lon_col = lon_col,
-      thin_distance_km = thin_distance_km,
-      reps = reps,
-      thin_runner = thin_runner,
-      log_function = log_function
-    )
+    tryCatch({
+      species_rows <- selected_rows |>
+        dplyr::filter(.data[[species_col]] == current_species)
+      process_species_data(
+        species_rows,
+        species_name = current_species,
+        species_col = species_col,
+        lat_col = lat_col,
+        lon_col = lon_col,
+        thin_distance_km = thin_distance_km,
+        reps = reps,
+        thin_runner = thin_runner,
+        log_function = log_function
+      )
+    }, error = function(error) {
+      log_function(glue::glue(
+        "species={current_species} status=error message={conditionMessage(error)}"
+      ))
+      stop(glue::glue("Failed to process species {current_species}: {conditionMessage(error)}"))
+    })
   })
 
   # 合并未处理行和已处理行，按内部行号恢复顺序后删除内部列。
