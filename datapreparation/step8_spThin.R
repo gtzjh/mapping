@@ -24,7 +24,7 @@
 #   随机种子，以及 species/经纬度/内部行号列名。
 #
 # 重要说明：
-#   本文件提供 step8 模块骨架、物种选择、重复坐标折叠、spThin 调用和文件内数据重组辅助函数。
+#   本文件提供 step8 文件工作流、物种选择、重复坐标折叠、spThin 调用和文件内数据重组辅助函数。
 #   .step8_row_id 是内部稳定行号列，折叠重复坐标时用于确定代表记录。
 # =================================================================================================
 
@@ -282,6 +282,9 @@ process_file_data <- function(
 
   # 校验输入字段，并添加内部行号用于处理后恢复文件原始顺序。
   validate_required_columns(data, c(species_col, lat_col, lon_col))
+  if (INTERNAL_ROW_ID_COL %in% names(data)) {
+    stop(glue::glue("Input data already contains reserved internal column: {INTERNAL_ROW_ID_COL}"))
+  }
   data_with_row_id <- data |>
     dplyr::mutate("{INTERNAL_ROW_ID_COL}" := dplyr::row_number())
 
@@ -322,8 +325,140 @@ process_file_data <- function(
   list(data = output_data, deleted_rows = as.integer(deleted_rows))
 }
 
+list_input_files <- function(input_dir = INPUT_DIR, parquet_file_pattern = PARQUET_FILE_PATTERN) {
+  if (!dir.exists(input_dir)) {
+    stop(glue::glue("Input directory does not exist: {input_dir}"))
+  }
+
+  # Restrict discovery to the configured top-level parquet files and keep order stable.
+  input_files <- list.files(
+    input_dir,
+    pattern = parquet_file_pattern,
+    full.names = TRUE,
+    recursive = FALSE
+  ) |>
+    sort()
+
+  if (length(input_files) == 0L) {
+    stop(glue::glue(
+      "No input parquet files found in {input_dir} matching pattern {parquet_file_pattern}"
+    ))
+  }
+
+  input_files
+}
+
+build_output_path <- function(input_file, output_dir = OUTPUT_DIR) {
+  file.path(output_dir, basename(input_file))
+}
+
+write_parquet_atomic <- function(data, output_file) {
+  output_dir <- dirname(output_file)
+  temp_file <- file.path(
+    output_dir,
+    glue::glue(".{basename(output_file)}.{Sys.getpid()}.tmp.parquet")
+  )
+
+  # Write in the destination directory so rename is atomic on the same filesystem.
+  dir.create(output_dir, showWarnings = FALSE, recursive = TRUE)
+  if (file.exists(temp_file)) {
+    file.remove(temp_file)
+  }
+
+  arrow::write_parquet(data, temp_file)
+  if (!file.rename(temp_file, output_file)) {
+    if (file.exists(temp_file)) {
+      file.remove(temp_file)
+    }
+    stop(glue::glue("Failed to move temporary parquet file to output path: {output_file}"))
+  }
+
+  invisible(output_file)
+}
+
+process_input_file <- function(
+  input_file,
+  output_dir = OUTPUT_DIR,
+  top_species_fraction = TOP_SPECIES_FRACTION,
+  thin_distance_km = THIN_DISTANCE_KM,
+  reps = THIN_REPS
+) {
+  log_step8(glue::glue("start_file input_file={input_file}"))
+
+  # Read and validate the annual parquet before selecting the file-level target species.
+  input_data <- arrow::read_parquet(input_file) |>
+    as.data.frame()
+  validate_required_columns(input_data, c(SPECIES_COL, LAT_COL, LON_COL))
+
+  species_count <- input_data |>
+    dplyr::filter(!is.na(.data[[SPECIES_COL]])) |>
+    dplyr::distinct(.data[[SPECIES_COL]]) |>
+    nrow()
+  selected_species <- select_top_species(
+    input_data,
+    species_col = SPECIES_COL,
+    top_fraction = top_species_fraction
+  )
+  log_step8(glue::glue(
+    "file_input input_file={input_file} input_rows={nrow(input_data)} ",
+    "species_count={species_count} selected_species_count={length(selected_species)}"
+  ))
+
+  # Process selected high-record species and persist the result using the input basename.
+  processed_result <- process_file_data(
+    input_data,
+    selected_species = selected_species,
+    species_col = SPECIES_COL,
+    lat_col = LAT_COL,
+    lon_col = LON_COL,
+    thin_distance_km = thin_distance_km,
+    reps = reps
+  )
+  output_file <- build_output_path(input_file, output_dir = output_dir)
+  write_parquet_atomic(processed_result$data, output_file)
+
+  output_rows <- nrow(processed_result$data)
+  deletion_ratio <- if (nrow(input_data) == 0L) {
+    0
+  } else {
+    processed_result$deleted_rows / nrow(input_data)
+  }
+  log_step8(glue::glue(
+    "file_output input_file={input_file} output_rows={output_rows} ",
+    "deleted_rows={processed_result$deleted_rows} deletion_ratio={round(deletion_ratio * 100, 2)}% ",
+    "output_file={output_file}"
+  ))
+
+  invisible(processed_result)
+}
+
 run_step8_spthin <- function() {
-  log_step8("Start step8 spThin")
+  set.seed(RANDOM_SEED)
+
+  # Start each run with a fresh log file before writing the configuration summary.
+  dir.create(dirname(LOG_FILE), showWarnings = FALSE, recursive = TRUE)
+  if (file.exists(LOG_FILE)) {
+    unlink(LOG_FILE)
+  }
+  log_step8(glue::glue(
+    "config input_dir={INPUT_DIR} output_dir={OUTPUT_DIR} parquet_file_pattern={PARQUET_FILE_PATTERN} ",
+    "top_species_fraction={TOP_SPECIES_FRACTION} thin_distance_km={THIN_DISTANCE_KM} ",
+    "reps={THIN_REPS} random_seed={RANDOM_SEED}"
+  ))
+
+  # Discover and process each parquet serially to keep logs and random state reproducible.
+  input_files <- list_input_files()
+  log_step8(glue::glue("discovered_files count={length(input_files)}"))
+  results <- lapply(input_files, process_input_file)
+
+  total_deleted_rows <- sum(vapply(results, function(result) {
+    result$deleted_rows
+  }, integer(1L)))
+  log_step8(glue::glue(
+    "completed files_processed={length(results)} total_deleted_rows={total_deleted_rows}"
+  ))
+
+  invisible(results)
 }
 
 run_step8_spthin()
