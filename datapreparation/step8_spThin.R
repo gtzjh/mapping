@@ -77,6 +77,20 @@ validate_required_columns <- function(data, required_columns) {
 }
 
 select_top_species <- function(data, species_col, top_fraction = TOP_SPECIES_FRACTION) {
+  # 校验输入契约，避免静默选择错误列或无效比例。
+  validate_required_columns(data, species_col)
+  if (
+    !is.numeric(top_fraction) ||
+      length(top_fraction) != 1L ||
+      is.na(top_fraction) ||
+      !is.finite(top_fraction) ||
+      top_fraction <= 0 ||
+      top_fraction > 1
+  ) {
+    stop("top_fraction must be a numeric scalar greater than 0 and less than or equal to 1.")
+  }
+
+  # 统计非缺失物种记录数，并按记录数降序、物种名升序稳定排序。
   species_counts <- data |>
     dplyr::filter(!is.na(.data[[species_col]])) |>
     dplyr::count(.data[[species_col]], name = "record_count") |>
@@ -88,21 +102,39 @@ select_top_species <- function(data, species_col, top_fraction = TOP_SPECIES_FRA
   }
 
   top_n <- max(1L, ceiling(species_total * top_fraction))
+  # 返回按文件内记录数排名进入前 top_fraction 的物种名。
   species_counts |>
     dplyr::slice_head(n = top_n) |>
     dplyr::pull(.data[[species_col]]) |>
     as.character()
 }
 
-collapse_duplicate_coordinates <- function(data, lon_col, lat_col) {
+collapse_duplicate_coordinates <- function(
+  data,
+  lon_col,
+  lat_col,
+  species_col = SPECIES_COL,
+  row_id_col = INTERNAL_ROW_ID_COL
+) {
   coord_rank_col <- ".step8_coord_rank"
 
+  # 校验必需列，并在存在 species 列时确保调用方按单物种分组处理。
+  validate_required_columns(data, c(lon_col, lat_col, row_id_col))
+  if (species_col %in% names(data)) {
+    species_values <- unique(data[[species_col]][!is.na(data[[species_col]])])
+    if (length(species_values) > 1L) {
+      stop("collapse_duplicate_coordinates expects one species at a time; multiple non-NA species found.")
+    }
+  }
+
+  # 使用稳定行号排序后，仅按精确经纬度折叠单物种数据。
   ranked_data <- data |>
-    dplyr::arrange(.data[[INTERNAL_ROW_ID_COL]]) |>
+    dplyr::arrange(.data[[row_id_col]]) |>
     dplyr::group_by(.data[[lon_col]], .data[[lat_col]]) |>
     dplyr::mutate("{coord_rank_col}" := dplyr::row_number()) |>
     dplyr::ungroup()
 
+  # rank 1 是代表记录，rank > 1 是被同坐标折叠的重复记录。
   representatives <- ranked_data |>
     dplyr::filter(.data[[coord_rank_col]] == 1L) |>
     dplyr::select(-dplyr::all_of(coord_rank_col))
@@ -123,6 +155,7 @@ run_spthin <- function(
   reps,
   verbose = FALSE
 ) {
+  # 仅封装 spThin 调用参数，实际输入契约由调用方在主流程中控制。
   spThin::thin(
     loc.data = data,
     spec.col = species_col,
