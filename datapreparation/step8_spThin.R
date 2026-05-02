@@ -365,13 +365,18 @@ write_parquet_atomic <- function(data, output_file) {
     file.remove(temp_file)
   }
 
-  arrow::write_parquet(data, temp_file)
-  if (!file.rename(temp_file, output_file)) {
+  # Clean partial temp output on either write failure or failed atomic rename.
+  tryCatch({
+    arrow::write_parquet(data, temp_file)
+    if (!file.rename(temp_file, output_file)) {
+      stop(glue::glue("Failed to move temporary parquet file to output path: {output_file}"))
+    }
+  }, error = function(error) {
     if (file.exists(temp_file)) {
       file.remove(temp_file)
     }
-    stop(glue::glue("Failed to move temporary parquet file to output path: {output_file}"))
-  }
+    stop(error)
+  })
 
   invisible(output_file)
 }
