@@ -23,11 +23,6 @@ If this file conflicts with higher-priority system or runtime instructions, the 
 - In R, avoid default CSV NA parsing that treats `"NA"` as missing for country code lookup tables; set `na.strings` explicitly so only true blanks or documented sentinels become missing.
 - Do not use generic `dropna()`, `na.omit()`, `complete.cases()`, or similar operations on country/region code columns without first confirming they will not remove valid `"NA"` country code values.
 
-## Coding Style
-
-- Use f-strings for all string output; do not use placeholder-based formatting such as `%` interpolation or `.format()`.
-- For any function body longer than 10 lines, add single-line comments that separate or explain distinct steps or functional blocks.
-
 ## `datapreparation/` Rules
 
 1. Modules in `datapreparation/` should be treated as independent preprocessing scripts by default. Except for the `step6*` series, do not rely on file-local variables from other modules.

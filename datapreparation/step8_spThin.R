@@ -40,7 +40,7 @@ INPUT_DIR <- "data/GBIF_format"            # 输入目录；默认读取 step7 �
 OUTPUT_DIR <- "data/GBIF_spThin"           # 输出目录；默认写入空间稀疏化后的 parquet 文件。
 LOG_FILE <- "data/.logs/step8_spThin.log"  # 日志文件路径；默认追加写入 step8 运行日志。
 PARQUET_FILE_PATTERN <- "\\.parquet$"      # 输入 parquet 文件匹配正则；默认匹配 .parquet 结尾文件。
-TOP_SPECIES_FRACTION <- 0.1                # 参与 spThin 的高记录数物种比例；默认取前 10%。
+TOP_SPECIES_FRACTION <- 0.01               # 参与 spThin 的高记录数物种比例；默认取前 1%。
 THIN_DISTANCE_KM <- 0.01                   # spThin 稀疏距离；单位为公里。
 THIN_REPS <- 10                            # spThin 重复次数；默认运行 10 次。
 MAX_DELETION_RATIO <- 0.5                  # 删除比例告警阈值；超过 50% 时发出 warning。
