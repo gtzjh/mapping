@@ -8,6 +8,8 @@ Results_mymodels/
 Results_autogluon/
 Results/
 
+.agents/
+
 tests/test_data
 
 # Byte-compiled / optimized / DLL files

@@ -7,7 +7,7 @@
 # 核心流程：
 #   1. 读取 data/GBIF_format 中匹配 .parquet 的文件。
 #   2. 校验 species、decimalLatitude、decimalLongitude 等必需字段。
-#   3. 选择记录数排名前 1% 的物种，折叠重复经纬度后调用 spThin 稀疏化。
+#   3. 选择记录数排名前 TOP_SPECIES_FRACTION（默认 10%）的物种，折叠重复经纬度后调用 spThin 稀疏化。
 #   4. 将稀疏化后的年度结果写入 data/GBIF_spThin，并记录日志。
 #
 # 参考文档：
@@ -21,38 +21,42 @@
 #
 # 可配置参数：
 #   输入/输出/日志路径、parquet 匹配模式、参与稀疏化的物种比例、稀疏距离、重复次数、
-#   随机种子，以及 species/经纬度/内部行号列名。
+#   删除告警阈值、随机种子，以及 species/经纬度/内部行号列名。
 #
 # 重要说明：
 #   本文件提供 step8 文件工作流、物种选择、重复坐标折叠、spThin 调用和文件内数据重组辅助函数。
 #   .step8_row_id 是内部稳定行号列，折叠重复坐标时用于确定代表记录。
+#   输出路径由 file.path(output_dir, basename(input_file)) 直接构造，无独立辅助函数。
 # =================================================================================================
 
 library(arrow)
 library(dplyr)
 library(glue)
+library(logger)
 library(spThin)
 
 
-INPUT_DIR <- "data/GBIF_format"         # 输入目录；默认读取 step7 输出的 parquet 文件。
+INPUT_DIR <- "data/GBIF_format"            # 输入目录；默认读取 step7 输出的 parquet 文件。
 OUTPUT_DIR <- "data/GBIF_spThin"           # 输出目录；默认写入空间稀疏化后的 parquet 文件。
 LOG_FILE <- "data/.logs/step8_spThin.log"  # 日志文件路径；默认追加写入 step8 运行日志。
 PARQUET_FILE_PATTERN <- "\\.parquet$"      # 输入 parquet 文件匹配正则；默认匹配 .parquet 结尾文件。
-TOP_SPECIES_FRACTION <- 0.01               # 参与 spThin 的高记录数物种比例；默认取前 1%。
+TOP_SPECIES_FRACTION <- 0.1                # 参与 spThin 的高记录数物种比例；默认取前 10%。
 THIN_DISTANCE_KM <- 0.01                   # spThin 稀疏距离；单位为公里。
 THIN_REPS <- 10                            # spThin 重复次数；默认运行 10 次。
+MAX_DELETION_RATIO <- 0.5                  # 删除比例告警阈值；超过 50% 时发出 warning。
 RANDOM_SEED <- 6                           # 随机种子；用于后续主流程控制可重复性。
 SPECIES_COL <- "species"                   # 物种列名
 LAT_COL <- "decimalLatitude"               # 纬度列名。
 LON_COL <- "decimalLongitude"              # 经度列名。
 INTERNAL_ROW_ID_COL <- ".step8_row_id"     # 内部稳定行号列名；用于重复坐标折叠和结果回连。
 
-log_step8 <- function(message_text, log_file = LOG_FILE) {
+setup_step8_logger <- function(log_file = LOG_FILE) {
   dir.create(dirname(log_file), showWarnings = FALSE, recursive = TRUE)
-  timestamped_message <- glue::glue("[{format(Sys.time(), '%Y-%m-%d %H:%M:%S')}] {message_text}")
-  message(timestamped_message)
-  cat(timestamped_message, "\n", file = log_file, append = TRUE)
-  invisible(as.character(timestamped_message))
+  log_appender(appender_tee(log_file))
+}
+
+log_step8 <- function(message_text, warn = FALSE) {
+  if (warn) log_warn(message_text) else log_info(message_text)
 }
 
 validate_required_columns <- function(data, required_columns) {
@@ -62,7 +66,7 @@ validate_required_columns <- function(data, required_columns) {
     stop(glue::glue("Missing required columns: {paste(missing_columns, collapse = ', ')}"))
   }
 
-  invisible(data)
+  invisible(NULL)
 }
 
 select_top_species <- function(data, species_col, top_fraction = TOP_SPECIES_FRACTION) {
@@ -71,7 +75,6 @@ select_top_species <- function(data, species_col, top_fraction = TOP_SPECIES_FRA
   if (
     !is.numeric(top_fraction) ||
       length(top_fraction) != 1L ||
-      is.na(top_fraction) ||
       !is.finite(top_fraction) ||
       top_fraction <= 0 ||
       top_fraction > 1
@@ -201,7 +204,7 @@ process_species_data <- function(
   thin_distance_km = THIN_DISTANCE_KM,
   reps = THIN_REPS,
   thin_runner = run_spthin,
-  log_function = log_step8
+  max_deletion_ratio = MAX_DELETION_RATIO
 ) {
   input_rows <- nrow(species_data)
 
@@ -239,16 +242,13 @@ process_species_data <- function(
 
   # 汇总删除数量和比例，供文件级处理统计与日志追踪。
   deleted_rows <- as.integer(duplicate_deleted + spthin_deleted)
-  delete_ratio <- if (input_rows == 0) {
-    0
-  } else {
-    deleted_rows / input_rows
-  }
-  log_function(glue::glue(
+  delete_ratio <- if (input_rows == 0L) 0 else deleted_rows / input_rows
+  warn_large_deletion <- input_rows > 0L && delete_ratio > max_deletion_ratio
+  log_step8(glue::glue(
     "species={species_name} input_rows={input_rows} duplicate_deleted={duplicate_deleted} ",
     "spthin_deleted={spthin_deleted} total_deleted={deleted_rows} ",
     "delete_ratio={round(delete_ratio * 100, 2)}%"
-  ))
+  ), warn = warn_large_deletion)
 
   list(
     data = kept_data,
@@ -267,12 +267,8 @@ process_file_data <- function(
   thin_distance_km = THIN_DISTANCE_KM,
   reps = THIN_REPS,
   thin_runner = run_spthin,
-  log_function = log_step8,
-  target_species = NULL
+  max_deletion_ratio = MAX_DELETION_RATIO
 ) {
-  if (is.null(selected_species) && !is.null(target_species)) {
-    selected_species <- target_species
-  }
   selected_species <- as.character(selected_species)
 
   # 校验输入字段，并添加内部行号用于处理后恢复文件原始顺序。
@@ -290,10 +286,7 @@ process_file_data <- function(
     dplyr::filter(is.na(.data[[species_col]]) | !(.data[[species_col]] %in% selected_species))
 
   # 按物种串行处理，便于日志定位并保持可重复的文件内重组行为。
-  selected_species_present <- selected_rows |>
-    dplyr::distinct(.data[[species_col]]) |>
-    dplyr::pull(.data[[species_col]]) |>
-    as.character()
+  selected_species_present <- unique(selected_rows[[species_col]])
   processed_species <- lapply(selected_species_present, function(current_species) {
     tryCatch({
       species_rows <- selected_rows |>
@@ -307,12 +300,10 @@ process_file_data <- function(
         thin_distance_km = thin_distance_km,
         reps = reps,
         thin_runner = thin_runner,
-        log_function = log_function
+        max_deletion_ratio = max_deletion_ratio
       )
     }, error = function(error) {
-      log_function(glue::glue(
-        "species={current_species} status=error message={conditionMessage(error)}"
-      ))
+      log_step8(glue::glue("species={current_species} status=error message={conditionMessage(error)}"), warn = TRUE)
       stop(glue::glue("Failed to process species {current_species}: {conditionMessage(error)}"))
     })
   })
@@ -332,7 +323,7 @@ list_input_files <- function(input_dir = INPUT_DIR, parquet_file_pattern = PARQU
     stop(glue::glue("Input directory does not exist: {input_dir}"))
   }
 
-  # Restrict discovery to the configured top-level parquet files and keep order stable.
+  # 仅扫描顶层目录的 parquet 文件，sort 确保文件处理顺序稳定可重复。
   input_files <- list.files(
     input_dir,
     pattern = parquet_file_pattern,
@@ -350,10 +341,6 @@ list_input_files <- function(input_dir = INPUT_DIR, parquet_file_pattern = PARQU
   input_files
 }
 
-build_output_path <- function(input_file, output_dir = OUTPUT_DIR) {
-  file.path(output_dir, basename(input_file))
-}
-
 write_parquet_atomic <- function(data, output_file) {
   output_dir <- dirname(output_file)
   temp_file <- file.path(
@@ -361,13 +348,13 @@ write_parquet_atomic <- function(data, output_file) {
     glue::glue(".{basename(output_file)}.{Sys.getpid()}.tmp.parquet")
   )
 
-  # Write in the destination directory so rename is atomic on the same filesystem.
+  # 临时文件写入目标目录，确保 rename 在同一文件系统上原子完成。
   dir.create(output_dir, showWarnings = FALSE, recursive = TRUE)
   if (file.exists(temp_file)) {
     file.remove(temp_file)
   }
 
-  # Clean partial temp output on either write failure or failed atomic rename.
+  # 写入失败或 rename 失败时清理残留临时文件，避免脏数据。
   tryCatch({
     arrow::write_parquet(data, temp_file)
     if (!file.rename(temp_file, output_file)) {
@@ -388,19 +375,17 @@ process_input_file <- function(
   output_dir = OUTPUT_DIR,
   top_species_fraction = TOP_SPECIES_FRACTION,
   thin_distance_km = THIN_DISTANCE_KM,
-  reps = THIN_REPS
+  reps = THIN_REPS,
+  max_deletion_ratio = MAX_DELETION_RATIO
 ) {
   log_step8(glue::glue("start_file input_file={input_file}"))
 
-  # Read and validate the annual parquet before selecting the file-level target species.
+  # 读取并校验年度 parquet，再据此选出文件级目标物种。
   input_data <- arrow::read_parquet(input_file) |>
     as.data.frame()
   validate_required_columns(input_data, c(SPECIES_COL, LAT_COL, LON_COL))
 
-  species_count <- input_data |>
-    dplyr::filter(!is.na(.data[[SPECIES_COL]])) |>
-    dplyr::distinct(.data[[SPECIES_COL]]) |>
-    nrow()
+  species_count <- length(unique(na.omit(input_data[[SPECIES_COL]])))
   selected_species <- select_top_species(
     input_data,
     species_col = SPECIES_COL,
@@ -411,7 +396,7 @@ process_input_file <- function(
     "species_count={species_count} selected_species_count={length(selected_species)}"
   ))
 
-  # Process selected high-record species and persist the result using the input basename.
+  # 对目标物种执行稀疏化，并以输入文件同名写入输出目录。
   processed_result <- process_file_data(
     input_data,
     selected_species = selected_species,
@@ -419,22 +404,19 @@ process_input_file <- function(
     lat_col = LAT_COL,
     lon_col = LON_COL,
     thin_distance_km = thin_distance_km,
-    reps = reps
+    reps = reps,
+    max_deletion_ratio = max_deletion_ratio
   )
-  output_file <- build_output_path(input_file, output_dir = output_dir)
+  output_file <- file.path(output_dir, basename(input_file))
   write_parquet_atomic(processed_result$data, output_file)
 
   output_rows <- nrow(processed_result$data)
-  deletion_ratio <- if (nrow(input_data) == 0L) {
-    0
-  } else {
-    processed_result$deleted_rows / nrow(input_data)
-  }
+  deletion_ratio <- if (nrow(input_data) == 0L) 0 else processed_result$deleted_rows / nrow(input_data)
   log_step8(glue::glue(
     "file_output input_file={input_file} output_rows={output_rows} ",
     "deleted_rows={processed_result$deleted_rows} deletion_ratio={round(deletion_ratio * 100, 2)}% ",
     "output_file={output_file}"
-  ))
+  ), warn = nrow(input_data) > 0L && deletion_ratio > max_deletion_ratio)
 
   invisible(processed_result)
 }
@@ -442,25 +424,23 @@ process_input_file <- function(
 run_step8_spthin <- function() {
   set.seed(RANDOM_SEED)
 
-  # Start each run with a fresh log file before writing the configuration summary.
-  dir.create(dirname(LOG_FILE), showWarnings = FALSE, recursive = TRUE)
+  # 每次运行前清除旧日志，再通过 setup_step8_logger 写入配置摘要。
   if (file.exists(LOG_FILE)) {
     unlink(LOG_FILE)
   }
+  setup_step8_logger()
   log_step8(glue::glue(
     "config input_dir={INPUT_DIR} output_dir={OUTPUT_DIR} parquet_file_pattern={PARQUET_FILE_PATTERN} ",
     "top_species_fraction={TOP_SPECIES_FRACTION} thin_distance_km={THIN_DISTANCE_KM} ",
-    "reps={THIN_REPS} random_seed={RANDOM_SEED}"
+    "reps={THIN_REPS} max_deletion_ratio={MAX_DELETION_RATIO} random_seed={RANDOM_SEED}"
   ))
 
-  # Discover and process each parquet serially to keep logs and random state reproducible.
+  # 串行处理每个 parquet 文件，保证日志顺序和随机状态可重复。
   input_files <- list_input_files()
   log_step8(glue::glue("discovered_files count={length(input_files)}"))
   results <- lapply(input_files, process_input_file)
 
-  total_deleted_rows <- sum(vapply(results, function(result) {
-    result$deleted_rows
-  }, integer(1L)))
+  total_deleted_rows <- sum(vapply(results, `[[`, integer(1L), "deleted_rows"))
   log_step8(glue::glue(
     "completed files_processed={length(results)} total_deleted_rows={total_deleted_rows}"
   ))
