@@ -2,10 +2,10 @@
 # 模块说明
 # =================================================================================================
 # 用途：
-#   对 step7 输出的 GBIF_after_GEE 年度 parquet 数据执行物种级空间稀疏化准备与 spThin 调用。
+#   对 step7 输出的 GBIF_format 年度 parquet 数据执行物种级空间稀疏化准备与 spThin 调用。
 #
 # 核心流程：
-#   1. 读取 data/GBIF_after_GEE 中匹配 .parquet 的文件。
+#   1. 读取 data/GBIF_format 中匹配 .parquet 的文件。
 #   2. 校验 species、decimalLatitude、decimalLongitude 等必需字段。
 #   3. 选择记录数排名前 1% 的物种，折叠重复经纬度后调用 spThin 稀疏化。
 #   4. 将稀疏化后的年度结果写入 data/GBIF_spThin，并记录日志。
@@ -14,7 +14,7 @@
 #   spThin CRAN 文档：https://cran.r-project.org/package=spThin
 #
 # 输入：
-#   data/GBIF_after_GEE/*.parquet，文件名沿用 step7 输出的 global_<year>.parquet。
+#   data/GBIF_format/*.parquet，文件名沿用 step7 输出的 global_<year>.parquet。
 #
 # 输出：
 #   data/GBIF_spThin/*.parquet，日志写入 data/.logs/step8_spThin.log。
@@ -33,30 +33,19 @@ library(dplyr)
 library(glue)
 library(spThin)
 
-# 输入目录；默认读取 step7 输出的 parquet 文件。
-INPUT_DIR <- "data/GBIF_after_GEE"
-# 输出目录；默认写入空间稀疏化后的 parquet 文件。
-OUTPUT_DIR <- "data/GBIF_spThin"
-# 日志文件路径；默认追加写入 step8 运行日志。
-LOG_FILE <- "data/.logs/step8_spThin.log"
-# 输入 parquet 文件匹配正则；默认匹配 .parquet 结尾文件。
-PARQUET_FILE_PATTERN <- "\\.parquet$"
-# 参与 spThin 的高记录数物种比例；默认取前 1%。
-TOP_SPECIES_FRACTION <- 0.01
-# spThin 稀疏距离；单位为公里。
-THIN_DISTANCE_KM <- 10
-# spThin 重复次数；默认运行 10 次。
-THIN_REPS <- 10
-# 随机种子；用于后续主流程控制可重复性。
-RANDOM_SEED <- 20260502
-# 物种列名。
-SPECIES_COL <- "species"
-# 纬度列名。
-LAT_COL <- "decimalLatitude"
-# 经度列名。
-LON_COL <- "decimalLongitude"
-# 内部稳定行号列名；用于重复坐标折叠和结果回连。
-INTERNAL_ROW_ID_COL <- ".step8_row_id"
+
+INPUT_DIR <- "data/GBIF_format"         # 输入目录；默认读取 step7 输出的 parquet 文件。
+OUTPUT_DIR <- "data/GBIF_spThin"           # 输出目录；默认写入空间稀疏化后的 parquet 文件。
+LOG_FILE <- "data/.logs/step8_spThin.log"  # 日志文件路径；默认追加写入 step8 运行日志。
+PARQUET_FILE_PATTERN <- "\\.parquet$"      # 输入 parquet 文件匹配正则；默认匹配 .parquet 结尾文件。
+TOP_SPECIES_FRACTION <- 0.01               # 参与 spThin 的高记录数物种比例；默认取前 1%。
+THIN_DISTANCE_KM <- 0.01                   # spThin 稀疏距离；单位为公里。
+THIN_REPS <- 10                            # spThin 重复次数；默认运行 10 次。
+RANDOM_SEED <- 6                           # 随机种子；用于后续主流程控制可重复性。
+SPECIES_COL <- "species"                   # 物种列名
+LAT_COL <- "decimalLatitude"               # 纬度列名。
+LON_COL <- "decimalLongitude"              # 经度列名。
+INTERNAL_ROW_ID_COL <- ".step8_row_id"     # 内部稳定行号列名；用于重复坐标折叠和结果回连。
 
 log_step8 <- function(message_text, log_file = LOG_FILE) {
   dir.create(dirname(log_file), showWarnings = FALSE, recursive = TRUE)

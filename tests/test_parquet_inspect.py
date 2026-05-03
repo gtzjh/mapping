@@ -4,8 +4,8 @@ import pandas as pd
 
 
 def main() -> None:
-    parquet_path = Path("data/GBIF_download_v2/global_2000.parquet")
-    df = pd.read_parquet(parquet_path)
+    parquet_path = Path("data/GBIF_format/global_2020.parquet")
+    df = pd.read_parquet(parquet_path, dtype_backend="pyarrow")
     print(df)
     df.dropna(inplace=True)
     print(df.info(show_counts=True))
