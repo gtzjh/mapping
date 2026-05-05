@@ -100,7 +100,8 @@ def run_autogluon(
             verbosity=1,
         ).fit(
             data_train,
-            presets="best_v150",
+            presets="best_quality",
+            num_cpus=80,
             time_limit=3600 * 12,
             keep_only_best=True,
             save_bag_folds=True,
