@@ -70,7 +70,7 @@ def run_autogluon(
     train_data: pd.DataFrame,
     test_data: pd.DataFrame,
     results_dir: Path,
-    y_name: str = "species",
+    y_name: str = "label",
 ) -> dict:
     """Train a multiclass model using AutoGluon."""
     x_list = [column for column in train_data.columns if column != y_name]
@@ -92,8 +92,10 @@ def run_autogluon(
         )
         predictor = TabularPredictor(
             label=y_name,
-            # problem_type="multiclass",
+            problem_type="multiclass",
             eval_metric="f1_macro",
+            sample_weight="balance_weight",
+            weight_evaluation=False,
             path=str(results_dir),
             verbosity=1,
         ).fit(

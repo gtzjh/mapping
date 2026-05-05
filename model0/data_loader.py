@@ -1,40 +1,24 @@
-"""用于组装训练与测试数据集。
+"""用于组装 model0 的多分类训练数据。
 
-数据集组装阶段依次执行以下操作：
-1. 按致敏名录拆分正负样本。
-2. 可选地将正样本筛选为目标物种。
-3. 可选地按物种最小记录数筛选正样本。
-4. 按配置匹配负样本：可按正样本的 genus 分布匹配，或按负样本整体分层抽样。
-5. 统一负样本 species 标签为 `negative`。
-6. 合并正负样本并去重。
-7. 可选地按物种抽样。
-8. 输出描述性统计。
-
-以上已被废弃
-
-重来：
-按年份筛选样本点
-国家、大洲、或坐标系筛选样本点
-按照致敏物种名录筛选正样本，
-（可选）由用户指定只保留部分正样本，或由用户指定排除部分正样本
-其余的作为负样本，且把 物种列 （比如species） 统一修改为 negative
-
-
-为每个点都匹配对应的网格
-按网格进行数据集划分：测试、训练、验证
-要检查训练、验证和测试集中不同类别的数量分布
+从 GBIF_after_GEE parquet 目录读取样本，使用 pandas 按年份和大洲筛选。
+保留原始 family、genus、species 列，并额外生成 label 列：
+选中的致敏物种复制 species 到 label，其余记录统一映射为 negative。
+所有输入参数的校验和规范化由 DataLoaderConfig 统一完成。
 """
 
-
-
-from typing import Any, Literal
+from __future__ import annotations
 
 import logging
-import numpy as np
+from pathlib import Path
+from typing import Annotated, Literal
+
 import pandas as pd
+from pydantic import BaseModel, ConfigDict, Field, field_validator
+
+from utils import train_test_spatialsplit
+
 
 logger = logging.getLogger(__name__)
-
 if not logging.getLogger().handlers:
     logging.basicConfig(
         level=logging.INFO,
@@ -43,430 +27,425 @@ if not logging.getLogger().handlers:
     )
 
 
-def split_by_allergen_list(
-    data: pd.DataFrame,
-    allergen_csv_path: str,
-) -> tuple[pd.DataFrame, pd.DataFrame]:
-    """按致敏名录将数据拆分为正负样本。"""
+DEFAULT_ALLERGENIC_SPECIES_PATH = Path("data/allergen_data_speciesKey.csv")
+NEGATIVE_LABEL = "negative"
 
-    logger.info("开始执行: 按致敏名录拆分正负样本")
-    allergen_df = pd.read_csv(allergen_csv_path, encoding='utf-8')
-    if 'speciesKey' in allergen_df.columns:
-        if 'speciesKey' not in data.columns:
-            raise ValueError("输入数据中缺少 speciesKey 字段")
+INDEX_COLUMN = "id"
+YEAR_COLUMN = "year"
+CONTINENT_COLUMN = "continent"
+SPECIES_COLUMN = "species"
+FAMILY_COLUMN = "family"
+GENUS_COLUMN = "genus"
+LABEL_COLUMN = "label"
+LATITUDE_COLUMN = "decimalLatitude"
+LONGITUDE_COLUMN = "decimalLongitude"
+FEATURE_COLUMNS = tuple(f"A{i:02d}" for i in range(64))
+BASE_OUTPUT_COLUMNS = (
+    LATITUDE_COLUMN,
+    LONGITUDE_COLUMN,
+    *FEATURE_COLUMNS,
+    FAMILY_COLUMN,
+    GENUS_COLUMN,
+    SPECIES_COLUMN,
+)
+OUTPUT_COLUMNS = (
+    *BASE_OUTPUT_COLUMNS,
+    LABEL_COLUMN,
+)
+REQUIRED_INPUT_COLUMNS = (
+    INDEX_COLUMN,
+    YEAR_COLUMN,
+    CONTINENT_COLUMN,
+    LATITUDE_COLUMN,
+    LONGITUDE_COLUMN,
+    FAMILY_COLUMN,
+    GENUS_COLUMN,
+    SPECIES_COLUMN,
+    *FEATURE_COLUMNS,
+)
 
-        allergen_species_keys = set(
-            pd.to_numeric(allergen_df['speciesKey'], errors='coerce')
-            .dropna()
-            .astype(int)
-            .unique()
-            .tolist()
-        )
-        if not allergen_species_keys:
-            raise ValueError("致敏名录中的 speciesKey 为空，无法完成正负样本拆分")
+SELECTED_SPECIES_LIST = (
+    "Plantago lanceolata",
+    "Dactylis glomerata",
+    "Corylus avellana",
+    "Holcus lanatus",
+    "Alnus glutinosa",
+    "Artemisia vulgaris",
+    "Daucus carota",
+    "Betula pendula",
+    "Castanea sativa",
+    "Juglans regia",
+    "Phleum pratense",
+    "Poa pratensis",
+    "Lolium perenne",
+    "Ambrosia artemisiifolia",
+    "Ligustrum vulgare",
+    "Prunus avium",
+    "Chenopodium album",
+    "Amaranthus retroflexus",
+    "Syringa vulgaris",
+    "Malus domestica",
+    "Quercus ilex",
+)
 
-        data_species_keys = pd.to_numeric(data['speciesKey'], errors='coerce')
-        positive_mask = data_species_keys.isin(allergen_species_keys)
-        logger.info("按 speciesKey 拆分正负样本，致敏名录键值数: %s", len(allergen_species_keys))
-    else:
-        raise ValueError("致敏名录中缺少 speciesKey 字段")
-
-    positive_data = data[positive_mask].copy()
-    negative_data = data[~positive_mask].copy()
-
-    logger.info("拆分结果: 正样本 %s 条, 负样本 %s 条", len(positive_data), len(negative_data))
-    return positive_data, negative_data
+StringFilter = str | list[str] | tuple[str, ...] | set[str] | None
+YearSequence = list[int] | tuple[int, ...] | None
 
 
-def filter_by_target_species(
-    data: pd.DataFrame,
-    target_species: str | list[str] | tuple[str, ...] | None,
-) -> pd.DataFrame:
-    """筛选目标物种，仅保留指定物种的记录。
+def _normalize_unique_str_tuple(
+    value: StringFilter,
+    *,
+    field_name: str,
+) -> tuple[str, ...] | None:
+    """将字符串或字符串序列规范化为去重后的 tuple。"""
+    match value:
+        case None:
+            return None
+        case str():
+            raw_values = [value]
+        case set():
+            raw_values = sorted(value)
+        case list() | tuple():
+            raw_values = list(value)
+        case _:
+            raise ValueError(f"{field_name} must be a string or a sequence of strings.")
 
-    Args:
-        data: 输入的 DataFrame，需包含 ``species`` 字段。
-        target_species: 目标物种学名，可为单个字符串、字符串列表/元组，
-            或 ``None``（不筛选，返回原数据）。
+    seen: set[str] = set()
+    normalized: list[str] = []
+    for item in raw_values:
+        if not isinstance(item, str):
+            raise ValueError(f"{field_name} must contain only strings.")
+        item = item.strip()
+        if not item:
+            raise ValueError(f"{field_name} cannot contain empty strings.")
+        if item not in seen:
+            normalized.append(item)
+            seen.add(item)
 
-    Returns:
-        pd.DataFrame: 仅保留目标物种记录后的 DataFrame。
+    if not normalized:
+        raise ValueError(f"{field_name} cannot be empty.")
+    return tuple(normalized)
 
-    Raises:
-        ValueError: 当 ``target_species`` 类型不合法时抛出。
 
-    Example:
-        >>> df = filter_by_target_species(df, "Betula pendula")
-        >>> df = filter_by_target_species(df, ["Betula pendula", "Alnus glutinosa"])
-    """
-    if target_species is None:
-        return data
+class DataLoaderConfig(BaseModel):
+    """model0 数据加载器的输入参数校验与规范化模型。"""
 
-    if isinstance(target_species, str):
-        species_set = {target_species}
-    elif isinstance(target_species, (list, tuple)):
-        species_set = set(target_species)
-    else:
+    model_config = ConfigDict(arbitrary_types_allowed=True)
+
+    dataset_path: Path
+    year: Annotated[tuple[int, ...] | None, Field(min_length=1)] = None
+    continent: tuple[str, ...] | None = None
+    selected_species_list: tuple[str, ...] | None = None
+    bounding_box: dict[str, float | None] | None = None
+
+    @field_validator("dataset_path", mode="before")
+    @classmethod
+    def _validate_dataset_path(cls, v: Path | str) -> Path:
+        p = Path(v)
+        if not p.exists():
+            raise ValueError(f"Dataset directory does not exist: {p}")
+        if not p.is_dir():
+            raise ValueError(f"Dataset path is not a directory: {p}")
+        return p
+
+    @field_validator("year", mode="after")
+    @classmethod
+    def _dedup_year(cls, v: tuple[int, ...] | None) -> tuple[int, ...] | None:
+        if v is None:
+            return None
+        seen: set[int] = set()
+        return tuple(x for x in v if not (x in seen or seen.add(x)))
+
+    @field_validator("continent", "selected_species_list", mode="before")
+    @classmethod
+    def _coerce_string_filter(cls, v, info) -> tuple[str, ...] | None:
+        return _normalize_unique_str_tuple(v, field_name=info.field_name)
+
+    @field_validator("bounding_box", mode="after")
+    @classmethod
+    def _validate_bounding_box(
+        cls, v: dict[str, float | None] | None
+    ) -> dict[str, float | None] | None:
+        if v is None:
+            return None
+        allowed = {"lon_min", "lon_max", "lat_min", "lat_max"}
+        unknown = set(v) - allowed
+        if unknown:
+            raise ValueError(f"bounding_box 包含未知键：{unknown}，允许的键为 {allowed}")
+        # 四个值全为 None，等价于不筛选
+        if all(v.get(k) is None for k in allowed):
+            return None
+        lat_min, lat_max = v.get("lat_min"), v.get("lat_max")
+        if lat_min is not None and lat_max is not None and lat_min > lat_max:
+            raise ValueError("bounding_box: lat_min 不能大于 lat_max")
+        lon_min, lon_max = v.get("lon_min"), v.get("lon_max")
+        if lon_min is not None and lon_max is not None and lon_min > lon_max:
+            raise ValueError("bounding_box: lon_min 不能大于 lon_max")
+        return v
+
+
+def read_parquet_files(dataset_path: Path) -> pd.DataFrame:
+    """从目录读取全部 parquet 文件，仅保留必要字段。"""
+    try:
+        df = pd.read_parquet(dataset_path, columns=list(REQUIRED_INPUT_COLUMNS))
+        df.set_index(INDEX_COLUMN, inplace=True)
+        return df
+    except Exception as exc:
         raise ValueError(
-            f"target_species 必须为 str、list、tuple 或 None，"
-            f"当前为 {type(target_species).__name__}"
+            f"Failed to read parquet files from {dataset_path}: {exc}"
+        ) from exc
+
+
+def get_allergenic_species(
+    species_path: Path | str = DEFAULT_ALLERGENIC_SPECIES_PATH,
+) -> set[str]:
+    """读取致敏物种清单，返回去空、去重后的 species set。"""
+    species_path = Path(species_path)
+    if not species_path.exists():
+        raise ValueError(f"Allergenic species file does not exist: {species_path}")
+
+    try:
+        species_df = pd.read_csv(
+            species_path,
+            usecols=[SPECIES_COLUMN],
+            dtype={SPECIES_COLUMN: "string"},
+            keep_default_na=False,
         )
-
-    logger.info("开始执行: 筛选目标物种 (%s 个)", len(species_set))
-
-    if 'species' not in data.columns:
-        logger.warning("数据中没有 species 字段，跳过目标物种筛选")
-        return data
-
-    before_count = len(data)
-    result = data[data['species'].isin(species_set)].copy()
-    after_count = len(result)
-    removed_count = before_count - after_count
-
-    logger.info(
-        "目标物种筛选完成: 保留 %s 个物种，删除 %s 条记录，剩余 %s 条",
-        data[data['species'].isin(species_set)]['species'].nunique(),
-        removed_count,
-        after_count,
-    )
-
-    return result
-
-
-def filter_species_by_min_records(
-    data: pd.DataFrame,
-    min_records: int,
-) -> pd.DataFrame:
-    """按物种最小记录数筛选数据。
-
-    统计每个 ``species`` 的记录数，剔除记录数少于 ``min_records`` 的整个物种。
-
-    Args:
-        data: 输入的 DataFrame。
-        min_records: 每个物种允许保留的最小记录数。
-
-    Returns:
-        pd.DataFrame: 筛选后的 DataFrame。
-
-    Raises:
-        ValueError: 当 ``min_records`` 小于 1 时抛出。
-    """
-    logger.info("开始执行: 按物种最小记录数筛选")
-
-    if min_records < 1:
-        raise ValueError(f"min_records 必须为正整数，当前值: {min_records}")
-
-    if 'species' not in data.columns:
-        logger.warning("数据中没有 species 字段，跳过此筛选")
-        return data
-
-    species_counts = data.groupby('species', dropna=False).size().sort_values()
-    removed_species_counts = species_counts[species_counts < min_records]
-
-    if removed_species_counts.empty:
-        logger.info(
-            "按物种最小记录数筛选: 没有 species 的记录数少于 %s，保留全部 %s 条记录",
-            min_records,
-            len(data),
-        )
-        return data
-
-    for species_name, count in removed_species_counts.items():
-        display_name = '<NA>' if pd.isna(species_name) else str(species_name)
-        logger.info(
-            "剔除 species '%s': %s 条记录（少于阈值 %s）",
-            display_name,
-            int(count),
-            min_records,
-        )
-
-    group_sizes = data.groupby('species', dropna=False)['species'].transform('size')
-    result = data[group_sizes >= min_records].copy()
-
-    logger.info(
-        "按物种最小记录数筛选完成: 剔除 %s 个 species，共 %s 条记录，剩余 %s 条记录",
-        len(removed_species_counts),
-        int(removed_species_counts.sum()),
-        len(result),
-    )
-
-    return result
-
-
-def match_negative_samples_by_genus(
-    negative_data: pd.DataFrame,
-    genus_counts: dict[str, int]
-) -> pd.DataFrame:
-    """从负样本中按genus匹配记录。
-
-    根据正样本的 genus 分布，从负样本中提取对应数量的记录。
-    当某个 genus 的负样本总量多于目标数时，按 species 分组并在组内按
-    coordinateUncertaintyInMeters 升序排序，再按各物种记录占比进行分层抽样
-    （多退少补），直到提取指定数量的记录。最后输出该属匹配了多少条负样本记录。
-
-    Args:
-        negative_data: 负样本DataFrame。
-        genus_counts: 正样本的{genus: count}字典。
-
-    Returns:
-        pd.DataFrame: 匹配后的负样本DataFrame。
-
-    Raises:
-        ValueError: 当negative_data缺少必要字段时抛出。
-
-    Example:
-        >>> genus_counts = {'Poa': 1000, 'Trifolium': 2000}
-        >>> matched = match_negative_samples_by_genus(negative_df, genus_counts)
-    """
-    logger.info("开始执行: 按属匹配负样本")
-    if 'genus' not in negative_data.columns:
-        raise ValueError("负样本数据中缺少 genus 字段")
-    if 'species' not in negative_data.columns:
-        raise ValueError("负样本数据中缺少 species 字段")
-    if 'coordinateUncertaintyInMeters' not in negative_data.columns:
-        raise ValueError("负样本数据中缺少 coordinateUncertaintyInMeters 字段")
-
-    selected_samples = []
-
-    def _allocate_quotas_by_species(
-        species_counts: pd.Series,
-        target_count: int,
-    ) -> dict[str, int]:
-        """按物种占比分配抽样配额（多退少补）。"""
-        total_count = int(species_counts.sum())
-        if target_count >= total_count:
-            return {species: int(count) for species, count in species_counts.items()}
-
-        exact_shares = species_counts * target_count / total_count
-        quotas = np.floor(exact_shares).astype(int).to_dict()
-        allocated = sum(quotas.values())
-        remaining = target_count - allocated
-
-        # 先按小数部分从大到小补配额；同分时优先原始记录数更多的物种。
-        order = sorted(
-            species_counts.index.tolist(),
-            key=lambda species: (
-                float(exact_shares[species] - quotas[species]),
-                int(species_counts[species]),
-            ),
-            reverse=True,
-        )
-
-        while remaining > 0:
-            updated = False
-            for species in order:
-                if quotas[species] < int(species_counts[species]):
-                    quotas[species] += 1
-                    remaining -= 1
-                    updated = True
-                    if remaining == 0:
-                        break
-            if not updated:
-                break
-
-        if remaining > 0:
-            for species in species_counts.sort_values(ascending=False).index.tolist():
-                if remaining == 0:
-                    break
-                available = int(species_counts[species]) - quotas[species]
-                if available <= 0:
-                    continue
-                add_count = min(available, remaining)
-                quotas[species] += add_count
-                remaining -= add_count
-
-        return quotas
-
-    for genus, target_count in genus_counts.items():
-        genus_negative = negative_data[negative_data['genus'] == genus].copy()
-
-        if len(genus_negative) == 0:
-            logger.info("genus '%s': 该属在负样本中没有记录，无法匹配负样本", genus)
-            continue
-
-        if len(genus_negative) <= target_count:
-            selected_samples.append(genus_negative)
-            matched_count = len(genus_negative)
-            logger.info(
-                "genus '%s': 该属负样本总数 (%s) 小于等于目标数 (%s)，全部保留，"
-                "匹配了 %s 条负样本记录",
-                genus,
-                len(genus_negative),
-                target_count,
-                matched_count,
-            )
-            continue
-
-        species_counts = genus_negative['species'].value_counts()
-        quotas = _allocate_quotas_by_species(species_counts, target_count)
-
-        sampled_species_frames = []
-        for species_name, quota in quotas.items():
-            if quota <= 0:
-                continue
-            species_group = genus_negative[genus_negative['species'] == species_name]
-            selected_group = species_group.sort_values(
-                by='coordinateUncertaintyInMeters',
-                ascending=True,
-            ).head(quota)
-            sampled_species_frames.append(selected_group)
-
-        if not sampled_species_frames:
-            logger.info("genus '%s': 该属未抽取到负样本记录", genus)
-            continue
-
-        selected_df = pd.concat(sampled_species_frames, ignore_index=True)
-        if len(selected_df) > target_count:
-            selected_df = selected_df.sort_values(
-                by='coordinateUncertaintyInMeters',
-                ascending=True,
-            ).head(target_count)
-
-        matched_count = len(selected_df)
-        logger.info(
-            "genus '%s': 匹配了 %s 条负样本记录",
-            genus,
-            matched_count,
-        )
-
-        selected_samples.append(selected_df)
-
-    if not selected_samples:
-        logger.warning("没有匹配到任何负样本")
-        return pd.DataFrame()
-
-    result = pd.concat(selected_samples, ignore_index=True)
-    return result
-
-
-def match_negative(
-    negative_data: pd.DataFrame,
-    target_negative_count: int,
-) -> pd.DataFrame:
-    """按负样本 species 分层抽样，构造负样本集。"""
-    logger.info(
-        "开始执行: 按负样本 species 分层抽样，目标数量与正样本一致 (%s 条)",
-        target_negative_count,
-    )
-
-    if 'species' not in negative_data.columns:
-        raise ValueError("负样本数据中缺少 species 字段")
-
-    if len(negative_data) <= target_negative_count:
-        logger.info(
-            "负样本总数 (%s) 小于等于目标数 (%s)，全部保留",
-            len(negative_data),
-            target_negative_count,
-        )
-        return negative_data.copy()
-
-    negative_species_counts = negative_data['species'].value_counts()
-    total_negative_count = int(negative_species_counts.sum())
-    species_quotas = np.ceil(
-        negative_species_counts * target_negative_count / total_negative_count
-    ).astype(int)
-    sampled_negative_frames = [
-        negative_data[negative_data['species'] == species_name].sample(
-            n=quota,
-            random_state=42,
-        )
-        for species_name, quota in species_quotas.items()
-        if quota > 0
-    ]
-
-    matched_negative = (
-        pd.concat(sampled_negative_frames, ignore_index=True)
-        if sampled_negative_frames else pd.DataFrame()
-    )
-
-    logger.info(
-        "负样本分层抽样完成: 从 %s 条候选记录中选出 %s 条",
-        len(negative_data),
-        len(matched_negative),
-    )
-    return matched_negative
-
-
-def load(
-    clean_df: pd.DataFrame,
-    target_species: str | list[str] | tuple[str, ...] | None = None,
-    min_species_records: int = 150,
-    match_negative_by: Literal["genus", "all"] = "all",
-) -> pd.DataFrame:
-    """根据清洗后的全量数据组装最终实验数据集。
-
-    Args:
-        clean_df: 经过 ``clean_data`` 清洗后的全量 DataFrame。
-        target_species: 目标物种学名，可为单个字符串、字符串列表/元组，
-            或 ``None``（使用全部致敏物种）。
-        min_species_records: 正样本中每个 species 允许保留的最小记录数，
-            默认 ``150``。
-        match_negative_by: 负样本匹配方式，``"genus"`` 表示按正样本 genus
-            分布匹配，``"all"`` 表示按负样本整体 species 分层抽样，
-            默认 ``"all"``。
-
-    Returns:
-        pd.DataFrame: 合并并处理后的最终数据集。
-    """
-    # 按致敏名录拆分正负样本。
-    positive_data, negative_data = split_by_allergen_list(
-        data=clean_df,
-        allergen_csv_path='data/allergen_data_speciesKey.csv',
-    )
-
-    # 筛选目标物种
-    positive_data = filter_by_target_species(positive_data, target_species)
-
-    # 仅在正样本内执行最小记录数筛选，避免影响负样本池。
-    positive_data = filter_species_by_min_records(
-        positive_data,
-        min_records=min_species_records,
-    )
-
-    if positive_data.empty:
+    except ValueError as exc:
         raise ValueError(
-            "正样本在目标物种筛选和最小记录数过滤后为空，"
-            f"无法继续组装数据集。target_species={target_species!r}, "
-            f"min_species_records={min_species_records}"
-        )
+            f"Missing required 'species' column in {species_path}"
+        ) from exc
 
-    if match_negative_by == "genus":
-        if 'genus' not in positive_data.columns:
-            raise ValueError("数据中缺少 genus 字段")
+    species_series = species_df[SPECIES_COLUMN].str.strip()
+    species_set = set(species_series[species_series != ""].tolist())
+    logger.info(f"Loaded {len(species_set)} allergenic species from {species_path}")
+    return species_set
 
-        genus_counts = positive_data['genus'].value_counts().to_dict()
-        logger.info("正样本包含 %s 个属", len(genus_counts))
-        for genus, count in sorted(genus_counts.items(), key=lambda x: -x[1]):
-            logger.info("  %s: %s 条记录", genus, count)
 
-        matched_negative = match_negative_samples_by_genus(
-            negative_data,
-            genus_counts,
-        )
-    elif match_negative_by == "all":
-        matched_negative = match_negative(
-            negative_data=negative_data,
-            target_negative_count=len(positive_data),
-        )
-    else:
+def resolve_positive_species(
+    allergenic_species: set[str],
+    selected_species_list: tuple[str, ...] | None,
+) -> tuple[str, ...]:
+    """根据致敏清单和用户选择解析最终正类物种。"""
+    normalized_allergenic_species = {
+        species.strip() for species in allergenic_species if species.strip()
+    }
+    if not normalized_allergenic_species:
+        raise ValueError("Allergenic species list is empty.")
+
+    if selected_species_list is None:
+        return tuple(sorted(normalized_allergenic_species))
+
+    selected_species = set(selected_species_list)
+    unknown_species = sorted(selected_species - normalized_allergenic_species)
+    if unknown_species:
         raise ValueError(
-            f"match_negative_by 必须为 'genus' 或 'all'，当前值: {match_negative_by!r}"
+            "selected_species_list contains species not found in allergenic list: "
+            f"{unknown_species}"
+        )
+    return tuple(sorted(selected_species))
+
+
+def apply_filters(
+    dataset: pd.DataFrame,
+    *,
+    year: tuple[int, ...] | None,
+    continent: tuple[str, ...] | None,
+    bounding_box: dict[str, float] | None = None,
+) -> pd.DataFrame:
+    """应用年份、大洲和经纬度范围过滤条件。
+
+    bounding_box 可包含以下可选键：``lon_min``、``lon_max``、``lat_min``、``lat_max``。
+    缺失的键视为不限制该方向的范围。
+    """
+    filtered = dataset
+
+    # year 可能来自不同 parquet schema，先转为数值再比较。
+    if year is not None:
+        year_values = pd.to_numeric(filtered[YEAR_COLUMN], errors="coerce")
+        filtered = filtered.loc[year_values.isin(year)]
+
+    if continent is not None:
+        filtered = filtered.loc[filtered[CONTINENT_COLUMN].isin(continent)]
+
+    if bounding_box:
+        if (lat_min := bounding_box.get("lat_min")) is not None:
+            filtered = filtered.loc[filtered[LATITUDE_COLUMN] >= lat_min]
+        if (lat_max := bounding_box.get("lat_max")) is not None:
+            filtered = filtered.loc[filtered[LATITUDE_COLUMN] <= lat_max]
+        if (lon_min := bounding_box.get("lon_min")) is not None:
+            filtered = filtered.loc[filtered[LONGITUDE_COLUMN] >= lon_min]
+        if (lon_max := bounding_box.get("lon_max")) is not None:
+            filtered = filtered.loc[filtered[LONGITUDE_COLUMN] <= lon_max]
+
+    if filtered.empty: raise ValueError("Loaded dataset is empty.")
+    return filtered
+
+
+def map_species_labels(
+    dataset: pd.DataFrame,
+    positive_species: tuple[str, ...],
+) -> pd.DataFrame:
+    """保留原始 species，并生成二次映射后的 label 列。"""
+    output = dataset.loc[:, BASE_OUTPUT_COLUMNS].copy()
+    positive_mask = output[SPECIES_COLUMN].isin(positive_species)
+    output.loc[:, LABEL_COLUMN] = NEGATIVE_LABEL
+    output.loc[positive_mask, LABEL_COLUMN] = output.loc[positive_mask, SPECIES_COLUMN]
+    output = output.loc[:, OUTPUT_COLUMNS]
+    return output
+
+
+def select_taxonomic_candidate_pool(
+    dataset: pd.DataFrame,
+    *,
+    taxonomic_level: Literal["family", "genus"] | None = "family",
+    label_column: str = LABEL_COLUMN,
+    family_column: str = FAMILY_COLUMN,
+    genus_column: str = GENUS_COLUMN,
+    negative_label: str = NEGATIVE_LABEL,
+) -> pd.DataFrame:
+    """返回与正样本同科或同属的全部记录，包括原始正样本本身。
+
+    Parameters
+    ----------
+    taxonomic_level:
+        ``"family"`` 表示按科筛选（默认），``"genus"`` 表示按属筛选，
+        ``None`` 表示不筛选，直接返回原始数据集。
+    """
+    if taxonomic_level is None:
+        return dataset
+
+    assert label_column in dataset.columns, f"Missing label column: {label_column}"
+    assert family_column in dataset.columns, f"Missing family column: {family_column}"
+    assert genus_column in dataset.columns, f"Missing genus column: {genus_column}"
+
+    group_column = family_column if taxonomic_level == "family" else genus_column
+
+    positive_mask = dataset[label_column].notna() & dataset[label_column].ne(
+        negative_label
+    )
+    positive_groups = dataset.loc[positive_mask, group_column].drop_duplicates()
+    if positive_groups.empty:
+        raise ValueError(
+            f"No positive samples found; cannot select {taxonomic_level} candidates."
         )
 
-    logger.info("开始执行: 统一设置负样本 species 标签")
-    matched_negative = matched_negative.copy()
-    matched_negative['species'] = 'negative'
-    logger.info("已将 %s 条负样本的 species 设置为 'negative'", len(matched_negative))
+    logger.info(
+        f"Candidate pool: level={taxonomic_level}, "
+        f"{taxonomic_level}_count={len(positive_groups)}"
+    )
+    return dataset.loc[dataset[group_column].isin(positive_groups)].copy()
 
-    logger.info("开始执行: 合并正负样本数据")
-    final_data = pd.concat([positive_data, matched_negative], ignore_index=True)
-    logger.info("正负样本合并完成: 总计 %s 条记录", len(final_data))
-    logger.info("  正样本: %s 条", len(positive_data))
-    logger.info("  负样本: %s 条", len(matched_negative))
 
-    # 以 species + 坐标去重，降低同点重复记录对训练的干扰。
-    final_data = final_data.drop_duplicates(
-        subset=["species", "latitude", "longitude"]
+def log_species_counts(
+    dataset: pd.DataFrame,
+    positive_species: tuple[str, ...],
+) -> None:
+    """打印最终类别记录数，并提示筛选后缺失的正类。"""
+    species_counts = (
+        dataset[LABEL_COLUMN]
+        .value_counts(dropna=False)
+        .rename_axis(LABEL_COLUMN)
+        .reset_index(name="records")
+    )
+    logger.info(f"Final label counts:\n{species_counts.to_string(index=False)}")
+
+    # 对被年份或大洲筛选掉的正类只提醒，不阻断训练数据加载。
+    present_species = set(dataset[LABEL_COLUMN].dropna().unique().tolist())
+    missing_positive_species = sorted(set(positive_species) - present_species)
+    if missing_positive_species:
+        logger.warning(
+            "Positive species absent after filtering: "
+            f"count={len(missing_positive_species)}, species={missing_positive_species}"
+        )
+
+
+def load_dataset(
+    dataset_path: Path | str,
+    year: YearSequence = None,
+    continent: StringFilter = None,
+    bounding_box: dict[str, float] | None = None,
+    selected_species_list: StringFilter = None,
+    taxonomic_level: Literal["family", "genus"] = "family"
+) -> pd.DataFrame:
+    """加载并组装 model0 训练数据。
+
+    Parameters
+    ----------
+    taxonomic_level:
+        候选池的分类层级。``"family"`` 保留与正样本同科的记录（默认），
+        ``"genus"`` 保留与正样本同属的记录。
+    bounding_box:
+        经纬度范围筛选，可包含 ``lon_min``、``lon_max``、``lat_min``、``lat_max``
+        中的任意子集，缺失的键不限制该方向。为 ``None`` 时不进行地理范围筛选。
+    """
+    config = DataLoaderConfig(
+        dataset_path=dataset_path,
+        year=year,
+        continent=continent,
+        selected_species_list=selected_species_list,
+        bounding_box=bounding_box,
     )
 
-    return final_data
+    # 先解析物种清单
+    allergenic_species = get_allergenic_species()
+    positive_species = resolve_positive_species(
+        allergenic_species=allergenic_species,
+        selected_species_list=config.selected_species_list,
+    )
+
+    # 读取 parquet 数据。
+    dataset = read_parquet_files(config.dataset_path)
+
+    # 年份、大洲、经纬度筛选
+    dataset = apply_filters(dataset, year=config.year, continent=config.continent, bounding_box=config.bounding_box)
+
+    # 修改标签
+    dataset = map_species_labels(dataset, positive_species)
+
+    # 使用网格划分训练和测试集
+    train_df, test_df = train_test_spatialsplit(
+        df=dataset,
+        lon_col=LONGITUDE_COLUMN,
+        lat_col=LATITUDE_COLUMN,
+        region_path="data/GISData/regions/ISO3166A2_4326.shp",
+        region_col="ISO_A2_EH",
+        lon_step=0.05,
+        lat_step=0.05,
+        test_size=0.2,
+    )
+
+    # 按指定分类层级筛选候选池
+    dataset = select_taxonomic_candidate_pool(train_df, taxonomic_level=taxonomic_level)
+
+    # 描述性统计
+    logger.info("Training set:")
+    log_species_counts(dataset=train_df, positive_species=positive_species)
+
+    logger.info("Test set:")
+    log_species_counts(dataset=test_df, positive_species=positive_species)
+
+    # 只保留 FEATURE_COLUMNS + LABEL_COLUMN
+    return (
+        train_df[list(FEATURE_COLUMNS) + [LABEL_COLUMN]],
+        test_df[list(FEATURE_COLUMNS) + [LABEL_COLUMN]]
+    )
+
+
+if __name__ == "__main__":
+
+    _BOUNDING_BOX = {
+        "lon_min": None,
+        "lon_max": 50.0,
+        "lat_min": None,
+        "lat_max": None,
+    }
+
+    load_dataset(
+        dataset_path=Path("data/GBIF_after_GEE/"),
+        year=(2024,),
+        continent=("Europe"),
+        bounding_box=_BOUNDING_BOX,
+        selected_species_list=SELECTED_SPECIES_LIST,
+        taxonomic_level="genus"
+    )

@@ -111,8 +111,8 @@ TILE_SCALE = 4
 LAT_BIN_DEGREES = 10.0
 
 # UTM 投影适用的纬度范围；DuckDB 会在读取阶段筛选。
-UTM_LATITUDE_MIN = -60.0
-UTM_LATITUDE_MAX = 65.0
+UTM_LATITUDE_MIN = -80.0
+UTM_LATITUDE_MAX = 84.0
 
 # GSE 输出字段与 parquet 类型；字段顺序即最终输出顺序。
 OUTPUT_SCHEMA = {
