@@ -120,7 +120,7 @@ def run_autogluon(
         y_true_test = data_test[y_name]
         y_pred_proba_test = predictor.predict_proba(data_test)
 
-        test_confusion_matrix_figure_path = results_dir / "test_confusion_matrix.png"
+        test_confusion_matrix_figure_path = results_dir / "test_confusion_matrix.jpg"
         log_classification_evaluation(
             y_true_test,
             y_pred_test,
