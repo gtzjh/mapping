@@ -100,14 +100,14 @@ def run_autogluon(
             verbosity=1,
         ).fit(
             data_train,
-            presets="best_quality",
-            num_cpus=80,
-            time_limit=3600 * 12,
+            presets="high_v150",  # 可以后面再改为 best_v150
+            num_cpus=100,
+            time_limit=3600 * 6,
             keep_only_best=True,
             save_bag_folds=True,
             num_bag_folds=10,
-            refit_full=True,  # 不记得是否会导致没有得到集成模型
-            dynamic_stacking=True,
+            refit_full=True,
+            # dynamic_stacking=True,
             ag_args_ensemble={"fold_fitting_strategy": "sequential_local"},
             excluded_model_types=['FASTAI', 'AG_AUTOMM'],
             hyperparameter_tune_kwargs="auto",

@@ -63,7 +63,7 @@ def main() -> None:
         continent=("Europe"),
         bounding_box=BOUNDING_BOX,
         selected_species_list=SELECTED_SPECIES_LIST,
-        taxonomic_level=None
+        taxonomic_level="genus"
     )
     
     run_autogluon(
