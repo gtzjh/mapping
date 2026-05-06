@@ -3,8 +3,8 @@
 从 GBIF_after_GEE parquet 目录读取样本，使用 pandas 按年份和大洲筛选。
 保留原始 family、genus、species 列，并额外生成 label 列：
 目标物种记录直接使用 species 名称作为标签，与目标物种同属的非目标记录
-标记为 same_genus，同科不同属标记为 same_family，不同科的其他记录标记为
-background。
+标记为 same_genus，同科不同属标记为 same_family，不同科的其他记录先标记为
+background，再在输出前移除。
 所有输入参数的校验和规范化由 DataLoaderConfig 统一完成。
 """
 
@@ -69,27 +69,35 @@ REQUIRED_INPUT_COLUMNS = (
 )
 
 SELECTED_SPECIES = (
+    "Juniperus oxycedrus",
+    "Ambrosia artemisiifolia",
+    "Artemisia vulgaris",
+    "Castanea sativa",
+    "Corylus avellana",
+    "Quercus ilex",
+    "Alnus glutinosa",
+    "Holcus lanatus",
     "Plantago lanceolata",
     "Dactylis glomerata",
-    "Corylus avellana",
-    "Holcus lanatus",
-    "Alnus glutinosa",
-    "Artemisia vulgaris",
     "Daucus carota",
     "Betula pendula",
-    "Castanea sativa",
     "Juglans regia",
     "Phleum pratense",
     "Poa pratensis",
     "Lolium perenne",
-    "Ambrosia artemisiifolia",
     "Ligustrum vulgare",
+    "Syringa vulgaris",
     "Prunus avium",
     "Chenopodium album",
     "Amaranthus retroflexus",
-    "Syringa vulgaris",
+    "Sinapis alba",
+    "Olea europaea",
     "Malus domestica",
-    "Quercus ilex",
+    "Parietaria judaica",
+    "Papaver somniferum",
+    "Brassica rapa",
+    "Fagopyrum esculentum",
+    "Sorghum halepense",
 )
 
 StringFilter = str | list[str] | tuple[str, ...] | set[str] | None
@@ -311,6 +319,9 @@ def map_species_labels(
     output.loc[target_mask, LABEL_COLUMN] = output.loc[target_mask, SPECIES_COLUMN]
     output.loc[same_family_mask, LABEL_COLUMN] = SAME_FAMILY_LABEL
     output.loc[same_genus_mask, LABEL_COLUMN] = SAME_GENUS_LABEL
+
+    # 删除背景值
+    output = output.loc[output[LABEL_COLUMN] != BACKGROUND_LABEL]
     output = output.loc[:, OUTPUT_COLUMNS]
     return output
 
@@ -328,15 +339,6 @@ def log_species_counts(
     )
     logger.info(f"Final label counts:\n{species_counts.to_string(index=False)}")
 
-    # 对被年份或大洲筛选掉的正类只提醒，不阻断训练数据加载。
-    present_species = set(dataset[SPECIES_COLUMN].dropna().unique().tolist())
-    missing_positive_species = sorted(set(positive_species) - present_species)
-    if missing_positive_species:
-        logger.warning(
-            "Positive species absent after filtering: "
-            f"count={len(missing_positive_species)}, species={missing_positive_species}"
-        )
-
 
 def load_dataset(
     dataset_path: Path | str,
@@ -344,7 +346,7 @@ def load_dataset(
     continent: StringFilter = None,
     bounding_box: dict[str, float] | None = None,
     selected_species: StringFilter = None,
-) -> pd.DataFrame:
+) -> tuple:
     """加载并组装 model0 训练数据。
 
     Parameters
@@ -387,11 +389,27 @@ def load_dataset(
         lon_step=0.05,
         lat_step=0.05,
         test_size=0.2,
+        label_col=LABEL_COLUMN
+    )
+
+    train_df, val_df = train_test_spatialsplit(
+        df=train_df,
+        lon_col=LONGITUDE_COLUMN,
+        lat_col=LATITUDE_COLUMN,
+        region_path="data/GISData/regions/ISO3166A2_4326.shp",
+        region_col="ISO_A2_EH",
+        lon_step=0.05,
+        lat_step=0.05,
+        test_size=0.25,
+        label_col=LABEL_COLUMN
     )
 
     # 描述性统计
     logger.info("Training set:")
     log_species_counts(dataset=train_df, positive_species=positive_species)
+
+    logger.info("Validation set:")
+    log_species_counts(dataset=val_df, positive_species=positive_species)
 
     logger.info("Test set:")
     log_species_counts(dataset=test_df, positive_species=positive_species)
@@ -399,6 +417,7 @@ def load_dataset(
     # 只保留 FEATURE_COLUMNS + LABEL_COLUMN
     return (
         train_df[list(FEATURE_COLUMNS) + [LABEL_COLUMN]],
+        val_df[list(FEATURE_COLUMNS) + [LABEL_COLUMN]],
         test_df[list(FEATURE_COLUMNS) + [LABEL_COLUMN]]
     )
 
@@ -412,10 +431,11 @@ if __name__ == "__main__":
         "lat_max": None, 
     }
 
-    load_dataset(
-        dataset_path=Path("data/GBIF_after_GEE/"),
-        year=(2024,),
-        continent=("Europe"),
-        bounding_box=_BOUNDING_BOX,
-        selected_species=SELECTED_SPECIES[0],
-    )
+    for i in SELECTED_SPECIES:
+        load_dataset(
+            dataset_path=Path("data/GBIF_after_GEE/"),
+            year=(2024,),
+            continent=("Europe"),
+            bounding_box=_BOUNDING_BOX,
+            selected_species=i
+        )

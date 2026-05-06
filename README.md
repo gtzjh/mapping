@@ -188,19 +188,6 @@ python model0/main.py
 
 ---
 
-## Docker
-
-仓库提供了 `Dockerfile`（基于 `autogluon/autogluon:1.3.1-cpu-framework-ubuntu22.04-py3.11`，并安装 R 4.5 前缀版本及 SSH 服务）。
-
-示例：
-
-```bash
-docker build -t mapping:latest .
-docker run -it --rm -p 2222:22 mapping:latest
-```
-
----
-
 ## 重要数据约定
 
 本仓库处理国家/地区编码时，`"NA"` 可能是 Namibia 的合法 ISO 代码，不一定是缺失值。读写国家代码表时请显式控制缺失值策略，避免把 `"NA"` 误删。

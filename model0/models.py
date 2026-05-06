@@ -1,3 +1,5 @@
+from __future__ import annotations
+
 import logging
 from pathlib import Path
 from typing import Sequence
@@ -56,6 +58,7 @@ def log_classification_evaluation(
 
 def run_autogluon(
     train_data: pd.DataFrame,
+    val_data: pd.DataFrame,
     test_data: pd.DataFrame,
     results_dir: Path,
     y_name: str = "label",
@@ -68,11 +71,13 @@ def run_autogluon(
 
     try:
         data_train = train_data[[*x_list, y_name]].copy()
+        data_val = val_data[[*x_list, y_name]].copy()
         data_test = test_data[[*x_list, y_name]].copy()
 
         logger.info(
             f"Training AutoGluon model with {len(data_train)} train samples, "
-            f"{len(data_test)} test samples, {len(x_list)} features"
+            f"{len(data_val)} validation samples, "
+            f"{len(data_test)} test samples, and {len(x_list)} features"
         )
         predictor = TabularPredictor(
             label=y_name,
@@ -84,25 +89,48 @@ def run_autogluon(
             verbosity=1,
         ).fit(
             data_train,
+            tuning_data=data_val,
             # presets="best_v150",  # 注释掉，默认为 medium_quality
             num_cpus=100,
             time_limit=3600 * 2,
             keep_only_best=True,
-            save_bag_folds=True,
-            num_bag_folds=10,
-            refit_full=True,
+            # save_bag_folds=True,
+            # num_bag_folds=10,
+            # use_bag_holdout=True,
+            # refit_full=True,
             # dynamic_stacking=True,
             ag_args_ensemble={"fold_fitting_strategy": "sequential_local"},
             excluded_model_types=['FASTAI', 'AG_AUTOMM'],
             hyperparameter_tune_kwargs="auto",
         )
 
+        # 训练结果
         y_pred_train = predictor.predict(data_train)
         y_true_train = data_train[y_name]
+        # 验证结果
+        y_pred_val = predictor.predict(data_val)
+        y_true_val = data_val[y_name]
+        # 测试结果
         y_pred_test = predictor.predict(data_test)
         y_true_test = data_test[y_name]
 
+        # 训练集结果
+        log_classification_evaluation(
+            y_true_train,
+            y_pred_train,
+            split_name="Train",
+            class_labels=predictor.class_labels,
+        )
+        # 验证集结果
+        log_classification_evaluation(
+            y_true_val,
+            y_pred_val,
+            split_name="Validation",
+            class_labels=predictor.class_labels,
+        )
+        # 测试集混淆矩阵
         test_confusion_matrix_figure_path = results_dir / "test_confusion_matrix.jpg"
+        # 测试集结果
         log_classification_evaluation(
             y_true_test,
             y_pred_test,
@@ -110,13 +138,8 @@ def run_autogluon(
             class_labels=predictor.class_labels,
             confusion_matrix_figure_path=test_confusion_matrix_figure_path,
         )
-        log_classification_evaluation(
-            y_true_train,
-            y_pred_train,
-            split_name="Train",
-            class_labels=predictor.class_labels,
-        )
 
+        # 清理空间
         predictor.delete_models(models_to_keep="best", dry_run=False)
         predictor.save_space()
 

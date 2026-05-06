@@ -18,7 +18,6 @@ logger = logging.getLogger(__name__)
 
 
 Y_NAME = "label"
-RANDOM_STATE = 6
 BOUNDING_BOX = {
     "lon_min": None,
     "lon_max": 50.0,
@@ -27,27 +26,35 @@ BOUNDING_BOX = {
 }
 
 SELECTED_SPECIES = (
+    "Juniperus oxycedrus",
+    "Ambrosia artemisiifolia",
+    "Artemisia vulgaris",
+    "Castanea sativa",
+    "Corylus avellana",
+    "Quercus ilex",
+    "Alnus glutinosa",
+    "Holcus lanatus",
     "Plantago lanceolata",
     "Dactylis glomerata",
-    "Corylus avellana",
-    "Holcus lanatus",
-    "Alnus glutinosa",
-    "Artemisia vulgaris",
     "Daucus carota",
     "Betula pendula",
-    "Castanea sativa",
     "Juglans regia",
     "Phleum pratense",
     "Poa pratensis",
     "Lolium perenne",
-    "Ambrosia artemisiifolia",
     "Ligustrum vulgare",
+    "Syringa vulgaris",
     "Prunus avium",
     "Chenopodium album",
     "Amaranthus retroflexus",
-    "Syringa vulgaris",
+    "Sinapis alba",
+    "Olea europaea",
     "Malus domestica",
-    "Quercus ilex",
+    "Parietaria judaica",
+    "Papaver somniferum",
+    "Brassica rapa",
+    "Fagopyrum esculentum",
+    "Sorghum halepense",
 )
 
 
@@ -57,7 +64,7 @@ def main() -> None:
         results_dir = Path(f"Results/{i.replace(" ", "_")}")
         results_dir.mkdir(parents=True, exist_ok=True)
         
-        train_data, test_data = load_dataset(
+        train_data, val_data, test_data = load_dataset(
             dataset_path=Path("data/GBIF_after_GEE/"),
             year=(2024,),
             continent=("Europe"),
@@ -66,10 +73,12 @@ def main() -> None:
         )
         
         train_data.to_csv(results_dir / "train.csv", encoding="utf-8")
+        val_data.to_csv(results_dir / "val.csv", encoding="utf-8")
         test_data.to_csv(results_dir / "test.csv", encoding="utf-8")
 
         run_autogluon(
             train_data=train_data,
+            val_data=val_data,
             test_data=test_data,
             results_dir=results_dir,
             y_name=Y_NAME,
@@ -81,4 +90,4 @@ if __name__ == "__main__":
 
     # 实验结束以后，就要启动脚本确保实例在运行，以免被关停
     repo_root = Path(__file__).resolve().parent.parent
-    subprocess.run(["bash", "./run.sh 60"], check=True, cwd=repo_root)
+    subprocess.run(["bash", "./run.sh"], check=True, cwd=repo_root)
