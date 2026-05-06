@@ -403,6 +403,9 @@ def load_dataset(
     # 修改标签
     dataset = map_species_labels(dataset, positive_species)
 
+    # 按指定分类层级筛选候选池
+    dataset = select_taxonomic_candidate_pool(dataset, taxonomic_level=taxonomic_level)
+
     # 使用网格划分训练和测试集
     train_df, test_df = train_test_spatialsplit(
         df=dataset,
@@ -414,9 +417,6 @@ def load_dataset(
         lat_step=0.05,
         test_size=0.2,
     )
-
-    # 按指定分类层级筛选候选池
-    dataset = select_taxonomic_candidate_pool(train_df, taxonomic_level=taxonomic_level)
 
     # 描述性统计
     logger.info("Training set:")
