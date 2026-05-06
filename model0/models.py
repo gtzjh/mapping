@@ -46,10 +46,10 @@ def log_classification_evaluation(
         confusion_matrix=evaluated_confusion_matrix,
         display_labels=evaluation_labels,
     )
-    figure, axis = plt.subplots(figsize=(15, 15))
+    figure, axis = plt.subplots(figsize=(8, 8))
     confusion_matrix_display.plot(ax=axis, cmap="Blues", xticks_rotation=45, colorbar=False)
     figure.tight_layout()
-    figure.savefig(confusion_matrix_figure_path, dpi=500, bbox_inches="tight")
+    figure.savefig(confusion_matrix_figure_path, dpi=300, bbox_inches="tight")
     plt.close(figure)
     logger.info(f"Saved {split_name.lower()} confusion matrix figure to {confusion_matrix_figure_path}")
 
@@ -69,8 +69,6 @@ def run_autogluon(
     try:
         data_train = train_data[[*x_list, y_name]].copy()
         data_test = test_data[[*x_list, y_name]].copy()
-        data_train.to_csv(results_dir / "train.csv", encoding="utf-8")
-        data_test.to_csv(results_dir / "test.csv", encoding="utf-8")
 
         logger.info(
             f"Training AutoGluon model with {len(data_train)} train samples, "
@@ -86,9 +84,9 @@ def run_autogluon(
             verbosity=1,
         ).fit(
             data_train,
-            presets="high_v150",  # 可以后面再改为 best_v150
+            # presets="best_v150",  # 注释掉，默认为 medium_quality
             num_cpus=100,
-            time_limit=3600 * 6,
+            time_limit=3600 * 2,
             keep_only_best=True,
             save_bag_folds=True,
             num_bag_folds=10,

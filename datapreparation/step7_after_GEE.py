@@ -3,7 +3,8 @@
 # =================================================================================================
 # 用途：
 #   对 step6 从 GEE 下载的 parquet 结果做质量筛选，并把合格样点的 A00-A63 特征
-#   追加到 GBIF_format 数据中，同时根据 countryCode 补充 continent。
+#   追加到 GBIF_format 数据中，同时根据 countryCode 补充 continent，根据坐标
+#   空间判断补充 URBAN（是否落在城市建成区内）。
 #
 # 流程：
 #   1. 使用 assert 校验脚本配置、输入字段、GEE 特征列与质量过滤列契约。
@@ -13,15 +14,18 @@
 #   5. 从筛选后的 GEE 数据中仅保留 id 和 A00-A63，并校验 id 唯一。
 #   6. 读取 GBIF_format 的指定 11 列，并按 countryCode 连接 ISO 表生成 continent。
 #   7. 按 id 连接 GBIF/continent 与 GEE 特征，输出指定 GBIF 字段、continent 和 A00-A63。
-#   8. 按 GBIF year 字段写出 data/GBIF_after_GEE/global_<year>.parquet。
+#   8. 读取城市建成区边界 shapefile，用 ST_Within EXISTS 子查询为每条记录添加 URBAN 字段。
+#   9. 按 GBIF year 字段写出 data/GBIF_after_GEE/global_<year>.parquet。
 #
 # 参考文档/数据：
 #   国家码表：data/ISO_3166-1_alpha-2.csv，"NA" 是 Namibia，不是缺失值。
+#   城市建成区：data/GISData/UrbanBoundary/GUB_Global_2020.shp，WGS84，121,251 个多边形。
 #
 # 默认输入：
 #   GEE 输入目录：data/GEE/，文件名匹配 *.parquet
 #   GBIF 输入目录：data/GBIF_format/，文件名匹配 *.parquet
 #   国家码表：data/ISO_3166-1_alpha-2.csv
+#   城市建成区：data/GISData/UrbanBoundary/GUB_Global_2020.shp
 #
 # 默认输出：
 #   输出目录：data/GBIF_after_GEE/
@@ -29,13 +33,14 @@
 #   日志文件：data/.logs/step7_after_GEE.log
 #
 # 可配置参数：
-#   输入/输出路径、parquet 匹配模式、DuckDB 线程数、内存限制、临时目录、
-#   LAND 允许值、GBIF 保留字段、日志路径和日志写入模式。
+#   输入/输出路径、城市建成区 shapefile 路径、parquet 匹配模式、DuckDB 线程数、
+#   内存限制、临时目录、LAND 允许值、GBIF 保留字段、日志路径和日志写入模式。
 #
 # 重要说明：
-#   本模块只创建一次 DuckDB connection；业务日志由 Python logging 低频输出。
+#   本模块只创建一次 DuckDB connection，并在连接时加载 spatial 扩展。
 #   GEE 全列质量过滤包含 BAI、DEM、SLOPE、ASPECT 等不写入最终结果的字段。
 #   年度 parquet 先写入同目录临时文件，校验行数后再原子替换正式输出文件。
+#   URBAN 空间判断使用 EXISTS 子查询，避免样点与多个多边形重叠时行数被放大。
 # =================================================================================================
 
 from __future__ import annotations
@@ -58,6 +63,9 @@ GBIF_INPUT_DIR = PROJECT_ROOT / "data" / "GBIF_format"  # GBIF_format parquet �
 COUNTRY_CONTINENT_CSV = PROJECT_ROOT / "data" / "ISO_3166-1_alpha-2.csv"  # ISO 国家码到大洲的映射表。
 OUTPUT_DIR = PROJECT_ROOT / "data" / "GBIF_after_GEE"  # 最终按年份输出的目录。
 LOG_FILE = PROJECT_ROOT / "data" / ".logs" / "step7_after_GEE.log"  # 日志文件路径。
+URBAN_BOUNDARY_SHP = (  # 城市建成区边界 shapefile；WGS84；用于空间判断 URBAN 字段。
+    PROJECT_ROOT / "data" / "GISData" / "UrbanBoundary" / "GUB_Global_2020.shp"
+)
 # 文件匹配、日志与输出格式
 PARQUET_FILE_PATTERN = "*.parquet"  # GEE 和 GBIF 输入 parquet 文件匹配模式。
 LOG_FILE_MODE = "w"  # 日志写入模式；"w" 表示每次运行生成新的日志文件。
@@ -94,6 +102,7 @@ COUNTRY_CODE_COLUMN = "countryCode"  # GBIF 国家码列名。
 DECIMAL_LATITUDE_COLUMN = "decimalLatitude"  # GBIF 纬度列名。
 DECIMAL_LONGITUDE_COLUMN = "decimalLongitude"  # GBIF 经度列名。
 CONTINENT_COLUMN = "continent"  # 根据 ISO 国家码表新增的大洲字段。
+URBAN_COLUMN = "URBAN"  # 城市建成区标记列名；TRUE 表示样点落在建成区内。
 LAND_COLUMN = "LAND"  # GEE 土地覆盖列名。
 EVI_COLUMN = "EVI"  # GEE EVI 列名。
 EXPECTED_GEE_FEATURE_COLUMNS = tuple(f"A{i:02d}" for i in range(64))  # 固定 GEE 特征列契约。
@@ -118,6 +127,7 @@ GEE_REQUIRED_COLUMNS = (
 GBIF_OUTPUT_COLUMNS = (
     COUNTRY_CODE_COLUMN,
     CONTINENT_COLUMN,
+    URBAN_COLUMN,
     DECIMAL_LATITUDE_COLUMN,
     DECIMAL_LONGITUDE_COLUMN,
     "phylum",
@@ -165,6 +175,7 @@ def _validate_static_contracts() -> None:
         OUTPUT_DIR,
         LOG_FILE,
         DUCKDB_TEMP_DIR,
+        URBAN_BOUNDARY_SHP,
     )
     for path_value in path_values:
         assert isinstance(path_value, Path), f"路径配置必须是 Path: {path_value!r}"
@@ -190,6 +201,7 @@ def _validate_static_contracts() -> None:
         DECIMAL_LATITUDE_COLUMN,
         DECIMAL_LONGITUDE_COLUMN,
         CONTINENT_COLUMN,
+        URBAN_COLUMN,
         LAND_COLUMN,
         EVI_COLUMN,
     )
@@ -257,8 +269,9 @@ def _validate_static_contracts() -> None:
     assert GBIF_OUTPUT_COLUMNS == (
         COUNTRY_CODE_COLUMN,
         CONTINENT_COLUMN,
+        URBAN_COLUMN,
         *GBIF_SELECTED_COLUMNS[1:],
-    ), f"GBIF_OUTPUT_COLUMNS 与 GBIF/continent 配置不一致: {GBIF_OUTPUT_COLUMNS}"
+    ), f"GBIF_OUTPUT_COLUMNS 与 GBIF/continent/urban 配置不一致: {GBIF_OUTPUT_COLUMNS}"
     assert FINAL_OUTPUT_COLUMNS == (
         *GBIF_OUTPUT_COLUMNS,
         *GEE_FEATURE_COLUMNS,
@@ -354,6 +367,7 @@ def create_duckdb_connection() -> duckdb.DuckDBPyConnection:
     con.execute(f"SET memory_limit = {memory_limit_literal}")
     con.execute(f"SET temp_directory = {temp_dir_literal}")
     con.execute(f"SET preserve_insertion_order = {preserve_order}")
+    con.execute("LOAD spatial")
     return con
 
 
@@ -762,11 +776,16 @@ def validate_no_missing_continents(con: duckdb.DuckDBPyConnection) -> None:
 
 
 def create_final_joined_table(con: duckdb.DuckDBPyConnection) -> int:
-    """按 id 连接 GBIF/continent 与 GEE A00-A63 特征。"""
+    """按 id 连接 GBIF/continent 与 GEE A00-A63 特征。
+
+    此步骤不包含 URBAN 列；URBAN 由后续空间判断步骤追加。
+    """
     gbif_alias = _quote_duckdb_identifier("gbif")
     gee_alias = _quote_duckdb_identifier("gee")
     id_identifier = _quote_duckdb_identifier(ID_COLUMN)
-    gbif_select_list = _build_select_list(GBIF_OUTPUT_COLUMNS, table_alias="gbif")
+    # URBAN 由空间步骤后续追加，此处 attribute join 只选取 gbif_with_continent 中已有的列。
+    gbif_columns_for_join = tuple(c for c in GBIF_OUTPUT_COLUMNS if c != URBAN_COLUMN)
+    gbif_select_list = _build_select_list(gbif_columns_for_join, table_alias="gbif")
     feature_select_list = _build_select_list(GEE_FEATURE_COLUMNS, table_alias="gee")
 
     # 字段顺序在这里集中控制，确保最终 parquet schema 稳定。
@@ -791,6 +810,68 @@ def validate_final_output_schema(con: duckdb.DuckDBPyConnection) -> None:
         f"最终输出字段顺序不符合预期: actual={actual_columns}, "
         f"expected={FINAL_OUTPUT_COLUMNS}"
     )
+
+
+def create_urban_boundaries_table(
+    con: duckdb.DuckDBPyConnection,
+    shp_path: Path = URBAN_BOUNDARY_SHP,
+) -> int:
+    """读取城市建成区边界 shapefile 到临时表，只保留 geom 列。"""
+    assert shp_path.exists() and shp_path.is_file(), (
+        f"城市建成区 shapefile 不存在或不是文件: {shp_path}"
+    )
+    shp_literal = _quote_duckdb_string_literal(str(shp_path))
+    con.execute(
+        f"""
+        CREATE TEMP TABLE urban_boundaries AS
+        SELECT geom
+        FROM ST_Read({shp_literal})
+        """
+    )
+    return _count_table_rows(con, "urban_boundaries")
+
+
+def add_urban_column_to_final_table(con: duckdb.DuckDBPyConnection) -> int:
+    """用 EXISTS 空间判断为 final_joined 追加 URBAN 列，然后原地替换该表。
+
+    使用 EXISTS 子查询而非 LEFT JOIN，避免样点与多个多边形重叠时产生重复行。
+    ST_Point(longitude, latitude) 与 GUB shapefile 同为 WGS84，无需坐标系转换。
+    """
+    urban_idx = GBIF_OUTPUT_COLUMNS.index(URBAN_COLUMN)
+    cols_before_urban = GBIF_OUTPUT_COLUMNS[:urban_idx]
+    cols_after_urban = (*GBIF_OUTPUT_COLUMNS[urban_idx + 1 :], *GEE_FEATURE_COLUMNS)
+
+    fj_alias = _quote_duckdb_identifier("fj")
+    urban_identifier = _quote_duckdb_identifier(URBAN_COLUMN)
+    lon_identifier = _quote_duckdb_identifier(DECIMAL_LONGITUDE_COLUMN)
+    lat_identifier = _quote_duckdb_identifier(DECIMAL_LATITUDE_COLUMN)
+    before_select = _build_select_list(cols_before_urban, table_alias="fj")
+    after_select = _build_select_list(cols_after_urban, table_alias="fj")
+
+    input_count = _count_table_rows(con, "final_joined")
+    con.execute(
+        f"""
+        CREATE TEMP TABLE final_with_urban AS
+        SELECT
+            {before_select},
+            EXISTS (
+                SELECT 1 FROM urban_boundaries AS ub
+                WHERE ST_Within(
+                    ST_Point({fj_alias}.{lon_identifier}, {fj_alias}.{lat_identifier}),
+                    ub.geom
+                )
+            ) AS {urban_identifier},
+            {after_select}
+        FROM final_joined AS {fj_alias}
+        """
+    )
+    output_count = _count_table_rows(con, "final_with_urban")
+    assert output_count == input_count, (
+        f"空间标注后行数变化: input_rows={input_count:,}, output_rows={output_count:,}"
+    )
+    con.execute("DROP TABLE final_joined")
+    con.execute("ALTER TABLE final_with_urban RENAME TO final_joined")
+    return output_count
 
 
 def _get_year_counts(con: duckdb.DuckDBPyConnection) -> list[tuple[Any, int]]:
@@ -1044,6 +1125,23 @@ def main() -> None:
         ensure_non_empty("GBIF 与 GEE 特征连接", final_joined_count)
         drop_table_if_exists(con, "gbif_with_continent")
         drop_table_if_exists(con, "gee_features")
+
+        # 读取城市建成区边界并做空间判断，为数据添加 URBAN 字段。
+        urban_boundaries_count = create_urban_boundaries_table(con, URBAN_BOUNDARY_SHP)
+        logger.info(
+            f"城市建成区边界读取完成: rows={urban_boundaries_count:,}, "
+            f"file={URBAN_BOUNDARY_SHP}"
+        )
+        urban_annotated_count = add_urban_column_to_final_table(con)
+        drop_table_if_exists(con, "urban_boundaries")
+        urban_true_count = con.execute(
+            f'SELECT COUNT(*) FROM final_joined WHERE "{URBAN_COLUMN}" = true'
+        ).fetchone()[0]  # type: ignore[index]
+        urban_false_count = urban_annotated_count - urban_true_count
+        logger.info(
+            f"URBAN 字段标注完成: rows={urban_annotated_count:,}, "
+            f"urban_true={urban_true_count:,}, urban_false={urban_false_count:,}"
+        )
 
         validate_final_output_schema(con)
         logger.info(

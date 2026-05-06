@@ -2,7 +2,9 @@
 
 从 GBIF_after_GEE parquet 目录读取样本，使用 pandas 按年份和大洲筛选。
 保留原始 family、genus、species 列，并额外生成 label 列：
-选中的致敏物种复制 species 到 label，其余记录统一映射为 negative。
+目标物种记录直接使用 species 名称作为标签，与目标物种同属的非目标记录
+标记为 same_genus，同科不同属标记为 same_family，不同科的其他记录标记为
+background。
 所有输入参数的校验和规范化由 DataLoaderConfig 统一完成。
 """
 
@@ -10,7 +12,7 @@ from __future__ import annotations
 
 import logging
 from pathlib import Path
-from typing import Annotated, Literal
+from typing import Annotated
 
 import pandas as pd
 from pydantic import BaseModel, ConfigDict, Field, field_validator
@@ -28,7 +30,9 @@ if not logging.getLogger().handlers:
 
 
 DEFAULT_ALLERGENIC_SPECIES_PATH = Path("data/allergen_data_speciesKey.csv")
-NEGATIVE_LABEL = "negative"
+SAME_GENUS_LABEL = "same_genus"
+SAME_FAMILY_LABEL = "same_family"
+BACKGROUND_LABEL = "background"
 
 INDEX_COLUMN = "id"
 YEAR_COLUMN = "year"
@@ -64,7 +68,7 @@ REQUIRED_INPUT_COLUMNS = (
     *FEATURE_COLUMNS,
 )
 
-SELECTED_SPECIES_LIST = (
+SELECTED_SPECIES = (
     "Plantago lanceolata",
     "Dactylis glomerata",
     "Corylus avellana",
@@ -98,33 +102,29 @@ def _normalize_unique_str_tuple(
     field_name: str,
 ) -> tuple[str, ...] | None:
     """将字符串或字符串序列规范化为去重后的 tuple。"""
-    match value:
-        case None:
-            return None
-        case str():
-            raw_values = [value]
-        case set():
-            raw_values = sorted(value)
-        case list() | tuple():
-            raw_values = list(value)
-        case _:
-            raise ValueError(f"{field_name} must be a string or a sequence of strings.")
+    if value is None:
+        return None
+    if isinstance(value, str):
+        values = (value,)
+    elif isinstance(value, set):
+        values = sorted(value)
+    elif isinstance(value, (list, tuple)):
+        values = value
+    else:
+        raise ValueError(f"{field_name} must be a string or a sequence of strings.")
 
-    seen: set[str] = set()
-    normalized: list[str] = []
-    for item in raw_values:
+    normalized_values: list[str] = []
+    for item in values:
         if not isinstance(item, str):
             raise ValueError(f"{field_name} must contain only strings.")
         item = item.strip()
         if not item:
             raise ValueError(f"{field_name} cannot contain empty strings.")
-        if item not in seen:
-            normalized.append(item)
-            seen.add(item)
+        normalized_values.append(item)
 
-    if not normalized:
+    if not normalized_values:
         raise ValueError(f"{field_name} cannot be empty.")
-    return tuple(normalized)
+    return tuple(dict.fromkeys(normalized_values))
 
 
 class DataLoaderConfig(BaseModel):
@@ -135,7 +135,7 @@ class DataLoaderConfig(BaseModel):
     dataset_path: Path
     year: Annotated[tuple[int, ...] | None, Field(min_length=1)] = None
     continent: tuple[str, ...] | None = None
-    selected_species_list: tuple[str, ...] | None = None
+    selected_species: tuple[str, ...] | None = None
     bounding_box: dict[str, float | None] | None = None
 
     @field_validator("dataset_path", mode="before")
@@ -156,7 +156,7 @@ class DataLoaderConfig(BaseModel):
         seen: set[int] = set()
         return tuple(x for x in v if not (x in seen or seen.add(x)))
 
-    @field_validator("continent", "selected_species_list", mode="before")
+    @field_validator("continent", "selected_species", mode="before")
     @classmethod
     def _coerce_string_filter(cls, v, info) -> tuple[str, ...] | None:
         return _normalize_unique_str_tuple(v, field_name=info.field_name)
@@ -224,7 +224,7 @@ def get_allergenic_species(
 
 def resolve_positive_species(
     allergenic_species: set[str],
-    selected_species_list: tuple[str, ...] | None,
+    selected_species: tuple[str, ...] | None,
 ) -> tuple[str, ...]:
     """根据致敏清单和用户选择解析最终正类物种。"""
     normalized_allergenic_species = {
@@ -233,10 +233,10 @@ def resolve_positive_species(
     if not normalized_allergenic_species:
         raise ValueError("Allergenic species list is empty.")
 
-    if selected_species_list is None:
+    if selected_species is None:
         return tuple(sorted(normalized_allergenic_species))
 
-    selected_species = set(selected_species_list)
+    selected_species = set(selected_species)
     unknown_species = sorted(selected_species - normalized_allergenic_species)
     if unknown_species:
         raise ValueError(
@@ -278,7 +278,8 @@ def apply_filters(
         if (lon_max := bounding_box.get("lon_max")) is not None:
             filtered = filtered.loc[filtered[LONGITUDE_COLUMN] <= lon_max]
 
-    if filtered.empty: raise ValueError("Loaded dataset is empty.")
+    if filtered.empty:
+        raise ValueError("Loaded dataset is empty.")
     return filtered
 
 
@@ -286,62 +287,39 @@ def map_species_labels(
     dataset: pd.DataFrame,
     positive_species: tuple[str, ...],
 ) -> pd.DataFrame:
-    """保留原始 species，并生成二次映射后的 label 列。"""
+    """保留原始物种信息，并按目标物种关系生成训练标签。"""
     output = dataset.loc[:, BASE_OUTPUT_COLUMNS].copy()
-    positive_mask = output[SPECIES_COLUMN].isin(positive_species)
-    output.loc[:, LABEL_COLUMN] = NEGATIVE_LABEL
-    output.loc[positive_mask, LABEL_COLUMN] = output.loc[positive_mask, SPECIES_COLUMN]
-    output = output.loc[:, OUTPUT_COLUMNS]
-    return output
 
+    # 先从筛选后的数据中解析目标物种对应的属和科。
+    target_mask = output[SPECIES_COLUMN].isin(positive_species)
+    target_taxa = output.loc[target_mask, [FAMILY_COLUMN, GENUS_COLUMN]]
+    target_families = target_taxa[FAMILY_COLUMN].dropna().drop_duplicates()
+    target_genera = target_taxa[GENUS_COLUMN].dropna().drop_duplicates()
 
-def select_taxonomic_candidate_pool(
-    dataset: pd.DataFrame,
-    *,
-    taxonomic_level: Literal["family", "genus"] | None = "family",
-    label_column: str = LABEL_COLUMN,
-    family_column: str = FAMILY_COLUMN,
-    genus_column: str = GENUS_COLUMN,
-    negative_label: str = NEGATIVE_LABEL,
-) -> pd.DataFrame:
-    """返回与正样本同科或同属的全部记录，包括原始正样本本身。
-
-    Parameters
-    ----------
-    taxonomic_level:
-        ``"family"`` 表示按科筛选（默认），``"genus"`` 表示按属筛选，
-        ``None`` 表示不筛选，直接返回原始数据集。
-    """
-    if taxonomic_level is None:
-        return dataset
-
-    assert label_column in dataset.columns, f"Missing label column: {label_column}"
-    assert family_column in dataset.columns, f"Missing family column: {family_column}"
-    assert genus_column in dataset.columns, f"Missing genus column: {genus_column}"
-
-    group_column = family_column if taxonomic_level == "family" else genus_column
-
-    positive_mask = dataset[label_column].notna() & dataset[label_column].ne(
-        negative_label
-    )
-    positive_groups = dataset.loc[positive_mask, group_column].drop_duplicates()
-    if positive_groups.empty:
+    if target_families.empty or target_genera.empty:
         raise ValueError(
-            f"No positive samples found; cannot select {taxonomic_level} candidates."
+            "No target species samples found; cannot assign taxonomy labels."
         )
 
-    logger.info(
-        f"Candidate pool: level={taxonomic_level}, "
-        f"{taxonomic_level}_count={len(positive_groups)}"
+    # 目标物种保留 species 名称；其余样本再按同属、同科、背景依次标注。
+    same_genus_mask = output[GENUS_COLUMN].isin(target_genera) & ~target_mask
+    same_family_mask = (
+        output[FAMILY_COLUMN].isin(target_families) & ~same_genus_mask & ~target_mask
     )
-    return dataset.loc[dataset[group_column].isin(positive_groups)].copy()
+
+    output.loc[:, LABEL_COLUMN] = BACKGROUND_LABEL
+    output.loc[target_mask, LABEL_COLUMN] = output.loc[target_mask, SPECIES_COLUMN]
+    output.loc[same_family_mask, LABEL_COLUMN] = SAME_FAMILY_LABEL
+    output.loc[same_genus_mask, LABEL_COLUMN] = SAME_GENUS_LABEL
+    output = output.loc[:, OUTPUT_COLUMNS]
+    return output
 
 
 def log_species_counts(
     dataset: pd.DataFrame,
     positive_species: tuple[str, ...],
 ) -> None:
-    """打印最终类别记录数，并提示筛选后缺失的正类。"""
+    """打印最终标签记录数，并提示筛选后缺失的目标物种。"""
     species_counts = (
         dataset[LABEL_COLUMN]
         .value_counts(dropna=False)
@@ -351,7 +329,7 @@ def log_species_counts(
     logger.info(f"Final label counts:\n{species_counts.to_string(index=False)}")
 
     # 对被年份或大洲筛选掉的正类只提醒，不阻断训练数据加载。
-    present_species = set(dataset[LABEL_COLUMN].dropna().unique().tolist())
+    present_species = set(dataset[SPECIES_COLUMN].dropna().unique().tolist())
     missing_positive_species = sorted(set(positive_species) - present_species)
     if missing_positive_species:
         logger.warning(
@@ -365,16 +343,12 @@ def load_dataset(
     year: YearSequence = None,
     continent: StringFilter = None,
     bounding_box: dict[str, float] | None = None,
-    selected_species_list: StringFilter = None,
-    taxonomic_level: Literal["family", "genus"] = "family"
+    selected_species: StringFilter = None,
 ) -> pd.DataFrame:
     """加载并组装 model0 训练数据。
 
     Parameters
     ----------
-    taxonomic_level:
-        候选池的分类层级。``"family"`` 保留与正样本同科的记录（默认），
-        ``"genus"`` 保留与正样本同属的记录。
     bounding_box:
         经纬度范围筛选，可包含 ``lon_min``、``lon_max``、``lat_min``、``lat_max``
         中的任意子集，缺失的键不限制该方向。为 ``None`` 时不进行地理范围筛选。
@@ -383,7 +357,7 @@ def load_dataset(
         dataset_path=dataset_path,
         year=year,
         continent=continent,
-        selected_species_list=selected_species_list,
+        selected_species=selected_species,
         bounding_box=bounding_box,
     )
 
@@ -391,7 +365,7 @@ def load_dataset(
     allergenic_species = get_allergenic_species()
     positive_species = resolve_positive_species(
         allergenic_species=allergenic_species,
-        selected_species_list=config.selected_species_list,
+        selected_species=config.selected_species,
     )
 
     # 读取 parquet 数据。
@@ -400,11 +374,8 @@ def load_dataset(
     # 年份、大洲、经纬度筛选
     dataset = apply_filters(dataset, year=config.year, continent=config.continent, bounding_box=config.bounding_box)
 
-    # 修改标签
+    # 构建标签
     dataset = map_species_labels(dataset, positive_species)
-
-    # 按指定分类层级筛选候选池
-    dataset = select_taxonomic_candidate_pool(dataset, taxonomic_level=taxonomic_level)
 
     # 使用网格划分训练和测试集
     train_df, test_df = train_test_spatialsplit(
@@ -438,7 +409,7 @@ if __name__ == "__main__":
         "lon_min": None,
         "lon_max": 50.0,
         "lat_min": None,
-        "lat_max": None,
+        "lat_max": None, 
     }
 
     load_dataset(
@@ -446,6 +417,5 @@ if __name__ == "__main__":
         year=(2024,),
         continent=("Europe"),
         bounding_box=_BOUNDING_BOX,
-        selected_species_list=SELECTED_SPECIES_LIST,
-        taxonomic_level="genus"
+        selected_species=SELECTED_SPECIES[0],
     )
