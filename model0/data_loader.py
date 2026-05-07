@@ -35,7 +35,7 @@ SAME_GENUS_LABEL = "same_genus"
 SAME_FAMILY_LABEL = "same_family"
 BACKGROUND_LABEL = "background"
 NEGATIVE_LABELS = frozenset((SAME_GENUS_LABEL, SAME_FAMILY_LABEL, BACKGROUND_LABEL))
-NEGATIVE_SAMPLE_MULTIPLIER = 10
+NEGATIVE_SAMPLE_MULTIPLIER = 5
 
 INDEX_COLUMN = "id"
 YEAR_COLUMN = "year"
@@ -73,21 +73,15 @@ REQUIRED_INPUT_COLUMNS = (
 
 SELECTED_SPECIES = (
     "Juniperus oxycedrus",
-    "Ambrosia artemisiifolia",
-    "Artemisia vulgaris",
     "Castanea sativa",
     "Corylus avellana",
     "Quercus ilex",
     "Alnus glutinosa",
-    "Holcus lanatus",
     "Plantago lanceolata",
     "Dactylis glomerata",
     "Daucus carota",
     "Betula pendula",
     "Juglans regia",
-    "Phleum pratense",
-    "Poa pratensis",
-    "Lolium perenne",
     "Ligustrum vulgare",
     "Syringa vulgaris",
     "Prunus avium",
@@ -101,6 +95,13 @@ SELECTED_SPECIES = (
     "Brassica rapa",
     "Fagopyrum esculentum",
     "Sorghum halepense",
+    # 下面这些是在此前的测试中发现训练、验证和测试集都精度很低，模型没有学到任何东西
+    # "Ambrosia artemisiifolia",
+    # "Artemisia vulgaris",
+    # "Holcus lanatus",
+    # "Phleum pratense",
+    # "Poa pratensis",
+    # "Lolium perenne",
 )
 
 
