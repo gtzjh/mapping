@@ -4,7 +4,7 @@
 保留原始 family、genus、species 列，并额外生成 label 列：
 目标物种记录直接使用 species 名称作为标签，与目标物种同属的非目标记录
 标记为 same_genus，同科不同属标记为 same_family，不同科的其他记录先标记为
-background，再在输出前移除。
+background；训练集中的三类负类会按 species 分层下采样到正类数量的指定倍数。
 所有输入参数的校验和规范化由 DataLoaderConfig 统一完成。
 """
 
@@ -15,6 +15,7 @@ from pathlib import Path
 from typing import Annotated
 
 import pandas as pd
+from imblearn.under_sampling import RandomUnderSampler
 from pydantic import BaseModel, ConfigDict, Field, field_validator
 
 from utils import train_test_spatialsplit
@@ -33,6 +34,10 @@ DEFAULT_ALLERGENIC_SPECIES_PATH = Path("data/allergen_data_speciesKey.csv")
 SAME_GENUS_LABEL = "same_genus"
 SAME_FAMILY_LABEL = "same_family"
 BACKGROUND_LABEL = "background"
+NEGATIVE_LABELS = frozenset((SAME_GENUS_LABEL, SAME_FAMILY_LABEL, BACKGROUND_LABEL))
+NEGATIVE_SAMPLE_MULTIPLIER = 10
+NEGATIVE_SAMPLE_RANDOM_STATE = 42
+REMOVED_NEGATIVE_SPECIES_EXAMPLE_LIMIT = 10
 
 INDEX_COLUMN = "id"
 YEAR_COLUMN = "year"
@@ -320,10 +325,117 @@ def map_species_labels(
     output.loc[same_family_mask, LABEL_COLUMN] = SAME_FAMILY_LABEL
     output.loc[same_genus_mask, LABEL_COLUMN] = SAME_GENUS_LABEL
 
-    # 删除背景值
-    output = output.loc[output[LABEL_COLUMN] != BACKGROUND_LABEL]
-    output = output.loc[:, OUTPUT_COLUMNS]
-    return output
+    return output.loc[:, OUTPUT_COLUMNS]
+
+
+def sample_background_records(
+    dataset: pd.DataFrame,
+    negative_multiplier: int = NEGATIVE_SAMPLE_MULTIPLIER,
+    random_state: int = NEGATIVE_SAMPLE_RANDOM_STATE,
+) -> pd.DataFrame:
+    """按 species 对三类负类分层下采样，并保留全部正类记录。"""
+    # bool 是 int 的子类，需要单独拒绝。
+    if (
+        isinstance(negative_multiplier, bool)
+        or not isinstance(negative_multiplier, int)
+        or negative_multiplier <= 0
+    ):
+        raise ValueError("negative_multiplier must be a positive integer.")
+
+    # 正类完整保留，三类负类合并后按目标倍数抽样。
+    negative_mask = dataset[LABEL_COLUMN].isin(NEGATIVE_LABELS)
+    negative_records = dataset.loc[negative_mask]
+    positive_records = dataset.loc[~negative_mask]
+    target_negative_count = len(positive_records) * negative_multiplier
+
+    if negative_records.empty or len(negative_records) <= target_negative_count:
+        return dataset.copy()
+
+    if target_negative_count == 0:
+        return positive_records.copy()
+
+    # factorize 可以把缺失 species 也稳定映射成可采样 strata。
+    stratum_codes, species_values = pd.factorize(
+        negative_records[SPECIES_COLUMN],
+        sort=False,
+        use_na_sentinel=False,
+    )
+    species_strata = pd.Series(stratum_codes, index=negative_records.index)
+    sampling_strategy = _allocate_stratified_sample_counts(
+        stratum_counts=species_strata.value_counts(sort=False),
+        target_count=target_negative_count,
+    )
+    resample_mask = species_strata.isin(sampling_strategy)
+    resample_records = negative_records.loc[resample_mask]
+    resample_strata = species_strata.loc[resample_mask]
+
+    # RandomUnderSampler 按 species strata 抽负类，正类不参与采样。
+    sampler = RandomUnderSampler(
+        sampling_strategy=sampling_strategy,
+        random_state=random_state,
+    )
+    sampler.fit_resample(resample_records, resample_strata)
+    sampled_negative_records = resample_records.iloc[sampler.sample_indices_]
+
+    deleted_strata = sorted(set(range(len(species_values))) - set(sampling_strategy))
+    if deleted_strata:
+        deleted_examples = _format_species_examples_for_log(
+            species_values=species_values,
+            strata=deleted_strata,
+        )
+        logger.warning(
+            "Undersampling removed all records for "
+            f"{len(deleted_strata)} negative species. "
+            f"Original negative species: {len(species_values)}, "
+            f"kept negative species: {len(sampling_strategy)}. "
+            f"Examples: {deleted_examples}"
+        )
+
+    return pd.concat([positive_records, sampled_negative_records]).sort_index()
+
+
+def _format_species_examples_for_log(
+    species_values: pd.Index,
+    strata: list[int],
+    example_limit: int = REMOVED_NEGATIVE_SPECIES_EXAMPLE_LIMIT,
+) -> list[str]:
+    """格式化被完全下采样删除的 species 示例。"""
+    return [str(species_values[stratum]) for stratum in strata[:example_limit]]
+
+
+def _allocate_stratified_sample_counts(
+    stratum_counts: pd.Series,
+    target_count: int,
+) -> dict[int, int]:
+    """按原始 strata 比例分配精确的下采样数量。"""
+    # 先取比例配额的整数部分。
+    total_count = int(stratum_counts.sum())
+    raw_targets = stratum_counts * target_count / total_count
+    allocated_counts = raw_targets.astype(int)
+    remaining_count = target_count - int(allocated_counts.sum())
+
+    # 剩余名额给小数部分最大、原始样本更多的 strata。
+    if remaining_count:
+        priority = pd.DataFrame(
+            {
+                "fraction": raw_targets - allocated_counts,
+                "count": stratum_counts,
+            }
+        )
+        priority = priority.loc[priority["fraction"] > 0]
+        priority = priority.sort_values(
+            by=["fraction", "count"],
+            ascending=[False, False],
+            kind="mergesort",
+        )
+        for stratum in priority.index[:remaining_count]:
+            allocated_counts.loc[stratum] += 1
+
+    return {
+        int(stratum): int(count)
+        for stratum, count in allocated_counts.items()
+        if int(count) > 0
+    }
 
 
 def log_species_counts(
@@ -379,7 +491,7 @@ def load_dataset(
     # 构建标签
     dataset = map_species_labels(dataset, positive_species)
 
-    # 使用网格划分训练和测试集
+    # 划分空间上隔离的训练和测试集
     train_df, test_df = train_test_spatialsplit(
         df=dataset,
         lon_col=LONGITUDE_COLUMN,
@@ -392,6 +504,7 @@ def load_dataset(
         label_col=LABEL_COLUMN
     )
 
+    # 划分空间上隔离的训练和验证集
     train_df, val_df = train_test_spatialsplit(
         df=train_df,
         lon_col=LONGITUDE_COLUMN,
@@ -403,6 +516,9 @@ def load_dataset(
         test_size=0.25,
         label_col=LABEL_COLUMN
     )
+
+    # 把训练集中的三类负样本按 species 分层下采样，避免把正样本都“淹没”
+    train_df = sample_background_records(train_df)
 
     # 描述性统计
     logger.info("Training set:")

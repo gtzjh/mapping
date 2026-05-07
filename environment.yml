@@ -572,6 +572,7 @@ dependencies:
       - huggingface-hub==0.36.0
       - hyperopt==0.2.7
       - imageio==2.37.2
+      - imbalanced-learn==0.14.1
       - jsonschema==4.23.0
       - jsonschema-specifications==2025.9.1
       - lazy-loader==0.4
@@ -618,6 +619,7 @@ dependencies:
       - py4j==0.10.9.9
       - pyarrow==20.0.0
       - pytesseract==0.3.13
+      - pytest==9.0.3
       - python-fasthtml==0.12.39
       - python-multipart==0.0.21
       - pytorch-lightning==2.6.0
