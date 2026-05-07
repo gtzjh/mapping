@@ -1,39 +1,29 @@
 from __future__ import annotations
 
 import sys
-import types
 from pathlib import Path
 
 import pandas as pd
 import pytest
+from pydantic import ValidationError
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "model0"))
-utils_stub = types.ModuleType("utils")
-utils_stub.train_test_spatialsplit = None
-sys.modules.setdefault("utils", utils_stub)
 
-from data_loader import (  # noqa: E402
-    BACKGROUND_LABEL,
-    LABEL_COLUMN,
-    SAME_FAMILY_LABEL,
-    SAME_GENUS_LABEL,
-    SPECIES_COLUMN,
-    sample_background_records,
-)
+from utils import sample_records  # noqa: E402
 
 
 def _records(
     *,
-    label: str,
-    species: str,
+    stratum: object,
     count: int,
     start: int,
+    label: str = "negative",
 ) -> list[dict[str, object]]:
     return [
         {
             "record_id": start + offset,
-            LABEL_COLUMN: label,
-            SPECIES_COLUMN: species,
+            "species": stratum,
+            "label": label,
         }
         for offset in range(count)
     ]
@@ -41,100 +31,132 @@ def _records(
 
 def _sampler_frame() -> pd.DataFrame:
     rows = [
-        *_records(label="Target alpha", species="Target alpha", count=2, start=0),
-        *_records(label="Target beta", species="Target beta", count=2, start=10),
-        *_records(
-            label=SAME_GENUS_LABEL,
-            species="Negative large",
-            count=6,
-            start=20,
-        ),
-        *_records(
-            label=SAME_FAMILY_LABEL,
-            species="Negative medium",
-            count=4,
-            start=40,
-        ),
-        *_records(
-            label=BACKGROUND_LABEL,
-            species="Negative small",
-            count=2,
-            start=60,
-        ),
+        *_records(stratum="Negative large", count=6, start=20),
+        *_records(stratum="Negative medium", count=4, start=40),
+        *_records(stratum="Negative small", count=2, start=60),
     ]
     return pd.DataFrame(rows).set_index("record_id")
 
 
-def test_sampler_limits_combined_negative_labels_to_positive_multiplier() -> None:
+def test_sampler_limits_records_to_target_num() -> None:
     dataset = _sampler_frame()
 
-    sampled = sample_background_records(
+    sampled = sample_records(
         dataset,
-        negative_multiplier=2,
+        target_num=8,
+        stratified_col="species",
         random_state=7,
     )
 
-    negative_mask = sampled[LABEL_COLUMN].isin(
-        [SAME_GENUS_LABEL, SAME_FAMILY_LABEL, BACKGROUND_LABEL]
-    )
-    positive_records = sampled.loc[~negative_mask]
-    negative_records = sampled.loc[negative_mask]
-
-    assert len(positive_records) == 4
-    assert len(negative_records) == 8
-    assert set(positive_records.index) == {0, 1, 10, 11}
+    assert len(sampled) == 8
+    assert set(sampled["label"]) == {"negative"}
 
 
-def test_sampler_stratifies_negative_downsampling_by_species() -> None:
+def test_sampler_stratifies_downsampling_by_requested_column() -> None:
     dataset = _sampler_frame()
 
-    sampled = sample_background_records(
+    sampled = sample_records(
         dataset,
-        negative_multiplier=2,
+        target_num=8,
+        stratified_col="species",
         random_state=7,
     )
 
-    negative_records = sampled.loc[
-        sampled[LABEL_COLUMN].isin(
-            [SAME_GENUS_LABEL, SAME_FAMILY_LABEL, BACKGROUND_LABEL]
-        )
-    ]
-
-    assert negative_records[SPECIES_COLUMN].value_counts().to_dict() == {
+    assert sampled["species"].value_counts().to_dict() == {
         "Negative large": 4,
         "Negative medium": 3,
         "Negative small": 1,
     }
 
 
-def test_sampler_keeps_all_rows_when_negative_count_is_within_limit() -> None:
+def test_sampler_keeps_all_rows_when_count_is_within_target() -> None:
     dataset = pd.DataFrame(
         [
-            *_records(label="Target alpha", species="Target alpha", count=3, start=0),
-            *_records(
-                label=SAME_GENUS_LABEL,
-                species="Negative small",
-                count=2,
-                start=10,
-            ),
+            *_records(stratum="Negative small", count=2, start=10),
         ]
     ).set_index("record_id")
 
-    sampled = sample_background_records(
+    sampled = sample_records(
         dataset,
-        negative_multiplier=3,
+        target_num=3,
+        stratified_col="species",
         random_state=7,
     )
 
     pd.testing.assert_frame_equal(sampled, dataset)
+    assert sampled is not dataset
 
 
-@pytest.mark.parametrize("negative_multiplier", [0, -1, 1.5, True])
-def test_sampler_rejects_invalid_negative_multiplier(
-    negative_multiplier: object,
+def test_sampler_returns_empty_frame_when_target_num_is_zero() -> None:
+    dataset = _sampler_frame()
+
+    sampled = sample_records(
+        dataset,
+        target_num=0,
+        stratified_col="species",
+        random_state=7,
+    )
+
+    assert sampled.empty
+    assert list(sampled.columns) == list(dataset.columns)
+
+
+def test_sampler_keeps_missing_stratification_values_as_a_stratum() -> None:
+    dataset = pd.DataFrame(
+        [
+            *_records(stratum="Negative large", count=4, start=20),
+            *_records(stratum=None, count=2, start=40),
+            *_records(stratum="Negative small", count=2, start=60),
+        ]
+    ).set_index("record_id")
+
+    sampled = sample_records(
+        dataset,
+        target_num=4,
+        stratified_col="species",
+        random_state=7,
+    )
+
+    assert sampled["species"].value_counts(dropna=False).to_dict() == {
+        "Negative large": 2,
+        None: 1,
+        "Negative small": 1,
+    }
+
+
+def test_sampler_warns_when_strata_are_fully_removed_without_preview(
+    caplog: pytest.LogCaptureFixture,
 ) -> None:
-    with pytest.raises(ValueError, match="negative_multiplier must be a positive integer"):
-        sample_background_records(
+    dataset = _sampler_frame()
+
+    with caplog.at_level("WARNING", logger="utils.sampler"):
+        sample_records(
+            dataset,
+            target_num=1,
+            stratified_col="species",
+            random_state=7,
+        )
+
+    assert "Undersampling removed all records for 2 strata in 'species'." in caplog.text
+    assert "Examples:" not in caplog.text
+    assert "Negative large" not in caplog.text
+
+
+@pytest.mark.parametrize("target_num", [-1, 1.5, True])
+def test_sampler_rejects_invalid_target_num(target_num: object) -> None:
+    with pytest.raises(ValidationError, match="target_num"):
+        sample_records(
             _sampler_frame(),
-            negative_multiplier=negative_multiplier,
+            target_num=target_num,
+            stratified_col="species",
+        )
+
+
+@pytest.mark.parametrize("stratified_col", ["", "   ", "missing_species"])
+def test_sampler_rejects_invalid_stratified_col(stratified_col: str) -> None:
+    with pytest.raises(ValidationError, match="stratified_col"):
+        sample_records(
+            _sampler_frame(),
+            target_num=8,
+            stratified_col=stratified_col,
         )
