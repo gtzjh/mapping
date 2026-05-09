@@ -3,9 +3,8 @@
 从 GBIF_after_GEE parquet 目录读取样本，使用 pandas 按年份和大洲筛选。
 保留原始 family、genus、species 列，并额外生成 label 列：
 目标物种记录直接使用 species 名称作为标签，与目标物种同属的非目标记录
-标记为 same_genus，同科不同属标记为 same_family，不同科的其他记录先标记为
-background；训练集中的三类负类会通过 sampler 按 species 分层下采样到
-正类数量的指定倍数。
+标记为 same_genus，同科不同属标记为 same_family，不同科的其他记录标记为 background；
+只对 background 进行按 species 分层下采样，采样目标为正类数量的指定倍数，same_genus 和 same_family 保持原始数量。
 所有输入参数的校验和规范化由 DataLoaderConfig 统一完成。
 """
 
@@ -35,7 +34,7 @@ SAME_GENUS_LABEL = "same_genus"
 SAME_FAMILY_LABEL = "same_family"
 BACKGROUND_LABEL = "background"
 NEGATIVE_LABELS = frozenset((SAME_GENUS_LABEL, SAME_FAMILY_LABEL, BACKGROUND_LABEL))
-NEGATIVE_SAMPLE_MULTIPLIER = 5
+NEGATIVE_SAMPLE_MULTIPLIER = 3
 
 INDEX_COLUMN = "id"
 YEAR_COLUMN = "year"
@@ -73,29 +72,29 @@ REQUIRED_INPUT_COLUMNS = (
 
 SELECTED_SPECIES = (
     "Juniperus oxycedrus",
+    "Juglans regia",
+    "Olea europaea",
     "Castanea sativa",
     "Corylus avellana",
     "Quercus ilex",
     "Alnus glutinosa",
     "Plantago lanceolata",
-    "Dactylis glomerata",
-    "Daucus carota",
     "Betula pendula",
-    "Juglans regia",
+    "Parietaria judaica",
+    "Daucus carota",    
     "Ligustrum vulgare",
     "Syringa vulgaris",
     "Prunus avium",
     "Chenopodium album",
     "Amaranthus retroflexus",
     "Sinapis alba",
-    "Olea europaea",
-    "Malus domestica",
-    "Parietaria judaica",
     "Papaver somniferum",
     "Brassica rapa",
     "Fagopyrum esculentum",
     "Sorghum halepense",
     # 下面这些是在此前的测试中发现训练、验证和测试集都精度很低，模型没有学到任何东西
+    # "Malus domestica",
+    # "Dactylis glomerata",
     # "Ambrosia artemisiifolia",
     # "Artemisia vulgaris",
     # "Holcus lanatus",
@@ -377,6 +376,27 @@ def load_dataset(
     # 构建标签
     dataset = map_species_labels(dataset, positive_species)
 
+    # 保留 same_genus / same_family；只对 background 按 species 分层下采样。
+    negative_mask = dataset[LABEL_COLUMN].isin(NEGATIVE_LABELS)
+    positive_records = dataset.loc[~negative_mask]
+    same_genus_records = dataset.loc[dataset[LABEL_COLUMN] == SAME_GENUS_LABEL]
+    same_family_records = dataset.loc[dataset[LABEL_COLUMN] == SAME_FAMILY_LABEL]
+    background_records = dataset.loc[dataset[LABEL_COLUMN] == BACKGROUND_LABEL]
+    target_background_count = len(positive_records) * NEGATIVE_SAMPLE_MULTIPLIER
+    sampled_background_records = sample_records(
+        background_records,
+        target_num=target_background_count,
+        stratified_col=SPECIES_COLUMN,
+    )
+    dataset = pd.concat(
+        [
+            positive_records,
+            same_genus_records,
+            same_family_records,
+            sampled_background_records,
+        ]
+    ).sort_index()
+
     # 划分空间上隔离的训练和测试集
     train_df, test_df = train_test_spatialsplit(
         df=dataset,
@@ -402,18 +422,6 @@ def load_dataset(
         test_size=0.25,
         label_col=LABEL_COLUMN
     )
-
-    # 把训练集中的三类负样本按 species 分层下采样，避免把正样本都“淹没”
-    negative_mask = train_df[LABEL_COLUMN].isin(NEGATIVE_LABELS)
-    positive_records = train_df.loc[~negative_mask]
-    negative_records = train_df.loc[negative_mask]
-    target_negative_count = len(positive_records) * NEGATIVE_SAMPLE_MULTIPLIER
-    sampled_negative_records = sample_records(
-        negative_records,
-        target_num=target_negative_count,
-        stratified_col=SPECIES_COLUMN,
-    )
-    train_df = pd.concat([positive_records, sampled_negative_records]).sort_index()
 
     # 描述性统计
     logger.info("Training set:")

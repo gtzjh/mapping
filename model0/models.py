@@ -100,7 +100,10 @@ def run_autogluon(
             # refit_full=True,
             # dynamic_stacking=True,
             ag_args_ensemble={"fold_fitting_strategy": "sequential_local"},
-            excluded_model_types=['FASTAI', 'AG_AUTOMM'],
+            excluded_model_types=[
+                # 'FASTAI', 
+                'AG_AUTOMM', 'XGB'
+                ],
             hyperparameter_tune_kwargs="auto",
         )
 
