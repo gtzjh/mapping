@@ -1,0 +1,74 @@
+target_family:
+  - Poaceae
+  - Brassicaceae
+  - Cyperaceae
+  - Asteraceae
+  - Pinaceae
+
+target_genus:
+  - Urtica
+  - Plantago
+  - Chenopodium
+  - Rumex
+  - Ambrosia
+  - Galium
+  - Humulus
+  - Impatiens
+  - Artemisia
+  - Sambucus
+  - Corylus
+  - Erica
+  - Acer
+  - Aesculus
+  - Alnus
+  - Betula
+  - Carpinus
+  - Pinus
+  - Quercus
+  - Salix
+  - Taxus
+  - Tilia
+  - Castanea
+  - Fagus
+  - Fraxinus
+  - Juglans
+  - Picea
+  - Populus
+  - Ulmus
+  # 数量太少，放弃
+  # - Platanus
+  # - Larix
+  # - Abies
+  # - Secale
+
+target_species:
+  - Juniperus oxycedrus
+  - Juglans regia
+  - Olea europaea
+  - Castanea sativa
+  - Corylus avellana
+  - Quercus ilex
+  - Alnus glutinosa
+  - Plantago lanceolata
+  - Betula pendula
+  - Parietaria judaica
+  - Daucus carota
+  - Ligustrum vulgare
+  - Syringa vulgaris
+  - Prunus avium
+  - Chenopodium album
+  - Amaranthus retroflexus
+  - Sinapis alba
+  - Papaver somniferum
+  - Brassica rapa
+  - Fagopyrum esculentum
+  - Sorghum halepense
+  # Species kept out after earlier low-accuracy runs:
+  # - Malus domestica
+  # - Dactylis glomerata
+  # - Ambrosia artemisiifolia
+  # - Artemisia vulgaris
+  # - Holcus lanatus
+  # - Phleum pratense
+  # - Poa pratensis
+  # - Lolium perenne

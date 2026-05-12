@@ -1,710 +1,232 @@
-# =================================================================================================
-# 模块说明
-# =================================================================================================
-# 使用 Pydantic 校验运行配置，并使用 DuckDB 从 Parquet 输入中筛选 step6 所需点位。
-#
-# 流程概览：
-#   1. 通过 Pydantic 校验输入路径、列名、年份列表、chunk 参数与 UTM 纬度范围。
-#   2. 使用 DuckDB 只读取 id、year、经纬度列，并在读取阶段完成类型转换和筛选。
-#   3. 在本模块内完成 year/UTM/纬度网格 chunk 构造与 GEE 采样任务调度。
-#   4. 按 OUTPUT_SCHEMA 统一字段和类型后写出 Parquet，本模块记录 progress 供断点续传。
-#
-# 默认输入：
-#   输入目录：data/GBIF_format/
-#   输入文件：目录内 *.parquet，或 INPUT_PATH 指向的单个 parquet 文件
-#
-# 默认输出：
-#   结果目录：data/GEE/
-#   进度日志：data/.logs/step6_fetch_GSE_progress.csv
-#
+# 用途：
+#   作为 Step6 的主入口脚本，集中放置用户可修改常量、配置构建和调度启动逻辑。
+# 流程：
+#   1. 读取本文件顶部的输入路径、年份、source、并发与 GEE 相关常量。
+#   2. 通过 build_config() 组装并校验 RunConfig，同时生成 partition_version。
+#   3. main() 调用单线程 scheduler，执行提交、轮询、失败重试与断点续传。
+# 参考文档：
+#   1. step6_new.md 中的配置参数表与模块边界设计
+#   2. AGENTS.md 中 datapreparation 模块的中文说明块和常量组织规则
+# 输入目录与命名：
+#   1. data/GBIF_format/*.parquet
+# 输出目录与命名：
+#   1. data/.logs/step6.log
+#   2. data/.logs/step6_progress.csv
+#   3. Google Drive 中 DRIVE_FOLDER/<chunk_id>_r<retry>.csv
+# 用户可配置参数：
+#   1. INPUT_PATH、PARQUET_FILE_PATTERN、YEAR_LIST、SOURCE_NAMES
+#   2. BATCH_SIZE、MAX_CONCURRENT_TASKS、POLL_INTERVAL_SECONDS、SUBMIT_SLEEP_SECONDS、RETRY_BUDGET
+#   3. TILE_SIZE_DEGREES、UTM_LATITUDE_MIN、UTM_LATITUDE_MAX、SAMPLE_SCALE、TILE_SCALE、MAX_PIXELS_PER_REGION
+#   4. DRIVE_FOLDER、EXPORT_PRIORITY、GEE_PROJECT、GEE_PROXY、STEP6_LOG_PATH、PROGRESS_LOG_PATH
 # 重要说明：
-#   progress 以 chunk_id 为断点键；chunk_id 由 year、UTM 分区、纬度桶和组内切片序号组成。
-# 
-#   **通常不会影响已有进度的设置**：
-#    - 在 YEAR_LIST 中追加新年份
-#    - 调整 MAX_WORKERS、TILE_SCALE、BATCH_FLUSH_CHUNKS 
-#    - 日志详细程度；
-#    已有 completed chunk 会在输出 parquet 存在且 schema 匹配时跳过。
-# 
-#   **会导致已有进度失效或大量重跑的修改**：改变 INPUT_PATH/PARQUET_FILE_PATTERN 指向的数据内容、
-#   CHUNK_SIZE、LAT_BIN_DEGREES、UTM_LATITUDE_MIN/UTM_LATITUDE_MAX、INDEX/YEAR/LATITUDE/LONGITUDE 列含义、
-#   OUTPUT_SCHEMA、OUTPUT_DIR、PROGRESS_LOG_PATH，或删除/移动已写出的 parquet 文件。
-# =================================================================================================
+#   1. 不使用命令行参数；所有可调项都在本文件顶部常量中维护。
+#   2. 本文件集中配置 Step6 终端/文件日志；子模块只通过 logging.getLogger(__name__) 发日志。
+#   3. 本文件不承载业务调度细节，只负责构建配置并启动 scheduler。
 
 from __future__ import annotations
 
-import csv
 import logging
-import sys
-from concurrent.futures import ThreadPoolExecutor, as_completed
-from dataclasses import dataclass
 from pathlib import Path
-from queue import Empty, Queue
-from threading import Event, Lock, Thread
-from typing import Any
 
-import duckdb
-import pandas as pd
+try:
+    from .utils.gee.config import ColumnConfig, RunConfig
+    from .utils.gee.scheduler import run_scheduler
+except ImportError:  # pragma: no cover - script execution path
+    from utils.gee.config import ColumnConfig, RunConfig  # type: ignore[import-not-found,no-redef]
+    from utils.gee.scheduler import run_scheduler  # type: ignore[import-not-found,no-redef]
 
-SCRIPT_DIR = Path(__file__).resolve().parent
-if str(SCRIPT_DIR) not in sys.path:
-    sys.path.insert(0, str(SCRIPT_DIR))
-
-from utils.GEE import (
-    ColumnConfig,
-    RunConfig,
-    Step6BatchWriter,
-    compute_utm_epsg,
-    initialize_gee_client,
-    parquet_schema_matches,
-    prepare_dataframe_for_output_schema,
-    process_chunk,
-    validate_existing_parquet_schemas,
-)
-
-PROJECT_ROOT = SCRIPT_DIR.parent
-
-logging.basicConfig(
-    level=logging.INFO,
-    format="%(asctime)s - %(levelname)s - %(message)s",
-    datefmt="%Y-%m-%d %H:%M:%S",
-)
-
+PROJECT_ROOT = Path(__file__).resolve().parent.parent  # 项目根目录；用于拼接 Step6 默认输入输出路径。
+LOGGER = logging.getLogger("step6")
+STEP6_LOGGER_PREFIXES = ("step6", "utils.gee", "datapreparation.utils.gee")
+STEP6_LOG_FORMAT = "ts={asctime} level={levelname} logger={name} {message}"
+STEP6_LOG_DATE_FORMAT = "%Y-%m-%d %H:%M:%S"
 
 # =================================================================================================
-# 用户可直接修改的运行参数
+# 用户需要关心的配置
 # =================================================================================================
-# 输入数据位置。可指向单个 parquet 文件，或包含 parquet 文件的数据目录。
-INPUT_PATH = PROJECT_ROOT / "data" / "GBIF_format"
-
-# 当 INPUT_PATH 是目录时，DuckDB 使用该 glob 模式读取 parquet 文件。
-PARQUET_FILE_PATTERN = "*.parquet"
-
-# GSE 结果 parquet 输出目录。
-OUTPUT_DIR = PROJECT_ROOT / "data" / "GEE"
-
-# 断点续传与处理状态日志文件路径。
-PROGRESS_LOG_PATH = PROJECT_ROOT / "data" / ".logs" / "step6_fetch_GSE_progress.csv"
-
-# 输入表的列名映射。
-INDEX_COLUMN = "id"
-YEAR_COLUMN = "year"
-LATITUDE_COLUMN = "decimalLatitude"
-LONGITUDE_COLUMN = "decimalLongitude"
-
-# 要处理的年份列表；DuckDB 会在读取阶段筛选，重复年份会在配置校验时报错。
-YEAR_LIST = [2022, 2023]
-
-# 每个 chunk 最多包含的点位数；过大可能增加单次 GEE 采样压力。
-CHUNK_SIZE = 5000
-
-# 后台累计多少个 chunk 结果后写出一个 parquet。
-BATCH_FLUSH_CHUNKS = 100
-
-# 并行线程数。
-MAX_WORKERS = 3
-
-# 传给 GEE sampleRegions 的 tileScale 参数。
-TILE_SCALE = 4
-
-# 按纬度分桶切 chunk 的步长（单位：度）。
-LAT_BIN_DEGREES = 10.0
-
-# UTM 投影适用的纬度范围；DuckDB 会在读取阶段筛选。
-UTM_LATITUDE_MIN = -80.0
-UTM_LATITUDE_MAX = 84.0
-
-# GSE 输出字段与 parquet 类型；字段顺序即最终输出顺序。
-OUTPUT_SCHEMA = {
-    INDEX_COLUMN: "string",
-    YEAR_COLUMN: "int16",
-    LATITUDE_COLUMN: "float64",
-    LONGITUDE_COLUMN: "float64",
-    **{f"A{i:02d}": "float32" for i in range(64)},
-    "EVI": "float32",
-    "BAI": "float32",
-    "LAND": "int16",
-    "DEM": "float32",
-    "SLOPE": "float32",
-    "ASPECT": "float32",
-}
+INPUT_PATH = PROJECT_ROOT / "data" / "GBIF_format"  # Step6 输入 parquet 目录，默认读取目录内所有匹配文件。
+PARQUET_FILE_PATTERN = "*.parquet"  # 当 INPUT_PATH 是目录时使用的 parquet glob。
+INDEX_COLUMN = "id"  # 输入唯一键列名。
+YEAR_COLUMN = "year"  # 输入年份列名。
+LATITUDE_COLUMN = "decimalLatitude"  # 输入纬度列名。
+LONGITUDE_COLUMN = "decimalLongitude"  # 输入经度列名。
+YEAR_LIST = [2022, 2023]  # 本次要处理的年份列表。
+SOURCE_NAMES = ["GSE", "LandsatEVI", "LandsatBAI", "DynamicWorld", "DEM"]  # 要提交的 source 名称。
+BATCH_SIZE = 5000  # 每个 chunk 最多包含的点数。
+MAX_CONCURRENT_TASKS = 2  # 本地调度允许同时处于 SUBMITTED/RUNNING 的 chunk 数。
+POLL_INTERVAL_SECONDS = 60  # 每轮调度之间的等待秒数。
+SUBMIT_SLEEP_SECONDS = 1  # 连续提交多个任务之间的短暂停顿秒数。
+RETRY_BUDGET = 3  # 单个 chunk 的客户端重试次数上限。
+TILE_SIZE_DEGREES = 1.0  # tile 的经纬度边长；改变它会改变 partition_version。
+UTM_LATITUDE_MIN = -80.0  # UTM 投影适用的最小纬度。
+UTM_LATITUDE_MAX = 84.0  # UTM 投影适用的最大纬度。
+SAMPLE_SCALE = 10  # reduceRegions 的 scale，单位米。
+TILE_SCALE = 4  # reduceRegions 的 tileScale。
+MAX_PIXELS_PER_REGION = None  # reduceRegions 的 maxPixelsPerRegion；默认不额外限制。
+DRIVE_FOLDER = "gee_step6"  # Export.table.toDrive 输出到的 Drive 文件夹名称。
+EXPORT_PRIORITY = 100  # GEE batch export 优先级。
+GEE_PROJECT = "mygee-459107"  # ee.Initialize(project=...) 使用的项目名称。
+GEE_PROXY = "http://localhost:7890"  # HTTP/HTTPS 代理；空字符串表示不设置。
+STEP6_LOG_PATH = PROJECT_ROOT / "data" / ".logs" / "step6.log"  # Step6 终端+文件日志路径。
+PROGRESS_LOG_PATH = PROJECT_ROOT / "data" / ".logs" / "step6_progress.csv"  # Step6 append-only progress 日志路径。
 
 
-@dataclass(frozen=True)
-class ChunkTask:
-    """描述单个 chunk 的元数据。"""
+class _Step6LogFilter(logging.Filter):
+    """只保留 Step6 入口与 gee 协作模块的日志。"""
 
-    chunk_id: str
-    year: int
-    utm_epsg: int
-    data: pd.DataFrame
-
-
-@dataclass(frozen=True)
-class ChunkResult:
-    """描述单个 chunk 的处理结果。"""
-
-    chunk_id: str
-    year: int
-    num_points: int
-    result_df: pd.DataFrame | None
-    status: str
-    error_message: str
+    def filter(self, record: logging.LogRecord) -> bool:
+        return any(
+            record.name == prefix or record.name.startswith(f"{prefix}.")
+            for prefix in STEP6_LOGGER_PREFIXES
+        )
 
 
-def build_default_config() -> RunConfig:
-    """基于模块顶部的全局变量构建运行配置。"""
-    # 将模块级参数映射为统一的运行配置对象。
-    return RunConfig(
+def _step6_loggers(*, include_root: bool = False) -> tuple[logging.Logger, ...]:
+    loggers = [logging.getLogger(name) for name in STEP6_LOGGER_PREFIXES]
+    if include_root:
+        loggers.insert(0, logging.getLogger())
+    return tuple(loggers)
+
+
+def _remove_step6_handlers() -> None:
+    removed_handlers: list[logging.Handler] = []
+    for logger in _step6_loggers(include_root=True):
+        for handler in list(logger.handlers):
+            if getattr(handler, "_step6_handler", False):
+                logger.removeHandler(handler)
+                removed_handlers.append(handler)
+
+    closed_handler_ids: set[int] = set()
+    for handler in removed_handlers:
+        handler_id = id(handler)
+        if handler_id not in closed_handler_ids:
+            handler.close()
+            closed_handler_ids.add(handler_id)
+
+
+def configure_logging(
+    *,
+    log_path: Path | None = None,
+    terminal_level: int = logging.INFO,
+    file_level: int = logging.INFO,
+) -> logging.Logger:
+    """集中配置 Step6 终端/文件日志，并避免重复挂载 handler。"""
+    log_path = Path(STEP6_LOG_PATH if log_path is None else log_path)
+    log_path.parent.mkdir(parents=True, exist_ok=True)
+
+    formatter = logging.Formatter(
+        STEP6_LOG_FORMAT,
+        datefmt=STEP6_LOG_DATE_FORMAT,
+        style="{",
+    )
+    log_filter = _Step6LogFilter()
+    _remove_step6_handlers()
+
+    stream_handler = logging.StreamHandler()
+    stream_handler._step6_handler = True  # type: ignore[attr-defined]
+    stream_handler.setLevel(terminal_level)
+    stream_handler.setFormatter(formatter)
+    stream_handler.addFilter(log_filter)
+
+    file_handler = logging.FileHandler(log_path, encoding="utf-8")
+    file_handler._step6_handler = True  # type: ignore[attr-defined]
+    file_handler.setLevel(file_level)
+    file_handler.setFormatter(formatter)
+    file_handler.addFilter(log_filter)
+
+    step6_logger_level = min(terminal_level, file_level)
+    for step6_logger in _step6_loggers():
+        step6_logger.addHandler(stream_handler)
+        step6_logger.addHandler(file_handler)
+        step6_logger.setLevel(step6_logger_level)
+        step6_logger.propagate = False
+
+    LOGGER.debug(
+        "phase=logging_configured log_path=%s terminal_level=%s file_level=%s",
+        log_path,
+        terminal_level,
+        file_level,
+    )
+    return LOGGER
+
+
+def build_config() -> RunConfig:
+    """根据模块顶部常量构建并校验 Step6 运行配置。"""
+    # 顶部常量是用户唯一的调参入口，这里只负责把它们装配成 RunConfig。
+    LOGGER.debug(
+        "phase=build_config_start input_path=%s year_count=%s source_count=%s progress_log_path=%s",
+        INPUT_PATH,
+        len(YEAR_LIST),
+        len(SOURCE_NAMES),
+        PROGRESS_LOG_PATH,
+    )
+    config = RunConfig(
         input_path=INPUT_PATH,
         parquet_file_pattern=PARQUET_FILE_PATTERN,
-        output_dir=OUTPUT_DIR,
-        progress_log_path=PROGRESS_LOG_PATH,
         columns=ColumnConfig(
-            index_col=INDEX_COLUMN,
-            year_col=YEAR_COLUMN,
-            latitude_col=LATITUDE_COLUMN,
-            longitude_col=LONGITUDE_COLUMN,
+            index=INDEX_COLUMN,
+            year=YEAR_COLUMN,
+            latitude=LATITUDE_COLUMN,
+            longitude=LONGITUDE_COLUMN,
         ),
-        output_schema=OUTPUT_SCHEMA,
-        year_list=YEAR_LIST,
-        chunk_size=CHUNK_SIZE,
-        batch_flush_chunks=BATCH_FLUSH_CHUNKS,
-        max_workers=MAX_WORKERS,
-        tile_scale=TILE_SCALE,
-        lat_bin_degrees=LAT_BIN_DEGREES,
+        year_list=tuple(YEAR_LIST),
+        source_names=tuple(SOURCE_NAMES),
+        batch_size=BATCH_SIZE,
+        max_concurrent_tasks=MAX_CONCURRENT_TASKS,
+        poll_interval_seconds=POLL_INTERVAL_SECONDS,
+        submit_sleep_seconds=SUBMIT_SLEEP_SECONDS,
+        retry_budget=RETRY_BUDGET,
+        tile_size_degrees=TILE_SIZE_DEGREES,
         utm_latitude_min=UTM_LATITUDE_MIN,
         utm_latitude_max=UTM_LATITUDE_MAX,
+        sample_scale=SAMPLE_SCALE,
+        tile_scale=TILE_SCALE,
+        max_pixels_per_region=MAX_PIXELS_PER_REGION,
+        drive_folder=DRIVE_FOLDER,
+        export_priority=EXPORT_PRIORITY,
+        gee_project=GEE_PROJECT,
+        gee_proxy=GEE_PROXY or None,
+        progress_log_path=PROGRESS_LOG_PATH,
     )
+    LOGGER.debug(
+        "phase=build_config_complete partition_version=%s batch_size=%s max_concurrent_tasks=%s retry_budget=%s",
+        config.partition_version,
+        config.batch_size,
+        config.max_concurrent_tasks,
+        config.retry_budget,
+    )
+    return config
 
 
-# =================================================================================================
-# 初始化进度日志文件
-# =================================================================================================
-PROGRESS_COLUMNS = [
-    "chunk_id",
-    "year",
-    "num_points",
-    "status",
-    "error_message",
-    "output_file",
-    "timestamp",
-]
-
-PROGRESS_QUEUE: Queue[list[str | int]] = Queue()
-PROGRESS_STOP_EVENT = Event()
-
-
-def initialize_progress_log(progress_log_path: Path) -> None:
-    """初始化 progress CSV 文件。"""
-    # 确保日志目录存在。
-    progress_log_path.parent.mkdir(parents=True, exist_ok=True)
-    # 当文件不存在或为空时写入表头。
-    if not progress_log_path.exists() or progress_log_path.stat().st_size == 0:
-        pd.DataFrame(columns=PROGRESS_COLUMNS).to_csv(
-            progress_log_path,
-            index=False,
-            encoding="utf-8",
-        )
-
-
-def _is_materialized_output(output_file: str, output_schema: dict[str, str]) -> bool:
-    """判断 completed 记录对应的输出是否真实可用。"""
-    # 过滤空输出与无数据标记。
-    normalized_output = str(output_file).strip()
-    if not normalized_output or normalized_output == "No data":
-        return False
-
-    # 统一为绝对路径后检查文件存在且非空。
-    output_path = Path(normalized_output)
-    if not output_path.is_absolute():
-        output_path = (PROJECT_ROOT / output_path).resolve()
-    return parquet_schema_matches(output_path, output_schema)
-
-
-def load_progress(progress_log_path: Path, output_schema: dict[str, str]) -> set[str]:
-    """从 progress CSV 读取可断点续传的已完成 chunk。"""
-    # 空日志直接返回无已完成记录。
-    if not progress_log_path.exists() or progress_log_path.stat().st_size == 0:
-        return set()
-
-    # 读取进度日志，异常时按无进度处理。
+def main() -> None:
+    """构建配置并启动 Step6 调度。"""
+    configure_logging()
+    LOGGER.info(
+        "phase=step6_entrypoint_start log_path=%s progress_log_path=%s",
+        STEP6_LOG_PATH,
+        PROGRESS_LOG_PATH,
+    )
     try:
-        progress_df = pd.read_csv(progress_log_path, encoding="utf-8")
-    except Exception as exc:
-        logging.warning("读取 progress 失败，将按无进度处理: %s", exc)
-        return set()
-
-    # 校验关键列是否存在。
-    if not {"chunk_id", "status"}.issubset(progress_df.columns):
-        logging.warning("progress 列结构异常，将按无进度处理")
-        return set()
-
-    # 仅保留每个 chunk 的最新状态记录。
-    progress_df = progress_df.dropna(subset=["chunk_id"]).copy()
-    progress_df["chunk_id"] = progress_df["chunk_id"].astype(str)
-    latest_rows = progress_df.groupby("chunk_id", sort=False).tail(1)
-
-    completed_ids: set[str] = set()
-    missing_output_count = 0
-
-    # 只将输出真实存在的 completed 记录纳入断点续传。
-    for _, row in latest_rows.iterrows():
-        if row["status"] != "completed":
-            continue
-
-        output_file = row.get("output_file", "")
-        if _is_materialized_output(output_file, output_schema):
-            completed_ids.add(row["chunk_id"])
-        else:
-            missing_output_count += 1
-
-    if missing_output_count > 0:
-        logging.warning(
-            "progress 中有 %s 个 chunk 标记为 completed，但输出文件缺失，将重新处理",
-            missing_output_count,
+        LOGGER.info("phase=build_config_start")
+        config = build_config()
+        LOGGER.info(
+            "phase=build_config_complete partition_version=%s",
+            config.partition_version,
         )
-    logging.info("已记录完成 chunk 数: %s", len(completed_ids))
-    return completed_ids
-
-
-def progress_writer_worker(progress_log_path: Path) -> None:
-    """单线程消费进度队列并串行写入 CSV。"""
-    # 独占写入，避免多线程同时写 progress 文件。
-    with open(progress_log_path, "a", newline="", encoding="utf-8") as file:
-        writer = csv.writer(file)
-        # 持续消费队列，直到收到停止信号且队列清空。
-        while not PROGRESS_STOP_EVENT.is_set() or not PROGRESS_QUEUE.empty():
-            try:
-                row = PROGRESS_QUEUE.get(timeout=1.0)
-            except Empty:
-                continue
-            try:
-                # 每写一行立即刷盘，降低异常中断丢失风险。
-                writer.writerow(row)
-                file.flush()
-            finally:
-                PROGRESS_QUEUE.task_done()
-
-
-def append_progress_row(
-    chunk_id: str,
-    year: int,
-    num_points: int,
-    status: str,
-    error_message: str,
-    output_file: str,
-) -> None:
-    """将 chunk progress 记录放入主流程 progress 写入队列。"""
-    # 统一构造进度记录并追加 UTC 时间戳。
-    row = [
-        chunk_id,
-        year,
-        num_points,
-        status,
-        error_message,
-        output_file,
-        pd.Timestamp.now("UTC").isoformat(),
-    ]
-    PROGRESS_QUEUE.put(row)
-
-
-# =================================================================================================
-# DuckDB 输入读取与筛选
-# =================================================================================================
-def quote_sql_identifier(identifier: str) -> str:
-    """为 DuckDB SQL 安全引用列名。"""
-    if "\x00" in identifier:
-        raise ValueError(f"SQL 标识符不能包含 NUL 字符: {identifier!r}")
-    return f'"{identifier.replace(chr(34), chr(34) * 2)}"'
-
-
-def build_duckdb_input_path(input_path: Path, parquet_file_pattern: str) -> str:
-    """将输入路径转为 DuckDB read_parquet 可读取的文件路径或 glob。"""
-    if input_path.is_dir():
-        return str(input_path / parquet_file_pattern)
-    return str(input_path)
-
-
-def build_filtered_points_cte(config: RunConfig) -> tuple[str, list[Any]]:
-    """构造 DuckDB 筛选点位的公共 CTE 和参数。"""
-    # 解析列名并完成 SQL 标识符安全引用。
-    columns = config.columns
-    id_col = quote_sql_identifier(columns.index_col)
-    year_col = quote_sql_identifier(columns.year_col)
-    latitude_col = quote_sql_identifier(columns.latitude_col)
-    longitude_col = quote_sql_identifier(columns.longitude_col)
-    input_path = build_duckdb_input_path(config.input_path, config.parquet_file_pattern)
-
-    # 在 DuckDB 中完成类型转换、年份筛选和纬度范围筛选。
-    cte_sql = f"""
-    WITH typed_points AS (
-      SELECT
-        NULLIF(TRIM(CAST({id_col} AS VARCHAR)), '') AS {id_col},
-        TRY_CAST({year_col} AS DOUBLE) AS _year_numeric,
-        TRY_CAST({latitude_col} AS DOUBLE) AS {latitude_col},
-        TRY_CAST({longitude_col} AS DOUBLE) AS {longitude_col}
-      FROM read_parquet(?)
-    ),
-    filtered_points AS (
-      SELECT
-        {id_col},
-        CAST(_year_numeric AS INTEGER) AS {year_col},
-        {latitude_col},
-        {longitude_col}
-      FROM typed_points
-      WHERE {id_col} IS NOT NULL
-        AND _year_numeric IS NOT NULL
-        AND _year_numeric = ROUND(_year_numeric)
-        AND CAST(_year_numeric AS INTEGER) IN (
-          SELECT year_value FROM UNNEST(?::INTEGER[]) AS selected_years(year_value)
+        LOGGER.info(
+            "phase=scheduler_start partition_version=%s source_count=%s",
+            config.partition_version,
+            len(config.source_names),
         )
-        AND {latitude_col} BETWEEN ? AND ?
-    )
-    """
-    # 参数顺序需与 SQL 占位符保持一致。
-    params = [
-        input_path,
-        list(config.year_list),
-        config.utm_latitude_min,
-        config.utm_latitude_max,
-    ]
-    return cte_sql, params
-
-
-def load_filtered_source_points(config: RunConfig) -> pd.DataFrame:
-    """使用 DuckDB 读取并筛选 step6 所需点位列。"""
-    # 组装 DuckDB 查询语句与参数。
-    columns = config.columns
-    id_col = quote_sql_identifier(columns.index_col)
-    year_col = quote_sql_identifier(columns.year_col)
-    latitude_col = quote_sql_identifier(columns.latitude_col)
-    longitude_col = quote_sql_identifier(columns.longitude_col)
-    cte_sql, params = build_filtered_points_cte(config)
-    select_sql = f"""
-    {cte_sql}
-    SELECT {id_col}, {year_col}, {latitude_col}, {longitude_col}
-    FROM filtered_points
-    """
-
-    # 执行查询并拉取为 DataFrame。
-    con = duckdb.connect()
-    try:
-        filtered_df = con.execute(select_sql, params).fetchdf()
-    finally:
-        con.close()
-
-    logging.info(
-        "DuckDB 读取完成: rows=%s, columns=%s, years=%s",
-        len(filtered_df),
-        list(filtered_df.columns),
-        list(config.year_list),
-    )
-    return filtered_df
-
-
-def build_chunk_tasks(
-    df: pd.DataFrame,
-    *,
-    id_col: str,
-    year_col: str,
-    latitude_col: str,
-    longitude_col: str,
-    chunk_size: int,
-    lat_bin_degrees: float,
-    utm_latitude_min: float,
-    utm_latitude_max: float,
-) -> list[ChunkTask]:
-    # 复制输入并补充纬度桶与 UTM 分区字段。
-    chunk_tasks: list[ChunkTask] = []
-    spatial_df = df.copy()
-    spatial_df["_lat_bin"] = (spatial_df[latitude_col] // lat_bin_degrees).astype(int)
-    spatial_df["_utm_epsg"] = compute_utm_epsg(
-        spatial_df[latitude_col],
-        spatial_df[longitude_col],
-        utm_latitude_min=utm_latitude_min,
-        utm_latitude_max=utm_latitude_max,
-    ).astype(int)
-
-    # 按 year/UTM/纬度桶分组并在组内稳定排序。
-    for (year, utm_epsg, lat_bin), group_df in spatial_df.groupby(
-        [year_col, "_utm_epsg", "_lat_bin"],
-        sort=True,
-    ):
-        group_sorted = group_df.sort_values(id_col).reset_index(drop=True)
-        lat_bin_value = int(lat_bin)
-        lat_prefix = "n" if lat_bin_value >= 0 else "s"
-        lat_tag = f"{lat_prefix}{abs(lat_bin_value):03d}"
-        utm_tag = f"UTM{int(utm_epsg)}"
-        # 按 chunk_size 切片并生成可追踪的 chunk_id。
-        for start in range(0, len(group_sorted), chunk_size):
-            part_index = start // chunk_size + 1
-            chunk_id = f"{int(year)}_{utm_tag}_{lat_tag}_{part_index:04d}"
-            chunk_tasks.append(
-                ChunkTask(
-                    chunk_id=chunk_id,
-                    year=int(year),
-                    utm_epsg=int(utm_epsg),
-                    data=group_sorted.iloc[start : start + chunk_size]
-                    .drop(columns=[year_col, "_lat_bin", "_utm_epsg"])
-                    .copy(),
-                )
-            )
-    return chunk_tasks
-
-
-def process_chunk_task(
-    chunk_task: ChunkTask,
-    *,
-    columns: ColumnConfig,
-    output_schema: dict[str, str],
-    tile_scale: int,
-) -> ChunkResult:
-    # 调用 GEE 对当前 chunk 执行采样。
-    sampled_df = process_chunk(
-        chunk_task.data,
-        id_col=columns.index_col,
-        year_col=columns.year_col,
-        longitude_col=columns.longitude_col,
-        latitude_col=columns.latitude_col,
-        year=chunk_task.year,
-        utm_epsg=chunk_task.utm_epsg,
-        tile_scale=tile_scale,
-    )
-    # 准备与采样结果对齐的基础元数据列。
-    metadata_df = chunk_task.data[
-        [
-            columns.index_col,
-            columns.latitude_col,
-            columns.longitude_col,
-        ]
-    ].copy()
-    metadata_df[columns.year_col] = chunk_task.year
-    metadata_df = metadata_df[
-        [
-            columns.index_col,
-            columns.year_col,
-            columns.latitude_col,
-            columns.longitude_col,
-        ]
-    ]
-
-    # 保留采样出的特征列并排除已存在基础字段。
-    feature_columns = [
-        column
-        for column in sampled_df.columns
-        if column not in {
-            columns.index_col,
-            columns.year_col,
-            columns.latitude_col,
-            columns.longitude_col,
-        }
-    ]
-    # 按唯一索引拼接元数据和采样结果。
-    result_df = metadata_df.merge(
-        sampled_df,
-        how="left",
-        on=columns.index_col,
-        validate="one_to_one",
-        suffixes=("", "_dup"),
-    )
-    # 删除 merge 过程中产生的重复字段后缀列。
-    duplicate_columns = [
-        column for column in result_df.columns if column.endswith("_dup")
-    ]
-    if duplicate_columns:
-        result_df = result_df.drop(columns=duplicate_columns)
-
-    # 校验结果行数并整理最终列顺序。
-    if len(result_df) != len(chunk_task.data):
-        raise ValueError("按索引键拼接 chunk 元数据与采样结果后的行数不一致")
-    result_df = result_df[
-        [
-            columns.index_col,
-            columns.year_col,
-            columns.latitude_col,
-            columns.longitude_col,
-            *feature_columns,
-        ]
-    ].copy()
-    result_df = prepare_dataframe_for_output_schema(result_df, output_schema)
-
-    return ChunkResult(
-        chunk_id=chunk_task.chunk_id,
-        year=chunk_task.year,
-        num_points=len(chunk_task.data),
-        result_df=result_df,
-        status="completed",
-        error_message="",
-    )
-
-
-# =================================================================================================
-# 主流程
-# =================================================================================================
-def main(config: RunConfig | None = None) -> None:
-    """主流程：按年构图并并行提取 chunk。"""
-    # 解析配置：默认读取模块参数，或校验外部传入配置。
-    if config is None:
-        config = build_default_config()
-    else:
-        config = RunConfig.model_validate(config)
-
-    columns = config.columns
-
-    # 初始化输出目录、进度日志与批量写出器。
-    initialize_progress_log(config.progress_log_path)
-    batch_writer = Step6BatchWriter(
-        output_dir=config.output_dir,
-        output_schema=config.output_schema,
-        batch_flush_chunks=config.batch_flush_chunks,
-        progress_callback=append_progress_row,
-    )
-    batch_writer.initialize_output_dir()
-    validate_existing_parquet_schemas(config.output_dir, config.output_schema)
-
-    # 读取并筛选待处理点位，再构造 chunk 任务。
-    filtered_df = load_filtered_source_points(config)
-
-    chunk_tasks = build_chunk_tasks(
-        filtered_df,
-        id_col=columns.index_col,
-        year_col=columns.year_col,
-        latitude_col=columns.latitude_col,
-        longitude_col=columns.longitude_col,
-        chunk_size=config.chunk_size,
-        lat_bin_degrees=config.lat_bin_degrees,
-        utm_latitude_min=config.utm_latitude_min,
-        utm_latitude_max=config.utm_latitude_max,
-    )
-    if not chunk_tasks:
-        logging.info("无可处理 chunk，程序结束")
-        return
-
-    # 加载历史进度，用于断点续传跳过已完成 chunk。
-    completed_chunk_ids = load_progress(config.progress_log_path, config.output_schema)
-
-    logging.info(
-        "总计 chunk=%s, 总计样本=%s, 待处理 chunk=%s",
-        len(chunk_tasks),
-        sum(len(t.data) for t in chunk_tasks),
-        sum(1 for t in chunk_tasks if t.chunk_id not in completed_chunk_ids),
-    )
-
-    by_year_tasks: dict[int, list[Any]] = {}
-    for task in chunk_tasks:
-        by_year_tasks.setdefault(task.year, []).append(task)
-
-    # 初始化运行统计与并发写日志线程。
-    stats = {
-        "completed": 0,
-        "failed": 0,
-        "resumed": 0,
-    }
-    stats_lock = Lock()
-
-    PROGRESS_STOP_EVENT.clear()
-    progress_thread = Thread(
-        target=progress_writer_worker,
-        args=(config.progress_log_path,),
-        name="step6-progress-writer",
-    )
-    writer_started = False
-    progress_thread.start()
-    try:
-        # 启动批量写出后台线程。
-        batch_writer.start(stats, stats_lock)
-        writer_started = True
+        run_scheduler(config)
+        LOGGER.info(
+            "phase=scheduler_complete partition_version=%s",
+            config.partition_version,
+        )
     except Exception:
-        # 启动失败时先回收队列和线程，避免悬挂。
-        PROGRESS_QUEUE.join()
-        PROGRESS_STOP_EVENT.set()
-        progress_thread.join()
+        LOGGER.exception("phase=step6_entrypoint_failed")
         raise
-
-    try:
-        # 逐年处理，避免不同年份任务混杂。
-        for year in sorted(by_year_tasks):
-            yearly_tasks = by_year_tasks[year]
-            pending_tasks = [
-                task for task in yearly_tasks if task.chunk_id not in completed_chunk_ids
-            ]
-            skipped_count = len(yearly_tasks) - len(pending_tasks)
-            stats["resumed"] += skipped_count
-
-            if not pending_tasks:
-                logging.info("year=%s: 全部 chunk 已完成，跳过", year)
-                continue
-
-            logging.info(
-                "year=%s: 待处理 chunk=%s, 已跳过=%s",
-                year,
-                len(pending_tasks),
-                skipped_count,
-            )
-
-            # 同一年内并发处理 chunk，主线程汇总结果与异常。
-            with ThreadPoolExecutor(max_workers=config.max_workers) as executor:
-                future_map = {
-                    executor.submit(
-                        process_chunk_task,
-                        task,
-                        columns=columns,
-                        output_schema=config.output_schema,
-                        tile_scale=config.tile_scale,
-                    ): task
-                    for task in pending_tasks
-                }
-                for future in as_completed(future_map):
-                    task = future_map[future]
-                    try:
-                        chunk_result = future.result()
-                        batch_writer.submit_result(chunk_result)
-                        output_file = (
-                            "Pending batch write"
-                            if chunk_result.result_df is not None
-                            else "No data"
-                        )
-                        logging.info(
-                            "chunk=%s 完成，样本数=%s，输出=%s",
-                            task.chunk_id,
-                            len(task.data),
-                            output_file,
-                        )
-                    except Exception as exc:
-                        error_message = f"{type(exc).__name__}: {exc}"
-                        logging.warning(
-                            "chunk=%s 失败，样本数=%s，错误=%s",
-                            task.chunk_id,
-                            len(task.data),
-                            error_message,
-                        )
-                        append_progress_row(
-                            task.chunk_id,
-                            task.year,
-                            len(task.data),
-                            "failed",
-                            error_message,
-                            "",
-                        )
-                        with stats_lock:
-                            stats["failed"] += 1
-    finally:
-        # 无论成功失败都按顺序关闭写出器与日志线程。
-        if writer_started:
-            batch_writer.close()
-        PROGRESS_QUEUE.join()
-        PROGRESS_STOP_EVENT.set()
-        progress_thread.join()
-
-    logging.info(
-        "处理结束: completed=%s, failed=%s, resumed=%s",
-        stats["completed"],
-        stats["failed"],
-        stats["resumed"],
-    )
 
 
 if __name__ == "__main__":
-    initialize_gee_client()
     main()

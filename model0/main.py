@@ -4,6 +4,7 @@ from pathlib import Path
 
 from data_loader import load_dataset
 from models import run_autogluon
+from taxon_config import load_target_taxon
 
 
 LOG_FILE = Path("Results/log")
@@ -17,7 +18,13 @@ logging.basicConfig(
 logger = logging.getLogger(__name__)
 
 
-Y_NAME = "label"
+TARGET_LEVEL = "genus"                       # 目标分类级别："species" / "genus" / "family"
+DATASET_PATH = Path("data/GBIF_after_GEE/")  # 训练数据目录，需包含 parquet 文件
+YEAR = (2024,)                               # 年份筛选，None 表示不限制
+CONTINENT = ("Europe",)                      # 大洲筛选，None 表示不限制
+Y_NAME = "label"                             # 标签列名
+NEGATIVE_SAMPLE_MULTIPLIER = 5               # 负样本目标数 = 正类数 × 该倍数
+# 经纬度边界框筛选，None 表示不限制该方向
 BOUNDING_BOX = {
     "lon_min": None,
     "lon_max": 50.0,
@@ -25,54 +32,22 @@ BOUNDING_BOX = {
     "lat_max": None,
 }
 
-SELECTED_SPECIES = (
-    "Juniperus oxycedrus",
-    "Juglans regia",
-    "Olea europaea",
-    "Castanea sativa",
-    "Corylus avellana",
-    "Quercus ilex",
-    "Alnus glutinosa",
-    "Plantago lanceolata",
-    "Betula pendula",
-    "Parietaria judaica",
-    "Daucus carota",    
-    "Ligustrum vulgare",
-    "Syringa vulgaris",
-    "Prunus avium",
-    "Chenopodium album",
-    "Amaranthus retroflexus",
-    "Sinapis alba",
-    "Papaver somniferum",
-    "Brassica rapa",
-    "Fagopyrum esculentum",
-    "Sorghum halepense",
-    # 下面这些是在此前的测试中发现训练、验证和测试集都精度很低，模型没有学到任何东西
-    # "Malus domestica",
-    # "Dactylis glomerata",
-    # "Ambrosia artemisiifolia",
-    # "Artemisia vulgaris",
-    # "Holcus lanatus",
-    # "Phleum pratense",
-    # "Poa pratensis",
-    # "Lolium perenne",
-)
-
 
 def main() -> None:
-    for i in SELECTED_SPECIES:
-
-        results_dir = Path(f"Results/{i.replace(" ", "_")}")
+    for i in load_target_taxon(TARGET_LEVEL):
+        results_dir = Path(f"Results/{i.replace(' ', '_')}")
         results_dir.mkdir(parents=True, exist_ok=True)
-        
+
         train_data, val_data, test_data = load_dataset(
-            dataset_path=Path("data/GBIF_after_GEE/"),
-            year=(2024,),
-            continent=("Europe"),
+            dataset_path=DATASET_PATH,
+            year=YEAR,
+            continent=CONTINENT,
             bounding_box=BOUNDING_BOX,
-            selected_species=i,
+            target_level=TARGET_LEVEL,
+            target_taxon=i,
+            negative_sample_multiplier=NEGATIVE_SAMPLE_MULTIPLIER,
         )
-        
+
         train_data.to_csv(results_dir / "train.csv", encoding="utf-8")
         val_data.to_csv(results_dir / "val.csv", encoding="utf-8")
         test_data.to_csv(results_dir / "test.csv", encoding="utf-8")

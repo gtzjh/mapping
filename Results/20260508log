@@ -1,0 +1,1513 @@
+2026-05-08 00:30:37,295 | INFO | Loaded 85 allergenic species from data/allergen_data_speciesKey.csv
+2026-05-08 00:33:09,097 | WARNING | Undersampling removed all records for 7497 strata in 'species'. Original strata: 8624, kept strata: 1127.
+2026-05-08 00:33:09,170 | INFO | Training set:
+2026-05-08 00:33:09,173 | INFO | Final label counts:
+              label  records
+         background     2135
+Juniperus oxycedrus      428
+         same_genus        4
+        same_family        1
+2026-05-08 00:33:09,173 | INFO | Validation set:
+2026-05-08 00:33:09,178 | INFO | Final label counts:
+              label  records
+         background   386738
+         same_genus      782
+        same_family      208
+Juniperus oxycedrus      161
+2026-05-08 00:33:09,179 | INFO | Test set:
+2026-05-08 00:33:09,184 | INFO | Final label counts:
+              label  records
+         background   394534
+         same_genus      713
+        same_family      245
+Juniperus oxycedrus      189
+2026-05-08 00:34:00,681 | INFO | Training AutoGluon model with 2568 train samples, 387889 validation samples, 395681 test samples, and 64 features
+2026-05-08 01:29:44,063 | INFO | === Train Classification Report ===
+2026-05-08 01:29:44,083 | INFO | 
+                     precision    recall  f1-score   support
+
+Juniperus oxycedrus       0.91      0.81      0.85       428
+         background       0.96      0.98      0.97      2135
+        same_family       0.00      0.00      0.00         1
+         same_genus       0.00      0.00      0.00         4
+
+           accuracy                           0.95      2568
+          macro avg       0.47      0.45      0.46      2568
+       weighted avg       0.95      0.95      0.95      2568
+
+2026-05-08 01:29:44,083 | INFO | === Validation Classification Report ===
+2026-05-08 01:29:47,000 | INFO | 
+                     precision    recall  f1-score   support
+
+Juniperus oxycedrus       0.01      0.79      0.02       161
+         background       1.00      0.97      0.98    386738
+        same_family       0.00      0.00      0.00       208
+         same_genus       0.00      0.00      0.00       782
+
+           accuracy                           0.96    387889
+          macro avg       0.25      0.44      0.25    387889
+       weighted avg       0.99      0.96      0.98    387889
+
+2026-05-08 01:29:47,001 | INFO | === Test Classification Report ===
+2026-05-08 01:29:50,000 | INFO | 
+                     precision    recall  f1-score   support
+
+Juniperus oxycedrus       0.01      0.73      0.02       189
+         background       1.00      0.97      0.98    394534
+        same_family       0.00      0.00      0.00       245
+         same_genus       0.00      0.00      0.00       713
+
+           accuracy                           0.96    395681
+          macro avg       0.25      0.42      0.25    395681
+       weighted avg       0.99      0.96      0.98    395681
+
+2026-05-08 01:29:50,689 | INFO | Saved test confusion matrix figure to Results/Juniperus_oxycedrus/autogluon/test_confusion_matrix.jpg
+2026-05-08 01:29:50,718 | INFO | ==================AutoGluon training completed successfully==================
+
+
+2026-05-08 01:29:50,749 | INFO | Loaded 85 allergenic species from data/allergen_data_speciesKey.csv
+2026-05-08 01:33:14,456 | WARNING | Undersampling removed all records for 6383 strata in 'species'. Original strata: 8624, kept strata: 2241.
+2026-05-08 01:33:14,552 | INFO | Training set:
+2026-05-08 01:33:14,554 | INFO | Final label counts:
+          label  records
+     background     8804
+Castanea sativa     1786
+    same_family      126
+2026-05-08 01:33:14,554 | INFO | Validation set:
+2026-05-08 01:33:14,560 | INFO | Final label counts:
+          label  records
+     background   381749
+    same_family     5422
+Castanea sativa      713
+     same_genus        5
+2026-05-08 01:33:14,560 | INFO | Test set:
+2026-05-08 01:33:14,565 | INFO | Final label counts:
+          label  records
+     background   390416
+    same_family     4551
+Castanea sativa      710
+     same_genus        4
+2026-05-08 01:34:04,393 | INFO | Training AutoGluon model with 10716 train samples, 387889 validation samples, 395681 test samples, and 64 features
+2026-05-08 02:36:02,806 | INFO | === Train Classification Report ===
+2026-05-08 02:36:02,878 | INFO | 
+                 precision    recall  f1-score   support
+
+Castanea sativa       0.81      0.99      0.89      1786
+     background       1.00      0.95      0.97      8804
+    same_family       0.93      1.00      0.97       126
+
+       accuracy                           0.96     10716
+      macro avg       0.91      0.98      0.94     10716
+   weighted avg       0.96      0.96      0.96     10716
+
+2026-05-08 02:36:02,879 | INFO | === Validation Classification Report ===
+2026-05-08 02:36:05,816 | INFO | 
+                 precision    recall  f1-score   support
+
+Castanea sativa       0.01      0.70      0.03       713
+     background       0.99      0.91      0.95    381749
+    same_family       0.55      0.10      0.18      5422
+     same_genus       0.00      0.00      0.00         5
+
+       accuracy                           0.90    387889
+      macro avg       0.39      0.43      0.29    387889
+   weighted avg       0.98      0.90      0.93    387889
+
+2026-05-08 02:36:05,817 | INFO | === Test Classification Report ===
+2026-05-08 02:36:08,930 | INFO | 
+                 precision    recall  f1-score   support
+
+Castanea sativa       0.01      0.70      0.02       710
+     background       0.99      0.90      0.94    390416
+    same_family       0.29      0.05      0.09      4551
+     same_genus       0.00      0.00      0.00         4
+
+       accuracy                           0.89    395681
+      macro avg       0.32      0.41      0.26    395681
+   weighted avg       0.98      0.89      0.93    395681
+
+2026-05-08 02:36:09,606 | INFO | Saved test confusion matrix figure to Results/Castanea_sativa/autogluon/test_confusion_matrix.jpg
+2026-05-08 02:36:10,334 | INFO | ==================AutoGluon training completed successfully==================
+
+
+2026-05-08 02:36:10,375 | INFO | Loaded 85 allergenic species from data/allergen_data_speciesKey.csv
+2026-05-08 02:40:18,992 | WARNING | Undersampling removed all records for 5851 strata in 'species'. Original strata: 8624, kept strata: 2773.
+2026-05-08 02:40:19,109 | INFO | Training set:
+2026-05-08 02:40:19,111 | INFO | Final label counts:
+           label  records
+      background    15401
+Corylus avellana     3106
+     same_family      127
+      same_genus        2
+2026-05-08 02:40:19,112 | INFO | Validation set:
+2026-05-08 02:40:19,117 | INFO | Final label counts:
+           label  records
+      background   383564
+     same_family     3037
+Corylus avellana     1267
+      same_genus       21
+2026-05-08 02:40:19,118 | INFO | Test set:
+2026-05-08 02:40:19,123 | INFO | Final label counts:
+           label  records
+      background   391599
+     same_family     2883
+Corylus avellana     1175
+      same_genus       24
+2026-05-08 02:41:14,938 | INFO | Training AutoGluon model with 18636 train samples, 387889 validation samples, 395681 test samples, and 64 features
+2026-05-08 03:46:51,287 | INFO | === Train Classification Report ===
+2026-05-08 03:46:51,409 | INFO | 
+                  precision    recall  f1-score   support
+
+Corylus avellana       0.97      0.26      0.41      3106
+      background       0.86      1.00      0.93     15401
+     same_family       0.00      0.00      0.00       127
+      same_genus       0.00      0.00      0.00         2
+
+        accuracy                           0.87     18636
+       macro avg       0.46      0.31      0.33     18636
+    weighted avg       0.88      0.87      0.83     18636
+
+2026-05-08 03:46:51,410 | INFO | === Validation Classification Report ===
+2026-05-08 03:46:54,349 | INFO | 
+                  precision    recall  f1-score   support
+
+Corylus avellana       0.03      0.09      0.04      1267
+      background       0.99      0.99      0.99    383564
+     same_family       0.00      0.00      0.00      3037
+      same_genus       0.00      0.00      0.00        21
+
+        accuracy                           0.98    387889
+       macro avg       0.25      0.27      0.26    387889
+    weighted avg       0.98      0.98      0.98    387889
+
+2026-05-08 03:46:54,350 | INFO | === Test Classification Report ===
+2026-05-08 03:46:57,421 | INFO | 
+                  precision    recall  f1-score   support
+
+Corylus avellana       0.03      0.08      0.04      1175
+      background       0.99      0.99      0.99    391599
+     same_family       0.00      0.00      0.00      2883
+      same_genus       0.00      0.00      0.00        24
+
+        accuracy                           0.98    395681
+       macro avg       0.25      0.27      0.26    395681
+    weighted avg       0.98      0.98      0.98    395681
+
+2026-05-08 03:46:58,155 | INFO | Saved test confusion matrix figure to Results/Corylus_avellana/autogluon/test_confusion_matrix.jpg
+2026-05-08 03:46:59,184 | INFO | ==================AutoGluon training completed successfully==================
+
+
+2026-05-08 03:46:59,238 | INFO | Loaded 85 allergenic species from data/allergen_data_speciesKey.csv
+2026-05-08 03:49:48,476 | WARNING | Undersampling removed all records for 7255 strata in 'species'. Original strata: 8624, kept strata: 1369.
+2026-05-08 03:49:48,556 | INFO | Training set:
+2026-05-08 03:49:48,559 | INFO | Final label counts:
+       label  records
+  background     3068
+Quercus ilex      623
+  same_genus       25
+ same_family       22
+2026-05-08 03:49:48,559 | INFO | Validation set:
+2026-05-08 03:49:48,564 | INFO | Final label counts:
+       label  records
+  background   381749
+  same_genus     3686
+ same_family     2236
+Quercus ilex      218
+2026-05-08 03:49:48,565 | INFO | Test set:
+2026-05-08 03:49:48,570 | INFO | Final label counts:
+       label  records
+  background   390416
+  same_genus     2921
+ same_family     2020
+Quercus ilex      324
+2026-05-08 03:50:41,299 | INFO | Training AutoGluon model with 3738 train samples, 387889 validation samples, 395681 test samples, and 64 features
+2026-05-08 04:54:51,220 | INFO | === Train Classification Report ===
+2026-05-08 04:54:51,247 | INFO | 
+              precision    recall  f1-score   support
+
+Quercus ilex       0.85      1.00      0.92       623
+  background       1.00      0.96      0.98      3068
+ same_family       0.92      1.00      0.96        22
+  same_genus       1.00      1.00      1.00        25
+
+    accuracy                           0.97      3738
+   macro avg       0.94      0.99      0.96      3738
+weighted avg       0.98      0.97      0.97      3738
+
+2026-05-08 04:54:51,247 | INFO | === Validation Classification Report ===
+2026-05-08 04:54:54,330 | INFO | 
+              precision    recall  f1-score   support
+
+Quercus ilex       0.00      0.70      0.01       218
+  background       0.99      0.90      0.94    381749
+ same_family       0.76      0.18      0.29      2236
+  same_genus       0.08      0.00      0.00      3686
+
+    accuracy                           0.89    387889
+   macro avg       0.46      0.44      0.31    387889
+weighted avg       0.98      0.89      0.93    387889
+
+2026-05-08 04:54:54,330 | INFO | === Test Classification Report ===
+2026-05-08 04:54:57,415 | INFO | 
+              precision    recall  f1-score   support
+
+Quercus ilex       0.01      0.74      0.01       324
+  background       0.99      0.90      0.94    390416
+ same_family       0.37      0.04      0.07      2020
+  same_genus       0.03      0.00      0.00      2921
+
+    accuracy                           0.89    395681
+   macro avg       0.35      0.42      0.26    395681
+weighted avg       0.98      0.89      0.93    395681
+
+2026-05-08 04:54:58,119 | INFO | Saved test confusion matrix figure to Results/Quercus_ilex/autogluon/test_confusion_matrix.jpg
+2026-05-08 04:54:58,757 | INFO | ==================AutoGluon training completed successfully==================
+
+
+2026-05-08 04:54:58,802 | INFO | Loaded 85 allergenic species from data/allergen_data_speciesKey.csv
+2026-05-08 04:58:40,642 | WARNING | Undersampling removed all records for 5885 strata in 'species'. Original strata: 8624, kept strata: 2739.
+2026-05-08 04:58:40,750 | INFO | Training set:
+2026-05-08 04:58:40,753 | INFO | Final label counts:
+          label  records
+     background    14764
+Alnus glutinosa     2978
+    same_family      110
+     same_genus       16
+2026-05-08 04:58:40,753 | INFO | Validation set:
+2026-05-08 04:58:40,759 | INFO | Final label counts:
+          label  records
+     background   383564
+    same_family     2987
+Alnus glutinosa      881
+     same_genus      457
+2026-05-08 04:58:40,760 | INFO | Test set:
+2026-05-08 04:58:40,765 | INFO | Final label counts:
+          label  records
+     background   391599
+    same_family     2766
+Alnus glutinosa      913
+     same_genus      403
+2026-05-08 04:59:34,533 | INFO | Training AutoGluon model with 17868 train samples, 387889 validation samples, 395681 test samples, and 64 features
+2026-05-08 06:06:27,022 | INFO | === Train Classification Report ===
+2026-05-08 06:06:27,143 | INFO | 
+                 precision    recall  f1-score   support
+
+Alnus glutinosa       0.98      0.96      0.97      2978
+     background       0.99      0.99      0.99     14764
+    same_family       0.91      0.83      0.87       110
+     same_genus       0.92      0.69      0.79        16
+
+       accuracy                           0.99     17868
+      macro avg       0.95      0.87      0.90     17868
+   weighted avg       0.99      0.99      0.99     17868
+
+2026-05-08 06:06:27,143 | INFO | === Validation Classification Report ===
+2026-05-08 06:06:30,098 | INFO | 
+                 precision    recall  f1-score   support
+
+Alnus glutinosa       0.04      0.07      0.05       881
+     background       0.99      1.00      0.99    383564
+    same_family       0.00      0.00      0.00      2987
+     same_genus       0.00      0.00      0.00       457
+
+       accuracy                           0.98    387889
+      macro avg       0.26      0.27      0.26    387889
+   weighted avg       0.98      0.98      0.98    387889
+
+2026-05-08 06:06:30,098 | INFO | === Test Classification Report ===
+2026-05-08 06:06:33,119 | INFO | 
+                 precision    recall  f1-score   support
+
+Alnus glutinosa       0.03      0.06      0.04       913
+     background       0.99      1.00      0.99    391599
+    same_family       0.00      0.00      0.00      2766
+     same_genus       0.00      0.00      0.00       403
+
+       accuracy                           0.99    395681
+      macro avg       0.26      0.26      0.26    395681
+   weighted avg       0.98      0.99      0.98    395681
+
+2026-05-08 06:06:33,829 | INFO | Saved test confusion matrix figure to Results/Alnus_glutinosa/autogluon/test_confusion_matrix.jpg
+2026-05-08 06:06:34,929 | INFO | ==================AutoGluon training completed successfully==================
+
+
+2026-05-08 06:06:35,057 | INFO | Loaded 85 allergenic species from data/allergen_data_speciesKey.csv
+2026-05-08 06:10:36,028 | WARNING | Undersampling removed all records for 5261 strata in 'species'. Original strata: 8624, kept strata: 3363.
+2026-05-08 06:10:36,160 | INFO | Training set:
+2026-05-08 06:10:36,162 | INFO | Final label counts:
+              label  records
+         background    25195
+Plantago lanceolata     5208
+        same_family      694
+         same_genus      151
+2026-05-08 06:10:36,163 | INFO | Validation set:
+2026-05-08 06:10:36,168 | INFO | Final label counts:
+              label  records
+         background   373386
+        same_family    10364
+         same_genus     2404
+Plantago lanceolata     1735
+2026-05-08 06:10:36,168 | INFO | Test set:
+2026-05-08 06:10:36,173 | INFO | Final label counts:
+              label  records
+         background   381440
+        same_family    10453
+         same_genus     2119
+Plantago lanceolata     1669
+2026-05-08 06:11:30,787 | INFO | Training AutoGluon model with 31248 train samples, 387889 validation samples, 395681 test samples, and 64 features
+2026-05-08 07:14:31,755 | INFO | === Train Classification Report ===
+2026-05-08 07:14:31,969 | INFO | 
+                     precision    recall  f1-score   support
+
+Plantago lanceolata       0.89      0.98      0.93      5208
+         background       1.00      0.97      0.98     25195
+        same_family       0.93      1.00      0.96       694
+         same_genus       0.89      1.00      0.94       151
+
+           accuracy                           0.97     31248
+          macro avg       0.93      0.99      0.96     31248
+       weighted avg       0.98      0.97      0.97     31248
+
+2026-05-08 07:14:31,969 | INFO | === Validation Classification Report ===
+2026-05-08 07:14:34,973 | INFO | 
+                     precision    recall  f1-score   support
+
+Plantago lanceolata       0.03      0.08      0.05      1735
+         background       0.96      0.99      0.98    373386
+        same_family       0.00      0.00      0.00     10364
+         same_genus       0.00      0.00      0.00      2404
+
+           accuracy                           0.95    387889
+          macro avg       0.25      0.27      0.26    387889
+       weighted avg       0.93      0.95      0.94    387889
+
+2026-05-08 07:14:34,973 | INFO | === Test Classification Report ===
+2026-05-08 07:14:38,089 | INFO | 
+                     precision    recall  f1-score   support
+
+Plantago lanceolata       0.03      0.07      0.04      1669
+         background       0.96      0.99      0.98    381440
+        same_family       0.00      0.00      0.00     10453
+         same_genus       0.00      0.00      0.00      2119
+
+           accuracy                           0.95    395681
+          macro avg       0.25      0.27      0.25    395681
+       weighted avg       0.93      0.95      0.94    395681
+
+2026-05-08 07:14:38,758 | INFO | Saved test confusion matrix figure to Results/Plantago_lanceolata/autogluon/test_confusion_matrix.jpg
+2026-05-08 07:14:41,671 | INFO | ==================AutoGluon training completed successfully==================
+
+
+2026-05-08 07:14:41,714 | INFO | Loaded 85 allergenic species from data/allergen_data_speciesKey.csv
+2026-05-08 07:18:48,608 | WARNING | Undersampling removed all records for 5519 strata in 'species'. Original strata: 8624, kept strata: 3105.
+2026-05-08 07:18:48,730 | INFO | Training set:
+2026-05-08 07:18:48,733 | INFO | Final label counts:
+             label  records
+        background    19975
+Dactylis glomerata     4217
+       same_family     1110
+2026-05-08 07:18:48,733 | INFO | Validation set:
+2026-05-08 07:18:48,739 | INFO | Final label counts:
+             label  records
+        background   368501
+       same_family    17892
+Dactylis glomerata     1496
+2026-05-08 07:18:48,739 | INFO | Test set:
+2026-05-08 07:18:48,745 | INFO | Final label counts:
+             label  records
+        background   374583
+       same_family    19739
+Dactylis glomerata     1359
+2026-05-08 07:19:40,633 | INFO | Training AutoGluon model with 25302 train samples, 387889 validation samples, 395681 test samples, and 64 features
+2026-05-08 08:18:42,907 | INFO | === Train Classification Report ===
+2026-05-08 08:18:43,080 | INFO | 
+                    precision    recall  f1-score   support
+
+Dactylis glomerata       0.81      0.97      0.88      4217
+        background       1.00      0.94      0.97     19975
+       same_family       0.71      1.00      0.83      1110
+
+          accuracy                           0.95     25302
+         macro avg       0.84      0.97      0.89     25302
+      weighted avg       0.96      0.95      0.95     25302
+
+2026-05-08 08:18:43,081 | INFO | === Validation Classification Report ===
+2026-05-08 08:18:46,073 | INFO | 
+                    precision    recall  f1-score   support
+
+Dactylis glomerata       0.01      0.26      0.02      1496
+        background       0.96      0.89      0.92    368501
+       same_family       0.20      0.08      0.12     17892
+
+          accuracy                           0.85    387889
+         macro avg       0.39      0.41      0.35    387889
+      weighted avg       0.92      0.85      0.88    387889
+
+2026-05-08 08:18:46,073 | INFO | === Test Classification Report ===
+2026-05-08 08:18:49,148 | INFO | 
+                    precision    recall  f1-score   support
+
+Dactylis glomerata       0.01      0.31      0.02      1359
+        background       0.96      0.88      0.92    374583
+       same_family       0.21      0.09      0.12     19739
+
+          accuracy                           0.84    395681
+         macro avg       0.39      0.43      0.35    395681
+      weighted avg       0.92      0.84      0.88    395681
+
+2026-05-08 08:18:49,817 | INFO | Saved test confusion matrix figure to Results/Dactylis_glomerata/autogluon/test_confusion_matrix.jpg
+2026-05-08 08:18:51,806 | INFO | ==================AutoGluon training completed successfully==================
+
+
+2026-05-08 08:18:51,912 | INFO | Loaded 85 allergenic species from data/allergen_data_speciesKey.csv
+2026-05-08 08:22:29,945 | WARNING | Undersampling removed all records for 6141 strata in 'species'. Original strata: 8624, kept strata: 2483.
+2026-05-08 08:22:30,041 | INFO | Training set:
+2026-05-08 08:22:30,044 | INFO | Final label counts:
+        label  records
+   background    11208
+Daucus carota     2300
+  same_family      292
+2026-05-08 08:22:30,044 | INFO | Validation set:
+2026-05-08 08:22:30,049 | INFO | Final label counts:
+        label  records
+   background   377161
+  same_family     9914
+Daucus carota      803
+   same_genus       11
+2026-05-08 08:22:30,049 | INFO | Test set:
+2026-05-08 08:22:30,055 | INFO | Final label counts:
+        label  records
+   background   385443
+  same_family     9532
+Daucus carota      702
+   same_genus        4
+2026-05-08 08:23:22,428 | INFO | Training AutoGluon model with 13800 train samples, 387889 validation samples, 395681 test samples, and 64 features
+2026-05-08 09:27:59,011 | INFO | === Train Classification Report ===
+2026-05-08 09:27:59,102 | INFO | 
+               precision    recall  f1-score   support
+
+Daucus carota       0.98      0.40      0.56      2300
+   background       0.87      1.00      0.93     11208
+  same_family       0.00      0.00      0.00       292
+
+     accuracy                           0.88     13800
+    macro avg       0.62      0.46      0.50     13800
+ weighted avg       0.87      0.88      0.85     13800
+
+2026-05-08 09:27:59,103 | INFO | === Validation Classification Report ===
+2026-05-08 09:28:02,007 | INFO | 
+               precision    recall  f1-score   support
+
+Daucus carota       0.07      0.07      0.07       803
+   background       0.97      1.00      0.99    377161
+  same_family       0.00      0.00      0.00      9914
+   same_genus       0.00      0.00      0.00        11
+
+     accuracy                           0.97    387889
+    macro avg       0.26      0.27      0.26    387889
+ weighted avg       0.95      0.97      0.96    387889
+
+2026-05-08 09:28:02,008 | INFO | === Test Classification Report ===
+2026-05-08 09:28:04,964 | INFO | 
+               precision    recall  f1-score   support
+
+Daucus carota       0.04      0.04      0.04       702
+   background       0.97      1.00      0.99    385443
+  same_family       0.00      0.00      0.00      9532
+   same_genus       0.00      0.00      0.00         4
+
+     accuracy                           0.97    395681
+    macro avg       0.25      0.26      0.26    395681
+ weighted avg       0.95      0.97      0.96    395681
+
+2026-05-08 09:28:05,647 | INFO | Saved test confusion matrix figure to Results/Daucus_carota/autogluon/test_confusion_matrix.jpg
+2026-05-08 09:28:06,143 | INFO | ==================AutoGluon training completed successfully==================
+
+
+2026-05-08 09:28:06,181 | INFO | Loaded 85 allergenic species from data/allergen_data_speciesKey.csv
+2026-05-08 09:31:35,617 | WARNING | Undersampling removed all records for 6367 strata in 'species'. Original strata: 8624, kept strata: 2257.
+2026-05-08 09:31:35,715 | INFO | Training set:
+2026-05-08 09:31:35,717 | INFO | Final label counts:
+         label  records
+    background     9010
+Betula pendula     1819
+   same_family       69
+    same_genus       16
+2026-05-08 09:31:35,717 | INFO | Validation set:
+2026-05-08 09:31:35,722 | INFO | Final label counts:
+         label  records
+    background   383564
+   same_family     3054
+Betula pendula      660
+    same_genus      611
+2026-05-08 09:31:35,723 | INFO | Test set:
+2026-05-08 09:31:35,728 | INFO | Final label counts:
+         label  records
+    background   391599
+   same_family     2909
+Betula pendula      601
+    same_genus      572
+2026-05-08 09:32:29,390 | INFO | Training AutoGluon model with 10914 train samples, 387889 validation samples, 395681 test samples, and 64 features
+2026-05-08 10:39:13,514 | INFO | === Train Classification Report ===
+2026-05-08 10:39:13,604 | INFO | 
+                precision    recall  f1-score   support
+
+Betula pendula       0.96      0.14      0.25      1819
+    background       0.85      1.00      0.92      9010
+   same_family       0.00      0.00      0.00        69
+    same_genus       0.00      0.00      0.00        16
+
+      accuracy                           0.85     10914
+     macro avg       0.45      0.29      0.29     10914
+  weighted avg       0.86      0.85      0.80     10914
+
+2026-05-08 10:39:13,605 | INFO | === Validation Classification Report ===
+2026-05-08 10:39:16,598 | INFO | 
+                precision    recall  f1-score   support
+
+Betula pendula       0.02      0.05      0.03       660
+    background       0.99      1.00      0.99    383564
+   same_family       0.00      0.00      0.00      3054
+    same_genus       0.00      0.00      0.00       611
+
+      accuracy                           0.99    387889
+     macro avg       0.25      0.26      0.26    387889
+  weighted avg       0.98      0.99      0.98    387889
+
+2026-05-08 10:39:16,598 | INFO | === Test Classification Report ===
+2026-05-08 10:39:19,689 | INFO | 
+                precision    recall  f1-score   support
+
+Betula pendula       0.01      0.02      0.02       601
+    background       0.99      1.00      0.99    391599
+   same_family       0.00      0.00      0.00      2909
+    same_genus       0.00      0.00      0.00       572
+
+      accuracy                           0.99    395681
+     macro avg       0.25      0.26      0.25    395681
+  weighted avg       0.98      0.99      0.98    395681
+
+2026-05-08 10:39:20,393 | INFO | Saved test confusion matrix figure to Results/Betula_pendula/autogluon/test_confusion_matrix.jpg
+2026-05-08 10:39:20,790 | INFO | ==================AutoGluon training completed successfully==================
+
+
+2026-05-08 10:39:20,865 | INFO | Loaded 85 allergenic species from data/allergen_data_speciesKey.csv
+2026-05-08 10:43:06,166 | WARNING | Undersampling removed all records for 6453 strata in 'species'. Original strata: 8624, kept strata: 2171.
+2026-05-08 10:43:06,267 | INFO | Training set:
+2026-05-08 10:43:06,269 | INFO | Final label counts:
+        label  records
+   background     8318
+Juglans regia     1664
+   same_genus        1
+  same_family        1
+2026-05-08 10:43:06,270 | INFO | Validation set:
+2026-05-08 10:43:06,275 | INFO | Final label counts:
+        label  records
+   background   387116
+Juglans regia      685
+   same_genus       48
+  same_family       40
+2026-05-08 10:43:06,275 | INFO | Test set:
+2026-05-08 10:43:06,280 | INFO | Final label counts:
+        label  records
+   background   395001
+Juglans regia      603
+  same_family       40
+   same_genus       37
+2026-05-08 10:44:03,373 | INFO | Training AutoGluon model with 9984 train samples, 387889 validation samples, 395681 test samples, and 64 features
+2026-05-08 11:48:15,716 | INFO | === Train Classification Report ===
+2026-05-08 11:48:15,794 | INFO | 
+               precision    recall  f1-score   support
+
+Juglans regia       1.00      0.55      0.71      1664
+   background       0.92      1.00      0.96      8318
+  same_family       0.00      0.00      0.00         1
+   same_genus       0.00      0.00      0.00         1
+
+     accuracy                           0.92      9984
+    macro avg       0.48      0.39      0.42      9984
+ weighted avg       0.93      0.92      0.92      9984
+
+2026-05-08 11:48:15,794 | INFO | === Validation Classification Report ===
+2026-05-08 11:48:18,700 | INFO | 
+               precision    recall  f1-score   support
+
+Juglans regia       0.03      0.22      0.05       685
+   background       1.00      0.99      0.99    387116
+  same_family       0.00      0.00      0.00        40
+   same_genus       0.00      0.00      0.00        48
+
+     accuracy                           0.98    387889
+    macro avg       0.26      0.30      0.26    387889
+ weighted avg       1.00      0.98      0.99    387889
+
+2026-05-08 11:48:18,700 | INFO | === Test Classification Report ===
+2026-05-08 11:48:21,716 | INFO | 
+               precision    recall  f1-score   support
+
+Juglans regia       0.02      0.20      0.04       603
+   background       1.00      0.99      0.99    395001
+  same_family       0.00      0.00      0.00        40
+   same_genus       0.00      0.00      0.00        37
+
+     accuracy                           0.99    395681
+    macro avg       0.26      0.30      0.26    395681
+ weighted avg       1.00      0.99      0.99    395681
+
+2026-05-08 11:48:22,411 | INFO | Saved test confusion matrix figure to Results/Juglans_regia/autogluon/test_confusion_matrix.jpg
+2026-05-08 11:48:22,711 | INFO | ==================AutoGluon training completed successfully==================
+
+
+2026-05-08 11:48:22,742 | INFO | Loaded 85 allergenic species from data/allergen_data_speciesKey.csv
+2026-05-08 11:51:43,480 | WARNING | Undersampling removed all records for 6966 strata in 'species'. Original strata: 8624, kept strata: 1658.
+2026-05-08 11:51:43,566 | INFO | Training set:
+2026-05-08 11:51:43,568 | INFO | Final label counts:
+            label  records
+       background     4503
+Ligustrum vulgare      906
+      same_family       25
+       same_genus        2
+2026-05-08 11:51:43,569 | INFO | Validation set:
+2026-05-08 11:51:43,574 | INFO | Final label counts:
+            label  records
+       background   385125
+      same_family     2279
+Ligustrum vulgare      316
+       same_genus      169
+2026-05-08 11:51:43,574 | INFO | Test set:
+2026-05-08 11:51:43,579 | INFO | Final label counts:
+            label  records
+       background   392985
+      same_family     2185
+Ligustrum vulgare      318
+       same_genus      193
+2026-05-08 11:52:37,417 | INFO | Training AutoGluon model with 5436 train samples, 387889 validation samples, 395681 test samples, and 64 features
+2026-05-08 12:58:36,987 | INFO | === Train Classification Report ===
+2026-05-08 12:58:37,025 | INFO | 
+                   precision    recall  f1-score   support
+
+Ligustrum vulgare       1.00      0.89      0.94       906
+       background       0.97      1.00      0.99      4503
+      same_family       1.00      0.20      0.33        25
+       same_genus       0.00      0.00      0.00         2
+
+         accuracy                           0.98      5436
+        macro avg       0.74      0.52      0.57      5436
+     weighted avg       0.98      0.98      0.98      5436
+
+2026-05-08 12:58:37,025 | INFO | === Validation Classification Report ===
+2026-05-08 12:58:40,007 | INFO | 
+                   precision    recall  f1-score   support
+
+Ligustrum vulgare       0.01      0.04      0.02       316
+       background       0.99      1.00      1.00    385125
+      same_family       0.00      0.00      0.00      2279
+       same_genus       0.00      0.00      0.00       169
+
+         accuracy                           0.99    387889
+        macro avg       0.25      0.26      0.25    387889
+     weighted avg       0.99      0.99      0.99    387889
+
+2026-05-08 12:58:40,008 | INFO | === Test Classification Report ===
+2026-05-08 12:58:43,042 | INFO | 
+                   precision    recall  f1-score   support
+
+Ligustrum vulgare       0.01      0.02      0.01       318
+       background       0.99      1.00      0.99    392985
+      same_family       0.00      0.00      0.00      2185
+       same_genus       0.00      0.00      0.00       193
+
+         accuracy                           0.99    395681
+        macro avg       0.25      0.25      0.25    395681
+     weighted avg       0.99      0.99      0.99    395681
+
+2026-05-08 12:58:43,746 | INFO | Saved test confusion matrix figure to Results/Ligustrum_vulgare/autogluon/test_confusion_matrix.jpg
+2026-05-08 12:58:44,125 | INFO | ==================AutoGluon training completed successfully==================
+
+
+2026-05-08 12:58:44,173 | INFO | Loaded 85 allergenic species from data/allergen_data_speciesKey.csv
+2026-05-08 13:01:46,748 | WARNING | Undersampling removed all records for 7030 strata in 'species'. Original strata: 8624, kept strata: 1594.
+2026-05-08 13:01:46,848 | INFO | Training set:
+2026-05-08 13:01:46,850 | INFO | Final label counts:
+           label  records
+      background     4179
+Syringa vulgaris      841
+     same_family       26
+2026-05-08 13:01:46,850 | INFO | Validation set:
+2026-05-08 13:01:46,857 | INFO | Final label counts:
+           label  records
+      background   385125
+     same_family     2458
+Syringa vulgaris      293
+      same_genus       13
+2026-05-08 13:01:46,857 | INFO | Test set:
+2026-05-08 13:01:46,862 | INFO | Final label counts:
+           label  records
+      background   392985
+     same_family     2416
+Syringa vulgaris      272
+      same_genus        8
+2026-05-08 13:02:43,025 | INFO | Training AutoGluon model with 5046 train samples, 387889 validation samples, 395681 test samples, and 64 features
+2026-05-08 14:09:06,112 | INFO | === Train Classification Report ===
+2026-05-08 14:09:06,147 | INFO | 
+                  precision    recall  f1-score   support
+
+Syringa vulgaris       1.00      0.98      0.99       841
+      background       1.00      1.00      1.00      4179
+     same_family       1.00      0.88      0.94        26
+
+        accuracy                           1.00      5046
+       macro avg       1.00      0.96      0.98      5046
+    weighted avg       1.00      1.00      1.00      5046
+
+2026-05-08 14:09:06,148 | INFO | === Validation Classification Report ===
+2026-05-08 14:09:09,052 | INFO | 
+                  precision    recall  f1-score   support
+
+Syringa vulgaris       0.03      0.13      0.05       293
+      background       0.99      1.00      1.00    385125
+     same_family       0.00      0.00      0.00      2458
+      same_genus       0.00      0.00      0.00        13
+
+        accuracy                           0.99    387889
+       macro avg       0.26      0.28      0.26    387889
+    weighted avg       0.99      0.99      0.99    387889
+
+2026-05-08 14:09:09,053 | INFO | === Test Classification Report ===
+2026-05-08 14:09:12,065 | INFO | 
+                  precision    recall  f1-score   support
+
+Syringa vulgaris       0.01      0.03      0.01       272
+      background       0.99      1.00      1.00    392985
+     same_family       0.00      0.00      0.00      2416
+      same_genus       0.00      0.00      0.00         8
+
+        accuracy                           0.99    395681
+       macro avg       0.25      0.26      0.25    395681
+    weighted avg       0.99      0.99      0.99    395681
+
+2026-05-08 14:09:12,747 | INFO | Saved test confusion matrix figure to Results/Syringa_vulgaris/autogluon/test_confusion_matrix.jpg
+2026-05-08 14:09:13,125 | INFO | ==================AutoGluon training completed successfully==================
+
+
+2026-05-08 14:09:13,157 | INFO | Loaded 85 allergenic species from data/allergen_data_speciesKey.csv
+2026-05-08 14:12:51,256 | WARNING | Undersampling removed all records for 7030 strata in 'species'. Original strata: 8624, kept strata: 1594.
+2026-05-08 14:12:51,352 | INFO | Training set:
+2026-05-08 14:12:51,354 | INFO | Final label counts:
+       label  records
+  background     3962
+Prunus avium      843
+ same_family      209
+  same_genus       44
+2026-05-08 14:12:51,354 | INFO | Validation set:
+2026-05-08 14:12:51,360 | INFO | Final label counts:
+       label  records
+  background   364162
+ same_family    19312
+  same_genus     4066
+Prunus avium      349
+2026-05-08 14:12:51,360 | INFO | Test set:
+2026-05-08 14:12:51,365 | INFO | Final label counts:
+       label  records
+  background   370269
+ same_family    19577
+  same_genus     5503
+Prunus avium      332
+2026-05-08 14:13:48,066 | INFO | Training AutoGluon model with 5058 train samples, 387889 validation samples, 395681 test samples, and 64 features
+2026-05-08 15:19:47,393 | INFO | === Train Classification Report ===
+2026-05-08 15:19:47,442 | INFO | 
+              precision    recall  f1-score   support
+
+Prunus avium       1.00      0.63      0.77       843
+  background       0.88      1.00      0.93      3962
+ same_family       1.00      0.03      0.06       209
+  same_genus       0.00      0.00      0.00        44
+
+    accuracy                           0.89      5058
+   macro avg       0.72      0.41      0.44      5058
+weighted avg       0.89      0.89      0.86      5058
+
+2026-05-08 15:19:47,442 | INFO | === Validation Classification Report ===
+2026-05-08 15:19:50,378 | INFO | 
+              precision    recall  f1-score   support
+
+Prunus avium       0.02      0.03      0.02       349
+  background       0.94      1.00      0.97    364162
+ same_family       0.00      0.00      0.00     19312
+  same_genus       0.00      0.00      0.00      4066
+
+    accuracy                           0.94    387889
+   macro avg       0.24      0.26      0.25    387889
+weighted avg       0.88      0.94      0.91    387889
+
+2026-05-08 15:19:50,378 | INFO | === Test Classification Report ===
+2026-05-08 15:19:53,428 | INFO | 
+              precision    recall  f1-score   support
+
+Prunus avium       0.01      0.01      0.01       332
+  background       0.94      1.00      0.97    370269
+ same_family       0.00      0.00      0.00     19577
+  same_genus       0.00      0.00      0.00      5503
+
+    accuracy                           0.94    395681
+   macro avg       0.24      0.25      0.24    395681
+weighted avg       0.88      0.94      0.90    395681
+
+2026-05-08 15:19:54,151 | INFO | Saved test confusion matrix figure to Results/Prunus_avium/autogluon/test_confusion_matrix.jpg
+2026-05-08 15:19:54,669 | INFO | ==================AutoGluon training completed successfully==================
+
+
+2026-05-08 15:19:54,715 | INFO | Loaded 85 allergenic species from data/allergen_data_speciesKey.csv
+2026-05-08 15:22:58,377 | WARNING | Undersampling removed all records for 7067 strata in 'species'. Original strata: 8624, kept strata: 1557.
+2026-05-08 15:22:58,470 | INFO | Training set:
+2026-05-08 15:22:58,471 | INFO | Final label counts:
+            label  records
+       background     3947
+Chenopodium album      792
+      same_family       13
+2026-05-08 15:22:58,472 | INFO | Validation set:
+2026-05-08 15:22:58,477 | INFO | Final label counts:
+            label  records
+       background   385832
+      same_family     1675
+Chenopodium album      293
+       same_genus       89
+2026-05-08 15:22:58,477 | INFO | Test set:
+2026-05-08 15:22:58,482 | INFO | Final label counts:
+            label  records
+       background   393765
+      same_family     1521
+Chenopodium album      276
+       same_genus      119
+2026-05-08 15:23:58,449 | INFO | Training AutoGluon model with 4752 train samples, 387889 validation samples, 395681 test samples, and 64 features
+2026-05-08 16:30:18,173 | INFO | === Train Classification Report ===
+2026-05-08 16:30:18,208 | INFO | 
+                   precision    recall  f1-score   support
+
+Chenopodium album       0.80      0.06      0.10       792
+       background       0.84      1.00      0.91      3947
+      same_family       0.00      0.00      0.00        13
+
+         accuracy                           0.84      4752
+        macro avg       0.55      0.35      0.34      4752
+     weighted avg       0.83      0.84      0.77      4752
+
+2026-05-08 16:30:18,208 | INFO | === Validation Classification Report ===
+2026-05-08 16:30:21,143 | INFO | 
+                   precision    recall  f1-score   support
+
+Chenopodium album       0.01      0.05      0.02       293
+       background       0.99      1.00      1.00    385832
+      same_family       0.00      0.00      0.00      1675
+       same_genus       0.00      0.00      0.00        89
+
+         accuracy                           0.99    387889
+        macro avg       0.25      0.26      0.25    387889
+     weighted avg       0.99      0.99      0.99    387889
+
+2026-05-08 16:30:21,144 | INFO | === Test Classification Report ===
+2026-05-08 16:30:24,148 | INFO | 
+                   precision    recall  f1-score   support
+
+Chenopodium album       0.01      0.03      0.02       276
+       background       1.00      1.00      1.00    393765
+      same_family       0.00      0.00      0.00      1521
+       same_genus       0.00      0.00      0.00       119
+
+         accuracy                           0.99    395681
+        macro avg       0.25      0.26      0.25    395681
+     weighted avg       0.99      0.99      0.99    395681
+
+2026-05-08 16:30:24,967 | INFO | Saved test confusion matrix figure to Results/Chenopodium_album/autogluon/test_confusion_matrix.jpg
+2026-05-08 16:30:25,013 | INFO | ==================AutoGluon training completed successfully==================
+
+
+2026-05-08 16:30:25,072 | INFO | Loaded 85 allergenic species from data/allergen_data_speciesKey.csv
+2026-05-08 16:34:10,414 | WARNING | Undersampling removed all records for 7306 strata in 'species'. Original strata: 8624, kept strata: 1318.
+2026-05-08 16:34:10,511 | INFO | Training set:
+2026-05-08 16:34:10,515 | INFO | Final label counts:
+                 label  records
+            background     2860
+Amaranthus retroflexus      574
+           same_family        9
+            same_genus        1
+2026-05-08 16:34:10,515 | INFO | Validation set:
+2026-05-08 16:34:10,522 | INFO | Final label counts:
+                 label  records
+            background   385832
+           same_family     1379
+Amaranthus retroflexus      384
+            same_genus      294
+2026-05-08 16:34:10,522 | INFO | Test set:
+2026-05-08 16:34:10,528 | INFO | Final label counts:
+                 label  records
+            background   393765
+           same_family     1270
+Amaranthus retroflexus      386
+            same_genus      260
+2026-05-08 16:35:19,044 | INFO | Training AutoGluon model with 3444 train samples, 387889 validation samples, 395681 test samples, and 64 features
+2026-05-08 17:36:52,405 | INFO | === Train Classification Report ===
+2026-05-08 17:36:52,482 | INFO | 
+                        precision    recall  f1-score   support
+
+Amaranthus retroflexus       0.99      0.64      0.78       574
+            background       0.93      1.00      0.96      2860
+           same_family       0.00      0.00      0.00         9
+            same_genus       0.00      0.00      0.00         1
+
+              accuracy                           0.94      3444
+             macro avg       0.48      0.41      0.43      3444
+          weighted avg       0.94      0.94      0.93      3444
+
+2026-05-08 17:36:52,483 | INFO | === Validation Classification Report ===
+2026-05-08 17:36:55,606 | INFO | 
+                        precision    recall  f1-score   support
+
+Amaranthus retroflexus       0.02      0.51      0.04       384
+            background       1.00      0.98      0.99    385832
+           same_family       0.00      0.00      0.00      1379
+            same_genus       0.00      0.00      0.00       294
+
+              accuracy                           0.97    387889
+             macro avg       0.25      0.37      0.26    387889
+          weighted avg       0.99      0.97      0.98    387889
+
+2026-05-08 17:36:55,606 | INFO | === Test Classification Report ===
+2026-05-08 17:36:58,655 | INFO | 
+                        precision    recall  f1-score   support
+
+Amaranthus retroflexus       0.03      0.53      0.06       386
+            background       1.00      0.98      0.99    393765
+           same_family       0.00      0.00      0.00      1270
+            same_genus       0.00      0.00      0.00       260
+
+              accuracy                           0.98    395681
+             macro avg       0.26      0.38      0.26    395681
+          weighted avg       0.99      0.98      0.98    395681
+
+2026-05-08 17:36:59,399 | INFO | Saved test confusion matrix figure to Results/Amaranthus_retroflexus/autogluon/test_confusion_matrix.jpg
+2026-05-08 17:36:59,559 | INFO | ==================AutoGluon training completed successfully==================
+
+
+2026-05-08 17:36:59,620 | INFO | Loaded 85 allergenic species from data/allergen_data_speciesKey.csv
+2026-05-08 17:39:52,185 | WARNING | Undersampling removed all records for 7399 strata in 'species'. Original strata: 8624, kept strata: 1225.
+2026-05-08 17:39:52,268 | INFO | Training set:
+2026-05-08 17:39:52,271 | INFO | Final label counts:
+       label  records
+  background     2416
+Sinapis alba      497
+ same_family       69
+2026-05-08 17:39:52,271 | INFO | Validation set:
+2026-05-08 17:39:52,277 | INFO | Final label counts:
+       label  records
+  background   377100
+ same_family    10576
+Sinapis alba      193
+  same_genus       20
+2026-05-08 17:39:52,277 | INFO | Test set:
+2026-05-08 17:39:52,283 | INFO | Final label counts:
+       label  records
+  background   384657
+ same_family    10806
+Sinapis alba      181
+  same_genus       37
+2026-05-08 17:40:53,937 | INFO | Training AutoGluon model with 2982 train samples, 387889 validation samples, 395681 test samples, and 64 features
+2026-05-08 18:44:45,971 | INFO | === Train Classification Report ===
+2026-05-08 18:44:45,994 | INFO | 
+              precision    recall  f1-score   support
+
+Sinapis alba       1.00      0.46      0.63       497
+  background       0.88      1.00      0.93      2416
+ same_family       0.00      0.00      0.00        69
+
+    accuracy                           0.89      2982
+   macro avg       0.63      0.49      0.52      2982
+weighted avg       0.88      0.89      0.86      2982
+
+2026-05-08 18:44:45,994 | INFO | === Validation Classification Report ===
+2026-05-08 18:44:48,935 | INFO | 
+              precision    recall  f1-score   support
+
+Sinapis alba       0.02      0.29      0.04       193
+  background       0.97      0.99      0.98    377100
+ same_family       0.00      0.00      0.00     10576
+  same_genus       0.00      0.00      0.00        20
+
+    accuracy                           0.97    387889
+   macro avg       0.25      0.32      0.26    387889
+weighted avg       0.95      0.97      0.96    387889
+
+2026-05-08 18:44:48,935 | INFO | === Test Classification Report ===
+2026-05-08 18:44:51,949 | INFO | 
+              precision    recall  f1-score   support
+
+Sinapis alba       0.02      0.22      0.03       181
+  background       0.97      0.99      0.98    384657
+ same_family       0.00      0.00      0.00     10806
+  same_genus       0.00      0.00      0.00        37
+
+    accuracy                           0.97    395681
+   macro avg       0.25      0.30      0.25    395681
+weighted avg       0.95      0.97      0.96    395681
+
+2026-05-08 18:44:52,650 | INFO | Saved test confusion matrix figure to Results/Sinapis_alba/autogluon/test_confusion_matrix.jpg
+2026-05-08 18:44:52,842 | INFO | ==================AutoGluon training completed successfully==================
+
+
+2026-05-08 18:44:52,926 | INFO | Loaded 85 allergenic species from data/allergen_data_speciesKey.csv
+2026-05-08 18:47:40,053 | WARNING | Undersampling removed all records for 7421 strata in 'species'. Original strata: 8624, kept strata: 1203.
+2026-05-08 18:47:40,138 | INFO | Training set:
+2026-05-08 18:47:40,141 | INFO | Final label counts:
+        label  records
+   background     2364
+Olea europaea      476
+  same_family       16
+2026-05-08 18:47:40,142 | INFO | Validation set:
+2026-05-08 18:47:40,147 | INFO | Final label counts:
+        label  records
+   background   385125
+  same_family     2615
+Olea europaea      149
+2026-05-08 18:47:40,147 | INFO | Test set:
+2026-05-08 18:47:40,153 | INFO | Final label counts:
+        label  records
+   background   392985
+  same_family     2491
+Olea europaea      205
+2026-05-08 18:48:46,910 | INFO | Training AutoGluon model with 2856 train samples, 387889 validation samples, 395681 test samples, and 64 features
+2026-05-08 19:54:24,035 | INFO | === Train Classification Report ===
+2026-05-08 19:54:24,058 | INFO | 
+               precision    recall  f1-score   support
+
+Olea europaea       0.83      0.64      0.72       476
+   background       0.93      0.97      0.95      2364
+  same_family       0.00      0.00      0.00        16
+
+     accuracy                           0.91      2856
+    macro avg       0.59      0.54      0.56      2856
+ weighted avg       0.90      0.91      0.91      2856
+
+2026-05-08 19:54:24,058 | INFO | === Validation Classification Report ===
+2026-05-08 19:54:26,988 | INFO | 
+               precision    recall  f1-score   support
+
+Olea europaea       0.01      0.61      0.01       149
+   background       0.99      0.96      0.98    385125
+  same_family       0.00      0.00      0.00      2615
+
+     accuracy                           0.95    387889
+    macro avg       0.33      0.52      0.33    387889
+ weighted avg       0.99      0.95      0.97    387889
+
+2026-05-08 19:54:26,988 | INFO | === Test Classification Report ===
+2026-05-08 19:54:29,961 | INFO | 
+               precision    recall  f1-score   support
+
+Olea europaea       0.01      0.67      0.02       205
+   background       0.99      0.96      0.98    392985
+  same_family       0.00      0.00      0.00      2491
+
+     accuracy                           0.96    395681
+    macro avg       0.33      0.55      0.33    395681
+ weighted avg       0.99      0.96      0.97    395681
+
+2026-05-08 19:54:30,715 | INFO | Saved test confusion matrix figure to Results/Olea_europaea/autogluon/test_confusion_matrix.jpg
+2026-05-08 19:54:30,835 | INFO | ==================AutoGluon training completed successfully==================
+
+
+2026-05-08 19:54:30,978 | INFO | Loaded 85 allergenic species from data/allergen_data_speciesKey.csv
+2026-05-08 19:57:31,741 | WARNING | Undersampling removed all records for 7146 strata in 'species'. Original strata: 8624, kept strata: 1478.
+2026-05-08 19:57:31,829 | INFO | Training set:
+2026-05-08 19:57:31,832 | INFO | Final label counts:
+          label  records
+     background     3293
+Malus domestica      701
+    same_family      211
+     same_genus        1
+2026-05-08 19:57:31,832 | INFO | Validation set:
+2026-05-08 19:57:31,838 | INFO | Final label counts:
+          label  records
+     background   364162
+    same_family    23319
+Malus domestica      293
+     same_genus      115
+2026-05-08 19:57:31,839 | INFO | Test set:
+2026-05-08 19:57:31,845 | INFO | Final label counts:
+          label  records
+     background   370269
+    same_family    25095
+Malus domestica      201
+     same_genus      116
+2026-05-08 19:58:38,978 | INFO | Training AutoGluon model with 4206 train samples, 387889 validation samples, 395681 test samples, and 64 features
+2026-05-08 21:05:04,558 | INFO | === Train Classification Report ===
+2026-05-08 21:05:04,589 | INFO | 
+                 precision    recall  f1-score   support
+
+Malus domestica       0.86      0.04      0.08       701
+     background       0.79      1.00      0.88      3293
+    same_family       0.00      0.00      0.00       211
+     same_genus       0.00      0.00      0.00         1
+
+       accuracy                           0.79      4206
+      macro avg       0.41      0.26      0.24      4206
+   weighted avg       0.76      0.79      0.70      4206
+
+2026-05-08 21:05:04,589 | INFO | === Validation Classification Report ===
+2026-05-08 21:05:07,506 | INFO | 
+                 precision    recall  f1-score   support
+
+Malus domestica       0.03      0.12      0.04       293
+     background       0.94      1.00      0.97    364162
+    same_family       0.00      0.00      0.00     23319
+     same_genus       0.00      0.00      0.00       115
+
+       accuracy                           0.94    387889
+      macro avg       0.24      0.28      0.25    387889
+   weighted avg       0.88      0.94      0.91    387889
+
+2026-05-08 21:05:07,506 | INFO | === Test Classification Report ===
+2026-05-08 21:05:10,517 | INFO | 
+                 precision    recall  f1-score   support
+
+Malus domestica       0.02      0.09      0.03       201
+     background       0.94      1.00      0.97    370269
+    same_family       0.00      0.00      0.00     25095
+     same_genus       0.00      0.00      0.00       116
+
+       accuracy                           0.93    395681
+      macro avg       0.24      0.27      0.25    395681
+   weighted avg       0.88      0.93      0.90    395681
+
+2026-05-08 21:05:11,244 | INFO | Saved test confusion matrix figure to Results/Malus_domestica/autogluon/test_confusion_matrix.jpg
+2026-05-08 21:05:11,301 | INFO | ==================AutoGluon training completed successfully==================
+
+
+2026-05-08 21:05:11,376 | INFO | Loaded 85 allergenic species from data/allergen_data_speciesKey.csv
+2026-05-08 21:07:57,333 | WARNING | Undersampling removed all records for 7379 strata in 'species'. Original strata: 8624, kept strata: 1245.
+2026-05-08 21:07:57,417 | INFO | Training set:
+2026-05-08 21:07:57,420 | INFO | Final label counts:
+             label  records
+        background     2570
+Parietaria judaica      518
+       same_family       20
+2026-05-08 21:07:57,420 | INFO | Validation set:
+2026-05-08 21:07:57,426 | INFO | Final label counts:
+             label  records
+        background   384669
+       same_family     3058
+Parietaria judaica      138
+        same_genus       24
+2026-05-08 21:07:57,426 | INFO | Test set:
+2026-05-08 21:07:57,431 | INFO | Final label counts:
+             label  records
+        background   392342
+       same_family     3060
+Parietaria judaica      214
+        same_genus       65
+2026-05-08 21:09:04,738 | INFO | Training AutoGluon model with 3108 train samples, 387889 validation samples, 395681 test samples, and 64 features
+2026-05-08 22:08:15,484 | INFO | === Train Classification Report ===
+2026-05-08 22:08:15,510 | INFO | 
+                    precision    recall  f1-score   support
+
+Parietaria judaica       0.96      0.05      0.09       518
+        background       0.83      1.00      0.91      2570
+       same_family       0.00      0.00      0.00        20
+
+          accuracy                           0.83      3108
+         macro avg       0.60      0.35      0.33      3108
+      weighted avg       0.85      0.83      0.77      3108
+
+2026-05-08 22:08:15,511 | INFO | === Validation Classification Report ===
+2026-05-08 22:08:18,504 | INFO | 
+                    precision    recall  f1-score   support
+
+Parietaria judaica       0.03      0.05      0.04       138
+        background       0.99      1.00      1.00    384669
+       same_family       0.00      0.00      0.00      3058
+        same_genus       0.00      0.00      0.00        24
+
+          accuracy                           0.99    387889
+         macro avg       0.26      0.26      0.26    387889
+      weighted avg       0.98      0.99      0.99    387889
+
+2026-05-08 22:08:18,505 | INFO | === Test Classification Report ===
+2026-05-08 22:08:21,516 | INFO | 
+                    precision    recall  f1-score   support
+
+Parietaria judaica       0.04      0.04      0.04       214
+        background       0.99      1.00      1.00    392342
+       same_family       0.00      0.00      0.00      3060
+        same_genus       0.00      0.00      0.00        65
+
+          accuracy                           0.99    395681
+         macro avg       0.26      0.26      0.26    395681
+      weighted avg       0.98      0.99      0.99    395681
+
+2026-05-08 22:08:22,228 | INFO | Saved test confusion matrix figure to Results/Parietaria_judaica/autogluon/test_confusion_matrix.jpg
+2026-05-08 22:08:22,279 | INFO | ==================AutoGluon training completed successfully==================
+
+
+2026-05-08 22:08:22,414 | INFO | Loaded 85 allergenic species from data/allergen_data_speciesKey.csv
+2026-05-08 22:11:06,118 | WARNING | Undersampling removed all records for 7544 strata in 'species'. Original strata: 8624, kept strata: 1080.
+2026-05-08 22:11:06,204 | INFO | Training set:
+2026-05-08 22:11:06,207 | INFO | Final label counts:
+             label  records
+        background     1984
+Papaver somniferum      400
+       same_family       12
+        same_genus        4
+2026-05-08 22:11:06,207 | INFO | Validation set:
+2026-05-08 22:11:06,213 | INFO | Final label counts:
+             label  records
+        background   384299
+       same_family     2804
+        same_genus      663
+Papaver somniferum      123
+2026-05-08 22:11:06,213 | INFO | Test set:
+2026-05-08 22:11:06,218 | INFO | Final label counts:
+             label  records
+        background   392194
+       same_family     2730
+        same_genus      616
+Papaver somniferum      141
+2026-05-08 22:12:15,271 | INFO | Training AutoGluon model with 2400 train samples, 387889 validation samples, 395681 test samples, and 64 features
+2026-05-08 23:15:42,794 | INFO | === Train Classification Report ===
+2026-05-08 23:15:42,813 | INFO | 
+                    precision    recall  f1-score   support
+
+Papaver somniferum       1.00      0.33      0.50       400
+        background       0.87      1.00      0.93      1984
+       same_family       0.00      0.00      0.00        12
+        same_genus       0.00      0.00      0.00         4
+
+          accuracy                           0.88      2400
+         macro avg       0.47      0.33      0.36      2400
+      weighted avg       0.89      0.88      0.85      2400
+
+2026-05-08 23:15:42,814 | INFO | === Validation Classification Report ===
+2026-05-08 23:15:45,812 | INFO | 
+                    precision    recall  f1-score   support
+
+Papaver somniferum       0.01      0.05      0.02       123
+        background       0.99      1.00      0.99    384299
+       same_family       0.00      0.00      0.00      2804
+        same_genus       0.00      0.00      0.00       663
+
+          accuracy                           0.99    387889
+         macro avg       0.25      0.26      0.25    387889
+      weighted avg       0.98      0.99      0.99    387889
+
+2026-05-08 23:15:45,813 | INFO | === Test Classification Report ===
+2026-05-08 23:15:48,814 | INFO | 
+                    precision    recall  f1-score   support
+
+Papaver somniferum       0.01      0.04      0.02       141
+        background       0.99      1.00      0.99    392194
+       same_family       0.00      0.00      0.00      2730
+        same_genus       0.00      0.00      0.00       616
+
+          accuracy                           0.99    395681
+         macro avg       0.25      0.26      0.25    395681
+      weighted avg       0.98      0.99      0.99    395681
+
+2026-05-08 23:15:49,525 | INFO | Saved test confusion matrix figure to Results/Papaver_somniferum/autogluon/test_confusion_matrix.jpg
+2026-05-08 23:15:49,735 | INFO | ==================AutoGluon training completed successfully==================
+
+
+2026-05-08 23:15:49,813 | INFO | Loaded 85 allergenic species from data/allergen_data_speciesKey.csv
+2026-05-08 23:18:36,014 | WARNING | Undersampling removed all records for 7552 strata in 'species'. Original strata: 8624, kept strata: 1072.
+2026-05-08 23:18:36,097 | INFO | Training set:
+2026-05-08 23:18:36,101 | INFO | Final label counts:
+        label  records
+   background     1919
+Brassica rapa      394
+  same_family       50
+   same_genus        1
+2026-05-08 23:18:36,101 | INFO | Validation set:
+2026-05-08 23:18:36,107 | INFO | Final label counts:
+        label  records
+   background   377100
+  same_family    10528
+Brassica rapa      134
+   same_genus      127
+2026-05-08 23:18:36,107 | INFO | Test set:
+2026-05-08 23:18:36,115 | INFO | Final label counts:
+        label  records
+   background   384657
+  same_family    10728
+Brassica rapa      162
+   same_genus      134
+2026-05-08 23:19:43,969 | INFO | Training AutoGluon model with 2364 train samples, 387889 validation samples, 395681 test samples, and 64 features
+2026-05-09 00:22:23,027 | INFO | === Train Classification Report ===
+2026-05-09 00:22:23,047 | INFO | 
+               precision    recall  f1-score   support
+
+Brassica rapa       1.00      0.18      0.31       394
+   background       0.84      1.00      0.91      1919
+  same_family       0.00      0.00      0.00        50
+   same_genus       0.00      0.00      0.00         1
+
+     accuracy                           0.84      2364
+    macro avg       0.46      0.30      0.30      2364
+ weighted avg       0.85      0.84      0.79      2364
+
+2026-05-09 00:22:23,047 | INFO | === Validation Classification Report ===
+2026-05-09 00:22:26,111 | INFO | 
+               precision    recall  f1-score   support
+
+Brassica rapa       0.04      0.06      0.05       134
+   background       0.97      1.00      0.99    377100
+  same_family       0.00      0.00      0.00     10528
+   same_genus       0.00      0.00      0.00       127
+
+     accuracy                           0.97    387889
+    macro avg       0.25      0.26      0.26    387889
+ weighted avg       0.95      0.97      0.96    387889
+
+2026-05-09 00:22:26,111 | INFO | === Test Classification Report ===
+2026-05-09 00:22:29,088 | INFO | 
+               precision    recall  f1-score   support
+
+Brassica rapa       0.01      0.01      0.01       162
+   background       0.97      1.00      0.99    384657
+  same_family       0.00      0.00      0.00     10728
+   same_genus       0.00      0.00      0.00       134
+
+     accuracy                           0.97    395681
+    macro avg       0.24      0.25      0.25    395681
+ weighted avg       0.95      0.97      0.96    395681
+
+2026-05-09 00:22:29,843 | INFO | Saved test confusion matrix figure to Results/Brassica_rapa/autogluon/test_confusion_matrix.jpg
+2026-05-09 00:22:30,079 | INFO | ==================AutoGluon training completed successfully==================
+
+
+2026-05-09 00:22:30,220 | INFO | Loaded 85 allergenic species from data/allergen_data_speciesKey.csv
+2026-05-09 00:25:08,153 | WARNING | Undersampling removed all records for 7544 strata in 'species'. Original strata: 8624, kept strata: 1080.
+2026-05-09 00:25:08,232 | INFO | Training set:
+2026-05-09 00:25:08,235 | INFO | Final label counts:
+               label  records
+          background     1961
+Fagopyrum esculentum      400
+         same_family       39
+2026-05-09 00:25:08,235 | INFO | Validation set:
+2026-05-09 00:25:08,240 | INFO | Final label counts:
+               label  records
+          background   381125
+         same_family     6619
+Fagopyrum esculentum      144
+          same_genus        1
+2026-05-09 00:25:08,240 | INFO | Test set:
+2026-05-09 00:25:08,246 | INFO | Final label counts:
+               label  records
+          background   387902
+         same_family     7673
+Fagopyrum esculentum      105
+          same_genus        1
+2026-05-09 00:26:20,072 | INFO | Training AutoGluon model with 2400 train samples, 387889 validation samples, 395681 test samples, and 64 features
+2026-05-09 01:28:57,629 | INFO | === Train Classification Report ===
+2026-05-09 01:28:57,650 | INFO | 
+                      precision    recall  f1-score   support
+
+Fagopyrum esculentum       1.00      0.20      0.34       400
+          background       0.85      1.00      0.92      1961
+         same_family       0.00      0.00      0.00        39
+
+            accuracy                           0.85      2400
+           macro avg       0.62      0.40      0.42      2400
+        weighted avg       0.86      0.85      0.81      2400
+
+2026-05-09 01:28:57,651 | INFO | === Validation Classification Report ===
+2026-05-09 01:29:00,677 | INFO | 
+                      precision    recall  f1-score   support
+
+Fagopyrum esculentum       0.01      0.06      0.02       144
+          background       0.98      1.00      0.99    381125
+         same_family       0.00      0.00      0.00      6619
+          same_genus       0.00      0.00      0.00         1
+
+            accuracy                           0.98    387889
+           macro avg       0.25      0.27      0.25    387889
+        weighted avg       0.97      0.98      0.97    387889
+
+2026-05-09 01:29:00,677 | INFO | === Test Classification Report ===
+2026-05-09 01:29:03,713 | INFO | 
+                      precision    recall  f1-score   support
+
+Fagopyrum esculentum       0.01      0.07      0.02       105
+          background       0.98      1.00      0.99    387902
+         same_family       0.00      0.00      0.00      7673
+          same_genus       0.00      0.00      0.00         1
+
+            accuracy                           0.98    395681
+           macro avg       0.25      0.27      0.25    395681
+        weighted avg       0.96      0.98      0.97    395681
+
+2026-05-09 01:29:04,435 | INFO | Saved test confusion matrix figure to Results/Fagopyrum_esculentum/autogluon/test_confusion_matrix.jpg
+2026-05-09 01:29:04,669 | INFO | ==================AutoGluon training completed successfully==================
+
+
+2026-05-09 01:29:04,777 | INFO | Loaded 85 allergenic species from data/allergen_data_speciesKey.csv
+2026-05-09 01:32:06,424 | WARNING | Undersampling removed all records for 7653 strata in 'species'. Original strata: 8624, kept strata: 971.
+2026-05-09 01:32:06,505 | INFO | Training set:
+2026-05-09 01:32:06,508 | INFO | Final label counts:
+            label  records
+       background     1561
+Sorghum halepense      331
+      same_family       94
+2026-05-09 01:32:06,508 | INFO | Validation set:
+2026-05-09 01:32:06,514 | INFO | Final label counts:
+            label  records
+       background   368501
+      same_family    19231
+Sorghum halepense      133
+       same_genus       24
+2026-05-09 01:32:06,514 | INFO | Test set:
+2026-05-09 01:32:06,520 | INFO | Final label counts:
+            label  records
+       background   374583
+      same_family    20960
+Sorghum halepense      113
+       same_genus       25
+2026-05-09 01:33:15,313 | INFO | Training AutoGluon model with 1986 train samples, 387889 validation samples, 395681 test samples, and 64 features
+2026-05-09 02:35:00,154 | INFO | === Train Classification Report ===
+2026-05-09 02:35:00,219 | INFO | 
+                   precision    recall  f1-score   support
+
+Sorghum halepense       0.88      1.00      0.94       331
+       background       1.00      0.94      0.97      1561
+      same_family       0.66      1.00      0.79        94
+
+         accuracy                           0.95      1986
+        macro avg       0.85      0.98      0.90      1986
+     weighted avg       0.96      0.95      0.95      1986
+
+2026-05-09 02:35:00,219 | INFO | === Validation Classification Report ===
+2026-05-09 02:35:03,372 | INFO | 
+                   precision    recall  f1-score   support
+
+Sorghum halepense       0.00      0.78      0.00       133
+       background       0.96      0.86      0.91    368501
+      same_family       0.20      0.14      0.16     19231
+       same_genus       0.00      0.00      0.00        24
+
+         accuracy                           0.83    387889
+        macro avg       0.29      0.45      0.27    387889
+     weighted avg       0.92      0.83      0.87    387889
+
+2026-05-09 02:35:03,372 | INFO | === Test Classification Report ===
+2026-05-09 02:35:07,132 | INFO | 
+                   precision    recall  f1-score   support
+
+Sorghum halepense       0.00      0.75      0.00       113
+       background       0.95      0.85      0.90    374583
+      same_family       0.20      0.16      0.18     20960
+       same_genus       0.00      0.00      0.00        25
+
+         accuracy                           0.81    395681
+        macro avg       0.29      0.44      0.27    395681
+     weighted avg       0.91      0.81      0.86    395681
+
+2026-05-09 02:35:07,883 | INFO | Saved test confusion matrix figure to Results/Sorghum_halepense/autogluon/test_confusion_matrix.jpg
+2026-05-09 02:35:07,985 | INFO | ==================AutoGluon training completed successfully==================
+
+

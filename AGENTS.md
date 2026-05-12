@@ -1,19 +1,9 @@
-# Project-Specific Agent Rules
-
-This file defines repository-specific rules for `/home/junhong/mapping`.
-
-If this file conflicts with higher-priority system or runtime instructions, the higher-priority instructions win.
-
 ## Scope
 
 - These rules apply to the entire repository.
 - These rules apply to all new code, refactors, and documentation updates unless the user explicitly asks otherwise.
 - `datapreparation/` is the data preprocessing directory and follows stricter module-organization rules.
 - The `step6*` modules may collaborate across files through explicit interfaces or shared configuration when needed.
-
-## Project Python Mode
-
-- Python mode: data-science.
 
 ## Country And Region Code Policy
 
@@ -47,3 +37,9 @@ If this file conflicts with higher-priority system or runtime instructions, the 
 ## Execution Preferences
 
 - When adding or modifying a `datapreparation/` module, organize the top Chinese module comment and module-level parameter section before implementing the main logic.
+
+## Environment Enforcement
+
+- For this repository, all static checks, dynamic checks, and any test execution must use the local Conda environment named `mapping`.
+- Do not run checks or tests in any default/system environment.
+- Use `conda run -n mapping <command>` (or an equivalent explicit activation of the `mapping` environment) for tools such as linters, type checkers, scripts, and test runners.

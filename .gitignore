@@ -4,9 +4,6 @@
 .DS_Store
 .vscode
 data/
-Results_mymodels/
-Results_autogluon/
-Results/
 
 .agents/
 .codex
