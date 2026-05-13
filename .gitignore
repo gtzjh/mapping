@@ -270,3 +270,6 @@ po/*~
 # RStudio Connect folder
 rsconnect/
 /data
+
+# Local implementation worktrees
+.worktrees/
