@@ -9,7 +9,8 @@
 
 本次调整把稀疏化范围改为固定经纬度网格。输入文件仍一次性读入
 内存，但每次只把一个网格的数据送入重复坐标折叠和 `spThin`，
-以降低单次计算压力。
+以降低单次计算压力。Step8 默认从 `data/GBIF_after_GEE` 读取
+step7 输出的 parquet 文件。
 
 ## 目标
 
@@ -31,7 +32,8 @@
 - 不引入新的 R 包依赖。
 - 不并行处理网格或文件。
 - 不保证跨网格边界的全局最小距离。
-- 不改变输入输出目录、日志路径、parquet 文件命名方式。
+- 不改变输出目录、日志路径、parquet 文件命名方式。
+- Step8 输入目录按流水线文档对齐为 `data/GBIF_after_GEE`。
 
 ## 配置
 
@@ -50,7 +52,8 @@ GRID_CELL_SIZE_DEGREES <- 10
 - `THIN_REPS`
 - `MAX_DELETION_RATIO`
 - `RANDOM_SEED`
-- 输入、输出、日志路径配置
+- 输入、输出、日志路径配置，其中 `INPUT_DIR` 默认值为
+  `data/GBIF_after_GEE`
 - 经纬度列名配置
 
 删除：
@@ -60,7 +63,8 @@ GRID_CELL_SIZE_DEGREES <- 10
 
 ## 数据流
 
-1. `process_input_file()` 一次性读取输入 parquet 到 data frame。
+1. `process_input_file()` 从 `data/GBIF_after_GEE` 默认输入目录一次性
+   读取输入 parquet 到 data frame。
 2. 校验经纬度列存在。若存在原始 `species` 列，输出中保持原样；
    该列不再作为处理必需列。
 3. 添加内部列：

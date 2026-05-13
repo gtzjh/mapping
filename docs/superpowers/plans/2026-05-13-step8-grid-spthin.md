@@ -4,7 +4,7 @@
 
 **Goal:** Replace species-selected thinning in `step8_spThin.R` with fixed-grid thinning where every record in each grid is treated as one thinning group.
 
-**Architecture:** Keep the workflow in the existing standalone R script. Read each parquet file once, add internal row/grid/thinning-species columns, process one fixed grid at a time, collect kept row ids, restore original order, remove internal columns, and write one output parquet per input file.
+**Architecture:** Keep the workflow in the existing standalone R script. Read each parquet file once from `data/GBIF_after_GEE`, add internal row/grid/thinning-species columns, process one fixed grid at a time, collect kept row ids, restore original order, remove internal columns, and write one output parquet per input file.
 
 **Tech Stack:** R, `dplyr`, `arrow`, `glue`, `logger`, `spThin`, repository Conda environment `mapping`.
 
@@ -222,7 +222,7 @@ Expected: FAIL because `assign_grid_cells()` or `process_file_data_by_grid()` is
 Modify `datapreparation/step8_spThin.R` top comment to describe:
 
 ```r
-#   1. 读取 data/GBIF_format 中匹配 .parquet 的文件。
+#   1. 读取 data/GBIF_after_GEE 中匹配 .parquet 的文件。
 #   2. 校验 decimalLatitude、decimalLongitude 等必需字段。
 #   3. 将每个文件按 GRID_CELL_SIZE_DEGREES 固定经纬度网格分组。
 #   4. 每个网格内把所有记录临时视为同一个物种，折叠重复经纬度后调用 spThin。

@@ -2,10 +2,10 @@
 # 模块说明
 # =================================================================================================
 # 用途：
-#   对 step7 输出的 GBIF_format 年度 parquet 数据按固定 10 度网格执行整文件空间稀疏化。
+#   对 step7 输出的 GBIF_after_GEE 年度 parquet 数据按固定 10 度网格执行整文件空间稀疏化。
 #
 # 核心流程：
-#   1. 读取 data/GBIF_format 中匹配 .parquet 的文件，并校验经纬度字段。
+#   1. 读取 data/GBIF_after_GEE 中匹配 .parquet 的文件，并校验经纬度字段。
 #   2. 为每条记录分配固定网格；每个网格内暂时把全部记录视为同一个 synthetic species。
 #   3. 在网格内先折叠完全相同的经纬度，保留最早原始行，再调用 spThin 稀疏化。
 #   4. 汇总保留记录，恢复原始行顺序后写入 data/GBIF_spThin，并记录日志。
@@ -14,7 +14,7 @@
 #   spThin CRAN 文档：https://cran.r-project.org/package=spThin
 #
 # 输入：
-#   data/GBIF_format/*.parquet，文件名沿用 step7 输出的 global_<year>.parquet。
+#   data/GBIF_after_GEE/*.parquet，文件名沿用 step7 输出的 global_<year>.parquet。
 #
 # 输出：
 #   data/GBIF_spThin/*.parquet，日志写入 data/.logs/step8_spThin.log。
@@ -30,7 +30,7 @@
 # =================================================================================================
 
 
-INPUT_DIR <- "data/GBIF_format"            # 输入目录；默认读取 step7 输出的 parquet 文件。
+INPUT_DIR <- "data/GBIF_after_GEE"         # 输入目录；默认读取 step7 输出的 parquet 文件。
 OUTPUT_DIR <- "data/GBIF_spThin"           # 输出目录；默认写入空间稀疏化后的 parquet 文件。
 LOG_FILE <- "data/.logs/step8_spThin.log"  # 日志文件路径；默认追加写入 step8 运行日志。
 PARQUET_FILE_PATTERN <- "\\.parquet$"      # 输入 parquet 文件匹配正则；默认匹配 .parquet 结尾文件。

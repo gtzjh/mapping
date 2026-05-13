@@ -14,6 +14,18 @@ load_step8_definitions <- function(path) {
   )
 }
 
+assert_step8_input_dir_matches_pipeline_docs <- function(path) {
+  load_step8_definitions(path)
+
+  if (!identical(INPUT_DIR, "data/GBIF_after_GEE")) {
+    stop(sprintf(
+      "%s INPUT_DIR should default to data/GBIF_after_GEE; got %s",
+      path,
+      INPUT_DIR
+    ))
+  }
+}
+
 assert_assign_grid_cells_uses_stable_floor_boundaries <- function(path) {
   load_step8_definitions(path)
 
@@ -324,6 +336,7 @@ assert_process_file_data_by_grid_handles_zero_row_input <- function(path) {
 }
 
 path <- "datapreparation/step8_spThin.R"
+assert_step8_input_dir_matches_pipeline_docs(path)
 assert_assign_grid_cells_uses_stable_floor_boundaries(path)
 assert_process_file_data_by_grid_uses_synthetic_species_only(path)
 assert_process_file_data_by_grid_collapses_duplicates_across_species(path)
