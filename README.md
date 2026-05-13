@@ -114,7 +114,7 @@ python datapreparation/step7_after_GEE.py
 - 脚本：`step8_spThin.R`
 - 输入：`data/GBIF_after_GEE/*.parquet`
 - 输出：`data/GBIF_spThin/*.parquet`
-- 说明：每个输入文件内部按物种记录数排序，仅对前 1% 物种串行执行 `spThin`；重复坐标先折叠为一条代表记录。
+- 说明：每个输入文件内部按固定 `10° x 10°` 经纬度网格分块；每个网格内所有记录临时视为同一个稀疏化对象，先折叠重复坐标，再执行 `spThin`。跨网格边界不做距离协调，因此相邻网格边界附近可能保留距离较近的点。
 
 运行：
 
