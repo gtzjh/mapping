@@ -4,6 +4,7 @@
 #   1. 在本文件登记 source -> output columns 契约。
 #   2. 校验 source_names，并按配置顺序拼接 composite 导出列。
 #   3. 检查 composite band 名是否冲突，供导出层一次性导出多源 CSV。
+#   4. 统一维护导出前置属性列顺序：id、year，然后才是各 source band。
 # 参考文档：
 #   1. step6_new.md
 # 输入目录与命名：
@@ -20,6 +21,7 @@ from __future__ import annotations
 from collections.abc import Mapping, Sequence
 
 ID_COLUMN = "id"
+YEAR_COLUMN = "year"
 
 SOURCE_OUTPUT_COLUMNS: Mapping[str, tuple[str, ...]] = {
     "GSE": tuple(f"A{i:02d}" for i in range(64)),
@@ -48,7 +50,7 @@ def output_columns_for_source(source_name: str) -> tuple[str, ...]:
 def selectors_for_source(source_name: str) -> list[str]:
     """Return Drive CSV selectors for one source."""
 
-    return [ID_COLUMN, *output_columns_for_source(source_name)]
+    return [ID_COLUMN, YEAR_COLUMN, *output_columns_for_source(source_name)]
 
 
 def output_columns_for_sources(source_names: Sequence[str]) -> tuple[str, ...]:
@@ -75,7 +77,7 @@ def output_columns_for_sources(source_names: Sequence[str]) -> tuple[str, ...]:
 def selectors_for_sources(source_names: Sequence[str]) -> list[str]:
     """Return Drive CSV selectors for a composite export."""
 
-    return [ID_COLUMN, *output_columns_for_sources(source_names)]
+    return [ID_COLUMN, YEAR_COLUMN, *output_columns_for_sources(source_names)]
 
 
 def validate_source_names(source_names: Sequence[str]) -> tuple[str, ...]:
@@ -113,6 +115,7 @@ def _normalize_source_name(source_name: str) -> str:
 __all__ = [
     "ID_COLUMN",
     "SOURCE_OUTPUT_COLUMNS",
+    "YEAR_COLUMN",
     "list_supported_sources",
     "output_columns_for_source",
     "output_columns_for_sources",

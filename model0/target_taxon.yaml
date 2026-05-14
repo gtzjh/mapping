@@ -45,25 +45,25 @@ target_species:
   - Juniperus oxycedrus
   - Juglans regia
   - Olea europaea
-  - Castanea sativa
-  - Corylus avellana
-  - Quercus ilex
-  - Alnus glutinosa
-  - Plantago lanceolata
-  - Betula pendula
   - Parietaria judaica
-  - Daucus carota
-  - Ligustrum vulgare
-  - Syringa vulgaris
-  - Prunus avium
-  - Chenopodium album
-  - Amaranthus retroflexus
-  - Sinapis alba
-  - Papaver somniferum
-  - Brassica rapa
-  - Fagopyrum esculentum
-  - Sorghum halepense
   # Species kept out after earlier low-accuracy runs:
+  # - Castanea sativa
+  # - Corylus avellana
+  # - Quercus ilex
+  # - Alnus glutinosa
+  # - Betula pendula
+  # - Daucus carota
+  #  Ligustrum vulgare
+  # - Syringa vulgaris
+  # - Prunus avium
+  # - Chenopodium album
+  # - Amaranthus retroflexus
+  # - Sinapis alba
+  # - Papaver somniferum
+  # - Brassica rapa
+  # - Fagopyrum esculentum
+  # - Sorghum halepense
+  # - Plantago lanceolata
   # - Malus domestica
   # - Dactylis glomerata
   # - Ambrosia artemisiifolia

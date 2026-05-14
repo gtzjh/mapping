@@ -15,7 +15,8 @@
 #   1. ColumnConfig 与 RunConfig 全部字段。
 # 重要说明：
 #   1. 不使用命令行参数；本模块只验证脚本顶部常量构造出的配置。
-#   2. partition_version 纳入 source_names，避免不同 composite 输出契约共用同一进度日志。
+#   2. partition_version 纳入 source_names 和 batch_size，避免不同切块契约共用同一进度日志。
+#   3. poll / operations / dedup 参数由 RunConfig 显式传递给调度与输入模块。
 
 from __future__ import annotations
 
@@ -33,6 +34,7 @@ from .schema import validate_source_names
 StrictPositiveInt = Annotated[int, Field(strict=True, gt=0)]
 StrictNonNegativeInt = Annotated[int, Field(strict=True, ge=0)]
 PositiveFloat = Annotated[float, Field(gt=0)]
+NonNegativeFloat = Annotated[float, Field(ge=0)]
 
 _ALLOWED_PROXY_SCHEMES = {"http", "https", "socks5", "socks5h"}
 
@@ -96,6 +98,10 @@ class RunConfig(BaseModel):
     gee_project: str
     gee_proxy: str | None = None
     progress_log_path: Path
+    poll_transient_retry_limit: StrictNonNegativeInt = 10
+    poll_transient_backoff_seconds: NonNegativeFloat = 5.0
+    operations_list_limit: StrictPositiveInt = 500
+    dedup_on_id: bool = True
 
     @field_validator("input_path", mode="before")
     @classmethod
@@ -234,6 +240,7 @@ class RunConfig(BaseModel):
         """Compute a stable partition fingerprint from tile and source settings."""
 
         return compute_partition_version(
+            batch_size=self.batch_size,
             tile_size_degrees=self.tile_size_degrees,
             utm_latitude_min=self.utm_latitude_min,
             utm_latitude_max=self.utm_latitude_max,
@@ -243,6 +250,7 @@ class RunConfig(BaseModel):
 
 def compute_partition_version(
     *,
+    batch_size: int | None = None,
     tile_size_degrees: float,
     utm_latitude_min: float,
     utm_latitude_max: float,
@@ -251,13 +259,15 @@ def compute_partition_version(
     """Compute the Step6 partition fingerprint for one composite source contract."""
 
     normalized_source_names = validate_source_names(source_names)
+    batch_size_token = "unspecified" if batch_size is None else str(int(batch_size))
     partition_descriptor = ":".join(
         [
-            "p3",
+            "p4",
             "utm_x",
             f"tile={_stable_float_token(tile_size_degrees)}deg",
             f"utm_min={_stable_float_token(utm_latitude_min)}",
             f"utm_max={_stable_float_token(utm_latitude_max)}",
+            f"batch={batch_size_token}",
             f"sources={','.join(normalized_source_names)}",
         ]
     )

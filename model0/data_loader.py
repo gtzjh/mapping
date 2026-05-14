@@ -1,13 +1,13 @@
 """组装 model0 的多分类训练集、验证集和测试集：
 
-1. 读取 GBIF_after_GEE parquet，按年份、大洲和经纬度范围筛选。
+1. 读取 GBIF_after_GEE parquet，按年份、大洲和经纬度范围筛选
 2. 根据指定的目标级别生成标签列：
    - species：目标物种→种名，其余→background
    - genus：目标属→属名，其余→background
    - family：目标科→科名，其余→background
-3. 负样本按 target_level 进行分层下采样，目标数为正类的指定倍数。
-4. 使用空间隔离策略划分训练/验证/测试集（在指定区域级别避免数据泄漏）。
-5. 最终输出仅保留特征列（A00-A63）和标签列。
+3. 负样本进行下采样
+4. 使用空间隔离策略划分训练/验证/测试集（在指定区域级别避免数据泄漏）
+5. 最终输出仅保留特征列（A00-A63）和标签列
 """
 
 from __future__ import annotations
@@ -19,8 +19,8 @@ from typing import Literal
 import pandas as pd
 
 from taxon_config import load_target_taxon
+from utils import Sampler
 from utils import train_test_spatialsplit
-from utils import sample_records
 
 
 logger = logging.getLogger(__name__)
@@ -245,7 +245,8 @@ def subsample_negatives(
     label_col: str,
     target_taxon: tuple[str, ...],
     stratified_col: str,
-    negative_sample_multiplier: int | float,
+    negative_sample_multiplier: int | float = 3,
+    min_records: int = 1000,
 ) -> pd.DataFrame:
     """对负样本按指定列进行分层下采样。
 
@@ -259,6 +260,7 @@ def subsample_negatives(
         target_taxon: 目标分类名称，用于从 label_col 中识别正样本记录。
         stratified_col: 对负样本进行分层采样时依据的列。
         negative_sample_multiplier: 负样本目标数 = 正类数 × 该倍数。
+        min_records: 记录数量低于该值的类别将被丢弃
 
     Returns:
         下采样后的数据框，索引与原始输入保持一致。
@@ -268,12 +270,20 @@ def subsample_negatives(
     target_records = dataset.loc[target_mask]
     negative_records = dataset.loc[~target_mask]
 
-    target_negative_count = len(target_records) * negative_sample_multiplier
-    sampled_negatives = sample_records(
-        negative_records,
-        target_num=target_negative_count,
+    # 构建采样器
+    sampler = Sampler(
+        dataset=negative_records,
         stratified_col=stratified_col,
     )
+    # 选择采样方式
+    # 把负样本分层下采样到指定记录数量
+    # sampled_negatives = sampler.stratified_subsample(
+    #   target_num=int(len(target_records) * negative_sample_multiplier)
+    # )
+
+    # 把低于指定阈值的类别全部丢掉
+    sampled_negatives = sampler.drop_sparse_subsample(min_records=min_records)
+
     return pd.concat([target_records, sampled_negatives]).sort_index()
 
 
@@ -299,6 +309,7 @@ def load_dataset(
     target_level: Literal["species", "genus", "family"],
     target_taxon: str | list[str] | tuple[str, ...],
     negative_sample_multiplier: int | float = 3,
+    min_records: int = 1000
 ) -> tuple[pd.DataFrame, pd.DataFrame, pd.DataFrame]:
     """加载并组装 model0 训练数据。
 
@@ -310,6 +321,7 @@ def load_dataset(
         target_level: 标签粒度，必须显式指定为 ``species``、``genus`` 或 ``family``。
         target_taxon: 目标学名，支持单个字符串、字符串列表或字符串元组。
         negative_sample_multiplier: 负样本目标数 = 正类数 × 该倍数，默认为 3。
+        min_records: 下采样时，记录数量低于该值的类别将被丢弃
 
     Returns:
         训练集、验证集和测试集，均仅保留特征列与 ``label`` 列。
@@ -350,7 +362,6 @@ def load_dataset(
         target_taxon,
     )
 
-    '''
     # 在整个数据集上，对负样本按 species 分层下采样。
     dataset = subsample_negatives(
         dataset,
@@ -358,8 +369,8 @@ def load_dataset(
         target_taxon=target_taxon,
         stratified_col=target_level,
         negative_sample_multiplier=negative_sample_multiplier,
+        min_records=min_records
     )
-    '''
 
     # 划分空间上隔离的训练和测试集
     train_df, test_df = train_test_spatialsplit(
@@ -385,15 +396,6 @@ def load_dataset(
         lat_step=0.05,
         test_size=0.25,
         label_col=LABEL_COLUMN,
-    )
-
-    # 对训练集下采样
-    train_df = subsample_negatives(
-        train_df,
-        label_col=LABEL_COLUMN,
-        target_taxon=target_taxon,
-        stratified_col=target_level,
-        negative_sample_multiplier=negative_sample_multiplier,
     )
 
     # 描述性统计
@@ -422,7 +424,7 @@ if __name__ == "__main__":
         "lat_max": None,
     }
 
-    _level = "genus"
+    _level = "species"
     taxon_tuple = load_target_taxon(_level)
 
     load_dataset(
@@ -432,5 +434,5 @@ if __name__ == "__main__":
         bounding_box=_BOUNDING_BOX,
         target_level=_level,
         target_taxon=taxon_tuple,
+        min_records=3000
     )
-

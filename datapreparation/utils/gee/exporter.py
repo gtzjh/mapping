@@ -1,9 +1,9 @@
 # 用途：
 #   为 Step6 构造 composite 采样 FeatureCollection，并提交 Drive CSV 导出任务。
 # 流程：
-#   1. 把 chunk 点表转换为 ee.FeatureCollection。
+#   1. 把 chunk 点表转换为包含 id/year 属性的 ee.FeatureCollection。
 #   2. 按 tile/year/source_names 构造 composite image，并执行一次 reduceRegions。
-#   3. 按多源 schema selectors 一次性导出全部 band 的 CSV。
+#   3. 按多源 schema selectors 一次性导出全部 band 的 CSV，列顺序固定为 id、year、bands。
 #   4. 仅通过 Export.table.toDrive 提交任务，再提取 SubmittedTask。
 # 参考文档：
 #   1. step6_new.md
@@ -28,10 +28,10 @@ import ee
 from .config import RunConfig
 from .feature_collection import build_points_feature_collection
 from .models import Chunk, SubmittedTask
-from .operations import extract_submitted_task
 from .partition import build_tile_geometry
 from .schema import selectors_for_sources
 from .sources import build_composite_image
+from .task_api import extract_submitted_task
 
 LOGGER = logging.getLogger(__name__)
 
@@ -52,6 +52,7 @@ def build_sampled_feature_collection(*, chunk: Chunk, config: RunConfig) -> ee.F
         id_col="id",
         latitude_col="lat",
         longitude_col="lon",
+        feature_year=chunk.year,
     )
     tile_geometry = build_tile_geometry(chunk.tile)
     projection = ee.Projection(f"EPSG:{chunk.tile.utm_epsg}").atScale(config.sample_scale)

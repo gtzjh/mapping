@@ -1,8 +1,8 @@
 """Public package interface for model0 utilities."""
 
-from .sampler import sample_records
+from .sampler import Sampler
 
-__all__ = ["sample_records", "train_test_spatialsplit"]
+__all__ = ["Sampler", "train_test_spatialsplit"]
 
 
 def __getattr__(name: str):

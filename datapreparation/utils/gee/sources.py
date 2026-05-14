@@ -2,9 +2,10 @@
 #   集中构造 Step6 各个 GEE source 的 ee.Image，并按配置顺序拼接 composite image。
 # 流程：
 #   1. 按 source_name 选择私有构图函数，构造单个 source image。
-#   2. 在每个 source 内完成 filterDate/filterBounds/reduce/rename。
+#   2. 在每个 source 内完成 filterDate/filterBounds/reduce/select/rename。
 #   3. 多源场景下按 source_names 顺序 addBands，供一次性 reduce/export 全部 band。
-#   4. 统一补空值、裁剪 tile 范围、设置投影与输出类型。
+#   4. 只在影像集合完全为空时回退到全 mask band schema；正常 mask 不再统一填 0。
+#   5. 裁剪 tile 范围、设置投影与输出类型。
 # 参考文档：
 #   1. step6_new.md
 #   2. Google Earth Engine ImageCollection / Terrain / Reducer
@@ -17,6 +18,7 @@
 # 重要说明：
 #   1. 对外保留 build_source_image() 兼容旧接口，并新增 composite builder。
 #   2. band 顺序必须与 schema.py 中的单源/多源 output columns 保持一致。
+#   3. GSE 先按私有 canonical native band 顺序 select，再 rename 到导出列名。
 
 from __future__ import annotations
 
@@ -35,13 +37,14 @@ DEM_IMAGE_ID = "USGS/SRTMGL1_003"
 GSE_FILL_VALUE = 0
 LANDSAT_FILL_VALUE = 0
 DYNAMIC_WORLD_FILL_VALUE = 0
-DEM_FILL_VALUE = 0
 
 GSE_START_MONTH_DAY = "-12-01"
 GSE_END_MONTH_DAY = "-12-01"
 YEAR_START_MONTH_DAY = "-01-01"
 YEAR_END_MONTH_DAY = "-01-01"
 LANDSAT_PERCENTILE = 95
+_GSE_NATIVE_BANDS = tuple(f"A{i:02d}" for i in range(64))
+_gse_band_count_checked = False
 
 __all__ = ["build_composite_image", "build_source_image"]
 
@@ -126,7 +129,6 @@ def _build_dem_image(
         image,
         projection=projection,
         tile_geometry=tile_geometry,
-        fill_value=DEM_FILL_VALUE,
         cast_type="float",
     )
 
@@ -138,14 +140,14 @@ def _build_gse_image(
     projection: ee.Projection,
     output_bands: tuple[str, ...],
 ) -> ee.Image:
-    start_date = f"{int(year) - 1}{GSE_START_MONTH_DAY}"
-    end_date = f"{int(year)}{GSE_END_MONTH_DAY}"
+    _assert_gse_native_band_count()
+    start_date, end_date = _gse_year_window(year)
     collection = (
         ee.ImageCollection(GSE_COLLECTION_ID)
         .filterDate(start_date, end_date)
         .filterBounds(tile_geometry)
     )
-    computed_image = collection.mosaic().rename(list(output_bands))
+    computed_image = collection.mosaic().select(list(_GSE_NATIVE_BANDS)).rename(list(output_bands))
     image = _collection_backed_image(
         collection=collection,
         computed_image=computed_image,
@@ -155,7 +157,6 @@ def _build_gse_image(
         image,
         projection=projection,
         tile_geometry=tile_geometry,
-        fill_value=GSE_FILL_VALUE,
         cast_type="float",
     )
 
@@ -209,8 +210,7 @@ def _build_dynamic_world_image(
             f"{output_bands!r}"
         )
 
-    start_date = f"{int(year)}{YEAR_START_MONTH_DAY}"
-    end_date = f"{int(year) + 1}{YEAR_END_MONTH_DAY}"
+    start_date, end_date = _year_window(year)
     collection = (
         ee.ImageCollection(DYNAMIC_WORLD_COLLECTION_ID)
         .filterDate(start_date, end_date)
@@ -227,7 +227,6 @@ def _build_dynamic_world_image(
         image,
         projection=projection,
         tile_geometry=tile_geometry,
-        fill_value=DYNAMIC_WORLD_FILL_VALUE,
         cast_type="int16",
     )
 
@@ -248,8 +247,7 @@ def _build_percentile_image(
             f"{output_bands!r}"
         )
 
-    start_date = f"{int(year)}{YEAR_START_MONTH_DAY}"
-    end_date = f"{int(year) + 1}{YEAR_END_MONTH_DAY}"
+    start_date, end_date = _year_window(year)
     collection = (
         ee.ImageCollection(collection_id)
         .filterDate(start_date, end_date)
@@ -268,7 +266,6 @@ def _build_percentile_image(
         image,
         projection=projection,
         tile_geometry=tile_geometry,
-        fill_value=fill_value,
         cast_type="float",
     )
 
@@ -291,7 +288,8 @@ def _collection_backed_image(
 
 def _constant_image(output_bands: tuple[str, ...], fill_value: int) -> ee.Image:
     band_values = [fill_value] * len(output_bands)
-    return ee.Image.constant(band_values).rename(list(output_bands))
+    fallback = ee.Image.constant(band_values).rename(list(output_bands))
+    return fallback.updateMask(ee.Image.constant([0] * len(output_bands)))
 
 
 def _finalize_image(
@@ -299,11 +297,10 @@ def _finalize_image(
     *,
     projection: ee.Projection,
     tile_geometry: ee.Geometry,
-    fill_value: int,
     cast_type: str,
 ) -> ee.Image:
-    # 统一补空值、裁剪范围并固定输出投影，避免 reduceRegions 因 band mask 漏点。
-    image = image.unmask(fill_value, False).clip(tile_geometry)
+    # 保留原始 mask，仅在集合完全为空时由 fallback image 提供 band schema。
+    image = image.clip(tile_geometry)
     if cast_type == "float":
         image = image.toFloat()
     elif cast_type == "int16":
@@ -311,3 +308,39 @@ def _finalize_image(
     else:  # pragma: no cover - private helper guard
         raise ValueError(f"Unsupported cast_type: {cast_type}")
     return image.setDefaultProjection(projection)
+
+
+def _year_window(year: int) -> tuple[str, str]:
+    """Return the half-open calendar-year window [year-01-01, year+1-01-01)."""
+
+    normalized_year = int(year)
+    return (
+        f"{normalized_year}{YEAR_START_MONTH_DAY}",
+        f"{normalized_year + 1}{YEAR_END_MONTH_DAY}",
+    )
+
+
+def _gse_year_window(year: int) -> tuple[str, str]:
+    """Return the GSE annual window [year-1-12-01, year-12-01)."""
+
+    normalized_year = int(year)
+    return (
+        f"{normalized_year - 1}{GSE_START_MONTH_DAY}",
+        f"{normalized_year}{GSE_END_MONTH_DAY}",
+    )
+
+
+def _assert_gse_native_band_count(native_band_count: int | None = None) -> None:
+    """Assert the local GSE native-band contract once per process."""
+
+    global _gse_band_count_checked
+    if _gse_band_count_checked:
+        return
+
+    observed_count = len(_GSE_NATIVE_BANDS) if native_band_count is None else int(native_band_count)
+    expected_count = len(output_columns_for_source("GSE"))
+    if observed_count != expected_count:
+        raise ValueError(
+            f"GSE native band count mismatch: expected {expected_count}, got {observed_count}"
+        )
+    _gse_band_count_checked = True

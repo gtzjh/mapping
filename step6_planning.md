@@ -1,11 +1,11 @@
 # step6 - GEE 异步导出流水线设计文档
 
-最后修订: 2026-05-11
+最后修订: 2026-05-14
 
 ## 1. 目标
 
 把存放在本地 parquet 中的点位数据(`id` + `year` + 经纬度)读入 pandas,
-按 `(tile, year, source, batch_idx)` 切成 chunk, 投递到 Google Earth Engine,
+按 `(tile, year, source_names, batch_idx)` 切成 composite chunk, 投递到 Google Earth Engine,
 对每个点在多源遥感影像上做点级特征采样, 并统一通过 `Export.table.toDrive`
 异步导出为 CSV.
 
@@ -54,8 +54,9 @@
 | 术语 | 含义 |
 |---|---|
 | `tile` | 全球固定划分的空间单元, 每个 tile 唯一对应一个 UTM EPSG |
-| `chunk` | 最小工作单元 = `(tile, year, source, batch_idx)` |
+| `chunk` | 最小工作单元 = `(tile, year, source_names, batch_idx)` |
 | `source` | 一个字符串名称, 由 `sources.py` 映射到具体 `ee.Image` 构图逻辑 |
+| `source_names` | 本次 composite 导出的 source 名称元组, 按配置顺序拼接 bands |
 | `task` | 一个 GEE batch export job |
 | `operation_name` | operations API 使用的长名称, 例如 `projects/.../operations/...` |
 | `partition_version` | tile 划分配置指纹, 用于检测 progress 表是否兼容 |
@@ -96,7 +97,7 @@
                        │ 用户手动下载(不在本流水线职责内)
 ```
 
-## 5. 瓦片划分(P3 方案)
+## 5. 瓦片划分(P3 tile 方案 / P4 fingerprint)
 
 每个 tile 由三元组 `(utm_epsg, lat_floor, lon_floor)` 唯一标识:
 
@@ -116,8 +117,9 @@ UTM{utm_epsg}_{lat_tag}_{lon_tag}
 约束:
 
 - 默认 tile 大小为 `1 x 1` 度.
-- `partition_version = sha1("p3:utm_x_1x1deg")`.
+- `partition_version = sha1("p4:utm_x:tile=...:utm_min=...:utm_max=...:batch=...:sources=...")`.
 - 用户改变 tile 大小、UTM 纬度范围或 tile id 规则时, version 必须变化.
+- 用户改变 `BATCH_SIZE` 或 `SOURCE_NAMES` 时, version 也必须变化, 因为 chunk 点集或输出契约会变化.
 - 启动时发现已有 progress 使用不同 version, 直接退出.
 - UTM 适用纬度范围 `[-80, 84]` 之外的点在输入读取阶段丢弃并写入日志摘要.
 
@@ -142,15 +144,25 @@ def build_source_image(
     projection: ee.Projection,
 ) -> ee.Image:
     """按 source_name 返回已重命名 band 的 ee.Image。"""
+
+def build_composite_image(
+    source_names: Sequence[str],
+    *,
+    year: int,
+    tile_geometry: ee.Geometry,
+    projection: ee.Projection,
+) -> ee.Image:
+    """按 source_names 顺序拼接多个 source image。"""
 ```
 
 约束:
 
 - 不使用额外 package 分层, 不拆成一源一文件.
-- `sources.py` 对外只暴露 `build_source_image()` 这一个函数.
+- `sources.py` 对外只暴露 `build_source_image()` 和 `build_composite_image()`.
 - source 输出列元数据由 `schema.py` 管理, `sources.py` 内部构图必须与该元数据保持一致.
 - 静态数据源可以忽略 `year`, 但函数签名保持一致.
-- 缺数据区域必须用 `unmask(...)` 或等价逻辑兜底, 避免点被漏采样.
+- 缺数据区域保留 GEE mask / null, Drive CSV 中应表现为空 cell, 避免把真实 0 和缺失值混淆.
+- 当影像集合完全为空且需要保留 band schema 时, 可使用全 mask fallback image, 但不能用常量 0 填充输出值.
 
 ### 6.2 默认 source 列表
 
@@ -164,7 +176,7 @@ def build_source_image(
 
 ### 6.3 source 规则
 
-- `source_name` 全局唯一, 参与 `chunk_id`、文件名和 progress 表.
+- `source_name` 全局唯一, 参与 source 校验和 band schema; 进度表中的 `source_name` 可用 `Composite` 表示多源合并导出.
 - `build_source_image()` 内部完成 `filterDate`、`filterBounds`、reduce、rename、dtype cast.
 - source 名称和输出列校验集中在 `schema.py` 和 `config.py`, 不分散到调度层.
 
@@ -173,8 +185,8 @@ def build_source_image(
 ### 7.1 `chunk_id`
 
 ```text
-chunk_id = "{tile_id}_{year}_{source_name}_b{batch_idx:03d}"
-例: UTM32632_n031_e107_2022_GSE_b000
+chunk_id = "{tile_id}_{year}_Composite_b{batch_idx:03d}"
+例: UTM32632_n031_e107_2022_Composite_b000
 ```
 
 ### 7.2 batch 切分
@@ -183,13 +195,13 @@ chunk_id = "{tile_id}_{year}_{source_name}_b{batch_idx:03d}"
 
 - 点数不超过 `BATCH_SIZE`: 只产生 `b000`
 - 点数超过 `BATCH_SIZE`: 产生 `b000`, `b001`, ...
-- 不同 source 复用同一份 `(tile, year, batch_idx)` 点集, 保证文件之间可按 `id` 对齐
+- 同一个 chunk 按 `SOURCE_NAMES` 顺序一次性拼接多源 band, 输出一个 composite CSV
 
 ### 7.3 Drive 文件名
 
 ```text
 {chunk_id}_r{retry_count}.csv
-例: UTM32632_n031_e107_2022_GSE_b000_r0.csv
+例: UTM32632_n031_e107_2022_Composite_b000_r0.csv
 ```
 
 `fileNamePrefix` 不包含 `.csv` 后缀:
@@ -203,7 +215,7 @@ chunk_id = "{tile_id}_{year}_{source_name}_b{batch_idx:03d}"
 `description` 与不带扩展名的文件名一致:
 
 ```text
-UTM32632_n031_e107_2022_GSE_b000_r0
+UTM32632_n031_e107_2022_Composite_b000_r0
 ```
 
 ### 7.5 导出 selectors
@@ -211,7 +223,7 @@ UTM32632_n031_e107_2022_GSE_b000_r0
 Drive CSV 的列顺序固定为:
 
 ```python
-selectors = ["id", *output_columns_for_source(source_name)]
+selectors = ["id", "year", *output_columns_for_sources(source_names)]
 ```
 
 ## 8. 提交流程
@@ -236,11 +248,12 @@ def build_sampled_feature_collection(*, chunk: Chunk, config: RunConfig) -> ee.F
         id_col="id",
         latitude_col="lat",
         longitude_col="lon",
+        feature_year=chunk.year,
     )
     tile_geometry = build_tile_geometry(chunk.tile)
     projection = ee.Projection(f"EPSG:{chunk.tile.utm_epsg}").atScale(config.sample_scale)
-    image = build_source_image(
-        chunk.source_name,
+    image = build_composite_image(
+        chunk.source_names,
         year=chunk.year,
         tile_geometry=tile_geometry,
         projection=projection,
@@ -266,7 +279,7 @@ def submit_drive_export(*, chunk: Chunk, config: RunConfig) -> SubmittedTask:
         folder=config.drive_folder,
         fileNamePrefix=chunk.file_name_prefix,
         fileFormat="CSV",
-        selectors=["id", *output_columns_for_source(chunk.source_name)],
+        selectors=["id", "year", *output_columns_for_sources(chunk.source_names)],
         priority=config.export_priority,
     )
     task.start()
@@ -295,6 +308,12 @@ NEW -> SUBMITTED -> RUNNING -> SUCCEEDED
 - `CANCELLED`: 用户或系统取消后的终态, 默认不自动重提
 - `PERMANENT_FAILED`: 客户端重试预算耗尽后的终态
 
+轮询 / 对账时的网络、429、5xx、deadline、quota 等 transient 查询异常不代表服务端任务失败:
+
+- 先在内存中记录每个 chunk 的连续 transient 次数, 不立即追加 `FAILED`.
+- 达到 `POLL_TRANSIENT_RETRY_LIMIT` 后才升级为 `FAILED`, 并写明 `"poll exceeded transient retry budget: ..."`。
+- `FAILED -> NEW` 会写入 `next_retry_at`, 调度器只在该时间到达后重新提交, 避免短时间重试风暴。
+
 ## 10. 进度表 schema
 
 `data/.logs/step6_progress.csv` 是 append-only event log. 每次状态切换写一行;
@@ -306,7 +325,7 @@ NEW -> SUBMITTED -> RUNNING -> SUCCEEDED
 | `tile_id` | string | |
 | `utm_epsg` | int32 | |
 | `year` | int16 | |
-| `source_name` | string | |
+| `source_name` | string | 单源名称或 `Composite` |
 | `batch_idx` | int16 | |
 | `num_points` | int32 | |
 | `task_description` | string | GEE task description |
@@ -317,6 +336,7 @@ NEW -> SUBMITTED -> RUNNING -> SUCCEEDED
 | `destination_uri` | string | 例如 `drive://gee_step6/<file>.csv` |
 | `status` | string | `NEW` / `SUBMITTED` / `RUNNING` / `SUCCEEDED` / `FAILED` / `CANCELLED` / `PERMANENT_FAILED` |
 | `retry_count` | int8 | client-side 重提次数 |
+| `next_retry_at` | string | UTC ISO; 为空表示可立即提交, 非空表示重试退避截止时间 |
 | `submitted_at` | string | UTC ISO |
 | `last_polled_at` | string | UTC ISO |
 | `error_message` | string | 失败原因 |
@@ -337,17 +357,24 @@ def run_scheduler(config: RunConfig) -> None:
 
     reconcile_in_flight_tasks(progress=progress, config=config)
 
+    orphan_chunk_ids = progress.in_flight_chunk_ids() - {chunk.chunk_id for chunk in chunks}
+
     while True:
-        latest = progress.latest_by_chunk(chunks)
-        if all_chunks_terminal(chunks=chunks, latest=latest):
+        latest = progress.latest_by_chunk_ids({chunk.chunk_id for chunk in chunks} | orphan_chunk_ids)
+        if all_chunks_terminal(chunks=chunks, orphan_chunk_ids=orphan_chunk_ids, latest=latest):
             break
 
         poll_in_flight_chunks(progress=progress, latest=latest, config=config)
-        reschedule_failed_chunks(progress=progress, latest=latest, config=config)
+        # orphan chunk 只轮询到终态, 不重试、不重新提交
+        current_latest = {
+            chunk_id: event for chunk_id, event in latest.items()
+            if chunk_id not in orphan_chunk_ids
+        }
+        reschedule_failed_chunks(progress=progress, latest=current_latest, config=config)
         submit_pending_chunks(
             progress=progress,
             chunks=chunks,
-            latest=progress.latest_by_chunk(chunks),
+            latest=current_latest,
             config=config,
         )
         sleep(config.poll_interval_seconds)
@@ -377,62 +404,76 @@ def run_scheduler(config: RunConfig) -> None:
    - 用 `ee.data.listOperations(limit=...)` 拉取近期 operations;
    - 按 `task_description` 匹配本地 chunk;
    - 找到后补齐 `task_id`、`operation_name`、`status`.
-5. 如果找不到 orphan task:
-   - 保守处理为 `FAILED`, 由 retry 逻辑在预算内重提;
-   - `error_message` 写明 `"operation not found during reconcile"`.
+5. 如果找不到 operation, 或 description 匹配存在歧义:
+   - 保持原 `SUBMITTED` / `RUNNING` 状态, 继续后续轮询, 不立即写 `FAILED`;
+   - 日志写明 `operation_not_found_during_*` 或 `operation_description_ambiguous_during_*`;
+   - 这样可以避免 bounded operations list 漏扫时重复提交仍在服务端运行的任务。
+6. 如果 progress 中存在本次 `year_list` / `source_names` 不再生成的 in-flight chunk:
+   - 作为 orphan chunk 继续按 `operation_name` 轮询到 `SUCCEEDED` / `FAILED` / `CANCELLED`;
+   - 不执行 `FAILED -> NEW` 重试, 也不重新提交, 避免历史任务重复消耗 quota.
 
 ## 13. 配置参数与 RunConfig 校验
 
-主入口 `datapreparation/step6_fetch_GEE.py` 顶部放用户可改参数. 遵循仓库规则:
+主入口 `datapreparation/step6_fetch_GEE.py` 顶部的 `STEP6_USER_CONSTANTS` 放用户可改参数. 遵循仓库规则:
 不加命令行参数; 可配置常量不硬编码在函数体内.
 
-| 名称 | 默认 | 含义 |
+| `STEP6_USER_CONSTANTS` key | 默认 | 含义 |
 |---|---|---|
-| `INPUT_PATH` | `data/GBIF_format` | 输入目录 |
-| `PARQUET_FILE_PATTERN` | `*.parquet` | pandas 读取文件 glob |
-| `INDEX_COLUMN` | `id` | 唯一键列 |
-| `YEAR_COLUMN` | `year` | 年份列 |
-| `LATITUDE_COLUMN` | `decimalLatitude` | 纬度列 |
-| `LONGITUDE_COLUMN` | `decimalLongitude` | 经度列 |
-| `YEAR_LIST` | `[2022, 2023]` | 要处理的年份 |
-| `SOURCE_NAMES` | `["GSE", "LandsatEVI", "LandsatBAI", "DynamicWorld", "DEM"]` | 要运行的 source |
-| `BATCH_SIZE` | `5000` | 单 chunk 最大点数 |
-| `MAX_CONCURRENT_TASKS` | `2` | 保守默认; 按项目 quota 调整 |
-| `POLL_INTERVAL_SECONDS` | `60` | 主循环间隔 |
-| `SUBMIT_SLEEP_SECONDS` | `1` | 连续提交之间的短暂停顿 |
-| `RETRY_BUDGET` | `3` | terminal failure 后的 client-side 重提次数 |
-| `TILE_SIZE_DEGREES` | `1.0` | tile 大小, 影响 `partition_version` |
-| `UTM_LATITUDE_MIN` / `UTM_LATITUDE_MAX` | `-80.0` / `84.0` | UTM 适用纬度范围 |
-| `SAMPLE_SCALE` | `10` | `reduceRegions` scale, 单位米 |
-| `TILE_SCALE` | `4` | `reduceRegions` `tileScale` |
-| `MAX_PIXELS_PER_REGION` | `None` | `reduceRegions` guardrail |
-| `DRIVE_FOLDER` | `gee_step6` | `Export.table.toDrive` 目标 folder 名 |
-| `EXPORT_PRIORITY` | `100` | GEE batch task priority |
-| `GEE_PROJECT` | `mygee-459107` | `ee.Initialize(project=...)` |
-| `GEE_PROXY` | `http://localhost:7890` | 可选 HTTP 代理; 空字符串表示不设置 |
-| `PROGRESS_LOG_PATH` | `data/.logs/step6_progress.csv` | append-only 进度表 |
+| `input_path` | `data/GBIF_format` | 输入目录 |
+| `parquet_file_pattern` | `*.parquet` | pandas 读取文件 glob |
+| `index_column` | `id` | 唯一键列 |
+| `year_column` | `year` | 年份列 |
+| `latitude_column` | `decimalLatitude` | 纬度列 |
+| `longitude_column` | `decimalLongitude` | 经度列 |
+| `year_list` | `[2023]` | 要处理的年份 |
+| `source_names` | `["GSE", "LandsatEVI", "LandsatBAI", "DynamicWorld", "DEM"]` | 要运行的 source |
+| `batch_size` | `5000` | 单 chunk 最大点数 |
+| `max_concurrent_tasks` | `2` | 保守默认; 按项目 quota 调整 |
+| `poll_interval_seconds` | `60` | 主循环间隔 |
+| `submit_sleep_seconds` | `1` | 连续提交之间的短暂停顿 |
+| `retry_budget` | `3` | terminal failure 后的 client-side 重提次数 |
+| `poll_transient_retry_limit` | `10` | 单个 chunk 连续 transient 轮询错误升级为 FAILED 前的次数 |
+| `poll_transient_backoff_seconds` | `5.0` | transient 轮询错误后的本地等待秒数 |
+| `operations_list_limit` | `500` | `ee.data.listOperations` / cloud operations list 的单次上限 |
+| `dedup_on_id` | `True` | 是否按 `id` 保留首条记录并丢弃重复点 |
+| `tile_size_degrees` | `1.0` | tile 大小, 影响 `partition_version` |
+| `utm_latitude_min` / `utm_latitude_max` | `-80.0` / `84.0` | UTM 适用纬度范围 |
+| `sample_scale` | `10` | `reduceRegions` scale, 单位米 |
+| `tile_scale` | `4` | `reduceRegions` `tileScale` |
+| `max_pixels_per_region` | `None` | `reduceRegions` guardrail |
+| `drive_folder` | `gee_step6` | `Export.table.toDrive` 目标 folder 名 |
+| `export_priority` | `100` | GEE batch task priority |
+| `gee_project` | `mygee-459107` | `ee.Initialize(project=...)` |
+| `gee_proxy` | `http://localhost:7890` | 可选 HTTP 代理; 空字符串表示不设置 |
+| `log_directory` | `data/.logs` | Step6 日志目录 |
+| `step6_log_filename` | `step6.log` | 运行日志文件名 |
+| `progress_log_filename` | `step6_progress.csv` | append-only 进度表文件名 |
 
 所有参数通过 Pydantic `RunConfig` 校验, 并且要明确覆盖用户在 `step6_fetch_GEE.py`
-顶部定义的常量:
+顶部 `STEP6_USER_CONSTANTS` 中定义的常量:
 
-- `INPUT_PATH` 存在且至少匹配到一个 parquet 文件
-- `YEAR_LIST` 非空, 元素为整数, 且去重后仍非空
-- `INDEX_COLUMN`、`YEAR_COLUMN`、`LATITUDE_COLUMN`、`LONGITUDE_COLUMN` 非空且互不冲突
-- `SOURCE_NAMES` 非空, 且全部存在于 `schema.py` 的 source 定义中
-- 每个 `SOURCE_NAMES` 项都能在 `schema.py` 中找到输出列定义
-- `DRIVE_FOLDER` 非空
-- `BATCH_SIZE`、`MAX_CONCURRENT_TASKS`、`POLL_INTERVAL_SECONDS`、`SUBMIT_SLEEP_SECONDS`、
-  `RETRY_BUDGET` 为正数
-- `GEE_PROJECT` 非空; `GEE_PROXY` 允许为空
+- `input_path` 存在且至少匹配到一个 parquet 文件
+- `year_list` 非空, 元素为整数, 且去重后仍非空
+- `index_column`、`year_column`、`latitude_column`、`longitude_column` 非空且互不冲突
+- `source_names` 非空, 且全部存在于 `schema.py` 的 source 定义中
+- 每个 `source_names` 项都能在 `schema.py` 中找到输出列定义
+- `drive_folder` 非空
+- `batch_size`、`max_concurrent_tasks`、`poll_interval_seconds`、`submit_sleep_seconds`、
+  `retry_budget` 为正数
+- `operations_list_limit` 为正数; `poll_transient_retry_limit` 和 `poll_transient_backoff_seconds` 不小于 0
+- `gee_project` 非空; `gee_proxy` 允许为空
 
 ## 14. `.py` 模块安排
 
 ```text
 datapreparation/
+├── __main__.py
 ├── step6_fetch_GEE.py
 └── utils/
     └── gee/
         ├── __init__.py
+        ├── _helpers.py
+        ├── _logging.py
         ├── client.py
         ├── config.py
         ├── models.py
@@ -442,7 +483,8 @@ datapreparation/
         ├── feature_collection.py
         ├── sources.py
         ├── exporter.py
-        ├── operations.py
+        ├── task_api.py
+        ├── operations.py  # 兼容旧导入路径
         ├── progress.py
         └── scheduler.py
 ```
@@ -455,7 +497,15 @@ datapreparation/
 
 ### 14.1 `step6_fetch_GEE.py`
 
-职责: 主入口, 只放配置常量、`build_config()` 和 `main()`.
+职责: 主入口, 只放 `STEP6_USER_CONSTANTS`、`build_config()`、日志配置和 `main()`.
+
+推荐运行方式:
+
+```bash
+conda run -n mapping python datapreparation/step6_fetch_GEE.py
+```
+
+包入口 `python -m datapreparation` 也会转发到 Step6.
 
 ```python
 def build_config() -> RunConfig: ...
@@ -505,6 +555,10 @@ class RunConfig(BaseModel):
     gee_project: str
     gee_proxy: str | None
     progress_log_path: Path
+    poll_transient_retry_limit: int
+    poll_transient_backoff_seconds: float
+    operations_list_limit: int
+    dedup_on_id: bool
     partition_version: str
 ```
 
@@ -566,6 +620,7 @@ SOURCE_OUTPUT_COLUMNS: Mapping[str, tuple[str, ...]]
 def list_supported_sources() -> tuple[str, ...]: ...
 def output_columns_for_source(source_name: str) -> tuple[str, ...]: ...
 def selectors_for_source(source_name: str) -> list[str]: ...
+def selectors_for_sources(source_names: Sequence[str]) -> list[str]: ...
 def validate_source_names(source_names: Sequence[str]) -> tuple[str, ...]: ...
 ```
 
@@ -577,7 +632,7 @@ def validate_source_names(source_names: Sequence[str]) -> tuple[str, ...]: ...
 def utm_epsg_for_lonlat(lon: float, lat: float) -> int: ...
 def tile_for_lonlat(lon: float, lat: float, tile_size_degrees: float) -> Tile: ...
 def format_tile_id(utm_epsg: int, lat_floor: int, lon_floor: int) -> str: ...
-def parse_tile_id(tile_id: str) -> Tile: ...
+def parse_tile_id(tile_id: str, *, tile_size_degrees: float) -> Tile: ...
 def build_tile_geometry(tile: Tile) -> ee.Geometry: ...
 def build_chunks(*, points_df: pd.DataFrame, source_names: Sequence[str], config: RunConfig) -> list[Chunk]: ...
 ```
@@ -593,6 +648,7 @@ def build_points_feature_collection(
     id_col: str = "id",
     latitude_col: str = "lat",
     longitude_col: str = "lon",
+    feature_year: int | None = None,
 ) -> ee.FeatureCollection: ...
 ```
 
@@ -602,9 +658,10 @@ def build_points_feature_collection(
 
 ```python
 def build_source_image(source_name: str, *, year: int, tile_geometry: ee.Geometry, projection: ee.Projection) -> ee.Image: ...
+def build_composite_image(source_names: Sequence[str], *, year: int, tile_geometry: ee.Geometry, projection: ee.Projection) -> ee.Image: ...
 ```
 
-约束: 这是 `sources.py` 的唯一公开函数; 其他 source 专用构图函数都保持模块私有.
+约束: source 专用构图函数都保持模块私有.
 
 ### 14.10 `exporter.py`
 
@@ -615,9 +672,9 @@ def build_sampled_feature_collection(*, chunk: Chunk, config: RunConfig) -> ee.F
 def submit_drive_export(*, chunk: Chunk, config: RunConfig) -> SubmittedTask: ...
 ```
 
-### 14.11 `operations.py`
+### 14.11 `task_api.py`
 
-职责: 封装 operations API 调用和状态翻译.
+职责: 封装 task / operations API 调用、状态翻译、transient 查询错误分类和提交结果提取.
 
 ```python
 def get_operation(operation_name: str) -> dict[str, object]: ...
@@ -625,6 +682,8 @@ def list_operations(limit: int) -> list[dict[str, object]]: ...
 def translate_operation_status(operation: Mapping[str, object]) -> tuple[TaskStatus, str]: ...
 def extract_submitted_task(task: ee.batch.Task, destination_uri: str) -> SubmittedTask: ...
 ```
+
+`operations.py` 仅保留为旧导入路径兼容层.
 
 ### 14.12 `progress.py`
 
@@ -636,6 +695,8 @@ class ProgressStore:
     def load(cls, path: Path) -> "ProgressStore": ...
     def append_event(...) -> None: ...
     def latest_by_chunk(self, chunks: Sequence[Chunk]) -> dict[str, ProgressEvent]: ...
+    def latest_by_chunk_ids(self, chunk_ids: Collection[str]) -> dict[str, ProgressEvent]: ...
+    def in_flight_chunk_ids(self) -> set[str]: ...
     def assert_partition_version_consistent(self, partition_version: str) -> None: ...
 
 
@@ -653,7 +714,7 @@ def reconcile_in_flight_tasks(*, progress: ProgressStore, config: RunConfig) -> 
 def poll_in_flight_chunks(*, progress: ProgressStore, latest: Mapping[str, ProgressEvent], config: RunConfig) -> None: ...
 def reschedule_failed_chunks(*, progress: ProgressStore, latest: Mapping[str, ProgressEvent], config: RunConfig) -> None: ...
 def submit_pending_chunks(*, progress: ProgressStore, chunks: Sequence[Chunk], latest: Mapping[str, ProgressEvent], config: RunConfig) -> None: ...
-def all_chunks_terminal(*, chunks: Sequence[Chunk], latest: Mapping[str, ProgressEvent]) -> bool: ...
+def all_chunks_terminal(*, chunks: Sequence[Chunk], orphan_chunk_ids: set[str], latest: Mapping[str, ProgressEvent]) -> bool: ...
 def log_summary(*, progress: ProgressStore, chunks: Sequence[Chunk]) -> None: ...
 ```
 
@@ -665,17 +726,17 @@ def log_summary(*, progress: ProgressStore, chunks: Sequence[Chunk]) -> None: ..
 | `read_input_points()` | `input.py` | `scheduler.py` | 本地 parquet 读取统一走 pandas |
 | `build_chunks()` | `partition.py` | `scheduler.py` | 输入点到 chunk 的唯一入口 |
 | `build_source_image()` | `sources.py` | `exporter.py` | 所有 source 构图都集中在一个模块 |
-| `output_columns_for_source()` | `schema.py` | `exporter.py`, `config.py` | selectors 与 band 命名的唯一来源 |
+| `output_columns_for_source()` / `selectors_for_sources()` | `schema.py` | `exporter.py`, `config.py` | selectors 与 band 命名的唯一来源 |
 | `validate_source_names()` | `schema.py` | `config.py` | Pydantic 校验用户配置的 source 名称 |
 | `submit_drive_export()` | `exporter.py` | `scheduler.py` | scheduler 不直接拼装导出任务 |
 | `ProgressStore` | `progress.py` | `scheduler.py` | 只追加, 不原地改写历史状态 |
-| `translate_operation_status()` | `operations.py` | `scheduler.py` | GEE 状态映射集中维护 |
+| `translate_operation_status()` | `task_api.py` | `scheduler.py` | GEE 状态映射集中维护 |
 
 禁止事项:
 
 - `scheduler.py` 不直接调用 `ee.batch.Export.table.toDrive`.
 - `sources.py` 不读本地 parquet、不写 progress、不提交 task.
-- `sources.py` 不对外暴露 source 专用函数或元数据 helper; 公开 source API 只有 `build_source_image()`.
+- `sources.py` 不对外暴露 source 专用函数或元数据 helper; 公开 source API 只有 `build_source_image()` / `build_composite_image()`.
 - `step6_fetch_GEE.py` 不承载业务逻辑.
 - 不从其他模块读取可变文件级变量; 配置都通过 `RunConfig` 显式传入.
 
@@ -720,7 +781,7 @@ conda run -n mapping python -m pytest tests/<step6_test_file>.py
    - Drive 上出现命名规范的 `.csv`
    - CSV 没有被转换成 XLSX
    - 行数等于输入点数
-   - 列顺序为 `id` + `output_columns_for_source(source_name)`
+   - 列顺序为 `id`、`year` + `output_columns_for_sources(source_names)`
 4. 中途 Ctrl-C 终止并重启, 确认:
    - 启动时按 `operation_name` 对齐 `SUBMITTED` / `RUNNING` 状态
    - 不重复提交已经 `SUCCEEDED` 的 chunk
@@ -751,7 +812,7 @@ conda run -n mapping python -m pytest tests/<step6_test_file>.py
 3. 对本次正式运行, 输入必须来自真实 `data/GBIF_format` parquet 数据, 且 `BATCH_SIZE=5000`。
 4. 先前用于冒烟或 soak 的隔离样本、缩小 source、缩小 batch、复制点样本等运行, 只能作为预生产证据, 不能替代本节正式验收。
 5. 不要求把 Drive CSV 下载到本地；以 progress CSV 中记录的 `SUCCEEDED` 和 Drive CSV destination 作为真实导出证据。
-6. 调度或测试进程连续运行超过 1 小时，progress CSV 在运行期间持续追加状态更新。
+6. 调度或测试进程连续运行足够长时间；当前用户验收要求为超过 30 分钟，长期生产 soak 可延长到 1 小时以上。
 7. 运行期间允许偶发的提交、轮询、配额或网络错误，但不能出现连续数十次失败、长时间没有新的 `SUCCEEDED` 记录，或进程崩溃。
 8. 如果 live run 出现持续失败或长时间没有成功导出，必须先定位根因，再做最小修正并重新运行，直到满足以上条件。
 
@@ -777,7 +838,7 @@ conda run -n mapping python -m pytest tests/<step6_test_file>.py
    - 先用 `DEM` 打通单模块 source builder.
 5. `feature_collection.py` + `exporter.py`
    - 实现点集上传、采样、Drive 导出.
-6. `operations.py`
+6. `task_api.py`
    - 封装 `task_id` / `operation_name` 提取和状态翻译.
 7. `progress.py`
    - 实现 append-only progress、latest 状态、`partition_version` 校验.

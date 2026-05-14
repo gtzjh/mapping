@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 from dataclasses import dataclass
+import logging
 from pathlib import Path
 
 import pandas as pd  # type: ignore[import-untyped]
@@ -67,6 +68,60 @@ def test_read_input_points_filters_years_and_utm_latitudes(tmp_path: Path) -> No
     ]
 
 
+def test_read_input_points_deduplicates_ids_by_default_and_logs_drop_count(
+    tmp_path: Path,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    """Default input loading should drop duplicate ids even if config lacks dedup_on_id."""
+    input_file = tmp_path / "points.parquet"
+    pd.DataFrame(
+        {
+            "id": ["keep_first", "keep_first", "keep_second"],
+            "year": [2022, 2022, 2022],
+            "decimalLatitude": [10.0, 11.0, 12.0],
+            "decimalLongitude": [100.0, 101.0, 102.0],
+        }
+    ).to_parquet(input_file, index=False)
+
+    caplog.set_level(logging.INFO)
+    points_df = gee_input.read_input_points(_RunConfig(input_path=input_file))  # type: ignore[arg-type]
+
+    assert points_df.to_dict("records") == [
+        {"id": "keep_first", "year": 2022, "lat": 10.0, "lon": 100.0},
+        {"id": "keep_second", "year": 2022, "lat": 12.0, "lon": 102.0},
+    ]
+    assert "phase=input_deduplicated" in caplog.text
+    assert "duplicate_rows_dropped=1" in caplog.text
+
+
+def test_read_input_points_logs_invalid_coordinate_and_utm_drops(
+    tmp_path: Path,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    """Coordinate-range drops should be counted before the narrower UTM latitude filter."""
+    input_file = tmp_path / "points.parquet"
+    pd.DataFrame(
+        {
+            "id": ["keep", "drop_lat_range", "drop_lon_range", "drop_utm_only"],
+            "year": [2022, 2022, 2022, 2022],
+            "decimalLatitude": [10.0, 91.0, 20.0, 85.0],
+            "decimalLongitude": [100.0, 101.0, 181.0, 102.0],
+        }
+    ).to_parquet(input_file, index=False)
+
+    caplog.set_level(logging.INFO)
+    points_df = gee_input.read_input_points(_RunConfig(input_path=input_file))  # type: ignore[arg-type]
+
+    assert points_df.to_dict("records") == [
+        {"id": "keep", "year": 2022, "lat": 10.0, "lon": 100.0},
+    ]
+    assert "phase=input_coordinate_filter" in caplog.text
+    assert "invalid_lat_rows=1" in caplog.text
+    assert "invalid_lon_rows=1" in caplog.text
+    assert "phase=input_utm_filter" in caplog.text
+    assert "utm_rows_dropped=1" in caplog.text
+
+
 def test_validate_required_columns_rejects_missing_column() -> None:
     """Raise a clear error when the parquet input contract is incomplete."""
     df = pd.DataFrame({"id": ["a"], "year": [2022], "decimalLatitude": [1.0]})
@@ -85,7 +140,7 @@ def test_tile_id_round_trip_preserves_coordinates() -> None:
     """Format and parse the Step6 tile id contract without losing tile metadata."""
     tile_id = gee_partition.format_tile_id(utm_epsg=32632, lat_floor=31, lon_floor=107)
 
-    tile = gee_partition.parse_tile_id(tile_id)
+    tile = gee_partition.parse_tile_id(tile_id, tile_size_degrees=1.0)
 
     assert tile_id == "UTM32632_n031_e107"
     assert tile.tile_id == tile_id
@@ -93,6 +148,22 @@ def test_tile_id_round_trip_preserves_coordinates() -> None:
     assert tile.lat_floor == 31
     assert tile.lon_floor == 107
     assert tile.tile_size_degrees == pytest.approx(1.0)
+
+
+def test_parse_tile_id_round_trip_preserves_non_unit_tile_size() -> None:
+    """Tile parsing should keep the configured tile size instead of assuming 1 degree."""
+    original_tile = gee_partition.tile_for_lonlat(
+        lon=107.8,
+        lat=31.2,
+        tile_size_degrees=2.0,
+    )
+
+    parsed_tile = gee_partition.parse_tile_id(
+        original_tile.tile_id,
+        tile_size_degrees=2.0,
+    )
+
+    assert parsed_tile == original_tile
 
 
 def test_build_chunks_creates_one_composite_chunk_per_tile_year_batch() -> None:

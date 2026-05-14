@@ -61,6 +61,10 @@ def _build_run_config(tmp_path: Path, **overrides: object) -> RunConfig:
         "gee_project": "mapping-ee-project",
         "gee_proxy": None,
         "progress_log_path": log_dir / "step6_progress.csv",
+        "poll_transient_retry_limit": 10,
+        "poll_transient_backoff_seconds": 5.0,
+        "operations_list_limit": 500,
+        "dedup_on_id": True,
     }
     config_data.update(overrides)
     return RunConfig.model_validate(config_data)
@@ -80,7 +84,7 @@ def test_output_columns_and_selectors_follow_source_schema() -> None:
     assert output_columns_for_source("DEM") == ("DEM", "SLOPE", "ASPECT")
     assert output_columns_for_source("GSE")[:3] == ("A00", "A01", "A02")
     assert output_columns_for_source("GSE")[-1] == "A63"
-    assert selectors_for_source("DynamicWorld") == ["id", "LAND"]
+    assert selectors_for_source("DynamicWorld") == ["id", "year", "LAND"]
 
 
 def test_multi_source_output_columns_and_selectors_preserve_schema_order() -> None:
@@ -92,6 +96,7 @@ def test_multi_source_output_columns_and_selectors_preserve_schema_order() -> No
     )
     assert selectors_for_sources(["DynamicWorld", "LandsatBAI"]) == [
         "id",
+        "year",
         "LAND",
         "BAI",
     ]
@@ -164,6 +169,7 @@ def test_run_config_computes_partition_version_and_normalizes_source_names(
 
     assert config.source_names == ("GSE", "DEM")
     assert config.partition_version == compute_partition_version(
+        batch_size=500,
         tile_size_degrees=1.0,
         utm_latitude_min=-80.0,
         utm_latitude_max=84.0,
@@ -223,6 +229,9 @@ def test_run_config_rejects_invalid_drive_folder_progress_log_and_proxy(
         ("tile_scale", 0),
         ("export_priority", -1),
         ("max_pixels_per_region", 0),
+        ("operations_list_limit", 0),
+        ("poll_transient_retry_limit", -1),
+        ("poll_transient_backoff_seconds", -1.0),
     ],
 )
 def test_run_config_rejects_non_positive_numeric_settings(
@@ -236,13 +245,34 @@ def test_run_config_rejects_non_positive_numeric_settings(
 
 def test_compute_partition_version_changes_when_tile_partition_changes() -> None:
     baseline = compute_partition_version(
+        batch_size=500,
         tile_size_degrees=1.0,
         utm_latitude_min=-80.0,
         utm_latitude_max=84.0,
         source_names=("GSE", "DEM"),
     )
     changed = compute_partition_version(
+        batch_size=500,
         tile_size_degrees=2.0,
+        utm_latitude_min=-80.0,
+        utm_latitude_max=84.0,
+        source_names=("GSE", "DEM"),
+    )
+
+    assert baseline != changed
+
+
+def test_compute_partition_version_changes_when_batch_size_changes() -> None:
+    baseline = compute_partition_version(
+        batch_size=500,
+        tile_size_degrees=1.0,
+        utm_latitude_min=-80.0,
+        utm_latitude_max=84.0,
+        source_names=("GSE", "DEM"),
+    )
+    changed = compute_partition_version(
+        batch_size=1000,
+        tile_size_degrees=1.0,
         utm_latitude_min=-80.0,
         utm_latitude_max=84.0,
         source_names=("GSE", "DEM"),
@@ -262,7 +292,10 @@ def test_step6_entrypoint_defaults_use_real_gbif_input_and_dot_log_progress() ->
     finally:
         sys.path.pop(0)
 
-    assert module.INPUT_PATH == module.PROJECT_ROOT / "data" / "GBIF_format"
+    assert module.STEP6_USER_CONSTANTS["input_path"] == (
+        module.PROJECT_ROOT / "data" / "GBIF_format"
+    )
+    assert module.STEP6_USER_CONSTANTS["dedup_on_id"] is True
     assert module.STEP6_LOG_PATH == (
         module.PROJECT_ROOT / "data" / ".logs" / "step6.log"
     )

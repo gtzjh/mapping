@@ -42,4 +42,5 @@
 
 - For this repository, all static checks, dynamic checks, and any test execution must use the local Conda environment named `mapping`.
 - Do not run checks or tests in any default/system environment.
-- Use `conda run -n mapping <command>` (or an equivalent explicit activation of the `mapping` environment) for tools such as linters, type checkers, scripts, and test runners.
+- When using python, use `conda run -n mapping <command>` (or an equivalent explicit activation of the `mapping` environment) for tools such as linters, type checkers, scripts, and test runners.
+- When excuting R command, just run `Rscript xxxx.R` in the root of the project dir，DO NOT need to execute `conda run -n mapping <command>` for conda activation.

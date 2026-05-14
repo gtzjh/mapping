@@ -2,7 +2,8 @@
 #   初始化 Step6 使用的 Google Earth Engine 客户端，并按需设置代理。
 # 流程：
 #   1. 根据 RunConfig.gee_proxy 设置或清理 HTTP/HTTPS 代理环境变量。
-#   2. 使用 RunConfig.gee_project 调用 ee.Initialize。
+#   2. 首次使用 RunConfig.gee_project 调用 ee.Initialize。
+#   3. 重复初始化同一 project 时跳过；若切换 project 则直接报错，避免状态混用。
 # 参考文档：
 #   1. step6_new.md
 #   2. Google Earth Engine Python API ee.Initialize
@@ -26,6 +27,7 @@ from urllib.parse import urlsplit, urlunsplit
 import ee
 
 LOGGER = logging.getLogger(__name__)
+_initialized_project: str | None = None
 
 
 class _RunConfigLike(Protocol):
@@ -64,14 +66,25 @@ def configure_proxy(proxy_url: str | None) -> None:
 
 def initialize_ee(config: _RunConfigLike) -> None:
     """初始化 Earth Engine Python 客户端。"""
+    global _initialized_project
 
     LOGGER.debug(
         "phase=ee_initialize_start project=%s proxy=%s",
         config.gee_project,
         _redact_proxy(config.gee_proxy),
     )
+    if _initialized_project is not None:
+        if _initialized_project == config.gee_project:
+            LOGGER.debug("phase=ee_initialize_skip project=%s", config.gee_project)
+            return
+        raise RuntimeError(
+            "Earth Engine already initialized with a different project: "
+            f"{_initialized_project} != {config.gee_project}"
+        )
+
     configure_proxy(config.gee_proxy)
     ee.Initialize(project=config.gee_project)
+    _initialized_project = config.gee_project
     LOGGER.debug("phase=ee_initialize_complete project=%s", config.gee_project)
 
 

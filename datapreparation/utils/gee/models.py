@@ -3,7 +3,7 @@
 # 流程：
 #   1. 调度层构造 Tile / Chunk，Chunk 代表一个 tile-year-batch 的多源 composite 导出单元。
 #   2. 提交层返回 SubmittedTask。
-#   3. 进度层记录 ProgressEvent。
+#   3. 进度层记录 ProgressEvent，并可携带 next_retry_at 控制延迟重试。
 # 参考文档：
 #   1. step6_new.md
 # 输入目录与命名：
@@ -15,6 +15,8 @@
 # 重要说明：
 #   1. dataclass 设为 frozen，避免调度过程被意外改写。
 #   2. Chunk.source_name 保留为进度/日志标签，真实采样 source 集合由 source_names 保存。
+#   3. ProgressEvent.next_retry_at 为空字符串表示可以立即进入下一次客户端提交。
+#   3. ProgressEvent.next_retry_at 仅用于进度表兼容和调度层传递，是否启用退避由上层决定。
 
 from __future__ import annotations
 
@@ -123,6 +125,7 @@ class ProgressEvent:
     retry_count: int
     submitted_at: str | None
     last_polled_at: str | None
+    next_retry_at: str | None
     error_message: str | None
     partition_version: str
     event_timestamp: str

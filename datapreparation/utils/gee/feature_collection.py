@@ -1,8 +1,8 @@
 # 用途：
-#   把 Step6 点位表转换成只包含 id 属性和点几何的 Earth Engine FeatureCollection。
+#   把 Step6 点位表转换成包含 id/year 属性和点几何的 Earth Engine FeatureCollection。
 # 流程：
 #   1. 校验 id/纬度/经度列存在。
-#   2. 逐行生成 GeoJSON Feature，只保留 id 属性。
+#   2. 逐行生成 GeoJSON Feature，保留 id 和当前 chunk year 属性。
 #   3. 用 ee.FeatureCollection 包装为后续 reduceRegions 可直接使用的对象。
 # 参考文档：
 #   1. step6_new.md
@@ -12,9 +12,9 @@
 # 输出目录与命名：
 #   1. 无本地输出；返回 ee.FeatureCollection。
 # 用户可配置参数：
-#   1. id_col, latitude_col, longitude_col
+#   1. id_col, latitude_col, longitude_col, feature_year
 # 重要说明：
-#   1. 输出属性只保留 id，不携带 year、tile 或其他本地字段。
+#   1. 输出属性固定保留 id 和 year，不携带 tile 或其他本地字段。
 #   2. 本模块不触发任何 EE 服务端请求，只做本地对象构造。
 
 from __future__ import annotations
@@ -29,8 +29,9 @@ def build_points_feature_collection(
     id_col: str = "id",
     latitude_col: str = "lat",
     longitude_col: str = "lon",
+    feature_year: int | None = None,
 ) -> ee.FeatureCollection:
-    """把点表转换为只含 id + Point geometry 的 ee.FeatureCollection。"""
+    """把点表转换为包含 id/year 属性与 Point geometry 的 ee.FeatureCollection。"""
     missing_columns = [
         column
         for column in (id_col, latitude_col, longitude_col)
@@ -55,6 +56,7 @@ def build_points_feature_collection(
                 },
                 "properties": {
                     id_col: record[id_col],
+                    **({"year": int(feature_year)} if feature_year is not None else {}),
                 },
             }
             for record in records

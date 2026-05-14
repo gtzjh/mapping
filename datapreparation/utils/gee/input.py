@@ -3,7 +3,8 @@
 # 流程：
 #   1. 解析输入目录或单文件路径，只读取配置指定的 parquet 列。
 #   2. 校验必需列存在，并把列名重命名为调度层统一使用的 id/year/lat/lon。
-#   3. 做基础类型清洗、空值清洗、年份筛选和 UTM 适用纬度筛选。
+#   3. 做基础类型清洗、空值清洗、经纬度有效范围校验、年份筛选和 UTM 适用纬度筛选。
+#   4. 读取完成后可按 id 去重，并记录丢弃数量。
 # 参考文档：
 #   1. step6_new.md
 #   2. pandas.read_parquet / pandas.concat
@@ -15,9 +16,11 @@
 #   1. input_path, parquet_file_pattern
 #   2. columns.index / year / latitude / longitude
 #   3. year_list, utm_latitude_min, utm_latitude_max
+#   4. dedup_on_id
 # 重要说明：
 #   1. 本模块只用 pandas，不依赖 DuckDB 或命令行参数。
-#   2. 多文件输入按文件名排序逐个读取，并在每个文件读入后尽早执行年份和纬度过滤。
+#   2. 多文件输入按文件名排序逐个读取，并在每个文件读入后尽早执行坐标/年份过滤。
+#   3. 经度必须在 [-180, 180]，纬度必须在 [-90, 90]；合法但超出 UTM 适用纬度的点会单独记录。
 
 from __future__ import annotations
 
@@ -26,28 +29,27 @@ from pathlib import Path
 
 import pandas as pd  # type: ignore[import-untyped]
 
+from ._helpers import get_attr
 from .config import ColumnConfig, RunConfig
 
 LOGGER = logging.getLogger(__name__)
 NORMALIZED_POINT_COLUMNS = ("id", "year", "lat", "lon")
-
-
-def _get_attr(obj: object, *names: str) -> object:
-    for name in names:
-        if hasattr(obj, name):
-            return getattr(obj, name)
-    joined_names = ", ".join(names)
-    raise AttributeError(f"对象缺少必需属性: {joined_names}")
+VALID_LONGITUDE_MIN = -180.0
+VALID_LONGITUDE_MAX = 180.0
+VALID_LATITUDE_MIN = -90.0
+VALID_LATITUDE_MAX = 90.0
 
 
 def _column_name(columns: object, primary_name: str, legacy_name: str) -> str:
-    column_name = _get_attr(columns, primary_name, legacy_name)
+    column_name = get_attr(columns, primary_name, legacy_name)
     if not isinstance(column_name, str) or not column_name.strip():
         raise ValueError(f"列名必须是非空字符串: {primary_name}")
     return column_name.strip()
 
 
-def _empty_points_frame() -> pd.DataFrame:
+def make_empty_points_frame() -> pd.DataFrame:
+    """Return the canonical empty Step6 points schema: id/year/lat/lon."""
+
     return pd.DataFrame(
         {
             "id": pd.Series(dtype="string"),
@@ -136,8 +138,31 @@ def filter_years_and_utm_latitudes(df: pd.DataFrame, config: RunConfig) -> pd.Da
     if utm_latitude_min > utm_latitude_max:
         raise ValueError("utm_latitude_min 不能大于 utm_latitude_max")
 
-    filtered_df = df.loc[
-        df["year"].isin(year_list) & df["lat"].between(utm_latitude_min, utm_latitude_max)
+    valid_lat_mask = df["lat"].between(VALID_LATITUDE_MIN, VALID_LATITUDE_MAX)
+    valid_lon_mask = df["lon"].between(VALID_LONGITUDE_MIN, VALID_LONGITUDE_MAX)
+    invalid_lat_rows = int((~valid_lat_mask).sum())
+    invalid_lon_rows = int((~valid_lon_mask).sum())
+    coordinate_valid_mask = valid_lat_mask & valid_lon_mask
+    if invalid_lat_rows or invalid_lon_rows:
+        LOGGER.info(
+            "phase=input_coordinate_filter invalid_lat_rows=%s invalid_lon_rows=%s kept_rows=%s",
+            invalid_lat_rows,
+            invalid_lon_rows,
+            int(coordinate_valid_mask.sum()),
+        )
+
+    coordinate_valid_df = df.loc[coordinate_valid_mask].copy()
+    utm_mask = coordinate_valid_df["lat"].between(utm_latitude_min, utm_latitude_max)
+    utm_rows_dropped = int((~utm_mask).sum())
+    if utm_rows_dropped:
+        LOGGER.info(
+            "phase=input_utm_filter utm_rows_dropped=%s kept_rows=%s",
+            utm_rows_dropped,
+            int(utm_mask.sum()),
+        )
+
+    filtered_df = coordinate_valid_df.loc[
+        coordinate_valid_df["year"].isin(year_list) & utm_mask
     ].reset_index(drop=True)
     return filtered_df
 
@@ -147,7 +172,7 @@ def read_input_points(config: RunConfig) -> pd.DataFrame:
     input_files = _input_files(config)
     if not input_files:
         LOGGER.warning("phase=input_complete file_count=0 total_rows=0")
-        return _empty_points_frame()
+        return make_empty_points_frame()
 
     columns = config.columns
     selected_columns = [
@@ -177,11 +202,22 @@ def read_input_points(config: RunConfig) -> pd.DataFrame:
 
     if not filtered_frames:
         LOGGER.warning("phase=input_complete file_count=%s total_rows=0", len(input_files))
-        return _empty_points_frame()
+        return make_empty_points_frame()
     if len(filtered_frames) == 1:
         result = filtered_frames[0].reset_index(drop=True)
     else:
         result = pd.concat(filtered_frames, ignore_index=True)
+
+    if bool(getattr(config, "dedup_on_id", True)):
+        duplicate_mask = result.duplicated(subset=["id"], keep="first")
+        duplicate_rows_dropped = int(duplicate_mask.sum())
+        if duplicate_rows_dropped:
+            LOGGER.info(
+                "phase=input_deduplicated duplicate_rows_dropped=%s kept_rows=%s",
+                duplicate_rows_dropped,
+                int((~duplicate_mask).sum()),
+            )
+        result = result.loc[~duplicate_mask].reset_index(drop=True)
 
     LOGGER.debug(
         "phase=input_complete file_count=%s total_rows=%s year_count=%s",
