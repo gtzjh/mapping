@@ -18,7 +18,7 @@ logging.basicConfig(
 logger = logging.getLogger(__name__)
 
 
-TARGET_LEVEL = "genus"                       # 目标分类级别："species" / "genus" / "family"
+TARGET_LEVEL = "species"                     # 目标分类级别："species" / "genus" / "family"
 DATASET_PATH = Path("data/GBIF_after_GEE/")  # 训练数据目录，需包含 parquet 文件
 YEAR = (2024,)                               # 年份筛选，None 表示不限制
 CONTINENT = ("Europe",)                      # 大洲筛选，None 表示不限制

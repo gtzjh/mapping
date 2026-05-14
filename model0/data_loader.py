@@ -245,7 +245,7 @@ def subsample_negatives(
     label_col: str,
     target_taxon: tuple[str, ...],
     stratified_col: str,
-    negative_sample_multiplier: int | float = 3,
+    negative_sample_multiplier: int | float = 5,
     min_records: int = 1000,
 ) -> pd.DataFrame:
     """对负样本按指定列进行分层下采样。
@@ -277,12 +277,12 @@ def subsample_negatives(
     )
     # 选择采样方式
     # 把负样本分层下采样到指定记录数量
-    # sampled_negatives = sampler.stratified_subsample(
-    #   target_num=int(len(target_records) * negative_sample_multiplier)
-    # )
+    sampled_negatives = sampler.stratified_subsample(
+      target_num=int(len(target_records) * negative_sample_multiplier)
+    )
 
     # 把低于指定阈值的类别全部丢掉
-    sampled_negatives = sampler.drop_sparse_subsample(min_records=min_records)
+    # sampled_negatives = sampler.drop_sparse_subsample(min_records=min_records)
 
     return pd.concat([target_records, sampled_negatives]).sort_index()
 
@@ -308,7 +308,7 @@ def load_dataset(
     *,
     target_level: Literal["species", "genus", "family"],
     target_taxon: str | list[str] | tuple[str, ...],
-    negative_sample_multiplier: int | float = 3,
+    negative_sample_multiplier: int | float = 5,
     min_records: int = 1000
 ) -> tuple[pd.DataFrame, pd.DataFrame, pd.DataFrame]:
     """加载并组装 model0 训练数据。
@@ -362,16 +362,6 @@ def load_dataset(
         target_taxon,
     )
 
-    # 在整个数据集上，对负样本按 species 分层下采样。
-    dataset = subsample_negatives(
-        dataset,
-        label_col=LABEL_COLUMN,
-        target_taxon=target_taxon,
-        stratified_col=target_level,
-        negative_sample_multiplier=negative_sample_multiplier,
-        min_records=min_records
-    )
-
     # 划分空间上隔离的训练和测试集
     train_df, test_df = train_test_spatialsplit(
         df=dataset,
@@ -396,6 +386,33 @@ def load_dataset(
         lat_step=0.05,
         test_size=0.25,
         label_col=LABEL_COLUMN,
+    )
+
+    # 对训练集下采样
+    train_df = subsample_negatives(
+        train_df,
+        label_col=LABEL_COLUMN,
+        target_taxon=target_taxon,
+        stratified_col=target_level,
+        negative_sample_multiplier=negative_sample_multiplier,
+    )
+
+    # 对验证集下采样
+    val_df = subsample_negatives(
+        val_df,
+        label_col=LABEL_COLUMN,
+        target_taxon=target_taxon,
+        stratified_col=target_level,
+        negative_sample_multiplier=negative_sample_multiplier,
+    )
+
+    # 对测试集下采样
+    test_df = subsample_negatives(
+        test_df,
+        label_col=LABEL_COLUMN,
+        target_taxon=target_taxon,
+        stratified_col=target_level,
+        negative_sample_multiplier=negative_sample_multiplier,
     )
 
     # 描述性统计
@@ -434,5 +451,4 @@ if __name__ == "__main__":
         bounding_box=_BOUNDING_BOX,
         target_level=_level,
         target_taxon=taxon_tuple,
-        min_records=3000
     )
