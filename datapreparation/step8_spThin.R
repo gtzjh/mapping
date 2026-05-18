@@ -2,8 +2,8 @@
 # 对 GBIF_format 年度 parquet 数据按固定网格和物种执行空间稀疏化。
 #
 # 核心流程：
-#   1. 读取 data/GBIF_format 中匹配 .parquet 的文件，只保留 id/species/经纬度四列，
-#      并校验这四个字段均存在。
+#   1. 按 YEAR_LIST 构造 data/GBIF_format/global_<year>.parquet 文件路径，逐年读取，
+#      只保留 id/species/经纬度四列，并校验这四个字段均存在。
 #   2. 按全局记录数统计各物种记录数，从多到少排序，取前 TOP_SPECIES_RATIO 比例的物种
 #      执行后续稀疏化处理；其余物种记录不参与稀疏化，原样直通写出。
 #   3. 为每条记录分配固定网格；网格内再按 species 列分组，每个 (网格, 物种) 子集
@@ -17,7 +17,7 @@
 #   spThin CRAN 文档：https://cran.r-project.org/package=spThin
 #
 # 输入：
-#   data/GBIF_format/*.parquet，文件名格式为 global_<year>.parquet。
+#   data/GBIF_format/global_<year>.parquet，年份由 YEAR_LIST 指定。
 #   输入数据必须包含全局唯一的 id 列（跨年份绝对唯一）以及 species 列（不应含 NA）。
 #   读取后仅保留 ID_COL、SPECIES_COL、LAT_COL、LON_COL 四列，其余列不参与处理。
 #
@@ -26,8 +26,8 @@
 #   输出仅含 ID_COL、SPECIES_COL、LAT_COL、LON_COL 四列。
 #
 # 可配置参数：
-#   输入/输出路径、parquet 匹配模式、固定网格边长、稀疏距离、重复次数、
-#   删除告警阈值、随机种子、id/species/经纬度列名，以及 TOP_SPECIES_RATIO（物种保留比例）。
+#   输入/输出路径、固定网格边长、稀疏距离、重复次数、删除告警阈值、随机种子、
+#   id/species/经纬度列名、TOP_SPECIES_RATIO（稀疏化物种比例），以及 YEAR_LIST（年份列表）。
 #
 # 重要说明：
 #   仅对按全局记录数排序后前 TOP_SPECIES_RATIO 比例的物种执行稀疏化；其余物种不参与稀疏化，原样写出。
@@ -47,8 +47,7 @@ library(spThin)
 
 INPUT_DIR <- "data/GBIF_format"            # 输入目录；读取 GBIF_format 目录下的 parquet 文件。
 OUTPUT_DIR <- "data/GBIF_spThin"           # 输出目录；默认写入空间稀疏化后的 parquet 文件。
-PARQUET_FILE_PATTERN <- "\\.parquet$"      # 输入 parquet 文件匹配正则；默认匹配 .parquet 结尾文件。
-GRID_CELL_SIZE_DEGREES <- 50               # 固定网格边长；正数，单位为经纬度度数。
+GRID_CELL_SIZE_DEGREES <- 20               # 固定网格边长；正数，单位为经纬度度数。
 THIN_DISTANCE_KM <- 0.01                   # spThin 稀疏距离；单位为公里。
 THIN_REPS <- 100                           # spThin 重复次数；默认运行 10 次。
 MAX_DELETION_RATIO <- 0.5                  # 删除比例告警阈值；超过 50% 时发出 warning。
@@ -58,7 +57,10 @@ SPECIES_COL <- "species"                   # 物种列名；用于网格内分�
 LAT_COL <- "decimalLatitude"               # 纬度列名。
 LON_COL <- "decimalLongitude"              # 经度列名。
 GRID_ID_COL <- ".step8_grid_id"            # 内部网格编号列名；用于文件内串行网格处理。
-TOP_SPECIES_RATIO <- 0.5                   # 物种保留比例；按全局记录数从多到少排序后取前N%物种处理；范围 (0,1]。
+TOP_SPECIES_RATIO <- 0.25                  # 稀疏化物种比例；按全局记录数从多到少排序后取前N%物种执行稀疏化，其余直通；范围 (0,1]。
+
+# 需要处理的年份列表；整数向量，每个元素对应一个待处理年份。
+YEAR_LIST <- c(2019L, 2020L, 2021L, 2022L, 2023L, 2024L, 2025L)
 
 
 # 按全局记录数从多到少排序各物种，取前 top_ratio 比例执行稀疏化，其余原样直通写出。
@@ -72,7 +74,7 @@ split_species_by_rank <- function(data, species_col, top_ratio) {
   logger::log_info(glue::glue(
     "species_split total_species={nrow(species_counts)}",
     " top_ratio={top_ratio}",
-    " thinned_species={n_top}",
+    " top_species={n_top}",
     " passthrough_species={nrow(species_counts) - n_top}"
   ))
   list(
@@ -467,29 +469,26 @@ process_file_data_by_grid <- function(
   )
 }
 
-# 列出输入目录中所有匹配的 parquet 文件，按文件名排序后返回
+# 按 YEAR_LIST 构造输入文件路径列表，按年份顺序返回；若任一文件不存在则报错
 list_input_files <- function(
   input_dir = INPUT_DIR,
-  parquet_file_pattern = PARQUET_FILE_PATTERN
+  year_list = YEAR_LIST
 ) {
   # 检查输入目录是否存在
   if (!dir.exists(input_dir)) {
     stop(glue::glue("Input directory does not exist: {input_dir}"))
   }
 
-  # 列出所有匹配正则的文件（不递归）；list.files 默认按字母顺序返回
-  input_files <- list.files(
-    input_dir,
-    pattern = parquet_file_pattern,
-    full.names = TRUE,
-    recursive = FALSE
-  )
+  # 按年份构造预期文件路径（文件名格式：global_<year>.parquet）
+  input_files <- file.path(input_dir, paste0("global_", year_list, ".parquet"))
 
-  # 若未找到任何文件，抛出错误
-  if (length(input_files) == 0L) {
+  # 检查每个预期文件是否存在，若有缺失则一次性报错
+  missing_files <- input_files[!file.exists(input_files)]
+  if (length(missing_files) > 0L) {
     stop(glue::glue(
-      "No input parquet files found in {input_dir} ",
-      "matching pattern {parquet_file_pattern}"
+      "Missing input parquet files for year(s): ",
+      "{paste(year_list[!file.exists(input_files)], collapse = ', ')}\n",
+      "Expected paths:\n{paste(missing_files, collapse = '\n')}"
     ))
   }
 
@@ -565,9 +564,12 @@ process_input_file <- function(
 # 设置随机种子确保可重复性
 set.seed(RANDOM_SEED)
 
-# 发现输入 parquet 文件
+# 按 YEAR_LIST 构造输入 parquet 文件路径
 input_files <- list_input_files()
-logger::log_info(glue::glue("discovered_files count={length(input_files)}"))
+logger::log_info(glue::glue(
+  "discovered_files count={length(input_files)}",
+  " years={paste(YEAR_LIST, collapse = ',')}"
+))
 # 逐文件执行处理
 results <- purrr::map(input_files, process_input_file)
 
