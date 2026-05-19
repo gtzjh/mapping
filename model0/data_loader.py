@@ -27,7 +27,7 @@ logger = logging.getLogger(__name__)
 if not logging.getLogger().handlers:
     logging.basicConfig(
         level=logging.INFO,
-        format="%(asctime)s | %(levelname)s | %(message)s",
+        format="%(asctime)s %(levelname)s %(message)s",
         handlers=[logging.StreamHandler()],
     )
 
@@ -42,7 +42,11 @@ FAMILY_COLUMN = "family"
 LABEL_COLUMN = "label"
 LATITUDE_COLUMN = "decimalLatitude"
 LONGITUDE_COLUMN = "decimalLongitude"
+DATASETKEY_COLUMN = "datasetKey"
 FEATURE_COLUMNS = tuple(f"A{i:02d}" for i in range(64))
+
+# iNaturalist 在 GBIF 中的 datasetKey，用于按数据来源划分训练/测试集合。
+INATURALIST_DATASET_KEY = "50c9509d-22c7-4a22-a47d-8c48425ef4a7"
 
 # 输出列
 BASE_OUTPUT_COLUMNS = (
@@ -128,6 +132,7 @@ def read_parquet_files(dataset_path: Path) -> pd.DataFrame:
         FAMILY_COLUMN,
         GENUS_COLUMN,
         SPECIES_COLUMN,
+        DATASETKEY_COLUMN,
         *FEATURE_COLUMNS,
     )
 
@@ -227,7 +232,7 @@ def create_y_label(
         TARGET_LEVEL_FAMILY: family_col,
     }[target_level]
 
-    output = dataset.loc[:, BASE_OUTPUT_COLUMNS].copy()
+    output = dataset.copy()
     output.loc[:, label_col] = background_label
 
     target_mask = output[level_col].isin(normalized_target_taxon)
@@ -236,7 +241,7 @@ def create_y_label(
 
     output.loc[target_mask, label_col] = output.loc[target_mask, level_col]
 
-    return output.loc[:, OUTPUT_COLUMNS]
+    return output
 
 
 def subsample_negatives(
@@ -369,21 +374,27 @@ def load_dataset(
         lat_col=LATITUDE_COLUMN,
         region_path="data/GISData/regions/ISO3166A2_4326.shp",
         region_col="ISO_A2_EH",
-        lon_step=0.05,
-        lat_step=0.05,
+        lon_step=0.1,
+        lat_step=0.1,
         test_size=0.2,
         label_col=LABEL_COLUMN,
     )
 
-    # 划分空间上隔离的训练和验证集
+    # 把iNaturalist数据集保留作为训练和验证，其他数据集作为完全独立的测试
+    # 直接从train_df中保留 datasetKey == INATURALIST_DATASET_KEY
+    # 在test_df中保留 datasetKey != INATURALIST_DATASET_KEY
+    train_df = train_df.loc[train_df[DATASETKEY_COLUMN] == INATURALIST_DATASET_KEY]
+    test_df = test_df.loc[test_df[DATASETKEY_COLUMN] != INATURALIST_DATASET_KEY]
+
+    # 在训练集的基础上，划分空间上隔离的训练和验证集
     train_df, val_df = train_test_spatialsplit(
         df=train_df,
         lon_col=LONGITUDE_COLUMN,
         lat_col=LATITUDE_COLUMN,
         region_path="data/GISData/regions/ISO3166A2_4326.shp",
         region_col="ISO_A2_EH",
-        lon_step=0.05,
-        lat_step=0.05,
+        lon_step=0.1,
+        lat_step=0.1,
         test_size=0.25,
         label_col=LABEL_COLUMN,
     )

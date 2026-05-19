@@ -19,6 +19,7 @@ dependencies:
   - botocore=1.43
   - pytest
   - ruff
+  - pandas-stubs
   - geemap
   - mypy
   - pyyaml

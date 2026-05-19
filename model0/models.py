@@ -90,19 +90,21 @@ def run_autogluon(
         ).fit(
             data_train,
             tuning_data=data_val,
-            # presets="best_v150",  # 注释掉，默认为 medium_quality
+            presets="best_v150",  # 默认为 medium_quality
             num_cpus=100,
-            time_limit=3600 * 2,
+            time_limit=3600 * 24,
             keep_only_best=True,
             # save_bag_folds=True,
             # num_bag_folds=10,
             # use_bag_holdout=True,
             # refit_full=True,
             # dynamic_stacking=True,
+            use_bag_holdout=True,
             ag_args_ensemble={"fold_fitting_strategy": "sequential_local"},
             excluded_model_types=[
                 # 'FASTAI', 
-                'AG_AUTOMM', 'XGB'
+                'AG_AUTOMM', 
+                # 'XGB'
                 ],
             hyperparameter_tune_kwargs="auto",
         )
