@@ -11,7 +11,7 @@ LOG_FILE = Path("Results/log")
 LOG_FILE.parent.mkdir(parents=True, exist_ok=True)
 logging.basicConfig(
     level=logging.INFO,
-    format="%(asctime)s | %(levelname)s | %(message)s",
+    format="%(asctime)s %(levelname)s %(message)s",
     handlers=[logging.FileHandler(LOG_FILE, encoding="utf-8"), logging.StreamHandler()],
     force=True,
 )
@@ -23,7 +23,7 @@ DATASET_PATH = Path("data/GBIF_after_GEE/")  # 训练数据目录，需包含 pa
 YEAR = (2024,)                               # 年份筛选，None 表示不限制
 CONTINENT = ("Europe",)                      # 大洲筛选，None 表示不限制
 Y_NAME = "label"                             # 标签列名
-NEGATIVE_SAMPLE_MULTIPLIER = 5               # 负样本目标数 = 正类数 × 该倍数
+NEGATIVE_SAMPLE_MULTIPLIER = 10               # 负样本目标数 = 正类数 × 该倍数
 # 经纬度边界框筛选，None 表示不限制该方向
 BOUNDING_BOX = {
     "lon_min": None,

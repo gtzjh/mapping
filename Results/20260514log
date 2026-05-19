@@ -1,0 +1,698 @@
+# 2026.5.14 训练、验证和测试集分别下采样，5倍正样本
+
+2026-05-14 21:07:19,992 | WARNING | Undersampling removed all records for 7497 strata in 'species'. Original strata: 8624, kept strata: 1127.
+2026-05-14 21:07:27,829 | WARNING | Undersampling removed all records for 6068 strata in 'species'. Original strata: 6672, kept strata: 604.
+2026-05-14 21:07:36,940 | WARNING | Undersampling removed all records for 5958 strata in 'species'. Original strata: 6637, kept strata: 679.
+2026-05-14 21:07:36,982 | INFO | Training set:
+2026-05-14 21:07:36,986 | INFO | Final label counts:
+              label  records
+         background     2140
+Juniperus oxycedrus      428
+2026-05-14 21:07:36,986 | INFO | Validation set:
+2026-05-14 21:07:36,988 | INFO | Final label counts:
+              label  records
+         background      805
+Juniperus oxycedrus      161
+2026-05-14 21:07:36,988 | INFO | Test set:
+2026-05-14 21:07:36,989 | INFO | Final label counts:
+              label  records
+         background      945
+Juniperus oxycedrus      189
+2026-05-14 21:07:37,314 | INFO | Training AutoGluon model with 2568 train samples, 966 validation samples, 1134 test samples, and 64 features
+2026-05-14 21:15:31,263 | WARNING | Undersampling removed all records for 7497 strata in 'species'. Original strata: 8624, kept strata: 1127.
+2026-05-14 21:15:39,749 | WARNING | Undersampling removed all records for 6068 strata in 'species'. Original strata: 6672, kept strata: 604.
+2026-05-14 21:15:49,613 | WARNING | Undersampling removed all records for 5958 strata in 'species'. Original strata: 6637, kept strata: 679.
+2026-05-14 21:15:49,647 | INFO | Training set:
+2026-05-14 21:15:49,651 | INFO | Final label counts:
+              label  records
+         background     2140
+Juniperus oxycedrus      428
+2026-05-14 21:15:49,651 | INFO | Validation set:
+2026-05-14 21:15:49,652 | INFO | Final label counts:
+              label  records
+         background      805
+Juniperus oxycedrus      161
+2026-05-14 21:15:49,652 | INFO | Test set:
+2026-05-14 21:15:49,653 | INFO | Final label counts:
+              label  records
+         background      945
+Juniperus oxycedrus      189
+2026-05-14 21:15:49,972 | INFO | Training AutoGluon model with 2568 train samples, 966 validation samples, 1134 test samples, and 64 features
+2026-05-15 00:00:32,980 | INFO | === Train Classification Report ===
+2026-05-15 00:00:33,025 | INFO | 
+                     precision    recall  f1-score   support
+
+Juniperus oxycedrus       0.93      1.00      0.96       428
+         background       1.00      0.98      0.99      2140
+
+           accuracy                           0.99      2568
+          macro avg       0.96      0.99      0.98      2568
+       weighted avg       0.99      0.99      0.99      2568
+
+2026-05-15 00:00:33,026 | INFO | === Validation Classification Report ===
+2026-05-15 00:00:33,037 | INFO | 
+                     precision    recall  f1-score   support
+
+Juniperus oxycedrus       0.85      0.95      0.90       161
+         background       0.99      0.97      0.98       805
+
+           accuracy                           0.96       966
+          macro avg       0.92      0.96      0.94       966
+       weighted avg       0.97      0.96      0.96       966
+
+2026-05-15 00:00:33,038 | INFO | === Test Classification Report ===
+2026-05-15 00:00:33,050 | INFO | 
+                     precision    recall  f1-score   support
+
+Juniperus oxycedrus       0.81      0.98      0.89       189
+         background       1.00      0.95      0.97       945
+
+           accuracy                           0.96      1134
+          macro avg       0.90      0.97      0.93      1134
+       weighted avg       0.96      0.96      0.96      1134
+
+2026-05-15 00:00:33,476 | INFO | Saved test confusion matrix figure to Results/Juniperus_oxycedrus/autogluon/test_confusion_matrix.jpg
+2026-05-15 00:00:33,500 | INFO | ==================AutoGluon training completed successfully==================
+
+
+2026-05-15 00:03:33,764 | WARNING | Undersampling removed all records for 6453 strata in 'species'. Original strata: 8624, kept strata: 2171.
+2026-05-15 00:03:57,742 | WARNING | Undersampling removed all records for 5231 strata in 'species'. Original strata: 6672, kept strata: 1441.
+2026-05-15 00:04:20,631 | WARNING | Undersampling removed all records for 5274 strata in 'species'. Original strata: 6637, kept strata: 1363.
+2026-05-15 00:04:20,678 | INFO | Training set:
+2026-05-15 00:04:20,679 | INFO | Final label counts:
+        label  records
+   background     8320
+Juglans regia     1664
+2026-05-15 00:04:20,680 | INFO | Validation set:
+2026-05-15 00:04:20,681 | INFO | Final label counts:
+        label  records
+   background     3425
+Juglans regia      685
+2026-05-15 00:04:20,681 | INFO | Test set:
+2026-05-15 00:04:20,682 | INFO | Final label counts:
+        label  records
+   background     3015
+Juglans regia      603
+2026-05-15 00:04:22,045 | INFO | Training AutoGluon model with 9984 train samples, 4110 validation samples, 3618 test samples, and 64 features
+2026-05-15 02:46:10,363 | INFO | === Train Classification Report ===
+2026-05-15 02:46:10,476 | INFO | 
+               precision    recall  f1-score   support
+
+Juglans regia       0.99      1.00      0.99      1664
+   background       1.00      1.00      1.00      8320
+
+     accuracy                           1.00      9984
+    macro avg       0.99      1.00      1.00      9984
+ weighted avg       1.00      1.00      1.00      9984
+
+2026-05-15 02:46:10,476 | INFO | === Validation Classification Report ===
+2026-05-15 02:46:10,510 | INFO | 
+               precision    recall  f1-score   support
+
+Juglans regia       0.58      0.61      0.59       685
+   background       0.92      0.91      0.92      3425
+
+     accuracy                           0.86      4110
+    macro avg       0.75      0.76      0.75      4110
+ weighted avg       0.86      0.86      0.86      4110
+
+2026-05-15 02:46:10,510 | INFO | === Test Classification Report ===
+2026-05-15 02:46:10,540 | INFO | 
+               precision    recall  f1-score   support
+
+Juglans regia       0.52      0.54      0.53       603
+   background       0.91      0.90      0.90      3015
+
+     accuracy                           0.84      3618
+    macro avg       0.71      0.72      0.72      3618
+ weighted avg       0.84      0.84      0.84      3618
+
+2026-05-15 02:46:10,939 | INFO | Saved test confusion matrix figure to Results/Juglans_regia/autogluon/test_confusion_matrix.jpg
+2026-05-15 02:46:11,894 | INFO | ==================AutoGluon training completed successfully==================
+
+
+2026-05-15 02:48:40,359 | WARNING | Undersampling removed all records for 7421 strata in 'species'. Original strata: 8624, kept strata: 1203.
+2026-05-15 02:48:48,298 | WARNING | Undersampling removed all records for 6102 strata in 'species'. Original strata: 6672, kept strata: 570.
+2026-05-15 02:48:59,192 | WARNING | Undersampling removed all records for 5918 strata in 'species'. Original strata: 6637, kept strata: 719.
+2026-05-15 02:48:59,231 | INFO | Training set:
+2026-05-15 02:48:59,233 | INFO | Final label counts:
+        label  records
+   background     2380
+Olea europaea      476
+2026-05-15 02:48:59,233 | INFO | Validation set:
+2026-05-15 02:48:59,234 | INFO | Final label counts:
+        label  records
+   background      745
+Olea europaea      149
+2026-05-15 02:48:59,234 | INFO | Test set:
+2026-05-15 02:48:59,235 | INFO | Final label counts:
+        label  records
+   background     1025
+Olea europaea      205
+2026-05-15 02:48:59,678 | INFO | Training AutoGluon model with 2856 train samples, 894 validation samples, 1230 test samples, and 64 features
+2026-05-15 05:32:07,328 | INFO | === Train Classification Report ===
+2026-05-15 05:32:07,356 | INFO | 
+               precision    recall  f1-score   support
+
+Olea europaea       0.92      1.00      0.96       476
+   background       1.00      0.98      0.99      2380
+
+     accuracy                           0.98      2856
+    macro avg       0.96      0.99      0.97      2856
+ weighted avg       0.99      0.98      0.98      2856
+
+2026-05-15 05:32:07,357 | INFO | === Validation Classification Report ===
+2026-05-15 05:32:07,368 | INFO | 
+               precision    recall  f1-score   support
+
+Olea europaea       0.86      0.95      0.90       149
+   background       0.99      0.97      0.98       745
+
+     accuracy                           0.97       894
+    macro avg       0.92      0.96      0.94       894
+ weighted avg       0.97      0.97      0.97       894
+
+2026-05-15 05:32:07,368 | INFO | === Test Classification Report ===
+2026-05-15 05:32:07,381 | INFO | 
+               precision    recall  f1-score   support
+
+Olea europaea       0.77      0.89      0.83       205
+   background       0.98      0.95      0.96      1025
+
+     accuracy                           0.94      1230
+    macro avg       0.87      0.92      0.89      1230
+ weighted avg       0.94      0.94      0.94      1230
+
+2026-05-15 05:32:07,882 | INFO | Saved test confusion matrix figure to Results/Olea_europaea/autogluon/test_confusion_matrix.jpg
+2026-05-15 05:32:07,934 | INFO | ==================AutoGluon training completed successfully==================
+
+
+2026-05-15 05:34:44,670 | WARNING | Undersampling removed all records for 7379 strata in 'species'. Original strata: 8624, kept strata: 1245.
+2026-05-15 05:34:52,439 | WARNING | Undersampling removed all records for 6128 strata in 'species'. Original strata: 6672, kept strata: 544.
+2026-05-15 05:35:03,594 | WARNING | Undersampling removed all records for 5897 strata in 'species'. Original strata: 6637, kept strata: 740.
+2026-05-15 05:35:03,631 | INFO | Training set:
+2026-05-15 05:35:03,633 | INFO | Final label counts:
+             label  records
+        background     2590
+Parietaria judaica      518
+2026-05-15 05:35:03,633 | INFO | Validation set:
+2026-05-15 05:35:03,634 | INFO | Final label counts:
+             label  records
+        background      690
+Parietaria judaica      138
+2026-05-15 05:35:03,635 | INFO | Test set:
+2026-05-15 05:35:03,636 | INFO | Final label counts:
+             label  records
+        background     1070
+Parietaria judaica      214
+2026-05-15 05:35:04,000 | INFO | Training AutoGluon model with 3108 train samples, 828 validation samples, 1284 test samples, and 64 features
+2026-05-15 08:19:16,903 | INFO | === Train Classification Report ===
+2026-05-15 08:19:16,932 | INFO | 
+                    precision    recall  f1-score   support
+
+Parietaria judaica       0.82      1.00      0.90       518
+        background       1.00      0.95      0.98      2590
+
+          accuracy                           0.96      3108
+         macro avg       0.91      0.98      0.94      3108
+      weighted avg       0.97      0.96      0.96      3108
+
+2026-05-15 08:19:16,932 | INFO | === Validation Classification Report ===
+2026-05-15 08:19:16,943 | INFO | 
+                    precision    recall  f1-score   support
+
+Parietaria judaica       0.70      0.80      0.75       138
+        background       0.96      0.93      0.94       690
+
+          accuracy                           0.91       828
+         macro avg       0.83      0.86      0.85       828
+      weighted avg       0.92      0.91      0.91       828
+
+2026-05-15 08:19:16,943 | INFO | === Test Classification Report ===
+2026-05-15 08:19:16,956 | INFO | 
+                    precision    recall  f1-score   support
+
+Parietaria judaica       0.61      0.84      0.71       214
+        background       0.97      0.89      0.93      1070
+
+          accuracy                           0.89      1284
+         macro avg       0.79      0.87      0.82      1284
+      weighted avg       0.91      0.89      0.89      1284
+
+2026-05-15 08:19:17,468 | INFO | Saved test confusion matrix figure to Results/Parietaria_judaica/autogluon/test_confusion_matrix.jpg
+2026-05-15 08:19:17,507 | INFO | ==================AutoGluon training completed successfully==================
+
+
+# 2026.5.15 训练、验证和测试集分别下采样，100倍正样本
+
+
+2026-05-15 21:31:39,583 | WARNING | Undersampling removed all records for 4617 strata in 'species'. Original strata: 8624, kept strata: 4007.
+2026-05-15 21:32:28,014 | WARNING | Undersampling removed all records for 3890 strata in 'species'. Original strata: 6672, kept strata: 2782.
+2026-05-15 21:33:19,656 | WARNING | Undersampling removed all records for 3706 strata in 'species'. Original strata: 6637, kept strata: 2931.
+2026-05-15 21:33:19,735 | INFO | Training set:
+2026-05-15 21:33:19,738 | INFO | Final label counts:
+              label  records
+         background    42800
+Juniperus oxycedrus      428
+2026-05-15 21:33:19,738 | INFO | Validation set:
+2026-05-15 21:33:19,739 | INFO | Final label counts:
+              label  records
+         background    16100
+Juniperus oxycedrus      161
+2026-05-15 21:33:19,740 | INFO | Test set:
+2026-05-15 21:33:19,741 | INFO | Final label counts:
+              label  records
+         background    18900
+Juniperus oxycedrus      189
+2026-05-15 21:33:25,135 | INFO | Training AutoGluon model with 43228 train samples, 16261 validation samples, 19089 test samples, and 64 features
+2026-05-16 00:15:30,407 | INFO | === Train Classification Report ===
+2026-05-16 00:15:30,820 | INFO | 
+                     precision    recall  f1-score   support
+
+Juniperus oxycedrus       0.88      1.00      0.93       428
+         background       1.00      1.00      1.00     42800
+
+           accuracy                           1.00     43228
+          macro avg       0.94      1.00      0.97     43228
+       weighted avg       1.00      1.00      1.00     43228
+
+2026-05-16 00:15:30,820 | INFO | === Validation Classification Report ===
+2026-05-16 00:15:30,954 | INFO | 
+                     precision    recall  f1-score   support
+
+Juniperus oxycedrus       0.34      0.51      0.41       161
+         background       1.00      0.99      0.99     16100
+
+           accuracy                           0.99     16261
+          macro avg       0.67      0.75      0.70     16261
+       weighted avg       0.99      0.99      0.99     16261
+
+2026-05-16 00:15:30,954 | INFO | === Test Classification Report ===
+2026-05-16 00:15:31,139 | INFO | 
+                     precision    recall  f1-score   support
+
+Juniperus oxycedrus       0.30      0.44      0.36       189
+         background       0.99      0.99      0.99     18900
+
+           accuracy                           0.98     19089
+          macro avg       0.65      0.72      0.67     19089
+       weighted avg       0.99      0.98      0.99     19089
+
+2026-05-16 00:15:31,640 | INFO | Saved test confusion matrix figure to Results/Juniperus_oxycedrus/autogluon/test_confusion_matrix.jpg
+2026-05-16 00:15:32,182 | INFO | ==================AutoGluon training completed successfully==================
+
+
+2026-05-16 00:20:35,808 | WARNING | Undersampling removed all records for 2833 strata in 'species'. Original strata: 8624, kept strata: 5791.
+2026-05-16 00:21:58,680 | WARNING | Undersampling removed all records for 2130 strata in 'species'. Original strata: 6672, kept strata: 4542.
+2026-05-16 00:23:20,040 | WARNING | Undersampling removed all records for 2217 strata in 'species'. Original strata: 6637, kept strata: 4420.
+2026-05-16 00:23:20,210 | INFO | Training set:
+2026-05-16 00:23:20,214 | INFO | Final label counts:
+        label  records
+   background   166400
+Juglans regia     1664
+2026-05-16 00:23:20,214 | INFO | Validation set:
+2026-05-16 00:23:20,216 | INFO | Final label counts:
+        label  records
+   background    68500
+Juglans regia      685
+2026-05-16 00:23:20,216 | INFO | Test set:
+2026-05-16 00:23:20,218 | INFO | Final label counts:
+        label  records
+   background    60300
+Juglans regia      603
+2026-05-16 00:23:38,977 | INFO | Training AutoGluon model with 168064 train samples, 69185 validation samples, 60903 test samples, and 64 features
+2026-05-16 03:07:59,678 | INFO | === Train Classification Report ===
+2026-05-16 03:08:01,052 | INFO | 
+               precision    recall  f1-score   support
+
+Juglans regia       0.52      1.00      0.68      1664
+   background       1.00      0.99      1.00    166400
+
+     accuracy                           0.99    168064
+    macro avg       0.76      1.00      0.84    168064
+ weighted avg       1.00      0.99      0.99    168064
+
+2026-05-16 03:08:01,052 | INFO | === Validation Classification Report ===
+2026-05-16 03:08:01,559 | INFO | 
+               precision    recall  f1-score   support
+
+Juglans regia       0.13      0.22      0.16       685
+   background       0.99      0.99      0.99     68500
+
+     accuracy                           0.98     69185
+    macro avg       0.56      0.60      0.58     69185
+ weighted avg       0.98      0.98      0.98     69185
+
+2026-05-16 03:08:01,559 | INFO | === Test Classification Report ===
+2026-05-16 03:08:01,994 | INFO | 
+               precision    recall  f1-score   support
+
+Juglans regia       0.10      0.16      0.12       603
+   background       0.99      0.99      0.99     60300
+
+     accuracy                           0.98     60903
+    macro avg       0.54      0.57      0.55     60903
+ weighted avg       0.98      0.98      0.98     60903
+
+2026-05-16 03:08:02,443 | INFO | Saved test confusion matrix figure to Results/Juglans_regia/autogluon/test_confusion_matrix.jpg
+2026-05-16 03:08:02,608 | INFO | ==================AutoGluon training completed successfully==================
+
+
+2026-05-16 03:12:11,052 | WARNING | Undersampling removed all records for 4510 strata in 'species'. Original strata: 8624, kept strata: 4114.
+2026-05-16 03:13:00,951 | WARNING | Undersampling removed all records for 3931 strata in 'species'. Original strata: 6672, kept strata: 2741.
+2026-05-16 03:13:57,637 | WARNING | Undersampling removed all records for 3586 strata in 'species'. Original strata: 6637, kept strata: 3051.
+2026-05-16 03:13:57,725 | INFO | Training set:
+2026-05-16 03:13:57,728 | INFO | Final label counts:
+        label  records
+   background    47600
+Olea europaea      476
+2026-05-16 03:13:57,728 | INFO | Validation set:
+2026-05-16 03:13:57,729 | INFO | Final label counts:
+        label  records
+   background    14900
+Olea europaea      149
+2026-05-16 03:13:57,730 | INFO | Test set:
+2026-05-16 03:13:57,731 | INFO | Final label counts:
+        label  records
+   background    20500
+Olea europaea      205
+2026-05-16 03:14:02,689 | INFO | Training AutoGluon model with 48076 train samples, 15049 validation samples, 20705 test samples, and 64 features
+2026-05-16 05:57:58,302 | INFO | === Train Classification Report ===
+2026-05-16 05:57:58,738 | INFO | 
+               precision    recall  f1-score   support
+
+Olea europaea       0.80      1.00      0.89       476
+   background       1.00      1.00      1.00     47600
+
+     accuracy                           1.00     48076
+    macro avg       0.90      1.00      0.94     48076
+ weighted avg       1.00      1.00      1.00     48076
+
+2026-05-16 05:57:58,738 | INFO | === Validation Classification Report ===
+2026-05-16 05:57:58,897 | INFO | 
+               precision    recall  f1-score   support
+
+Olea europaea       0.26      0.32      0.29       149
+   background       0.99      0.99      0.99     14900
+
+     accuracy                           0.98     15049
+    macro avg       0.63      0.66      0.64     15049
+ weighted avg       0.99      0.98      0.99     15049
+
+2026-05-16 05:57:58,898 | INFO | === Test Classification Report ===
+2026-05-16 05:57:59,126 | INFO | 
+               precision    recall  f1-score   support
+
+Olea europaea       0.22      0.30      0.25       205
+   background       0.99      0.99      0.99     20500
+
+     accuracy                           0.98     20705
+    macro avg       0.60      0.65      0.62     20705
+ weighted avg       0.99      0.98      0.98     20705
+
+2026-05-16 05:57:59,582 | INFO | Saved test confusion matrix figure to Results/Olea_europaea/autogluon/test_confusion_matrix.jpg
+2026-05-16 05:58:00,127 | INFO | ==================AutoGluon training completed successfully==================
+
+
+2026-05-16 06:02:19,669 | WARNING | Undersampling removed all records for 4423 strata in 'species'. Original strata: 8624, kept strata: 4201.
+2026-05-16 06:03:08,318 | WARNING | Undersampling removed all records for 4005 strata in 'species'. Original strata: 6672, kept strata: 2667.
+2026-05-16 06:04:05,544 | WARNING | Undersampling removed all records for 3570 strata in 'species'. Original strata: 6637, kept strata: 3067.
+2026-05-16 06:04:05,621 | INFO | Training set:
+2026-05-16 06:04:05,624 | INFO | Final label counts:
+             label  records
+        background    51800
+Parietaria judaica      518
+2026-05-16 06:04:05,624 | INFO | Validation set:
+2026-05-16 06:04:05,625 | INFO | Final label counts:
+             label  records
+        background    13800
+Parietaria judaica      138
+2026-05-16 06:04:05,625 | INFO | Test set:
+2026-05-16 06:04:05,627 | INFO | Final label counts:
+             label  records
+        background    21400
+Parietaria judaica      214
+2026-05-16 06:04:11,063 | INFO | Training AutoGluon model with 52318 train samples, 13938 validation samples, 21614 test samples, and 64 features
+2026-05-16 08:44:26,628 | INFO | === Train Classification Report ===
+2026-05-16 08:44:27,036 | INFO | 
+                    precision    recall  f1-score   support
+
+Parietaria judaica       0.55      1.00      0.71       518
+        background       1.00      0.99      1.00     51800
+
+          accuracy                           0.99     52318
+         macro avg       0.78      1.00      0.85     52318
+      weighted avg       1.00      0.99      0.99     52318
+
+2026-05-16 08:44:27,037 | INFO | === Validation Classification Report ===
+2026-05-16 08:44:27,174 | INFO | 
+                    precision    recall  f1-score   support
+
+Parietaria judaica       0.24      0.34      0.28       138
+        background       0.99      0.99      0.99     13800
+
+          accuracy                           0.98     13938
+         macro avg       0.62      0.67      0.64     13938
+      weighted avg       0.99      0.98      0.98     13938
+
+2026-05-16 08:44:27,174 | INFO | === Test Classification Report ===
+2026-05-16 08:44:27,368 | INFO | 
+                    precision    recall  f1-score   support
+
+Parietaria judaica       0.23      0.44      0.30       214
+        background       0.99      0.99      0.99     21400
+
+          accuracy                           0.98     21614
+         macro avg       0.61      0.71      0.65     21614
+      weighted avg       0.99      0.98      0.98     21614
+
+2026-05-16 08:44:27,844 | INFO | Saved test confusion matrix figure to Results/Parietaria_judaica/autogluon/test_confusion_matrix.jpg
+2026-05-16 08:44:27,891 | INFO | ==================AutoGluon training completed successfully==================
+
+
+# 2026.5.14 训练、验证和测试集分别下采样，50倍正样本
+
+2026-05-16 10:50:21,571 | WARNING | Undersampling removed all records for 5486 strata in 'species'. Original strata: 8624, kept strata: 3138.
+2026-05-16 10:50:57,828 | WARNING | Undersampling removed all records for 4544 strata in 'species'. Original strata: 6672, kept strata: 2128.
+2026-05-16 10:51:37,375 | WARNING | Undersampling removed all records for 4354 strata in 'species'. Original strata: 6637, kept strata: 2283.
+2026-05-16 10:51:37,436 | INFO | Training set:
+2026-05-16 10:51:37,440 | INFO | Final label counts:
+              label  records
+         background    21400
+Juniperus oxycedrus      428
+2026-05-16 10:51:37,440 | INFO | Validation set:
+2026-05-16 10:51:37,441 | INFO | Final label counts:
+              label  records
+         background     8050
+Juniperus oxycedrus      161
+2026-05-16 10:51:37,442 | INFO | Test set:
+2026-05-16 10:51:37,443 | INFO | Final label counts:
+              label  records
+         background     9450
+Juniperus oxycedrus      189
+2026-05-16 10:51:39,775 | INFO | Training AutoGluon model with 21828 train samples, 8211 validation samples, 9639 test samples, and 64 features
+2026-05-16 13:35:41,955 | INFO | === Train Classification Report ===
+2026-05-16 13:35:42,146 | INFO | 
+                     precision    recall  f1-score   support
+
+Juniperus oxycedrus       0.83      1.00      0.90       428
+         background       1.00      1.00      1.00     21400
+
+           accuracy                           1.00     21828
+          macro avg       0.91      1.00      0.95     21828
+       weighted avg       1.00      1.00      1.00     21828
+
+2026-05-16 13:35:42,147 | INFO | === Validation Classification Report ===
+2026-05-16 13:35:42,233 | INFO | 
+                     precision    recall  f1-score   support
+
+Juniperus oxycedrus       0.44      0.67      0.53       161
+         background       0.99      0.98      0.99      8050
+
+           accuracy                           0.98      8211
+          macro avg       0.72      0.83      0.76      8211
+       weighted avg       0.98      0.98      0.98      8211
+
+2026-05-16 13:35:42,233 | INFO | === Test Classification Report ===
+2026-05-16 13:35:42,322 | INFO | 
+                     precision    recall  f1-score   support
+
+Juniperus oxycedrus       0.41      0.63      0.50       189
+         background       0.99      0.98      0.99      9450
+
+           accuracy                           0.97      9639
+          macro avg       0.70      0.81      0.74      9639
+       weighted avg       0.98      0.97      0.98      9639
+
+2026-05-16 13:35:42,825 | INFO | Saved test confusion matrix figure to Results/Juniperus_oxycedrus/autogluon/test_confusion_matrix.jpg
+2026-05-16 13:35:43,038 | INFO | ==================AutoGluon training completed successfully==================
+
+
+2026-05-16 13:40:03,332 | WARNING | Undersampling removed all records for 3683 strata in 'species'. Original strata: 8624, kept strata: 4941.
+2026-05-16 13:41:09,843 | WARNING | Undersampling removed all records for 2965 strata in 'species'. Original strata: 6672, kept strata: 3707.
+2026-05-16 13:42:12,168 | WARNING | Undersampling removed all records for 3182 strata in 'species'. Original strata: 6637, kept strata: 3455.
+2026-05-16 13:42:12,252 | INFO | Training set:
+2026-05-16 13:42:12,255 | INFO | Final label counts:
+        label  records
+   background    83200
+Juglans regia     1664
+2026-05-16 13:42:12,255 | INFO | Validation set:
+2026-05-16 13:42:12,256 | INFO | Final label counts:
+        label  records
+   background    34250
+Juglans regia      685
+2026-05-16 13:42:12,257 | INFO | Test set:
+2026-05-16 13:42:12,258 | INFO | Final label counts:
+        label  records
+   background    30150
+Juglans regia      603
+2026-05-16 13:42:21,795 | INFO | Training AutoGluon model with 84864 train samples, 34935 validation samples, 30753 test samples, and 64 features
+2026-05-16 16:23:05,123 | INFO | === Train Classification Report ===
+2026-05-16 16:23:05,877 | INFO | 
+               precision    recall  f1-score   support
+
+Juglans regia       0.57      1.00      0.73      1664
+   background       1.00      0.98      0.99     83200
+
+     accuracy                           0.99     84864
+    macro avg       0.79      0.99      0.86     84864
+ weighted avg       0.99      0.99      0.99     84864
+
+2026-05-16 16:23:05,877 | INFO | === Validation Classification Report ===
+2026-05-16 16:23:06,114 | INFO | 
+               precision    recall  f1-score   support
+
+Juglans regia       0.19      0.32      0.24       685
+   background       0.99      0.97      0.98     34250
+
+     accuracy                           0.96     34935
+    macro avg       0.59      0.65      0.61     34935
+ weighted avg       0.97      0.96      0.97     34935
+
+2026-05-16 16:23:06,115 | INFO | === Test Classification Report ===
+2026-05-16 16:23:06,323 | INFO | 
+               precision    recall  f1-score   support
+
+Juglans regia       0.17      0.26      0.20       603
+   background       0.98      0.97      0.98     30150
+
+     accuracy                           0.96     30753
+    macro avg       0.58      0.62      0.59     30753
+ weighted avg       0.97      0.96      0.96     30753
+
+2026-05-16 16:23:06,663 | INFO | Saved test confusion matrix figure to Results/Juglans_regia/autogluon/test_confusion_matrix.jpg
+2026-05-16 16:23:07,101 | INFO | ==================AutoGluon training completed successfully==================
+
+
+2026-05-16 16:26:48,732 | WARNING | Undersampling removed all records for 5363 strata in 'species'. Original strata: 8624, kept strata: 3261.
+2026-05-16 16:27:24,567 | WARNING | Undersampling removed all records for 4611 strata in 'species'. Original strata: 6672, kept strata: 2061.
+2026-05-16 16:28:06,237 | WARNING | Undersampling removed all records for 4295 strata in 'species'. Original strata: 6637, kept strata: 2342.
+2026-05-16 16:28:06,300 | INFO | Training set:
+2026-05-16 16:28:06,303 | INFO | Final label counts:
+        label  records
+   background    23800
+Olea europaea      476
+2026-05-16 16:28:06,303 | INFO | Validation set:
+2026-05-16 16:28:06,304 | INFO | Final label counts:
+        label  records
+   background     7450
+Olea europaea      149
+2026-05-16 16:28:06,304 | INFO | Test set:
+2026-05-16 16:28:06,305 | INFO | Final label counts:
+        label  records
+   background    10250
+Olea europaea      205
+2026-05-16 16:28:09,019 | INFO | Training AutoGluon model with 24276 train samples, 7599 validation samples, 10455 test samples, and 64 features
+2026-05-16 19:11:46,656 | INFO | === Train Classification Report ===
+2026-05-16 19:11:46,860 | INFO | 
+               precision    recall  f1-score   support
+
+Olea europaea       0.58      1.00      0.74       476
+   background       1.00      0.99      0.99     23800
+
+     accuracy                           0.99     24276
+    macro avg       0.79      0.99      0.87     24276
+ weighted avg       0.99      0.99      0.99     24276
+
+2026-05-16 19:11:46,860 | INFO | === Validation Classification Report ===
+2026-05-16 19:11:46,909 | INFO | 
+               precision    recall  f1-score   support
+
+Olea europaea       0.32      0.60      0.42       149
+   background       0.99      0.97      0.98      7450
+
+     accuracy                           0.97      7599
+    macro avg       0.66      0.79      0.70      7599
+ weighted avg       0.98      0.97      0.97      7599
+
+2026-05-16 19:11:46,910 | INFO | === Test Classification Report ===
+2026-05-16 19:11:46,981 | INFO | 
+               precision    recall  f1-score   support
+
+Olea europaea       0.32      0.63      0.43       205
+   background       0.99      0.97      0.98     10250
+
+     accuracy                           0.97     10455
+    macro avg       0.66      0.80      0.71     10455
+ weighted avg       0.98      0.97      0.97     10455
+
+2026-05-16 19:11:47,288 | INFO | Saved test confusion matrix figure to Results/Olea_europaea/autogluon/test_confusion_matrix.jpg
+2026-05-16 19:11:47,611 | INFO | ==================AutoGluon training completed successfully==================
+
+
+2026-05-16 19:15:30,640 | WARNING | Undersampling removed all records for 5261 strata in 'species'. Original strata: 8624, kept strata: 3363.
+2026-05-16 19:16:05,567 | WARNING | Undersampling removed all records for 4681 strata in 'species'. Original strata: 6672, kept strata: 1991.
+2026-05-16 19:16:48,798 | WARNING | Undersampling removed all records for 4250 strata in 'species'. Original strata: 6637, kept strata: 2387.
+2026-05-16 19:16:48,861 | INFO | Training set:
+2026-05-16 19:16:48,863 | INFO | Final label counts:
+             label  records
+        background    25900
+Parietaria judaica      518
+2026-05-16 19:16:48,864 | INFO | Validation set:
+2026-05-16 19:16:48,865 | INFO | Final label counts:
+             label  records
+        background     6900
+Parietaria judaica      138
+2026-05-16 19:16:48,865 | INFO | Test set:
+2026-05-16 19:16:48,866 | INFO | Final label counts:
+             label  records
+        background    10700
+Parietaria judaica      214
+2026-05-16 19:16:51,723 | INFO | Training AutoGluon model with 26418 train samples, 7038 validation samples, 10914 test samples, and 64 features
+2026-05-16 21:59:37,033 | INFO | === Train Classification Report ===
+2026-05-16 21:59:37,243 | INFO | 
+                    precision    recall  f1-score   support
+
+Parietaria judaica       0.80      1.00      0.89       518
+        background       1.00      0.99      1.00     25900
+
+          accuracy                           1.00     26418
+         macro avg       0.90      1.00      0.94     26418
+      weighted avg       1.00      1.00      1.00     26418
+
+2026-05-16 21:59:37,243 | INFO | === Validation Classification Report ===
+2026-05-16 21:59:37,296 | INFO | 
+                    precision    recall  f1-score   support
+
+Parietaria judaica       0.38      0.36      0.37       138
+        background       0.99      0.99      0.99      6900
+
+          accuracy                           0.98      7038
+         macro avg       0.68      0.68      0.68      7038
+      weighted avg       0.98      0.98      0.98      7038
+
+2026-05-16 21:59:37,297 | INFO | === Test Classification Report ===
+2026-05-16 21:59:37,384 | INFO | 
+                    precision    recall  f1-score   support
+
+Parietaria judaica       0.37      0.50      0.42       214
+        background       0.99      0.98      0.99     10700
+
+          accuracy                           0.97     10914
+         macro avg       0.68      0.74      0.71     10914
+      weighted avg       0.98      0.97      0.98     10914
+
+2026-05-16 21:59:37,694 | INFO | Saved test confusion matrix figure to Results/Parietaria_judaica/autogluon/test_confusion_matrix.jpg
+2026-05-16 21:59:37,751 | INFO | ==================AutoGluon training completed successfully==================
+
+
