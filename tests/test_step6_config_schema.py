@@ -1,50 +1,55 @@
 from __future__ import annotations
 
-import importlib.util
+from functools import partial
 from pathlib import Path
-import sys
+from typing import cast
 
+import ee
+import pandas as pd
 import pytest
 from pydantic import ValidationError
 
-from datapreparation.utils.gee.config import (
+from datapreparation.gee import GEEcrawler
+from datapreparation.gee.config import (
     ColumnConfig,
     RunConfig,
     compute_partition_version,
 )
-from datapreparation.utils.gee.schema import (
-    list_supported_sources,
-    output_columns_for_source,
-    output_columns_for_sources,
-    selectors_for_source,
-    selectors_for_sources,
-    validate_source_names,
-)
 
 
-def _write_parquet_placeholders(input_dir: Path) -> None:
-    input_dir.mkdir(parents=True, exist_ok=True)
-    (input_dir / "global_2020.parquet").touch()
-    (input_dir / "global_2021.parquet").touch()
+def dummy_image_builder(
+    *,
+    region: ee.Geometry,
+    projection: ee.Projection,
+) -> ee.Image:
+    return cast(ee.Image, {"region": region, "projection": projection})
 
 
-def _build_run_config(tmp_path: Path, **overrides: object) -> RunConfig:
-    input_dir = tmp_path / "input"
+def _input_df() -> pd.DataFrame:
+    return pd.DataFrame(
+        {
+            "id": ["p1"],
+            "year": [2023],
+            "decimalLatitude": [10.0],
+            "decimalLongitude": [100.0],
+            "ignored": ["not passed to crawler"],
+        }
+    )
+
+
+def _build_config(tmp_path: Path, **overrides: object) -> RunConfig:
     log_dir = tmp_path / "logs"
-    _write_parquet_placeholders(input_dir)
     log_dir.mkdir(parents=True, exist_ok=True)
 
     config_data: dict[str, object] = {
-        "input_path": input_dir,
-        "parquet_file_pattern": "*.parquet",
+        "image_builder": dummy_image_builder,
+        "crawl_name": "step6_default_v1",
+        "input_df": _input_df(),
         "columns": {
             "index": "id",
-            "year": "year",
             "latitude": "decimalLatitude",
             "longitude": "decimalLongitude",
         },
-        "year_list": (2020, 2021),
-        "source_names": ("GSE", "DEM"),
         "batch_size": 500,
         "max_concurrent_tasks": 4,
         "poll_interval_seconds": 30,
@@ -61,83 +66,14 @@ def _build_run_config(tmp_path: Path, **overrides: object) -> RunConfig:
         "gee_project": "mapping-ee-project",
         "gee_proxy": None,
         "progress_log_path": log_dir / "step6_progress.csv",
+        "log_path": log_dir / "step6.log",
         "poll_transient_retry_limit": 10,
         "poll_transient_backoff_seconds": 5.0,
         "operations_list_limit": 500,
-        "dedup_on_id": True,
+        "dedup_on_index": True,
     }
     config_data.update(overrides)
     return RunConfig.model_validate(config_data)
-
-
-def test_list_supported_sources_matches_step6_design() -> None:
-    assert list_supported_sources() == (
-        "GSE",
-        "LandsatEVI",
-        "LandsatBAI",
-        "DynamicWorld",
-        "DEM",
-    )
-
-
-def test_output_columns_and_selectors_follow_source_schema() -> None:
-    assert output_columns_for_source("DEM") == ("DEM", "SLOPE", "ASPECT")
-    assert output_columns_for_source("GSE")[:3] == ("A00", "A01", "A02")
-    assert output_columns_for_source("GSE")[-1] == "A63"
-    assert selectors_for_source("DynamicWorld") == ["id", "year", "LAND"]
-
-
-def test_multi_source_output_columns_and_selectors_preserve_schema_order() -> None:
-    assert output_columns_for_sources([" GSE ", "DEM"]) == (
-        *(f"A{i:02d}" for i in range(64)),
-        "DEM",
-        "SLOPE",
-        "ASPECT",
-    )
-    assert selectors_for_sources(["DynamicWorld", "LandsatBAI"]) == [
-        "id",
-        "year",
-        "LAND",
-        "BAI",
-    ]
-
-
-def test_multi_source_helpers_reject_duplicate_output_band_names(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    monkeypatch.setattr(
-        "datapreparation.utils.gee.schema.SOURCE_OUTPUT_COLUMNS",
-        {
-            "DEM": ("DEM", "SLOPE", "ASPECT"),
-            "DuplicateDEM": ("DEM",),
-        },
-    )
-
-    with pytest.raises(ValueError, match="duplicate output band names"):
-        output_columns_for_sources(["DEM", "DuplicateDEM"])
-
-    with pytest.raises(ValueError, match="duplicate output band names"):
-        selectors_for_sources(["DEM", "DuplicateDEM"])
-
-
-def test_validate_source_names_preserves_order_and_normalizes_whitespace() -> None:
-    assert validate_source_names([" GSE ", "DEM"]) == ("GSE", "DEM")
-
-
-@pytest.mark.parametrize(
-    "source_names",
-    [
-        (),
-        ("GSE", "GSE"),
-        ("GSE", "missing"),
-        ("",),
-    ],
-)
-def test_validate_source_names_rejects_invalid_lists(
-    source_names: tuple[str, ...],
-) -> None:
-    with pytest.raises(ValueError):
-        validate_source_names(source_names)
 
 
 def test_column_config_requires_distinct_non_empty_names() -> None:
@@ -145,7 +81,6 @@ def test_column_config_requires_distinct_non_empty_names() -> None:
         ColumnConfig.model_validate(
             {
                 "index": "id",
-                "year": "year",
                 "latitude": "id",
                 "longitude": "decimalLongitude",
             }
@@ -155,65 +90,47 @@ def test_column_config_requires_distinct_non_empty_names() -> None:
         ColumnConfig.model_validate(
             {
                 "index": "id",
-                "year": " ",
-                "latitude": "decimalLatitude",
+                "latitude": " ",
                 "longitude": "decimalLongitude",
             }
         )
 
 
-def test_run_config_computes_partition_version_and_normalizes_source_names(
+def test_run_config_validates_external_image_builder_and_crawl_name(
     tmp_path: Path,
 ) -> None:
-    config = _build_run_config(tmp_path, source_names=[" GSE ", "DEM"])
+    config = _build_config(tmp_path, crawl_name="step6.default-1")
 
-    assert config.source_names == ("GSE", "DEM")
+    assert config.image_builder is dummy_image_builder
+    assert config.crawl_name == "step6.default-1"
     assert config.partition_version == compute_partition_version(
+        crawl_name="step6.default-1",
         batch_size=500,
         tile_size_degrees=1.0,
         utm_latitude_min=-80.0,
         utm_latitude_max=84.0,
-        source_names=("GSE", "DEM"),
     )
 
+    with pytest.raises(ValidationError, match="image_builder"):
+        _build_config(tmp_path, image_builder="not-callable")
 
-def test_run_config_partition_version_changes_when_source_tuple_changes(
+    with pytest.raises(ValidationError, match="crawl_name"):
+        _build_config(tmp_path, crawl_name="bad/name")
+
+
+def test_partition_version_uses_crawl_name_and_partition_settings_only(
     tmp_path: Path,
 ) -> None:
-    baseline = _build_run_config(tmp_path, source_names=("GSE", "DEM"))
-    reordered = _build_run_config(tmp_path, source_names=("DEM", "GSE"))
+    baseline = _build_config(tmp_path, input_df=_input_df())
+    df_changed = _input_df()
+    df_changed.loc[0, "id"] = "changed"
+    data_changed = _build_config(tmp_path, input_df=df_changed)
+    crawl_changed = _build_config(tmp_path, crawl_name="step6_default_v2")
+    batch_changed = _build_config(tmp_path, batch_size=1000)
 
-    assert baseline.source_names == ("GSE", "DEM")
-    assert reordered.source_names == ("DEM", "GSE")
-    assert baseline.partition_version != reordered.partition_version
-
-
-def test_run_config_rejects_missing_input_path(tmp_path: Path) -> None:
-    missing_path = tmp_path / "missing_input"
-
-    with pytest.raises(ValidationError, match="input_path"):
-        _build_run_config(tmp_path, input_path=missing_path)
-
-
-def test_run_config_rejects_empty_parquet_matches(tmp_path: Path) -> None:
-    empty_input_dir = tmp_path / "empty_input"
-    empty_input_dir.mkdir(parents=True, exist_ok=True)
-
-    with pytest.raises(ValidationError, match="parquet"):
-        _build_run_config(tmp_path, input_path=empty_input_dir)
-
-
-def test_run_config_rejects_invalid_drive_folder_progress_log_and_proxy(
-    tmp_path: Path,
-) -> None:
-    with pytest.raises(ValidationError, match="drive_folder"):
-        _build_run_config(tmp_path, drive_folder="gee/step6")
-
-    with pytest.raises(ValidationError, match="progress_log_path"):
-        _build_run_config(tmp_path, progress_log_path=tmp_path / "logs" / "step6_progress.txt")
-
-    with pytest.raises(ValidationError, match="gee_proxy"):
-        _build_run_config(tmp_path, gee_proxy="localhost:8080")
+    assert baseline.partition_version == data_changed.partition_version
+    assert baseline.partition_version != crawl_changed.partition_version
+    assert baseline.partition_version != batch_changed.partition_version
 
 
 @pytest.mark.parametrize(
@@ -222,7 +139,7 @@ def test_run_config_rejects_invalid_drive_folder_progress_log_and_proxy(
         ("batch_size", 0),
         ("max_concurrent_tasks", 0),
         ("poll_interval_seconds", 0),
-        ("submit_sleep_seconds", 0),
+        ("submit_sleep_seconds", -1),
         ("retry_budget", -1),
         ("tile_size_degrees", 0.0),
         ("sample_scale", 0),
@@ -234,71 +151,140 @@ def test_run_config_rejects_invalid_drive_folder_progress_log_and_proxy(
         ("poll_transient_backoff_seconds", -1.0),
     ],
 )
-def test_run_config_rejects_non_positive_numeric_settings(
+def test_run_config_rejects_invalid_numeric_settings(
     tmp_path: Path,
     field_name: str,
     value: int | float,
 ) -> None:
     with pytest.raises(ValidationError, match=field_name):
-        _build_run_config(tmp_path, **{field_name: value})
+        _build_config(tmp_path, **{field_name: value})
 
 
-def test_compute_partition_version_changes_when_tile_partition_changes() -> None:
-    baseline = compute_partition_version(
-        batch_size=500,
-        tile_size_degrees=1.0,
-        utm_latitude_min=-80.0,
-        utm_latitude_max=84.0,
-        source_names=("GSE", "DEM"),
+def test_run_config_rejects_bad_dataframe_paths_and_proxy(tmp_path: Path) -> None:
+    with pytest.raises(ValidationError, match="input_df"):
+        _build_config(tmp_path, input_df="not-a-dataframe")
+    with pytest.raises(ValidationError, match="drive_folder"):
+        _build_config(tmp_path, drive_folder="gee/step6")
+
+    with pytest.raises(ValidationError, match="gee_proxy"):
+        _build_config(tmp_path, gee_proxy="localhost:8080")
+
+    with pytest.raises(ValidationError, match="progress_log_path"):
+        _build_config(tmp_path, progress_log_path=tmp_path / "progress.txt")
+
+
+def test_geecrawler_run_builds_config_and_delegates(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    calls: list[RunConfig] = []
+    input_df = _input_df()
+
+    def fake_run_scheduler(config: RunConfig) -> None:
+        calls.append(config)
+
+    monkeypatch.setattr("datapreparation.gee.main.run_scheduler", fake_run_scheduler)
+
+    crawler = GEEcrawler(
+        image_builder=dummy_image_builder,
+        crawl_name="step6_default_v1",
+        input_df=input_df,
+        gee_project="mapping-ee-project",
+        progress_log_path=tmp_path / "logs" / "progress.csv",
+        log_path=tmp_path / "logs" / "step6.log",
     )
-    changed = compute_partition_version(
-        batch_size=500,
-        tile_size_degrees=2.0,
-        utm_latitude_min=-80.0,
-        utm_latitude_max=84.0,
-        source_names=("GSE", "DEM"),
-    )
+    input_df.loc[0, "id"] = "mutated-after-construction"
 
-    assert baseline != changed
+    crawler.run(max_concurrent_tasks=7, tile_scale=8)
 
-
-def test_compute_partition_version_changes_when_batch_size_changes() -> None:
-    baseline = compute_partition_version(
-        batch_size=500,
-        tile_size_degrees=1.0,
-        utm_latitude_min=-80.0,
-        utm_latitude_max=84.0,
-        source_names=("GSE", "DEM"),
-    )
-    changed = compute_partition_version(
-        batch_size=1000,
-        tile_size_degrees=1.0,
-        utm_latitude_min=-80.0,
-        utm_latitude_max=84.0,
-        source_names=("GSE", "DEM"),
-    )
-
-    assert baseline != changed
+    assert len(calls) == 1
+    config = calls[0]
+    assert config.crawl_name == "step6_default_v1"
+    assert not hasattr(config, "year_list")
+    assert config.max_concurrent_tasks == 7
+    assert config.tile_scale == 8
+    assert config.poll_interval_seconds == 60
+    assert config.submit_sleep_seconds == 1
+    assert config.retry_budget == 3
+    assert config.export_priority == 100
+    assert config.poll_transient_retry_limit == 10
+    assert config.poll_transient_backoff_seconds == 5.0
+    assert config.operations_list_limit == 500
+    assert config.input_df.loc[0, "id"] == "p1"
+    assert list(config.input_df.columns) == [
+        "id",
+        "decimalLatitude",
+        "decimalLongitude",
+    ]
 
 
-def test_step6_entrypoint_defaults_use_real_gbif_input_and_dot_log_progress() -> None:
-    module_path = Path(__file__).resolve().parents[1] / "datapreparation" / "step6_fetch_GEE.py"
-    spec = importlib.util.spec_from_file_location("step6_fetch_GEE", module_path)
-    assert spec is not None and spec.loader is not None
-    module = importlib.util.module_from_spec(spec)
-    sys.path.insert(0, str(module_path.parent))
-    try:
-        spec.loader.exec_module(module)
-    finally:
-        sys.path.pop(0)
+def test_geecrawler_constructor_rejects_bad_input_df(tmp_path: Path) -> None:
+    with pytest.raises(ValueError, match="input_df"):
+        GEEcrawler(
+            image_builder=dummy_image_builder,
+            crawl_name="step6_default_v1",
+            input_df=cast(pd.DataFrame, "not-a-dataframe"),
+            gee_project="mapping-ee-project",
+            progress_log_path=tmp_path / "logs" / "progress.csv",
+            log_path=tmp_path / "logs" / "step6.log",
+        )
 
-    assert module.STEP6_USER_CONSTANTS["input_path"] == (
-        module.PROJECT_ROOT / "data" / "GBIF_format"
-    )
-    assert module.STEP6_USER_CONSTANTS["dedup_on_id"] is True
-    assert module.STEP6_LOG_PATH == (
-        module.PROJECT_ROOT / "data" / ".logs" / "step6.log"
-    )
-    assert module.PROGRESS_LOG_PATH == (
-        module.PROJECT_ROOT / "data" / ".logs" / "step6_progress.csv"
-    )
+    with pytest.raises(ValueError, match="decimalLongitude"):
+        GEEcrawler(
+            image_builder=dummy_image_builder,
+            crawl_name="step6_default_v1",
+            input_df=pd.DataFrame({"id": ["p1"], "decimalLatitude": [10.0]}),
+            gee_project="mapping-ee-project",
+            progress_log_path=tmp_path / "logs" / "progress.csv",
+            log_path=tmp_path / "logs" / "step6.log",
+        )
+
+
+def test_step6_script_builds_crawler_from_project_constants(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from datapreparation import step6_fetch_GEE as step6
+
+    input_dir = tmp_path / "input"
+    input_dir.mkdir()
+    _input_df().to_parquet(input_dir / "global_2023.parquet", index=False)
+    log_path = tmp_path / "logs" / "step6.log"
+    progress_path = tmp_path / "logs" / "step6_progress.csv"
+    monkeypatch.setattr(step6, "INPUT_DIR", input_dir)
+    monkeypatch.setattr(step6, "IMAGE_YEAR", 2023)
+    monkeypatch.setattr(step6, "GEE_PROJECT", "mapping-ee-project")
+    monkeypatch.setattr(step6, "LOG_PATH", log_path)
+    monkeypatch.setattr(step6, "PROGRESS_PATH", progress_path)
+    monkeypatch.setattr(step6, "CRAWL_NAME", "step6_test_v1")
+    monkeypatch.setattr(step6, "MAX_CONCURRENT_TASKS", 3)
+    monkeypatch.setattr(step6, "TILE_SCALE", 6)
+
+    calls: list[RunConfig] = []
+
+    def fake_run_scheduler(config: RunConfig) -> None:
+        calls.append(config)
+
+    monkeypatch.setattr("datapreparation.gee.main.run_scheduler", fake_run_scheduler)
+
+    assert not hasattr(step6, "STEP6_USER_CONSTANTS")
+    assert not hasattr(step6, "build_crawler")
+
+    step6.main()
+
+    assert len(calls) == 1
+    assert calls[0].crawl_name == "step6_test_v1"
+    assert isinstance(calls[0].image_builder, partial)
+    assert calls[0].image_builder.func is step6.build_step6_image
+    assert calls[0].image_builder.keywords == {"year": 2023}
+    assert calls[0].progress_log_path == progress_path
+    assert calls[0].log_path == log_path
+    assert calls[0].max_concurrent_tasks == 3
+    assert calls[0].tile_scale == 6
+    assert calls[0].input_df.to_dict("records") == [
+        {
+            "id": "p1",
+            "decimalLatitude": 10.0,
+            "decimalLongitude": 100.0,
+        }
+    ]
