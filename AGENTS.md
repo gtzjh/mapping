@@ -34,6 +34,46 @@
 6. The top comment block should help a new maintainer understand and run the module quickly, and should avoid long background explanations.
 7. After modifying any module under `datapreparation/`, always re-check the top Chinese comment block and update it if needed so that it remains consistent with the module's actual functionality, processing flow, inputs, outputs, configurable parameters, and important notes.
 
+## Step6 / GEE Development Workflow
+
+These rules apply only when a change touches one or more of the following targets:
+
+- `datapreparation/gee/`
+- `datapreparation/step6_fetch_GEE.py`
+- `datapreparation/step6_gee_sources.py`
+
+They do not apply to unrelated modules, including later pipeline steps.
+
+For Step6 / GEE changes, follow this required sequence:
+
+1. Before proposing or editing code, read `step6_readme.md`. Treat it as the development and usage guide for Step6 / GEE, including the current architecture, public contracts, goals, and historical change notes.
+2. Discuss the change with the user first. Use the `brainstorming` skill to analyze the request, and ask clarifying questions one at a time until the requirement, constraints, and success criteria are clear. Expect that the initial request may omit important details.
+3. After the requirement is clear, restate it as a concise requirement summary and ask the user to review it. If the user does not approve, keep iterating through clarification and summary until the user accepts the direction.
+4. After the user approves the requirement summary, distill the change plan into a Step6 / GEE change note and write it into `step6_readme.md` under a new level-1 heading with the current date and time, for example:
+
+   ```markdown
+   # 2026.5.20 17:00 改动
+   ```
+
+5. The `step6_readme.md` change note should focus on:
+   - the purpose of the change;
+   - the APIs that need to change and why;
+   - the tests that need to change or be added and why;
+   - how the accepted change differs from the previous plan, architecture, or documented behavior.
+
+   The change note does not need to include the exact code patch.
+6. After updating `step6_readme.md`, ask the user to review that document update. If the user does not approve it, revise `step6_readme.md` until the user approves.
+7. After the user approves the `step6_readme.md` update, use the Superpowers planning workflow to write the detailed implementation plan. This plan should include concrete code-level changes, but it does not need another user review before execution.
+8. Use subagents to execute the approved implementation plan when the environment supports subagents. If subagents are unavailable, state that clearly and have the main agent execute the same plan.
+9. After the implementation is complete, run verification until it passes. At minimum, Step6 / GEE Python verification must include relevant `pytest`, `mypy`, and `ruff` checks, all run with `conda run -n mapping`.
+10. After writing the `step6_readme.md` change note, ask the user whether to run a long real execution test of at least 30 minutes. If the user agrees, run:
+
+    ```bash
+    conda run -n mapping python datapreparation/step6_fetch_GEE.py
+    ```
+
+    If the user declines the long execution test, run only the required `pytest`, `mypy`, and `ruff` verification for the change.
+
 ## Execution Preferences
 
 - When adding or modifying a `datapreparation/` module, organize the top Chinese module comment and module-level parameter section before implementing the main logic.

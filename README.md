@@ -87,14 +87,23 @@ python datapreparation/step5_format.py
 
 - 脚本：`step6_fetch_GEE.py`
 - 输入：`data/GBIF_format/*.parquet`（默认）
-- 输出：`data/GEE/*.parquet`
-- 进度：`data/.logs/step6_fetch_GSE_progress.csv`（文件名保留了历史命名）
+- 输出：Google Drive 中 `gee_step6/<chunk_id>_r<retry>.csv`（默认）
+- 进度：`data/.logs/step6_progress.csv`
+- 日志：`data/.logs/step6.log`
 
 运行：
 
 ```bash
 python datapreparation/step6_fetch_GEE.py
 ```
+
+Step6 现在由通用 crawler 和项目级影像构建函数组成：
+
+- 通用接口：`from datapreparation.gee import GEEcrawler`
+- 项目影像构建：`datapreparation/step6_gee_sources.py::build_step6_image`
+- 入口脚本：`datapreparation/step6_fetch_GEE.py`
+
+`GEEcrawler` 只负责读取点位、切块、提交 Drive export、轮询任务、失败重试和 progress 记录；Earth Engine 数据源选择、band 命名和 image 组合全部由外部 `image_builder(year, region, projection)` 负责。修改 source 逻辑或输出 band 时，请同步更换 `crawl_name`，或使用新的 progress 日志，避免旧进度与新导出契约混用。
 
 ### Step7: GEE 结果质量筛选与合并
 
