@@ -7,7 +7,7 @@
    - family：目标科→科名，其余→background
 3. 使用空间隔离策略划分初始训练/测试集，并从初始测试集生成非 iNaturalist、
    iNaturalist 和城市测试集
-4. 仅基于初始训练集中的 iNaturalist 数据划分训练/验证集，并只对训练集负样本下采样
+4. 仅基于初始训练集中的 iNaturalist 数据划分训练/验证集，并对最终各数据集负样本按网格稀疏化
 5. 最终输出仅保留特征列（A00-A63）和标签列
 """
 
@@ -43,6 +43,7 @@ SPECIES_COLUMN = "species"
 GENUS_COLUMN = "genus"
 FAMILY_COLUMN = "family"
 LABEL_COLUMN = "label"
+GRID_ID_COLUMN = "grid_id"
 LATITUDE_COLUMN = "decimalLatitude"
 LONGITUDE_COLUMN = "decimalLongitude"
 DATASETKEY_COLUMN = "datasetKey"
@@ -68,8 +69,8 @@ OUTPUT_COLUMNS = (
 
 # 目标分类级别
 TARGET_LEVEL_SPECIES = SPECIES_COLUMN  # 与 species 列同名
-TARGET_LEVEL_GENUS = GENUS_COLUMN      # 与 genus 列同名
-TARGET_LEVEL_FAMILY = FAMILY_COLUMN    # 与 family 列同名
+TARGET_LEVEL_GENUS = GENUS_COLUMN  # 与 genus 列同名
+TARGET_LEVEL_FAMILY = FAMILY_COLUMN  # 与 family 列同名
 
 # 负样本统一标签
 BACKGROUND_LABEL = "background"
@@ -107,7 +108,8 @@ def validate(
     # 全空 bbox 等价于不做经纬度筛选。
     normalized_bounding_box: dict[str, float | None] | None = bounding_box
     if bounding_box is not None and all(
-        bounding_box.get(key) is None for key in ("lon_min", "lon_max", "lat_min", "lat_max")
+        bounding_box.get(key) is None
+        for key in ("lon_min", "lon_max", "lat_min", "lat_max")
     ):
         normalized_bounding_box = None
 
@@ -120,13 +122,18 @@ def validate(
         normalized_bounding_box,
     )
 
+
 def _normalize_string_values(
     value: str | list[str] | tuple[str, ...] | set[str] | None,
 ) -> tuple[str, ...] | None:
     """把字符串筛选条件统一转成去重 tuple。"""
     if value is None:
         return None
-    seq = (value,) if isinstance(value, str) else (sorted(value) if isinstance(value, set) else value)
+    seq = (
+        (value,)
+        if isinstance(value, str)
+        else (sorted(value) if isinstance(value, set) else value)
+    )
     return tuple(dict.fromkeys(item.strip() for item in seq if item.strip()))
 
 
@@ -232,7 +239,11 @@ def create_y_label(
         增加了 ``label`` 列且只保留训练所需列的数据框。
     """
 
-    if target_level not in (TARGET_LEVEL_SPECIES, TARGET_LEVEL_GENUS, TARGET_LEVEL_FAMILY):
+    if target_level not in (
+        TARGET_LEVEL_SPECIES,
+        TARGET_LEVEL_GENUS,
+        TARGET_LEVEL_FAMILY,
+    ):
         raise ValueError("target_level must be 'species', 'genus', or 'family'.")
     normalized_target_taxon = _normalize_string_values(target_taxon)
     if not normalized_target_taxon:
@@ -256,52 +267,41 @@ def create_y_label(
     return output
 
 
-def subsample_negatives(
+def sparse_negatives_by_grid(
     dataset: pd.DataFrame,
     *,
     label_col: str,
     target_taxon: tuple[str, ...],
-    stratified_col: str,
-    negative_sample_multiplier: int | float = 5,
-    min_records: int = 1000,
+    group_id_col: str,
+    keep_records_per_group: int = 1000,
 ) -> pd.DataFrame:
-    """对负样本按指定列进行分层下采样。
+    """对数据集负样本按空间网格进行稀疏化。
 
-    以 label_col 中是否属于 target_taxon 区分正负样本，负样本整体按
-    stratified_col 做分层随机下采样，目标数量为正类数量乘以
-    negative_sample_multiplier。
+    以 label_col 中是否属于 target_taxon 区分正负样本，正样本全部保留，
+    负样本按 group_id_col 分组并限制每组最多保留 keep_records_per_group 条。
 
     Args:
         dataset: 已含 label_col 的数据框。
         label_col: 标签列名。
         target_taxon: 目标分类名称，用于从 label_col 中识别正样本记录。
-        stratified_col: 对负样本进行分层采样时依据的列。
-        negative_sample_multiplier: 负样本目标数 = 正类数 × 该倍数。
-        min_records: 记录数量低于该值的类别将被丢弃
+        group_id_col: 对负样本进行网格稀疏化时依据的分组列。
+        keep_records_per_group: 每个空间网格最多保留的负样本记录数。
 
     Returns:
-        下采样后的数据框，索引与原始输入保持一致。
+        稀疏化后的数据框，索引与原始输入保持一致。
     """
 
     target_mask = dataset[label_col].isin(target_taxon)
     target_records = dataset.loc[target_mask]
     negative_records = dataset.loc[~target_mask]
 
-    # 构建采样器
-    sampler = Sampler(
-        dataset=negative_records,
-        stratified_col=stratified_col,
-    )
-    # 选择采样方式
-    # 把负样本分层下采样到指定记录数量
-    sampled_negatives = sampler.stratified_subsample(
-      target_num=int(len(target_records) * negative_sample_multiplier)
+    # 正样本全部保留，只限制每个网格中的负样本数量。
+    sampled_negatives = Sampler(dataset=negative_records).sparse_by_group(
+        keep_records=keep_records_per_group,
+        group_id_col=group_id_col,
     )
 
-    # 把低于指定阈值的类别全部丢掉
-    # sampled_negatives = sampler.drop_sparse_subsample(min_records=min_records)
-
-    return pd.concat([target_records, sampled_negatives]).sort_index()
+    return pd.concat([target_records, sampled_negatives]).sort_index().copy()
 
 
 def log_description(
@@ -325,8 +325,7 @@ def load_dataset(
     *,
     target_level: TargetLevel,
     target_taxon: str | list[str] | tuple[str, ...],
-    negative_sample_multiplier: int | float = 5,
-    # min_records: int = 1000,
+    negative_keep_records_per_grid: int = 1000,
     grid_step: float = 0.1,
 ) -> tuple[pd.DataFrame, pd.DataFrame, pd.DataFrame, pd.DataFrame, pd.DataFrame]:
     """加载并组装 model0 训练数据。
@@ -338,8 +337,7 @@ def load_dataset(
         bounding_box: 可选经纬度范围筛选。
         target_level: 标签粒度，必须显式指定为 ``species``、``genus`` 或 ``family``。
         target_taxon: 目标学名，支持单个字符串、字符串列表或字符串元组。
-        negative_sample_multiplier: 负样本目标数 = 正类数 × 该倍数，默认为 3。
-        min_records: 下采样时，记录数量低于该值的类别将被丢弃
+        negative_keep_records_per_grid: 每个空间网格最多保留的负样本记录数，默认为 1000。
         grid_step: 空间划分时使用的方形经纬度网格边长，默认为 0.1 度。
 
     Returns:
@@ -393,6 +391,7 @@ def load_dataset(
         lat_step=grid_step,
         test_size=0.2,
         label_col=LABEL_COLUMN,
+        keep_grid_id=True,
     )
 
     # 从初始测试集中生成三个评估视图，城市测试集可与来源测试集重叠。
@@ -422,13 +421,49 @@ def load_dataset(
         label_col=LABEL_COLUMN,
     )
 
-    # 对训练集下采样
-    train_data = subsample_negatives(
+    # 对训练集负样本按空间网格稀疏化。
+    train_data = sparse_negatives_by_grid(
         train_data,
         label_col=LABEL_COLUMN,
         target_taxon=target_taxon,
-        stratified_col=target_level,
-        negative_sample_multiplier=negative_sample_multiplier,
+        group_id_col=GRID_ID_COLUMN,
+        keep_records_per_group=negative_keep_records_per_grid,
+    )
+
+    # 对验证集负样本按空间网格稀疏化。
+    val_data = sparse_negatives_by_grid(
+        val_data,
+        label_col=LABEL_COLUMN,
+        target_taxon=target_taxon,
+        group_id_col=GRID_ID_COLUMN,
+        keep_records_per_group=negative_keep_records_per_grid,
+    )
+
+    # 对非iNaturalist测试集负样本按空间网格稀疏化。
+    test_non_inaturalist_data = sparse_negatives_by_grid(
+        test_non_inaturalist_data,
+        label_col=LABEL_COLUMN,
+        target_taxon=target_taxon,
+        group_id_col=GRID_ID_COLUMN,
+        keep_records_per_group=negative_keep_records_per_grid,
+    )
+
+    # 对iNaturalist测试集负样本按空间网格稀疏化。
+    test_inaturalist_data = sparse_negatives_by_grid(
+        test_inaturalist_data,
+        label_col=LABEL_COLUMN,
+        target_taxon=target_taxon,
+        group_id_col=GRID_ID_COLUMN,
+        keep_records_per_group=negative_keep_records_per_grid,
+    )
+
+    # 对城市测试集负样本按空间网格稀疏化。
+    test_urban_data = sparse_negatives_by_grid(
+        test_urban_data,
+        label_col=LABEL_COLUMN,
+        target_taxon=target_taxon,
+        group_id_col=GRID_ID_COLUMN,
+        keep_records_per_group=negative_keep_records_per_grid,
     )
 
     # 描述性统计
@@ -475,4 +510,5 @@ if __name__ == "__main__":
         bounding_box=_BOUNDING_BOX,
         target_level=_level,
         target_taxon=taxon_tuple,
+        negative_keep_records_per_grid=5,
     )

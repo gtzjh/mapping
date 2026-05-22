@@ -26,7 +26,7 @@ DATASET_PATH = Path("data/GBIF_after_GEE/")  # 训练数据目录，需包含 pa
 YEAR = (2024,)                               # 年份筛选，None 表示不限制
 CONTINENT = ("Europe",)                      # 大洲筛选，None 表示不限制
 Y_NAME = "label"                             # 标签列名
-NEGATIVE_SAMPLE_MULTIPLIER = 10              # 负样本目标数 = 正类数 × 该倍数
+NEGATIVE_KEEP_RECORDS_PER_GRID = 1000        # 每个空间网格最多保留的负样本记录数
 GRID_STEP = 0.1                              # 按网格划分时的网格边长（单位：度）
 BOUNDING_BOX: dict[str, float | None] = {    # 经纬度边界框筛选，None 表示不限制该方向
     "lon_min": -10.0,
@@ -55,7 +55,7 @@ def main() -> None:
             bounding_box=BOUNDING_BOX,
             target_level=TARGET_LEVEL,
             target_taxon=i,
-            negative_sample_multiplier=NEGATIVE_SAMPLE_MULTIPLIER,
+            negative_keep_records_per_grid=NEGATIVE_KEEP_RECORDS_PER_GRID,
             grid_step=GRID_STEP,
         )
 
