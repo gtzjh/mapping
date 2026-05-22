@@ -15,6 +15,7 @@ from datapreparation.gee.config import (
     RunConfig,
     compute_partition_version,
 )
+from datapreparation.gee import input as gee_input
 
 
 def dummy_image_builder(
@@ -34,7 +35,7 @@ def _input_df() -> pd.DataFrame:
             "decimalLongitude": [100.0],
             "ignored": ["not passed to crawler"],
         }
-    )
+    ).set_index("id")
 
 
 def _build_config(tmp_path: Path, **overrides: object) -> RunConfig:
@@ -43,10 +44,8 @@ def _build_config(tmp_path: Path, **overrides: object) -> RunConfig:
 
     config_data: dict[str, object] = {
         "image_builder": dummy_image_builder,
-        "crawl_name": "step6_default_v1",
         "input_df": _input_df(),
         "columns": {
-            "index": "id",
             "latitude": "decimalLatitude",
             "longitude": "decimalLongitude",
         },
@@ -70,7 +69,6 @@ def _build_config(tmp_path: Path, **overrides: object) -> RunConfig:
         "poll_transient_retry_limit": 10,
         "poll_transient_backoff_seconds": 5.0,
         "operations_list_limit": 500,
-        "dedup_on_index": True,
     }
     config_data.update(overrides)
     return RunConfig.model_validate(config_data)
@@ -80,31 +78,28 @@ def test_column_config_requires_distinct_non_empty_names() -> None:
     with pytest.raises(ValidationError, match="distinct"):
         ColumnConfig.model_validate(
             {
-                "index": "id",
-                "latitude": "id",
-                "longitude": "decimalLongitude",
+                "latitude": "decimalLatitude",
+                "longitude": "decimalLatitude",
             }
         )
 
     with pytest.raises(ValidationError, match="non-empty"):
         ColumnConfig.model_validate(
             {
-                "index": "id",
                 "latitude": " ",
                 "longitude": "decimalLongitude",
             }
         )
 
 
-def test_run_config_validates_external_image_builder_and_crawl_name(
+def test_run_config_validates_external_image_builder(
     tmp_path: Path,
 ) -> None:
-    config = _build_config(tmp_path, crawl_name="step6.default-1")
+    config = _build_config(tmp_path)
 
     assert config.image_builder is dummy_image_builder
-    assert config.crawl_name == "step6.default-1"
+    assert not hasattr(config, "run_salt")
     assert config.partition_version == compute_partition_version(
-        crawl_name="step6.default-1",
         batch_size=500,
         tile_size_degrees=1.0,
         utm_latitude_min=-80.0,
@@ -114,22 +109,17 @@ def test_run_config_validates_external_image_builder_and_crawl_name(
     with pytest.raises(ValidationError, match="image_builder"):
         _build_config(tmp_path, image_builder="not-callable")
 
-    with pytest.raises(ValidationError, match="crawl_name"):
-        _build_config(tmp_path, crawl_name="bad/name")
 
-
-def test_partition_version_uses_crawl_name_and_partition_settings_only(
+def test_partition_version_uses_partition_settings_only(
     tmp_path: Path,
 ) -> None:
     baseline = _build_config(tmp_path, input_df=_input_df())
     df_changed = _input_df()
-    df_changed.loc[0, "id"] = "changed"
+    df_changed.index = pd.Index(["changed"], name="id")
     data_changed = _build_config(tmp_path, input_df=df_changed)
-    crawl_changed = _build_config(tmp_path, crawl_name="step6_default_v2")
     batch_changed = _build_config(tmp_path, batch_size=1000)
 
     assert baseline.partition_version == data_changed.partition_version
-    assert baseline.partition_version != crawl_changed.partition_version
     assert baseline.partition_version != batch_changed.partition_version
 
 
@@ -187,19 +177,19 @@ def test_geecrawler_run_builds_config_and_delegates(
 
     crawler = GEEcrawler(
         image_builder=dummy_image_builder,
-        crawl_name="step6_default_v1",
         input_df=input_df,
         gee_project="mapping-ee-project",
         progress_log_path=tmp_path / "logs" / "progress.csv",
         log_path=tmp_path / "logs" / "step6.log",
     )
-    input_df.loc[0, "id"] = "mutated-after-construction"
+    input_df.index = pd.Index(["mutated-after-construction"], name="id")
 
     crawler.run(max_concurrent_tasks=7, tile_scale=8)
 
     assert len(calls) == 1
     config = calls[0]
-    assert config.crawl_name == "step6_default_v1"
+    assert not hasattr(config, "crawl_name")
+    assert not hasattr(config, "run_salt")
     assert not hasattr(config, "year_list")
     assert config.max_concurrent_tasks == 7
     assert config.tile_scale == 8
@@ -210,7 +200,7 @@ def test_geecrawler_run_builds_config_and_delegates(
     assert config.poll_transient_retry_limit == 10
     assert config.poll_transient_backoff_seconds == 5.0
     assert config.operations_list_limit == 500
-    assert config.input_df.loc[0, "id"] == "p1"
+    assert config.input_df.iloc[0]["id"] == "p1"
     assert list(config.input_df.columns) == [
         "id",
         "decimalLatitude",
@@ -218,11 +208,33 @@ def test_geecrawler_run_builds_config_and_delegates(
     ]
 
 
+def test_geecrawler_saved_input_remains_cleanable_after_constructor_copy(
+    tmp_path: Path,
+) -> None:
+    crawler = GEEcrawler(
+        image_builder=dummy_image_builder,
+        input_df=_input_df(),
+        gee_project="mapping-ee-project",
+        progress_log_path=tmp_path / "logs" / "progress.csv",
+        log_path=tmp_path / "logs" / "step6.log",
+    )
+
+    config = crawler._build_run_config(max_concurrent_tasks=1, tile_scale=4)
+    points_df = gee_input.clean_input_points(config.input_df, config)
+
+    assert points_df.to_dict("records") == [
+        {
+            "id": "p1",
+            "decimalLatitude": 10.0,
+            "decimalLongitude": 100.0,
+        }
+    ]
+
+
 def test_geecrawler_constructor_rejects_bad_input_df(tmp_path: Path) -> None:
     with pytest.raises(ValueError, match="input_df"):
         GEEcrawler(
             image_builder=dummy_image_builder,
-            crawl_name="step6_default_v1",
             input_df=cast(pd.DataFrame, "not-a-dataframe"),
             gee_project="mapping-ee-project",
             progress_log_path=tmp_path / "logs" / "progress.csv",
@@ -232,8 +244,27 @@ def test_geecrawler_constructor_rejects_bad_input_df(tmp_path: Path) -> None:
     with pytest.raises(ValueError, match="decimalLongitude"):
         GEEcrawler(
             image_builder=dummy_image_builder,
-            crawl_name="step6_default_v1",
-            input_df=pd.DataFrame({"id": ["p1"], "decimalLatitude": [10.0]}),
+            input_df=pd.DataFrame(
+                {"decimalLatitude": [10.0]},
+                index=pd.Index(["p1"], name="id"),
+            ),
+            gee_project="mapping-ee-project",
+            progress_log_path=tmp_path / "logs" / "progress.csv",
+            log_path=tmp_path / "logs" / "step6.log",
+        )
+
+
+def test_geecrawler_constructor_requires_named_index(tmp_path: Path) -> None:
+    with pytest.raises(ValueError, match="index must have a non-empty name"):
+        GEEcrawler(
+            image_builder=dummy_image_builder,
+            input_df=pd.DataFrame(
+                {
+                    "decimalLatitude": [10.0],
+                    "decimalLongitude": [100.0],
+                },
+                index=pd.Index(["p1"]),
+            ),
             gee_project="mapping-ee-project",
             progress_log_path=tmp_path / "logs" / "progress.csv",
             log_path=tmp_path / "logs" / "step6.log",
@@ -245,10 +276,13 @@ def test_step6_script_builds_crawler_from_project_constants(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     from datapreparation import step6_fetch_GEE as step6
+    from datapreparation.gee._logging import Step6LoggerManager
 
     input_dir = tmp_path / "input"
     input_dir.mkdir()
-    _input_df().to_parquet(input_dir / "global_2023.parquet", index=False)
+    _input_df().reset_index().to_parquet(
+        input_dir / "global_2023.parquet", index=False
+    )
     log_path = tmp_path / "logs" / "step6.log"
     progress_path = tmp_path / "logs" / "step6_progress.csv"
     monkeypatch.setattr(step6, "INPUT_DIR", input_dir)
@@ -256,7 +290,6 @@ def test_step6_script_builds_crawler_from_project_constants(
     monkeypatch.setattr(step6, "GEE_PROJECT", "mapping-ee-project")
     monkeypatch.setattr(step6, "LOG_PATH", log_path)
     monkeypatch.setattr(step6, "PROGRESS_PATH", progress_path)
-    monkeypatch.setattr(step6, "CRAWL_NAME", "step6_test_v1")
     monkeypatch.setattr(step6, "MAX_CONCURRENT_TASKS", 3)
     monkeypatch.setattr(step6, "TILE_SCALE", 6)
 
@@ -270,21 +303,26 @@ def test_step6_script_builds_crawler_from_project_constants(
     assert not hasattr(step6, "STEP6_USER_CONSTANTS")
     assert not hasattr(step6, "build_crawler")
 
-    step6.main()
+    try:
+        step6.main()
 
-    assert len(calls) == 1
-    assert calls[0].crawl_name == "step6_test_v1"
-    assert isinstance(calls[0].image_builder, partial)
-    assert calls[0].image_builder.func is step6.build_step6_image
-    assert calls[0].image_builder.keywords == {"year": 2023}
-    assert calls[0].progress_log_path == progress_path
-    assert calls[0].log_path == log_path
-    assert calls[0].max_concurrent_tasks == 3
-    assert calls[0].tile_scale == 6
-    assert calls[0].input_df.to_dict("records") == [
-        {
-            "id": "p1",
-            "decimalLatitude": 10.0,
-            "decimalLongitude": 100.0,
-        }
-    ]
+        assert len(calls) == 1
+        assert not hasattr(calls[0], "crawl_name")
+        assert not hasattr(calls[0], "run_salt")
+        assert isinstance(calls[0].image_builder, partial)
+        assert calls[0].image_builder.func is step6.build_step6_image
+        assert calls[0].image_builder.keywords == {"year": 2023}
+        assert calls[0].progress_log_path == progress_path
+        assert calls[0].log_path == log_path
+        assert calls[0].max_concurrent_tasks == 3
+        assert calls[0].tile_scale == 6
+        assert calls[0].input_df.to_dict("records") == [
+            {
+                "id": "p1",
+                "decimalLatitude": 10.0,
+                "decimalLongitude": 100.0,
+            }
+        ]
+        assert "status=program_start" in log_path.read_text(encoding="utf-8")
+    finally:
+        Step6LoggerManager().teardown()

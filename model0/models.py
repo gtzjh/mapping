@@ -1,16 +1,22 @@
 from __future__ import annotations
 
 import logging
+from collections.abc import Hashable
 from pathlib import Path
-from typing import Sequence
+from typing import Mapping, Sequence
 
 import matplotlib.pyplot as plt
 import pandas as pd
-from autogluon.tabular import TabularPredictor
-from sklearn.metrics import ConfusionMatrixDisplay, classification_report, confusion_matrix
+from autogluon.tabular import TabularPredictor  # type: ignore[import-not-found]
+from sklearn.metrics import (  # type: ignore[import-untyped]
+    ConfusionMatrixDisplay,
+    classification_report,
+    confusion_matrix,
+)
 
 
 logger = logging.getLogger(__name__)
+BACKGROUND_LABEL = "background"
 if not logging.getLogger().handlers:
     logging.basicConfig(
         level=logging.INFO,
@@ -41,29 +47,71 @@ def log_classification_evaluation(
     if confusion_matrix_figure_path is None:
         return
 
-    evaluation_labels = class_labels if class_labels is not None else sorted(y_true.unique())
-    evaluated_confusion_matrix = confusion_matrix(y_true, y_pred, labels=evaluation_labels)
+    evaluation_labels = (
+        class_labels if class_labels is not None else sorted(y_true.unique())
+    )
+    evaluated_confusion_matrix = confusion_matrix(
+        y_true, y_pred, labels=evaluation_labels
+    )
 
     confusion_matrix_display = ConfusionMatrixDisplay(
         confusion_matrix=evaluated_confusion_matrix,
         display_labels=evaluation_labels,
     )
     figure, axis = plt.subplots(figsize=(8, 8))
-    confusion_matrix_display.plot(ax=axis, cmap="Blues", xticks_rotation=45, colorbar=False)
+    confusion_matrix_display.plot(
+        ax=axis, cmap="Blues", xticks_rotation=45, colorbar=False
+    )
     figure.tight_layout()
     figure.savefig(confusion_matrix_figure_path, dpi=300, bbox_inches="tight")
     plt.close(figure)
-    logger.info(f"Saved {split_name.lower()} confusion matrix figure to {confusion_matrix_figure_path}")
+    logger.info(
+        f"Saved {split_name.lower()} confusion matrix figure to {confusion_matrix_figure_path}"
+    )
+
+
+def should_skip_test_evaluation(
+    data_test: pd.DataFrame,
+    *,
+    split_name: str,
+    y_name: str,
+    background_label: str = BACKGROUND_LABEL,
+) -> bool:
+    """Return whether a test split should be skipped before prediction."""
+    if y_name not in data_test.columns:
+        raise ValueError(f"{split_name} is missing label column: {y_name}")
+
+    if data_test.empty:
+        logger.warning(f"Skipping {split_name}: test data is empty.")
+        return True
+
+    positive_count = int((data_test[y_name] != background_label).sum())
+    if positive_count == 0:
+        logger.warning(f"Skipping {split_name}: no target positive samples.")
+        return True
+
+    return False
 
 
 def run_autogluon(
     train_data: pd.DataFrame,
     val_data: pd.DataFrame,
-    test_data: pd.DataFrame,
+    test_data: Mapping[str, pd.DataFrame],
     results_dir: Path,
     y_name: str = "label",
+    positive_class: Hashable | None = None,
 ) -> dict:
-    """Train a multiclass model using AutoGluon."""
+    """Train and evaluate a binary model using AutoGluon.
+
+    Args:
+        train_data: Training data with features and the label column.
+        val_data: Validation data passed to AutoGluon as tuning data.
+        test_data: Named test splits evaluated after training.
+        results_dir: Directory where AutoGluon outputs and figures are written.
+        y_name: Label column name.
+        positive_class: Label value AutoGluon should treat as the positive class.
+            When ``None``, AutoGluon uses its default binary positive class.
+    """
     x_list = [column for column in train_data.columns if column != y_name]
 
     results_dir = Path(results_dir) / "autogluon"
@@ -72,21 +120,24 @@ def run_autogluon(
     try:
         data_train = train_data[[*x_list, y_name]].copy()
         data_val = val_data[[*x_list, y_name]].copy()
-        data_test = test_data[[*x_list, y_name]].copy()
+        test_sample_count = sum(
+            len(raw_test_data) for raw_test_data in test_data.values()
+        )
 
         logger.info(
             f"Training AutoGluon model with {len(data_train)} train samples, "
             f"{len(data_val)} validation samples, "
-            f"{len(data_test)} test samples, and {len(x_list)} features"
+            f"{test_sample_count} total test samples, and {len(x_list)} features"
         )
         predictor = TabularPredictor(
             label=y_name,
-            problem_type="multiclass",
-            eval_metric="f1_macro",
+            problem_type="binary",
+            eval_metric="f1",  # 将会按照 positive_class 或 AutoGluon 默认正类计算 F1
             sample_weight="balance_weight",
             weight_evaluation=False,
             path=str(results_dir),
             verbosity=1,
+            positive_class=positive_class,
         ).fit(
             data_train,
             tuning_data=data_val,
@@ -102,12 +153,19 @@ def run_autogluon(
             use_bag_holdout=True,
             ag_args_ensemble={"fold_fitting_strategy": "sequential_local"},
             excluded_model_types=[
-                # 'FASTAI', 
-                'AG_AUTOMM', 
+                # 'FASTAI',
+                "AG_AUTOMM",
                 # 'XGB'
-                ],
+            ],
             hyperparameter_tune_kwargs="auto",
         )
+        logger.info(f"AutoGluon class labels: {predictor.class_labels}")
+        logger.info(f"AutoGluon positive class: {predictor.positive_class}")
+
+        # 调整置信度阈值
+        _optimal_threshold = predictor.calibrate_decision_threshold(metric="f1")
+        logger.info(f"AutoGluon 找到的最佳置信度阈值是: {_optimal_threshold}")
+        predictor.set_decision_threshold(_optimal_threshold)
 
         # 训练结果
         y_pred_train = predictor.predict(data_train)
@@ -115,9 +173,6 @@ def run_autogluon(
         # 验证结果
         y_pred_val = predictor.predict(data_val)
         y_true_val = data_val[y_name]
-        # 测试结果
-        y_pred_test = predictor.predict(data_test)
-        y_true_test = data_test[y_name]
 
         # 训练集结果
         log_classification_evaluation(
@@ -133,22 +188,37 @@ def run_autogluon(
             split_name="Validation",
             class_labels=predictor.class_labels,
         )
-        # 测试集混淆矩阵
-        test_confusion_matrix_figure_path = results_dir / "test_confusion_matrix.jpg"
         # 测试集结果
-        log_classification_evaluation(
-            y_true_test,
-            y_pred_test,
-            split_name="Test",
-            class_labels=predictor.class_labels,
-            confusion_matrix_figure_path=test_confusion_matrix_figure_path,
-        )
+        for test_key, raw_test_data in test_data.items():
+            split_name = f"Test {test_key}"
+            if should_skip_test_evaluation(
+                raw_test_data,
+                split_name=split_name,
+                y_name=y_name,
+            ):
+                continue
+
+            data_test = raw_test_data[[*x_list, y_name]].copy()
+            y_pred_test = predictor.predict(data_test)
+            y_true_test = data_test[y_name]
+            test_confusion_matrix_figure_path = (
+                results_dir / f"test_{test_key}_confusion_matrix.jpg"
+            )
+            log_classification_evaluation(
+                y_true_test,
+                y_pred_test,
+                split_name=split_name,
+                class_labels=predictor.class_labels,
+                confusion_matrix_figure_path=test_confusion_matrix_figure_path,
+            )
 
         # 清理空间
         predictor.delete_models(models_to_keep="best", dry_run=False)
         predictor.save_space()
 
-        logger.info("==================AutoGluon training completed successfully==================\n\n")
+        logger.info(
+            "==================AutoGluon training completed successfully==================\n\n"
+        )
         return {}
 
     except Exception as exc:

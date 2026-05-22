@@ -15,7 +15,7 @@
 #   1. DEFAULT_SOURCE_NAMES 与本文件顶部的 collection id、band 名、日期窗口常量。
 # 重要说明：
 #   1. 本文件是项目层 source 逻辑，不属于通用 datapreparation.gee 包。
-#   2. 修改 source 逻辑或输出 band 时，调用方应同步更新 crawl_name 或使用新的 progress 日志。
+#   2. Step6 chunk id 含运行级时间盐值；脚本重启后相同点位可能重新下载。
 
 from __future__ import annotations
 

@@ -2,7 +2,7 @@
 #   集中管理 Step6 终端/文件日志的过滤、格式化和 handler 生命周期。
 # 流程：
 #   1. 解析 gee 与 step6 模块发出的 key=value 日志。
-#   2. 只保留用户关注的字段，并对包含空格的值做安全引用。
+#   2. 只保留用户关注的进度、summary、状态和错误字段，并对包含空格的值做安全引用。
 #   3. 统一挂载与拆除 Step6 专用 handler，避免重复输出。
 # 参考文档：
 #   1. step6_readme.md
@@ -103,7 +103,25 @@ def format_step6_log_message(message: str) -> str:
         fields["retry_count_next"] = fields["next_retry_count"]
 
     parts: list[str] = []
-    for field_name in ("chunk_id", "num_points"):
+    for field_name in ("chunk_id", "num_points", "attempt"):
+        field_value = fields.get(field_name)
+        if field_value:
+            parts.append(f"{field_name}={field_value}")
+
+    for field_name in ("total_chunks", "completed_chunks", "remaining_chunks"):
+        field_value = fields.get(field_name)
+        if field_value:
+            parts.append(f"{field_name}={field_value}")
+
+    for field_name in (
+        "NEW",
+        "SUBMITTED",
+        "RUNNING",
+        "SUCCEEDED",
+        "FAILED",
+        "CANCELLED",
+        "PERMANENT_FAILED",
+    ):
         field_value = fields.get(field_name)
         if field_value:
             parts.append(f"{field_name}={field_value}")

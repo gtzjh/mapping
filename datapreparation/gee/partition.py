@@ -1,25 +1,30 @@
-# 用途：
-#   为 GEEcrawler 点位生成 UTM tile、chunk_id 与 Drive 导出命名，并构造对应 tile 几何。
-# 流程：
-#   1. 根据经纬度推导 UTM EPSG，并按 tile_size_degrees 计算 tile 下界。
-#   2. 生成/解析 tile_id，保持 UTM32632_n031_e107 一类稳定格式。
-#   3. build_chunks() 按 tile 分组、按用户 index 列稳定排序、按 batch_size 切片。
-# 参考文档：
-#   1. step6_readme.md
-#   2. UTM EPSG 326xx / 327xx 编码规则
-#   3. Google Earth Engine Geometry.Rectangle
-# 输入目录与命名：
-#   1. 调度层传入清洗后的点表，列名保留用户原始 DataFrame 的 4 个点位列名。
-# 输出目录与命名：
-#   1. 无本地落盘；返回 Tile / Chunk 结构与 ee.Geometry。
-# 用户可配置参数：
-#   1. tile_size_degrees, utm_latitude_min, utm_latitude_max, batch_size, crawl_name。
-# 重要说明：
-#   1. chunk_id 格式为 {tile_id}_{crawl_name}_b{batch_idx:03d}。
-#   2. 当前 tile_id 规则按整数度下界编码，非整数度下界会直接报错。
+"""用途：
+  为 GEEcrawler 点位生成 UTM tile、chunk_id 与 Drive 导出命名，并构造对应 tile 几何。
+流程：
+  1. 根据经纬度推导 UTM EPSG，并按 tile_size_degrees 计算 tile 下界。
+  2. 生成/解析 tile_id，保持 UTM32632_n031_e107 一类稳定格式。
+  3. build_chunks() 按 tile 分组、按清洗后 ID 字段稳定排序、按 batch_size 切片并计算 hash。
+参考文档：
+  1. step6_readme.md
+  2. UTM EPSG 326xx / 327xx 编码规则
+  3. Google Earth Engine Geometry.Rectangle
+输入目录与命名：
+  1. 调度层传入清洗后的点表，第一列是由 input_df 命名 index 物化的点位 ID 字段。
+输出目录与命名：
+  1. 无本地落盘；返回 Tile / Chunk 结构与 ee.Geometry。
+用户可配置参数：
+  1. tile_size_degrees, utm_latitude_min, utm_latitude_max, batch_size。
+重要说明：
+  1. chunk_id 格式为 {tile_id}_{chunk_hash}。
+  2. 当前 tile_id 规则按整数度下界编码，非整数度下界会直接报错。
+  3. chunk_hash 只校验 chunk 内清洗后的点位三列；不会校验影像年份、source、
+     band schema 或采样参数。更换影像配方时必须更换 progress 路径或清理旧 progress。
+"""
 
 from __future__ import annotations
 
+import hashlib
+import json
 import logging
 import math
 import re
@@ -34,6 +39,7 @@ from .models import Chunk, Tile
 
 LOGGER = logging.getLogger(__name__)
 DEFAULT_RETRY_COUNT = 0
+CHUNK_HASH_LENGTH = 16
 TILE_ID_PATTERN = re.compile(
     r"^UTM(?P<utm_epsg>\d{5})_(?P<lat_sign>[ns])(?P<lat_value>\d{3})_(?P<lon_sign>[ew])(?P<lon_value>\d{3})$"
 )
@@ -153,8 +159,50 @@ def build_tile_geometry(tile: Any) -> ee.Geometry:
     )
 
 
+def compute_chunk_hash(
+    *,
+    points_df: pd.DataFrame,
+    columns: tuple[str, str, str],
+) -> str:
+    """Compute a stable point-only hash for one chunk.
+
+    The hash intentionally includes only the cleaned point ID, latitude, and
+    longitude column names and values. It does not include image year, image
+    source configuration, sampling scale, tileScale, maxPixelsPerRegion, or
+    batch_idx. Reusing the same progress file after changing the image recipe
+    can therefore skip work incorrectly; callers must use a different progress
+    path or clear progress when the image recipe changes.
+    """
+
+    index_column, latitude_column, longitude_column = columns
+    # Normalize point records so pandas/numpy scalar types do not affect JSON output.
+    point_records = [
+        {
+            index_column: str(record[index_column]),
+            latitude_column: float(record[latitude_column]),
+            longitude_column: float(record[longitude_column]),
+        }
+        for record in points_df.loc[:, list(columns)].to_dict("records")
+    ]
+    # Keep the payload explicit and versioned so future naming changes can invalidate hashes.
+    payload = {
+        "schema": "step6-point-chunk-hash-v1",
+        "columns": list(columns),
+        "points": point_records,
+    }
+    encoded_payload = json.dumps(
+        payload,
+        ensure_ascii=False,
+        sort_keys=True,
+        separators=(",", ":"),
+    )
+    return hashlib.sha256(encoded_payload.encode("utf-8")).hexdigest()[
+        :CHUNK_HASH_LENGTH
+    ]
+
+
 def build_chunks(*, points_df: pd.DataFrame, config: object) -> list[Chunk]:
-    """Build one chunk per tile-batch for the configured crawl name."""
+    """Build one chunk per tile-batch using stable point-only chunk hashes."""
 
     if points_df.empty:
         LOGGER.debug("phase=chunk_build_complete point_rows=0 chunks=0")
@@ -162,9 +210,9 @@ def build_chunks(*, points_df: pd.DataFrame, config: object) -> list[Chunk]:
 
     # 从配置读取用户原始列名，避免把点位表重命名成内部固定 schema。
     columns = get_attr(config, "columns")
-    index_column = str(get_attr(columns, "index", "index_col")).strip()
     latitude_column = str(get_attr(columns, "latitude", "latitude_col")).strip()
     longitude_column = str(get_attr(columns, "longitude", "longitude_col")).strip()
+    index_column = str(points_df.columns[0])
     required_columns = (
         index_column,
         latitude_column,
@@ -178,18 +226,15 @@ def build_chunks(*, points_df: pd.DataFrame, config: object) -> list[Chunk]:
         raise ValueError(f"构造 chunk 缺少必需列: {missing_text}")
 
     batch_size = int(get_attr(config, "batch_size"))
-    crawl_name = str(get_attr(config, "crawl_name")).strip()
     tile_size_degrees = float(get_attr(config, "tile_size_degrees"))
     utm_latitude_min = float(get_attr(config, "utm_latitude_min"))
     utm_latitude_max = float(get_attr(config, "utm_latitude_max"))
     if batch_size <= 0:
         raise ValueError(f"batch_size 必须大于 0: {batch_size}")
-    if not crawl_name:
-        raise ValueError("crawl_name 不能为空")
     if tile_size_degrees <= 0:
         raise ValueError(f"tile_size_degrees 必须大于 0: {tile_size_degrees}")
 
-    # 用经纬度计算 tile 标识，点位表本身仍只保留用户指定的 4 个字段。
+    # 用经纬度计算 tile 标识，点位表本身仍只保留用户指定的 3 个字段。
     points_view = points_df.loc[:, list(required_columns)].copy()
     lon_values = points_view[longitude_column].to_numpy(dtype="float64", copy=False)
     lat_values = points_view[latitude_column].to_numpy(dtype="float64", copy=False)
@@ -238,6 +283,7 @@ def build_chunks(*, points_df: pd.DataFrame, config: object) -> list[Chunk]:
 
     # 每个 tile 内按清洗后的 index 列稳定排序后切 batch。
     chunks: list[Chunk] = []
+    seen_chunk_ids: set[str] = set()
     for tile_id_raw, group_df in annotated_df.groupby("_tile_id", sort=True):
         tile_id = str(tile_id_raw)
         group_sorted = group_df.sort_values(index_column, kind="stable").reset_index(
@@ -250,12 +296,18 @@ def build_chunks(*, points_df: pd.DataFrame, config: object) -> list[Chunk]:
                 .loc[:, list(required_columns)]
                 .reset_index(drop=True)
             )
-            chunk_id = f"{tile_id}_{crawl_name}_b{batch_idx:03d}"
+            chunk_hash = compute_chunk_hash(
+                points_df=batch_df,
+                columns=required_columns,
+            )
+            chunk_id = f"{tile_id}_{chunk_hash}"
+            if chunk_id in seen_chunk_ids:
+                raise ValueError(f"chunk_id hash collision: {chunk_id}")
+            seen_chunk_ids.add(chunk_id)
             chunks.append(
                 Chunk(
                     chunk_id=chunk_id,
                     tile=tile,
-                    crawl_name=crawl_name,
                     batch_idx=batch_idx,
                     retry_count=DEFAULT_RETRY_COUNT,
                     num_points=int(len(batch_df)),
@@ -298,6 +350,7 @@ def _whole_degree_floor_array(
 __all__ = [
     "build_chunks",
     "build_tile_geometry",
+    "compute_chunk_hash",
     "format_tile_id",
     "parse_tile_id",
     "tile_for_lonlat",

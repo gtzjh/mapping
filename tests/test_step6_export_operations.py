@@ -72,7 +72,6 @@ class FakeExportTable:
 
 @dataclass(frozen=True)
 class _ColumnConfig:
-    index: str = "gbifID"
     latitude: str = "decimalLatitude"
     longitude: str = "decimalLongitude"
 
@@ -97,9 +96,8 @@ def _chunk() -> Chunk:
         tile_size_degrees=1.0,
     )
     return Chunk(
-        chunk_id="UTM32648_n031_e107_step6_default_v1_b000",
+        chunk_id="UTM32648_n031_e107_0123456789abcdef",
         tile=tile,
-        crawl_name="step6_default_v1",
         batch_idx=0,
         retry_count=0,
         num_points=2,
@@ -228,7 +226,9 @@ def test_submit_drive_export_never_passes_selectors(
     assert "selectors" not in export_table.calls[0]
     assert export_table.tasks[0].started is True
     assert task.chunk_id == chunk.chunk_id
-    assert task.drive_filename == f"{chunk.file_name_prefix}.csv"
+    assert task.drive_filename == f"{chunk.chunk_id}.csv"
+    assert export_table.calls[0]["description"] == f"{chunk.chunk_id}_r0"
+    assert export_table.calls[0]["fileNamePrefix"] == chunk.chunk_id
 
 
 @pytest.mark.parametrize(
@@ -255,7 +255,7 @@ def test_extract_submitted_task_and_malformed_description() -> None:
 
     submitted = task_api.extract_submitted_task(
         task,
-        destination_uri="drive://gee_step6/chunk_a_r2.csv",
+        destination_uri="drive://gee_step6/chunk_a.csv",
     )
 
     assert submitted.chunk_id == "chunk_a"
@@ -263,6 +263,7 @@ def test_extract_submitted_task_and_malformed_description() -> None:
     assert submitted.task_id == "task-1"
     assert submitted.operation_name == "projects/p/operations/op-2"
     assert submitted.drive_folder == "gee_step6"
+    assert submitted.drive_filename == "chunk_a.csv"
 
     with pytest.raises(ValueError, match="Malformed task description"):
         task_api.extract_submitted_task(

@@ -1,7 +1,7 @@
 # 用途：
 #   为 GEEcrawler 构造采样 FeatureCollection，并提交 Google Drive CSV 导出任务。
 # 流程：
-#   1. 把 chunk 点表转换为只含用户指定 3 个点位属性的 ee.FeatureCollection。
+#   1. 把 chunk 点表转换为只含命名 index ID 和用户指定经纬度属性的 ee.FeatureCollection。
 #   2. 构造 tile geometry 与 UTM projection，并调用外部 image_builder 生成 ee.Image。
 #   3. 对 image 执行 reduceRegions，并通过 Export.table.toDrive 提交任务。
 # 参考文档：
@@ -39,15 +39,15 @@ def build_sampled_feature_collection(
     """Build the sampled FeatureCollection for one chunk."""
 
     LOGGER.debug(
-        "phase=feature_collection_build_start chunk_id=%s crawl_name=%s num_points=%s",
+        "phase=feature_collection_build_start chunk_id=%s num_points=%s",
         chunk.chunk_id,
-        chunk.crawl_name,
         chunk.num_points,
     )
     columns = config.columns
+    index_column = str(chunk.points_df.columns[0])
     points_feature_collection = build_points_feature_collection(
         chunk.points_df,
-        index_column=columns.index,
+        index_column=index_column,
         latitude_column=columns.latitude,
         longitude_column=columns.longitude,
     )
@@ -74,9 +74,8 @@ def submit_drive_export(*, chunk: Chunk, config: Any) -> SubmittedTask:
     """Submit one Drive export task for a sampled chunk."""
 
     LOGGER.debug(
-        "phase=export_submit_request chunk_id=%s crawl_name=%s drive_folder=%s priority=%s",
+        "phase=export_submit_request chunk_id=%s drive_folder=%s priority=%s",
         chunk.chunk_id,
-        chunk.crawl_name,
         config.drive_folder,
         config.export_priority,
     )

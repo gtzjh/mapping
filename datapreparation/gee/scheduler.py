@@ -3,8 +3,10 @@
 # 流程：
 #   1. 初始化 Earth Engine，清洗内存输入并构造 chunk 列表。
 #   2. 从 progress CSV 恢复最新状态，并校验 partition_version。
-#   3. 每轮先对账与轮询，再按并发槽位提交待处理 chunk。
-#   4. 所有当前 chunk 与 orphan in-flight 任务处理完后输出摘要日志。
+#   3. 输出当前 chunk 总数、已完成数、剩余数的人类可读日志。
+#   4. 每轮先对账与轮询，再按并发槽位提交待处理 chunk。
+#   5. 记录 chunk 提交和 SUCCEEDED 进度日志。
+#   6. 所有当前 chunk 与 orphan in-flight 任务处理完后输出摘要日志。
 # 参考文档：
 #   1. step6_readme.md 中的调度主循环、重试预算和 orphan task 对账设计
 #   2. Python logging / time 标准库
@@ -12,6 +14,7 @@
 #   1. input_df 由 RunConfig 提供；progress CSV 由 progress.py 维护。
 # 输出目录与命名：
 #   1. 本地 progress CSV 追加事件；GEE Drive 导出由 exporter.py 提交。
+#   2. Step6 普通日志记录关键运行摘要和 chunk 进度。
 # 用户可配置参数：
 #   1. max_concurrent_tasks、poll_interval_seconds、submit_sleep_seconds、retry_budget。
 #   2. poll_transient_retry_limit、poll_transient_backoff_seconds、operations_list_limit。
@@ -48,6 +51,18 @@ DEFAULT_POLL_TRANSIENT_RETRY_LIMIT = 10
 DEFAULT_POLL_TRANSIENT_BACKOFF_SECONDS = 5.0
 MAX_RETRY_BACKOFF_SECONDS = 600
 IN_FLIGHT_STATUSES = frozenset({"SUBMITTED", "RUNNING"})
+TERMINAL_PROGRESS_STATUSES = frozenset(
+    {"SUCCEEDED", "CANCELLED", "PERMANENT_FAILED"}
+)
+SUMMARY_STATUSES = (
+    "NEW",
+    "SUBMITTED",
+    "RUNNING",
+    "SUCCEEDED",
+    "FAILED",
+    "CANCELLED",
+    "PERMANENT_FAILED",
+)
 TRANSIENT_ERROR_STATE_ATTR = "_step6_transient_operation_failures"
 
 
@@ -66,7 +81,6 @@ def _event_kwargs_for_chunk(
         "chunk_id": chunk.chunk_id,
         "tile_id": chunk.tile_id,
         "utm_epsg": chunk.utm_epsg,
-        "crawl_name": chunk.crawl_name,
         "batch_idx": chunk.batch_idx,
         "num_points": chunk.num_points,
         "task_description": chunk.task_description,
@@ -97,7 +111,6 @@ def _event_kwargs_from_event(
         "chunk_id": event.chunk_id,
         "tile_id": event.tile_id,
         "utm_epsg": event.utm_epsg,
-        "crawl_name": event.crawl_name,
         "batch_idx": event.batch_idx,
         "num_points": event.num_points,
         "task_description": event.task_description,
@@ -122,7 +135,6 @@ def _event_kwargs_from_event(
 def _event_log_context(event: ProgressEvent) -> tuple[Any, ...]:
     return (
         event.chunk_id,
-        event.crawl_name,
         event.tile_id,
         event.num_points,
         event.retry_count,
@@ -135,11 +147,50 @@ def _chunk_log_context(
 ) -> tuple[Any, ...]:
     return (
         chunk.chunk_id,
-        chunk.crawl_name,
         chunk.tile_id,
         chunk.num_points,
         retry_count,
         operation_name,
+    )
+
+
+def _latest_counts_for_chunks(
+    *, progress: ProgressStore, chunks: Sequence[Chunk]
+) -> tuple[dict[str, ProgressEvent], Counter[str]]:
+    """Return latest current-chunk events and their status counts."""
+
+    latest = progress.latest_by_chunk(chunks)
+    return latest, Counter(event.status for event in latest.values())
+
+
+def _completed_chunk_count(counts: Counter[str]) -> int:
+    """Count current chunks that already reached terminal statuses."""
+
+    return sum(counts.get(status, 0) for status in TERMINAL_PROGRESS_STATUSES)
+
+
+def _log_chunk_plan(*, progress: ProgressStore, chunks: Sequence[Chunk]) -> None:
+    """Log total, completed, and remaining current chunks."""
+
+    _, counts = _latest_counts_for_chunks(progress=progress, chunks=chunks)
+    total_chunks = len(chunks)
+    completed_chunks = _completed_chunk_count(counts)
+    LOGGER.info(
+        "phase=chunk_plan total_chunks=%s completed_chunks=%s remaining_chunks=%s",
+        total_chunks,
+        completed_chunks,
+        total_chunks - completed_chunks,
+    )
+
+
+def _log_succeeded_chunk(event: ProgressEvent) -> None:
+    """Log a compact human-readable SUCCEEDED chunk line."""
+
+    LOGGER.info(
+        "status=SUCCEEDED chunk_id=%s num_points=%s attempt=%s",
+        event.chunk_id,
+        event.num_points,
+        event.retry_count + 1,
     )
 
 
@@ -230,7 +281,7 @@ def _handle_transient_operation_error(
         return True
 
     LOGGER.warning(
-        "phase=%s chunk_id=%s crawl_name=%s tile_id=%s num_points=%s retry_count=%s "
+        "phase=%s chunk_id=%s tile_id=%s num_points=%s retry_count=%s "
         "operation_name=%s from_status=%s attempts=%s error=%s",
         phase,
         *_event_log_context(event),
@@ -334,7 +385,7 @@ def _log_unresolved_operation(
         else f"operation_not_found_during_{phase}"
     )
     LOGGER.warning(
-        "phase=%s_operation_missing chunk_id=%s crawl_name=%s tile_id=%s num_points=%s "
+        "phase=%s_operation_missing chunk_id=%s tile_id=%s num_points=%s "
         "retry_count=%s operation_name=%s task_description=%s from_status=%s to_status=%s reason=%s",
         phase,
         *_event_log_context(event),
@@ -453,6 +504,7 @@ def run_scheduler(config: Any) -> None:
     orphan_chunk_ids = (
         startup_in_flight_chunk_ids | _in_flight_chunk_ids(progress)
     ) - current_chunk_ids
+    _log_chunk_plan(progress=progress, chunks=chunks)
 
     while True:
         latest = _latest_by_chunk_ids(
@@ -563,7 +615,7 @@ def reconcile_in_flight_tasks(*, progress: ProgressStore, config: Any) -> None:
                 _clear_transient_error_count(progress, event.chunk_id)
 
             if status != event.status or error_message != event.error_message:
-                progress.append_event(
+                appended_event = progress.append_event(
                     **_event_kwargs_from_event(
                         event,
                         status=status,
@@ -571,9 +623,13 @@ def reconcile_in_flight_tasks(*, progress: ProgressStore, config: Any) -> None:
                         error_message=error_message,
                     )
                 )
+                if appended_event.status == "SUCCEEDED":
+                    _log_succeeded_chunk(appended_event)
             continue
 
-        matched_operation, lookup_result = _operation_for_event(event, operation_lookups)
+        matched_operation, lookup_result = _operation_for_event(
+            event, operation_lookups
+        )
         if matched_operation is None:
             _log_unresolved_operation(
                 event=event, phase="reconcile", lookup_result=lookup_result
@@ -581,7 +637,7 @@ def reconcile_in_flight_tasks(*, progress: ProgressStore, config: Any) -> None:
             continue
 
         status, error_message = translate_operation_status(matched_operation)
-        progress.append_event(
+        appended_event = progress.append_event(
             **_event_kwargs_from_event(
                 event,
                 status=status,
@@ -591,6 +647,8 @@ def reconcile_in_flight_tasks(*, progress: ProgressStore, config: Any) -> None:
                 error_message=error_message,
             )
         )
+        if appended_event.status == "SUCCEEDED":
+            _log_succeeded_chunk(appended_event)
 
 
 def poll_in_flight_chunks(
@@ -651,7 +709,7 @@ def poll_in_flight_chunks(
             or task_id != event.task_id
             or operation_name != event.operation_name
         ):
-            progress.append_event(
+            appended_event = progress.append_event(
                 **_event_kwargs_from_event(
                     event,
                     status=status,
@@ -661,6 +719,8 @@ def poll_in_flight_chunks(
                     error_message=error_message,
                 )
             )
+            if appended_event.status == "SUCCEEDED":
+                _log_succeeded_chunk(appended_event)
 
 
 def reschedule_failed_chunks(
@@ -749,11 +809,10 @@ def submit_pending_chunks(
             continue
 
         submitted_at = _utc_now_iso()
-        progress.append_event(
+        submitted_event = progress.append_event(
             chunk_id=chunk.chunk_id,
             tile_id=chunk.tile_id,
             utm_epsg=chunk.utm_epsg,
-            crawl_name=chunk.crawl_name,
             batch_idx=chunk.batch_idx,
             num_points=chunk.num_points,
             task_description=submitted_task.task_description,
@@ -771,7 +830,13 @@ def submit_pending_chunks(
             partition_version=config.partition_version,
             event_timestamp=submitted_at,
         )
-        latest[chunk.chunk_id] = progress.events[-1]
+        LOGGER.info(
+            "phase=chunk_submitted chunk_id=%s num_points=%s attempt=%s",
+            chunk.chunk_id,
+            chunk.num_points,
+            retry_count + 1,
+        )
+        latest[chunk.chunk_id] = submitted_event
         remaining_slots -= 1
         if remaining_slots == 0:
             break
@@ -796,18 +861,15 @@ def all_chunks_terminal(
 def log_summary(*, progress: ProgressStore, chunks: Sequence[Chunk]) -> None:
     """Log a latest-status summary for current chunks."""
 
-    latest = progress.latest_by_chunk(chunks)
-    counts = Counter(event.status for event in latest.values())
-    parts = [f"total={len(chunks)}"]
-    for status in (
-        "NEW",
-        "SUBMITTED",
-        "RUNNING",
-        "SUCCEEDED",
-        "FAILED",
-        "CANCELLED",
-        "PERMANENT_FAILED",
-    ):
+    _, counts = _latest_counts_for_chunks(progress=progress, chunks=chunks)
+    total_chunks = len(chunks)
+    completed_chunks = _completed_chunk_count(counts)
+    parts = [
+        f"total_chunks={total_chunks}",
+        f"completed_chunks={completed_chunks}",
+        f"remaining_chunks={total_chunks - completed_chunks}",
+    ]
+    for status in SUMMARY_STATUSES:
         parts.append(f"{status}={counts.get(status, 0)}")
     LOGGER.info("phase=scheduler_summary %s", " ".join(parts))
 

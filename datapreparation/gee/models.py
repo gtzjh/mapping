@@ -14,7 +14,7 @@
 #   1. 无；本模块只保存结构定义。
 # 重要说明：
 #   1. dataclass 设为 frozen，避免调度过程被意外改写。
-#   2. crawl_name 是调用方提供的爬取配方版本标识。
+#   2. chunk_id 是 tile 与运行内 chunk 内容 hash 组成的导出单元标识。
 
 from __future__ import annotations
 
@@ -45,11 +45,10 @@ class Tile:
 
 @dataclass(frozen=True)
 class Chunk:
-    """One Drive export unit keyed by tile, crawl name, and batch."""
+    """One Drive export unit keyed by tile and chunk content hash."""
 
     chunk_id: str
     tile: Tile
-    crawl_name: str
     batch_idx: int
     retry_count: int
     num_points: int
@@ -57,11 +56,11 @@ class Chunk:
 
     @property
     def file_name_prefix(self) -> str:
-        return f"{self.chunk_id}_r{self.retry_count}"
+        return self.chunk_id
 
     @property
     def task_description(self) -> str:
-        return self.file_name_prefix
+        return f"{self.chunk_id}_r{self.retry_count}"
 
     @property
     def drive_filename(self) -> str:
@@ -97,7 +96,6 @@ class ProgressEvent:
     chunk_id: str
     tile_id: str
     utm_epsg: int
-    crawl_name: str
     batch_idx: int
     num_points: int
     task_description: str

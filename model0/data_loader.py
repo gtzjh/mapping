@@ -5,8 +5,9 @@
    - species：目标物种→种名，其余→background
    - genus：目标属→属名，其余→background
    - family：目标科→科名，其余→background
-3. 负样本进行下采样
-4. 使用空间隔离策略划分训练/验证/测试集（在指定区域级别避免数据泄漏）
+3. 使用空间隔离策略划分初始训练/测试集，并从初始测试集生成非 iNaturalist、
+   iNaturalist 和城市测试集
+4. 仅基于初始训练集中的 iNaturalist 数据划分训练/验证集，并只对训练集负样本下采样
 5. 最终输出仅保留特征列（A00-A63）和标签列
 """
 
@@ -14,7 +15,7 @@ from __future__ import annotations
 
 import logging
 from pathlib import Path
-from typing import Literal
+from typing import Literal, cast
 
 import pandas as pd
 
@@ -22,6 +23,8 @@ from taxon_config import load_target_taxon
 from utils import Sampler
 from utils import train_test_spatialsplit
 
+
+TargetLevel = Literal["species", "genus", "family"]
 
 logger = logging.getLogger(__name__)
 if not logging.getLogger().handlers:
@@ -43,6 +46,7 @@ LABEL_COLUMN = "label"
 LATITUDE_COLUMN = "decimalLatitude"
 LONGITUDE_COLUMN = "decimalLongitude"
 DATASETKEY_COLUMN = "datasetKey"
+URBAN_COLUMN = "URBAN"
 FEATURE_COLUMNS = tuple(f"A{i:02d}" for i in range(64))
 
 # iNaturalist 在 GBIF 中的 datasetKey，用于按数据来源划分训练/测试集合。
@@ -78,7 +82,14 @@ def validate(
     target_level: str,
     target_taxon: str | list[str] | tuple[str, ...],
     bounding_box: dict[str, float | None] | None,
-):
+) -> tuple[
+    Path,
+    tuple[int, ...] | None,
+    tuple[str, ...] | None,
+    TargetLevel,
+    tuple[str, ...],
+    dict[str, float | None] | None,
+]:
     """整理 load_dataset 输入，避免在主流程里处理类型分支。"""
 
     dataset_path = Path(dataset_path)
@@ -86,7 +97,7 @@ def validate(
 
     if target_level not in ("species", "genus", "family"):
         raise ValueError("target_level must be 'species', 'genus', or 'family'.")
-    normalized_target_level = target_level  # type: ignore[assignment]
+    normalized_target_level = cast(TargetLevel, target_level)
 
     normalized_continent = _normalize_string_values(continent)
     normalized_target_taxon = _normalize_string_values(target_taxon)
@@ -94,7 +105,7 @@ def validate(
         raise ValueError("target_taxon must specify at least one scientific name.")
 
     # 全空 bbox 等价于不做经纬度筛选。
-    normalized_bounding_box = bounding_box
+    normalized_bounding_box: dict[str, float | None] | None = bounding_box
     if bounding_box is not None and all(
         bounding_box.get(key) is None for key in ("lon_min", "lon_max", "lat_min", "lat_max")
     ):
@@ -127,6 +138,7 @@ def read_parquet_files(dataset_path: Path) -> pd.DataFrame:
         INDEX_COLUMN,
         YEAR_COLUMN,
         CONTINENT_COLUMN,
+        URBAN_COLUMN,
         LATITUDE_COLUMN,
         LONGITUDE_COLUMN,
         FAMILY_COLUMN,
@@ -189,7 +201,7 @@ def filters(
 
 def create_y_label(
     dataset: pd.DataFrame,
-    target_level: Literal["species", "genus", "family"],
+    target_level: TargetLevel,
     target_taxon: str | list[str] | tuple[str, ...],
     *,
     family_col: str = FAMILY_COLUMN,
@@ -302,7 +314,12 @@ def log_description(
         .rename_axis(LABEL_COLUMN)
         .reset_index(name="records")
     )
-    logger.info(f"Final label counts:\n{species_counts.to_string(index=False)}")
+    logger.info(f"{species_counts.to_string(index=False)}")
+
+
+def select_model_columns(dataset: pd.DataFrame) -> pd.DataFrame:
+    """只保留模型训练和评估所需的特征列与标签列。"""
+    return dataset.loc[:, [*FEATURE_COLUMNS, LABEL_COLUMN]]
 
 
 def load_dataset(
@@ -311,11 +328,12 @@ def load_dataset(
     continent: str | list[str] | tuple[str, ...] | set[str] | None = None,
     bounding_box: dict[str, float | None] | None = None,
     *,
-    target_level: Literal["species", "genus", "family"],
+    target_level: TargetLevel,
     target_taxon: str | list[str] | tuple[str, ...],
     negative_sample_multiplier: int | float = 5,
-    min_records: int = 1000
-) -> tuple[pd.DataFrame, pd.DataFrame, pd.DataFrame]:
+    # min_records: int = 1000,
+    grid_step: float = 0.1,
+) -> tuple[pd.DataFrame, pd.DataFrame, pd.DataFrame, pd.DataFrame, pd.DataFrame]:
     """加载并组装 model0 训练数据。
 
     Args:
@@ -327,11 +345,13 @@ def load_dataset(
         target_taxon: 目标学名，支持单个字符串、字符串列表或字符串元组。
         negative_sample_multiplier: 负样本目标数 = 正类数 × 该倍数，默认为 3。
         min_records: 下采样时，记录数量低于该值的类别将被丢弃
+        grid_step: 空间划分时使用的方形经纬度网格边长，默认为 0.1 度。
 
     Returns:
-        训练集、验证集和测试集，均仅保留特征列与 ``label`` 列。
+        训练集、验证集、非 iNaturalist 测试集、iNaturalist 测试集和城市测试集，
+        均仅保留特征列与 ``label`` 列。
     """
-    
+
     # 校验输入
     (
         dataset_path,
@@ -367,59 +387,49 @@ def load_dataset(
         target_taxon,
     )
 
-    # 划分空间上隔离的训练和测试集
-    train_df, test_df = train_test_spatialsplit(
+    # 划分空间上隔离的初始训练和测试集
+    initial_train_df, initial_test_df = train_test_spatialsplit(
         df=dataset,
         lon_col=LONGITUDE_COLUMN,
         lat_col=LATITUDE_COLUMN,
         region_path="data/GISData/regions/ISO3166A2_4326.shp",
         region_col="ISO_A2_EH",
-        lon_step=0.1,
-        lat_step=0.1,
+        lon_step=grid_step,
+        lat_step=grid_step,
         test_size=0.2,
         label_col=LABEL_COLUMN,
     )
 
-    # 把iNaturalist数据集保留作为训练和验证，其他数据集作为完全独立的测试
-    # 直接从train_df中保留 datasetKey == INATURALIST_DATASET_KEY
-    # 在test_df中保留 datasetKey != INATURALIST_DATASET_KEY
-    train_df = train_df.loc[train_df[DATASETKEY_COLUMN] == INATURALIST_DATASET_KEY]
-    test_df = test_df.loc[test_df[DATASETKEY_COLUMN] != INATURALIST_DATASET_KEY]
+    # 从初始测试集中生成三个评估视图，城市测试集可与来源测试集重叠。
+    test_non_inaturalist_data = initial_test_df.loc[
+        initial_test_df[DATASETKEY_COLUMN] != INATURALIST_DATASET_KEY
+    ]
+    test_inaturalist_data = initial_test_df.loc[
+        initial_test_df[DATASETKEY_COLUMN] == INATURALIST_DATASET_KEY
+    ]
+    test_urban_data = initial_test_df.loc[initial_test_df[URBAN_COLUMN].eq(True)]
+
+    # 训练和验证只使用初始训练集中的 iNaturalist 数据。
+    train_source_df = initial_train_df.loc[
+        initial_train_df[DATASETKEY_COLUMN] == INATURALIST_DATASET_KEY
+    ]
 
     # 在训练集的基础上，划分空间上隔离的训练和验证集
-    train_df, val_df = train_test_spatialsplit(
-        df=train_df,
+    train_data, val_data = train_test_spatialsplit(
+        df=train_source_df,
         lon_col=LONGITUDE_COLUMN,
         lat_col=LATITUDE_COLUMN,
         region_path="data/GISData/regions/ISO3166A2_4326.shp",
         region_col="ISO_A2_EH",
-        lon_step=0.1,
-        lat_step=0.1,
+        lon_step=grid_step,
+        lat_step=grid_step,
         test_size=0.25,
         label_col=LABEL_COLUMN,
     )
 
     # 对训练集下采样
-    train_df = subsample_negatives(
-        train_df,
-        label_col=LABEL_COLUMN,
-        target_taxon=target_taxon,
-        stratified_col=target_level,
-        negative_sample_multiplier=negative_sample_multiplier,
-    )
-
-    # 对验证集下采样
-    val_df = subsample_negatives(
-        val_df,
-        label_col=LABEL_COLUMN,
-        target_taxon=target_taxon,
-        stratified_col=target_level,
-        negative_sample_multiplier=negative_sample_multiplier,
-    )
-
-    # 对测试集下采样
-    test_df = subsample_negatives(
-        test_df,
+    train_data = subsample_negatives(
+        train_data,
         label_col=LABEL_COLUMN,
         target_taxon=target_taxon,
         stratified_col=target_level,
@@ -428,31 +438,39 @@ def load_dataset(
 
     # 描述性统计
     logger.info("Training set:")
-    log_description(dataset=train_df)
+    log_description(dataset=train_data)
 
     logger.info("Validation set:")
-    log_description(dataset=val_df)
+    log_description(dataset=val_data)
 
-    logger.info("Test set:")
-    log_description(dataset=test_df)
+    logger.info("Non-iNaturalist test set:")
+    log_description(dataset=test_non_inaturalist_data)
+
+    logger.info("iNaturalist test set:")
+    log_description(dataset=test_inaturalist_data)
+
+    logger.info("Urban test set:")
+    log_description(dataset=test_urban_data)
 
     # 只保留 FEATURE_COLUMNS + LABEL_COLUMN
     return (
-        train_df[list(FEATURE_COLUMNS) + [LABEL_COLUMN]],
-        val_df[list(FEATURE_COLUMNS) + [LABEL_COLUMN]],
-        test_df[list(FEATURE_COLUMNS) + [LABEL_COLUMN]],
+        train_data.loc[:, [*FEATURE_COLUMNS, LABEL_COLUMN]],
+        val_data.loc[:, [*FEATURE_COLUMNS, LABEL_COLUMN]],
+        test_non_inaturalist_data.loc[:, [*FEATURE_COLUMNS, LABEL_COLUMN]],
+        test_inaturalist_data.loc[:, [*FEATURE_COLUMNS, LABEL_COLUMN]],
+        test_urban_data.loc[:, [*FEATURE_COLUMNS, LABEL_COLUMN]],
     )
 
 
 if __name__ == "__main__":
-    _BOUNDING_BOX = {
-        "lon_min": None,
+    _BOUNDING_BOX: dict[str, float | None] = {
+        "lon_min": -10.0,
         "lon_max": 50.0,
-        "lat_min": None,
-        "lat_max": None,
+        "lat_min": 35.0,
+        "lat_max": 70.0,
     }
 
-    _level = "species"
+    _level: TargetLevel = "species"
     taxon_tuple = load_target_taxon(_level)
 
     load_dataset(

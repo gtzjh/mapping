@@ -35,7 +35,6 @@ PROGRESS_COLUMNS = (
     "chunk_id",
     "tile_id",
     "utm_epsg",
-    "crawl_name",
     "batch_idx",
     "num_points",
     "task_description",
