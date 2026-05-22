@@ -5,7 +5,7 @@
 .vscode
 data/
 
-data_v2
+Results/
 
 .agents/
 .codex
