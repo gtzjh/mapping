@@ -232,3 +232,118 @@ def test_drop_sparse_subsample_rejects_invalid_stratified_col(
 
     with pytest.raises(ValidationError, match="stratified_col"):
         sampler.drop_sparse_subsample(min_records=1, stratified_col=stratified_col)
+
+
+def test_sparse_by_group_limits_each_group_and_keeps_small_groups() -> None:
+    dataset = pd.DataFrame(
+        {
+            "grid_id": ["a", "a", "a", "b", "b", "c"],
+            "record_id": ["a-0", "a-1", "a-2", "b-0", "b-1", "c-0"],
+        },
+        index=[5, 1, 4, 3, 0, 2],
+    )
+
+    sampled = Sampler(dataset=dataset, random_state=42).sparse_by_group(
+        keep_records=2,
+        group_id_col="grid_id",
+    )
+
+    assert sampled.index.tolist() == sorted(sampled.index.tolist())
+    assert sampled["grid_id"].value_counts().to_dict() == {
+        "a": 2,
+        "b": 2,
+        "c": 1,
+    }
+    assert set(sampled.loc[sampled["grid_id"] == "b", "record_id"]) == {"b-0", "b-1"}
+    assert set(sampled.loc[sampled["grid_id"] == "c", "record_id"]) == {"c-0"}
+
+
+def test_sparse_by_group_keeps_missing_values_as_one_group() -> None:
+    dataset = pd.DataFrame(
+        {
+            "grid_id": ["a", None, None, None, "b"],
+            "record_id": ["a-0", "na-0", "na-1", "na-2", "b-0"],
+        },
+        index=[4, 3, 1, 2, 0],
+    )
+
+    sampled = Sampler(dataset=dataset, random_state=42).sparse_by_group(
+        keep_records=2,
+        group_id_col="grid_id",
+    )
+
+    assert sampled.index.tolist() == sorted(sampled.index.tolist())
+    assert sampled["grid_id"].isna().sum() == 2
+    assert sampled["grid_id"].eq("a").sum() == 1
+    assert sampled["grid_id"].eq("b").sum() == 1
+
+
+def test_sparse_by_group_returns_sorted_copy() -> None:
+    dataset = pd.DataFrame(
+        {
+            "grid_id": ["a", "a", "b"],
+            "record_id": ["a-1", "a-0", "b-0"],
+        },
+        index=[2, 0, 1],
+    )
+
+    sampled = Sampler(dataset=dataset, random_state=42).sparse_by_group(
+        keep_records=2,
+        group_id_col="grid_id",
+    )
+
+    expected = dataset.loc[[0, 1, 2]].copy()
+    pdt.assert_frame_equal(sampled, expected)
+
+    sampled.loc[0, "record_id"] = "changed"
+    assert dataset.loc[0, "record_id"] == "a-0"
+
+
+def test_sparse_by_group_returns_empty_dataframe_with_same_columns() -> None:
+    dataset = pd.DataFrame(
+        {
+            "grid_id": pd.Series(dtype="object"),
+            "record_id": pd.Series(dtype="object"),
+        }
+    )
+
+    sampled = Sampler(dataset=dataset, random_state=42).sparse_by_group(
+        keep_records=2,
+        group_id_col="grid_id",
+    )
+
+    assert sampled.empty
+    assert sampled.index.tolist() == []
+    assert sampled.columns.tolist() == dataset.columns.tolist()
+
+
+@pytest.mark.parametrize("keep_records", [0, -1, 1.5, True])
+def test_sparse_by_group_rejects_invalid_keep_records(keep_records: object) -> None:
+    dataset = pd.DataFrame({"grid_id": ["a"], "record_id": ["a-0"]})
+    sampler = Sampler(dataset=dataset, random_state=42)
+
+    with pytest.raises(ValidationError, match="keep_records"):
+        sampler.sparse_by_group(keep_records=keep_records, group_id_col="grid_id")
+
+
+@pytest.mark.parametrize("group_id_col", ["", "   ", "missing_grid"])
+def test_sparse_by_group_rejects_invalid_group_id_col(group_id_col: str) -> None:
+    dataset = pd.DataFrame({"grid_id": ["a"], "record_id": ["a-0"]})
+    sampler = Sampler(dataset=dataset, random_state=42)
+
+    with pytest.raises(ValidationError, match="group_id_col"):
+        sampler.sparse_by_group(keep_records=1, group_id_col=group_id_col)
+
+
+def test_sparse_by_group_rejects_duplicate_index() -> None:
+    dataset = pd.DataFrame(
+        {
+            "grid_id": ["a", "a"],
+            "record_id": ["a-0", "a-1"],
+        },
+        index=[0, 0],
+    )
+    sampler = Sampler(dataset=dataset, random_state=42)
+
+    with pytest.raises(ValidationError, match="index"):
+        sampler.sparse_by_group(keep_records=1, group_id_col="grid_id")

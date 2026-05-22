@@ -62,6 +62,27 @@ class _SparseStrataConfig(BaseModel):
         return self
 
 
+class _SparseByGroupConfig(BaseModel):
+    """固定分组内记录数重采样的方法参数校验模型。"""
+
+    model_config = ConfigDict(strict=True, arbitrary_types_allowed=True)
+
+    dataset: pd.DataFrame
+    keep_records: Annotated[int, Field(strict=True, ge=1)]
+    group_id_col: Annotated[
+        str,
+        StringConstraints(strip_whitespace=True, min_length=1),
+    ]
+
+    @model_validator(mode="after")
+    def _validate_group_column_and_index(self) -> Self:
+        if self.group_id_col not in self.dataset.columns:
+            raise ValueError(f"group_id_col not found in dataset: {self.group_id_col}")
+        if not self.dataset.index.is_unique:
+            raise ValueError("dataset index must be unique for sparse_by_group")
+        return self
+
+
 class Sampler:
     """对数据框执行下采样。
 
@@ -226,6 +247,45 @@ class Sampler:
             lambda counts: counts >= config.min_records
         ].index
         return self._dataset.loc[strata.isin(kept_strata)].copy().sort_index()
+
+    def sparse_by_group(self, keep_records: int, group_id_col: str) -> pd.DataFrame:
+        """按固定分组限制每组最多保留 ``keep_records`` 条记录。
+
+        该方法直接在完整数据框上按 ``group_id_col`` 分组。记录数小于或
+        等于 ``keep_records`` 的组会完整保留；记录数更大的组会无放回
+        随机抽取 ``keep_records`` 条记录。缺失分组值会作为一个有效组。
+
+        参数:
+            keep_records: 每个组最多保留的记录数。必须是严格正整数。
+            group_id_col: 用来定义固定分组的列名。
+
+        返回:
+            重采样后的数据框副本，按原始索引排序。
+
+        异常:
+            pydantic.ValidationError: 当参数不合法、分组列不存在，或输入
+                数据索引不唯一时抛出。
+        """
+        config = _SparseByGroupConfig(
+            dataset=self._dataset,
+            keep_records=keep_records,
+            group_id_col=group_id_col,
+        )
+
+        if self._dataset.empty:
+            return self._dataset.copy()
+
+        sampled_parts = [
+            group.sample(n=config.keep_records, random_state=self._random_state)
+            if len(group) > config.keep_records
+            else group
+            for _, group in self._dataset.groupby(
+                config.group_id_col,
+                dropna=False,
+                sort=False,
+            )
+        ]
+        return pd.concat(sampled_parts).sort_index().copy()
 
     def _factorize_strata(self, stratified_col: str) -> tuple[pd.Series, pd.Index]:
         """返回稳定的类别编码，并将缺失值保留为有效类别。"""
