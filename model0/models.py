@@ -165,7 +165,6 @@ def run_autogluon(
             keep_only_best=True,
             # save_bag_folds=True,
             # num_bag_folds=10,
-            # use_bag_holdout=True,
             # refit_full=True,
             # dynamic_stacking=True,
             use_bag_holdout=True,

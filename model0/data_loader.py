@@ -314,12 +314,7 @@ def log_description(
         .rename_axis(LABEL_COLUMN)
         .reset_index(name="records")
     )
-    logger.info(f"{species_counts.to_string(index=False)}")
-
-
-def select_model_columns(dataset: pd.DataFrame) -> pd.DataFrame:
-    """只保留模型训练和评估所需的特征列与标签列。"""
-    return dataset.loc[:, [*FEATURE_COLUMNS, LABEL_COLUMN]]
+    logger.info(f"\n{species_counts.to_string(index=False)}")
 
 
 def load_dataset(
