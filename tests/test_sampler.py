@@ -45,9 +45,8 @@ def test_stratified_subsample_downsamples_proportionally(
 ) -> None:
     sampled = Sampler(
         dataset=imbalanced_dataset,
-        stratified_col="species",
         random_state=42,
-    ).stratified_subsample(target_num=8)
+    ).stratified_subsample(target_num=8, stratified_col="species")
 
     assert len(sampled) == 8
     assert sampled.index.tolist() == sorted(sampled.index.tolist())
@@ -63,14 +62,12 @@ def test_stratified_subsample_accepts_coercible_random_state(
 ) -> None:
     sampled_from_string = Sampler(
         dataset=imbalanced_dataset,
-        stratified_col="species",
         random_state="7",
-    ).stratified_subsample(target_num=8)
+    ).stratified_subsample(target_num=8, stratified_col="species")
     sampled_from_int = Sampler(
         dataset=imbalanced_dataset,
-        stratified_col="species",
         random_state=7,
-    ).stratified_subsample(target_num=8)
+    ).stratified_subsample(target_num=8, stratified_col="species")
 
     pdt.assert_frame_equal(sampled_from_string, sampled_from_int)
 
@@ -86,9 +83,8 @@ def test_stratified_subsample_keeps_missing_value_strata() -> None:
 
     sampled = Sampler(
         dataset=dataset,
-        stratified_col="species",
         random_state=42,
-    ).stratified_subsample(target_num=4)
+    ).stratified_subsample(target_num=4, stratified_col="species")
 
     assert len(sampled) == 4
     assert sampled.index.tolist() == sorted(sampled.index.tolist())
@@ -100,9 +96,8 @@ def test_drop_sparse_subsample_removes_strata_below_threshold(
 ) -> None:
     filtered = Sampler(
         dataset=imbalanced_dataset,
-        stratified_col="species",
         random_state=42,
-    ).drop_sparse_subsample(min_records=4)
+    ).drop_sparse_subsample(min_records=4, stratified_col="species")
 
     assert filtered["species"].value_counts().to_dict() == {"oak": 6, "pine": 4}
     assert "cedar" not in filtered["species"].tolist()
@@ -114,11 +109,10 @@ def test_drop_sparse_subsample_keeps_equal_threshold_and_returns_copy(
     dataset = imbalanced_dataset
     sampler = Sampler(
         dataset=imbalanced_dataset,
-        stratified_col="species",
         random_state=42,
     )
 
-    filtered = sampler.drop_sparse_subsample(min_records=2)
+    filtered = sampler.drop_sparse_subsample(min_records=2, stratified_col="species")
 
     assert filtered["species"].value_counts().to_dict() == {
         "oak": 6,
@@ -140,9 +134,8 @@ def test_drop_sparse_subsample_keeps_missing_value_strata_at_threshold() -> None
 
     filtered = Sampler(
         dataset=dataset,
-        stratified_col="species",
         random_state=42,
-    ).drop_sparse_subsample(min_records=2)
+    ).drop_sparse_subsample(min_records=2, stratified_col="species")
 
     assert filtered.index.tolist() == [1, 2, 3, 4]
     assert filtered["species"].isna().sum() == 2
@@ -160,9 +153,8 @@ def test_drop_sparse_subsample_returns_empty_dataframe_with_same_columns() -> No
 
     filtered = Sampler(
         dataset=dataset,
-        stratified_col="species",
         random_state=42,
-    ).drop_sparse_subsample(min_records=3)
+    ).drop_sparse_subsample(min_records=3, stratified_col="species")
 
     assert filtered.empty
     assert filtered.index.tolist() == []
@@ -180,9 +172,8 @@ def test_drop_sparse_subsample_returns_sorted_copy_by_original_index() -> None:
 
     filtered = Sampler(
         dataset=dataset,
-        stratified_col="species",
         random_state=42,
-    ).drop_sparse_subsample(min_records=2)
+    ).drop_sparse_subsample(min_records=2, stratified_col="species")
 
     expected = dataset.loc[[0, 1, 2, 3]].copy()
     pdt.assert_frame_equal(filtered, expected)
@@ -196,12 +187,11 @@ def test_drop_sparse_subsample_rejects_invalid_min_records(min_records: object) 
     dataset = pd.DataFrame({"species": ["oak"], "record_id": ["oak-0"]})
     sampler = Sampler(
         dataset=dataset,
-        stratified_col="species",
         random_state=42,
     )
 
     with pytest.raises(ValidationError, match="min_records"):
-        sampler.drop_sparse_subsample(min_records=min_records)
+        sampler.drop_sparse_subsample(min_records=min_records, stratified_col="species")
 
 
 @pytest.mark.parametrize("target_num", [-1, 1.5, True])
@@ -209,23 +199,36 @@ def test_stratified_subsample_rejects_invalid_target_num(target_num: object) -> 
     dataset = pd.DataFrame({"species": ["oak"], "record_id": ["oak-0"]})
     sampler = Sampler(
         dataset=dataset,
-        stratified_col="species",
         random_state=42,
     )
 
     with pytest.raises(ValidationError, match="target_num"):
-        sampler.stratified_subsample(target_num=target_num)
+        sampler.stratified_subsample(target_num=target_num, stratified_col="species")
 
 
 @pytest.mark.parametrize("stratified_col", ["", "   ", "missing_species"])
-def test_sampler_rejects_invalid_stratified_col(
+def test_stratified_subsample_rejects_invalid_stratified_col(
     stratified_col: str,
 ) -> None:
     dataset = pd.DataFrame({"species": ["oak"], "record_id": ["oak-0"]})
+    sampler = Sampler(
+        dataset=dataset,
+        random_state=42,
+    )
 
     with pytest.raises(ValidationError, match="stratified_col"):
-        Sampler(
-            dataset=dataset,
-            stratified_col=stratified_col,
-            random_state=42,
-        )
+        sampler.stratified_subsample(target_num=1, stratified_col=stratified_col)
+
+
+@pytest.mark.parametrize("stratified_col", ["", "   ", "missing_species"])
+def test_drop_sparse_subsample_rejects_invalid_stratified_col(
+    stratified_col: str,
+) -> None:
+    dataset = pd.DataFrame({"species": ["oak"], "record_id": ["oak-0"]})
+    sampler = Sampler(
+        dataset=dataset,
+        random_state=42,
+    )
+
+    with pytest.raises(ValidationError, match="stratified_col"):
+        sampler.drop_sparse_subsample(min_records=1, stratified_col=stratified_col)

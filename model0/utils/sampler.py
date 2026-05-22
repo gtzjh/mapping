@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 import logging
-from typing import Annotated, Self
+from typing import Annotated, Self, cast
 
 import pandas as pd
 from pydantic import BaseModel, ConfigDict, Field, StringConstraints
@@ -16,16 +16,25 @@ __all__ = ["Sampler"]
 
 
 class _SamplerConfig(BaseModel):
-    """分层采样器的构造参数校验模型。"""
+    """采样器的构造参数校验模型。"""
 
     model_config = ConfigDict(arbitrary_types_allowed=True)
 
     dataset: pd.DataFrame
+    random_state: int = 42
+
+
+class _SampleRecordsConfig(BaseModel):
+    """固定数量分层下采样的方法参数校验模型。"""
+
+    model_config = ConfigDict(strict=True, arbitrary_types_allowed=True)
+
+    dataset: pd.DataFrame
+    target_num: Annotated[int, Field(strict=True, ge=0)]
     stratified_col: Annotated[
         str,
         StringConstraints(strip_whitespace=True, min_length=1),
     ]
-    random_state: int = 42
 
     @model_validator(mode="after")
     def _validate_stratified_column_exists(self) -> Self:
@@ -34,31 +43,34 @@ class _SamplerConfig(BaseModel):
         return self
 
 
-class _SampleRecordsConfig(BaseModel):
-    """固定数量分层下采样的方法参数校验模型。"""
-
-    model_config = ConfigDict(strict=True)
-
-    target_num: Annotated[int, Field(strict=True, ge=0)]
-
-
 class _SparseStrataConfig(BaseModel):
     """稀疏类别过滤的方法参数校验模型。"""
 
-    model_config = ConfigDict(strict=True)
+    model_config = ConfigDict(strict=True, arbitrary_types_allowed=True)
 
+    dataset: pd.DataFrame
     min_records: Annotated[int, Field(strict=True, ge=1)]
+    stratified_col: Annotated[
+        str,
+        StringConstraints(strip_whitespace=True, min_length=1),
+    ]
+
+    @model_validator(mode="after")
+    def _validate_stratified_column_exists(self) -> Self:
+        if self.stratified_col not in self.dataset.columns:
+            raise ValueError(f"stratified_col not found in dataset: {self.stratified_col}")
+        return self
 
 
 class Sampler:
-    """按指定列执行下采样。
+    """对数据框执行下采样。
 
-    这个类会在构造阶段统一校验输入数据和分层列，随后通过不同方法执行
-    具体策略。分层列中的缺失值会被视为一个有效类别，而不是自动丢弃。
+    这个类在构造阶段绑定输入数据和随机种子，随后由具体方法接收需要使用
+    的分层列并执行采样策略。分层列中的缺失值会被视为一个有效类别，而
+    不是自动丢弃。
 
     参数:
         dataset: 待处理的数据框。
-        stratified_col: 用来定义分层类别的列名。
         random_state: 传给 ``pandas.DataFrame.sample`` 的随机种子，
             默认值为 ``42``。
 
@@ -68,12 +80,11 @@ class Sampler:
         ...     "species": ["oak", "oak", "oak", "oak", "pine", "pine"],
         ...     "value": [0, 1, 2, 3, 4, 5],
         ... })
-        >>> sampler = Sampler(
-        ...     records,
+        >>> sampler = Sampler(records, random_state=0)
+        >>> sampled = sampler.stratified_subsample(
+        ...     target_num=3,
         ...     stratified_col="species",
-        ...     random_state=0,
         ... )
-        >>> sampled = sampler.stratified_subsample(target_num=3)
         >>> len(sampled)
         3
     """
@@ -81,20 +92,17 @@ class Sampler:
     def __init__(
         self,
         dataset: pd.DataFrame,
-        stratified_col: str,
         random_state: int = 42,
     ) -> None:
         config = _SamplerConfig(
             dataset=dataset,
-            stratified_col=stratified_col,
             random_state=random_state,
         )
         self._dataset = config.dataset
-        self._stratified_col = config.stratified_col
         self._random_state = config.random_state
 
-    def stratified_subsample(self, target_num: int) -> pd.DataFrame:
-        """按构造时指定的分层列，将记录下采样到最多 ``target_num`` 行。
+    def stratified_subsample(self, target_num: int, stratified_col: str) -> pd.DataFrame:
+        """按指定分层列，将记录下采样到最多 ``target_num`` 行。
 
         该方法会尽量保持各类别在原始数据中的比例。若某些类别因为目标数量
         太小而无法获得任何样本，会记录 warning。分层列中的缺失值会作为
@@ -103,12 +111,15 @@ class Sampler:
         参数:
             target_num: 目标记录数。必须是严格整数且大于等于 ``0``。
                 当值为 ``0`` 时，返回列结构相同的空数据框。
+            stratified_col: 用来定义分层类别的列名。必须是非空字符串，
+                且存在于 ``dataset.columns``。
 
         返回:
             下采样后的数据框副本，按原始索引排序。
 
         异常:
-            pydantic.ValidationError: 当 ``target_num`` 不是合法整数时抛出。
+            pydantic.ValidationError: 当 ``target_num`` 或 ``stratified_col``
+                不合法时抛出。
 
         示例:
             >>> import pandas as pd
@@ -116,17 +127,20 @@ class Sampler:
             ...     "species": ["oak", "oak", "oak", "oak", "pine", "pine"],
             ...     "value": [0, 1, 2, 3, 4, 5],
             ... })
-            >>> sampler = Sampler(
-            ...     records,
+            >>> sampler = Sampler(records, random_state=0)
+            >>> sampled = sampler.stratified_subsample(
+            ...     target_num=3,
             ...     stratified_col="species",
-            ...     random_state=0,
             ... )
-            >>> sampled = sampler.stratified_subsample(target_num=3)
             >>> sampled["species"].value_counts().sort_index().to_dict()
             {'oak': 2, 'pine': 1}
         """
         # 校验本次下采样目标数量。
-        config = _SampleRecordsConfig(target_num=target_num)
+        config = _SampleRecordsConfig(
+            dataset=self._dataset,
+            target_num=target_num,
+            stratified_col=stratified_col,
+        )
 
         # 已经小于目标数量的数据无需抽样。
         if self._dataset.empty or len(self._dataset) <= config.target_num:
@@ -136,7 +150,7 @@ class Sampler:
             return self._dataset.iloc[0:0].copy()
 
         # 按分层比例分配每个类别的精确抽样数量。
-        strata, stratum_values = self._factorize_strata()
+        strata, stratum_values = self._factorize_strata(config.stratified_col)
         sampling_strategy = self._allocate_stratified_sample_counts(
             stratum_counts=strata.value_counts(sort=False),
             target_count=config.target_num,
@@ -156,28 +170,31 @@ class Sampler:
         if deleted_strata_count:
             logger.warning(
                 "Undersampling removed all records for "
-                f"{deleted_strata_count} strata in {self._stratified_col!r}. "
+                f"{deleted_strata_count} strata in {config.stratified_col!r}. "
                 f"Original strata: {len(stratum_values)}, "
                 f"kept strata: {len(sampling_strategy)}."
             )
 
         return sampled_records.sort_index()
 
-    def drop_sparse_subsample(self, min_records: int) -> pd.DataFrame:
+    def drop_sparse_subsample(self, min_records: int, stratified_col: str) -> pd.DataFrame:
         """删除记录数少于 ``min_records`` 的分层类别。
 
-        该方法先统计构造时指定的分层列中每个类别的记录数，再删除记录数
+        该方法先统计指定分层列中每个类别的记录数，再删除记录数
         小于阈值的类别。缺失值会作为一个有效类别统计；如果缺失值类别的
         记录数达到阈值，也会被保留。
 
         参数:
             min_records: 保留类别所需的最少记录数。必须是严格正整数。
+            stratified_col: 用来定义分层类别的列名。必须是非空字符串，
+                且存在于 ``dataset.columns``。
 
         返回:
             过滤后的数据框副本，按原始索引排序。
 
         异常:
-            pydantic.ValidationError: 当 ``min_records`` 不是严格正整数时抛出。
+            pydantic.ValidationError: 当 ``min_records`` 或 ``stratified_col``
+                不合法时抛出。
 
         示例:
             >>> import pandas as pd
@@ -185,8 +202,11 @@ class Sampler:
             ...     "species": ["oak", "oak", "pine", None, None],
             ...     "value": [0, 1, 2, 3, 4],
             ... })
-            >>> sampler = Sampler(records, stratified_col="species")
-            >>> filtered = sampler.drop_sparse_subsample(min_records=2)
+            >>> sampler = Sampler(records)
+            >>> filtered = sampler.drop_sparse_subsample(
+            ...     min_records=2,
+            ...     stratified_col="species",
+            ... )
             >>> result = (
             ...     len(filtered),
             ...     int(filtered["species"].eq("oak").sum()),
@@ -195,18 +215,22 @@ class Sampler:
             >>> result
             (4, 2, 2)
         """
-        config = _SparseStrataConfig(min_records=min_records)
+        config = _SparseStrataConfig(
+            dataset=self._dataset,
+            min_records=min_records,
+            stratified_col=stratified_col,
+        )
 
-        strata, _ = self._factorize_strata()
+        strata, _ = self._factorize_strata(config.stratified_col)
         kept_strata = strata.value_counts(sort=False).loc[
             lambda counts: counts >= config.min_records
         ].index
         return self._dataset.loc[strata.isin(kept_strata)].copy().sort_index()
 
-    def _factorize_strata(self) -> tuple[pd.Series, pd.Index]:
+    def _factorize_strata(self, stratified_col: str) -> tuple[pd.Series, pd.Index]:
         """返回稳定的类别编码，并将缺失值保留为有效类别。"""
         stratum_codes, stratum_values = pd.factorize(
-            self._dataset[self._stratified_col],
+            self._dataset[stratified_col],
             sort=False,
             use_na_sentinel=False,
         )
@@ -258,7 +282,7 @@ class Sampler:
                 allocated_counts.loc[stratum] += 1
 
         return {
-            int(stratum): int(count)
+            cast(int, stratum): int(count)
             for stratum, count in allocated_counts.items()
             if int(count) > 0
         }
