@@ -7,21 +7,39 @@ from typing import Mapping, Sequence
 
 import matplotlib.pyplot as plt
 import pandas as pd
+from autogluon.core.metrics import make_scorer  # type: ignore[import-not-found]
 from autogluon.tabular import TabularPredictor  # type: ignore[import-not-found]
 from sklearn.metrics import (  # type: ignore[import-untyped]
     ConfusionMatrixDisplay,
     classification_report,
     confusion_matrix,
+    fbeta_score,
 )
 
 
 logger = logging.getLogger(__name__)
 BACKGROUND_LABEL = "background"
+DECISION_THRESHOLD_METRIC_NAME = "f2"
+DECISION_THRESHOLD_F_BETA = 2.0
 if not logging.getLogger().handlers:
     logging.basicConfig(
         level=logging.INFO,
         format="%(asctime)s | %(levelname)s | %(message)s",
         handlers=[logging.StreamHandler()],
+    )
+
+
+def _make_f2_decision_threshold_scorer(positive_class: Hashable) -> object:
+    """Build the AutoGluon scorer used for positive-class F2 threshold tuning."""
+    return make_scorer(
+        name=DECISION_THRESHOLD_METRIC_NAME,
+        score_func=fbeta_score,
+        optimum=1,
+        greater_is_better=True,
+        needs_class=True,
+        beta=DECISION_THRESHOLD_F_BETA,
+        pos_label=positive_class,
+        zero_division=0,
     )
 
 
@@ -162,9 +180,14 @@ def run_autogluon(
         logger.info(f"AutoGluon class labels: {predictor.class_labels}")
         logger.info(f"AutoGluon positive class: {predictor.positive_class}")
 
-        # 调整置信度阈值
-        _optimal_threshold = predictor.calibrate_decision_threshold(metric="f1")
-        logger.info(f"AutoGluon 找到的最佳置信度阈值是: {_optimal_threshold}")
+        # 使用 F2 调整置信度阈值，让阈值选择比 F1 更重视正类召回。
+        threshold_metric = _make_f2_decision_threshold_scorer(
+            positive_class=predictor.positive_class
+        )
+        _optimal_threshold = predictor.calibrate_decision_threshold(
+            metric=threshold_metric
+        )
+        logger.info(f"AutoGluon 找到的最佳 F2 置信度阈值是: {_optimal_threshold}")
         predictor.set_decision_threshold(_optimal_threshold)
 
         # 训练结果
