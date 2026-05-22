@@ -266,15 +266,18 @@ class Sampler:
             pydantic.ValidationError: 当参数不合法、分组列不存在，或输入
                 数据索引不唯一时抛出。
         """
+        # 校验分组列、每组保留数量和索引唯一性。
         config = _SparseByGroupConfig(
             dataset=self._dataset,
             keep_records=keep_records,
             group_id_col=group_id_col,
         )
 
+        # 空数据框没有可抽样分组，直接保留列结构返回副本。
         if self._dataset.empty:
             return self._dataset.copy()
 
+        # 只对超过阈值的组抽样，小组完整保留。
         sampled_parts = [
             group.sample(n=config.keep_records, random_state=self._random_state)
             if len(group) > config.keep_records
