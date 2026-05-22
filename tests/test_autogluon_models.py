@@ -3,6 +3,7 @@ from __future__ import annotations
 import importlib
 import sys
 import types
+from collections.abc import Callable
 from pathlib import Path
 from typing import Any, ClassVar, cast
 
@@ -18,6 +19,7 @@ class FakeTabularPredictor:
         self.init_kwargs.append(kwargs)
         FakeTabularPredictor.last_instance = self
         self.class_labels = ["background", "target"]
+        self.class_labels_internal_map = {"background": 0, "target": 1}
         self.positive_class = kwargs.get("positive_class")
         self.decision_threshold = 0.5
         self.calibrated_metric: object | None = None
@@ -27,6 +29,12 @@ class FakeTabularPredictor:
 
     def calibrate_decision_threshold(self, *, metric: object) -> float:
         self.calibrated_metric = metric
+        if isinstance(metric, FakeScorer):
+            metric.score_func(
+                pd.Series([0, 1]),
+                pd.Series([0, 1]),
+                **metric.kwargs,
+            )
         return 0.42
 
     def set_decision_threshold(self, threshold: float) -> None:
@@ -48,7 +56,7 @@ class FakeScorer:
         self,
         *,
         name: str,
-        score_func: object,
+        score_func: Callable[..., object],
         optimum: float,
         greater_is_better: bool,
         needs_class: bool,
@@ -65,7 +73,7 @@ class FakeScorer:
 def fake_make_scorer(
     *,
     name: str,
-    score_func: object,
+    score_func: Callable[..., object],
     optimum: float,
     greater_is_better: bool,
     needs_class: bool,
@@ -147,5 +155,5 @@ def test_run_autogluon_calibrates_decision_threshold_with_f2_scorer(
     assert calibrated_metric.greater_is_better is True
     assert calibrated_metric.needs_class is True
     assert calibrated_metric.kwargs["beta"] == 2.0
-    assert calibrated_metric.kwargs["pos_label"] == "target"
+    assert calibrated_metric.kwargs["pos_label"] == 1
     assert calibrated_metric.kwargs["zero_division"] == 0

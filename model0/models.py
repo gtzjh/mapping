@@ -1,9 +1,8 @@
 from __future__ import annotations
 
 import logging
-from collections.abc import Hashable
+from collections.abc import Hashable, Mapping, Sequence
 from pathlib import Path
-from typing import Mapping, Sequence
 
 import matplotlib.pyplot as plt
 import pandas as pd
@@ -41,6 +40,31 @@ def _make_f2_decision_threshold_scorer(positive_class: Hashable) -> object:
         pos_label=positive_class,
         zero_division=0,
     )
+
+
+def _get_decision_threshold_positive_label(predictor: object) -> Hashable:
+    """Return the positive label in AutoGluon's threshold-calibration label space."""
+    positive_class = getattr(predictor, "positive_class")
+    internal_label_map = getattr(predictor, "class_labels_internal_map", None)
+
+    if not isinstance(internal_label_map, Mapping):
+        if not isinstance(positive_class, Hashable):
+            raise ValueError("AutoGluon positive_class is not hashable.")
+        return positive_class
+
+    if positive_class not in internal_label_map:
+        raise ValueError(
+            f"AutoGluon positive_class {positive_class!r} is missing from "
+            "class_labels_internal_map."
+        )
+
+    internal_positive_label = internal_label_map[positive_class]
+    if not isinstance(internal_positive_label, Hashable):
+        raise ValueError(
+            "AutoGluon internal positive class label is not hashable: "
+            f"{internal_positive_label!r}"
+        )
+    return internal_positive_label
 
 
 def log_classification_evaluation(
@@ -180,8 +204,12 @@ def run_autogluon(
         logger.info(f"AutoGluon positive class: {predictor.positive_class}")
 
         # 使用 F2 调整置信度阈值，让阈值选择比 F1 更重视正类召回。
+        threshold_positive_label = _get_decision_threshold_positive_label(predictor)
+        logger.info(
+            f"AutoGluon threshold calibration positive label: {threshold_positive_label}"
+        )
         threshold_metric = _make_f2_decision_threshold_scorer(
-            positive_class=predictor.positive_class
+            positive_class=threshold_positive_label
         )
         _optimal_threshold = predictor.calibrate_decision_threshold(
             metric=threshold_metric
