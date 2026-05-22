@@ -278,6 +278,60 @@ def test_sparse_by_group_keeps_missing_values_as_one_group() -> None:
     assert sampled["grid_id"].eq("b").sum() == 1
 
 
+def test_sparse_by_group_uses_random_state_for_oversized_groups() -> None:
+    dataset = pd.DataFrame(
+        {
+            "grid_id": ["a"] * 20 + ["b"] * 20,
+            "record_id": [f"a-{index}" for index in range(20)]
+            + [f"b-{index}" for index in range(20)],
+        }
+    )
+
+    sampled_seed_1 = Sampler(dataset=dataset, random_state=1).sparse_by_group(
+        keep_records=5,
+        group_id_col="grid_id",
+    )
+    sampled_seed_2 = Sampler(dataset=dataset, random_state=2).sparse_by_group(
+        keep_records=5,
+        group_id_col="grid_id",
+    )
+
+    seed_1_records = set(sampled_seed_1["record_id"])
+    seed_2_records = set(sampled_seed_2["record_id"])
+    assert seed_1_records != seed_2_records
+
+    for sampled in [sampled_seed_1, sampled_seed_2]:
+        group_counts = sampled["grid_id"].value_counts().to_dict()
+        assert group_counts == {"a": 5, "b": 5}
+        assert set(sampled.loc[sampled["grid_id"] == "a", "record_id"]) <= {
+            f"a-{index}" for index in range(20)
+        }
+        assert set(sampled.loc[sampled["grid_id"] == "b", "record_id"]) <= {
+            f"b-{index}" for index in range(20)
+        }
+
+
+def test_sparse_by_group_accepts_group_id_col_with_surrounding_whitespace() -> None:
+    dataset = pd.DataFrame(
+        {
+            "grid_id": ["a", "a", "a", "b", "b"],
+            "record_id": ["a-0", "a-1", "a-2", "b-0", "b-1"],
+        },
+        index=[4, 2, 0, 3, 1],
+    )
+
+    expected = Sampler(dataset=dataset, random_state=42).sparse_by_group(
+        keep_records=2,
+        group_id_col="grid_id",
+    )
+    sampled = Sampler(dataset=dataset, random_state=42).sparse_by_group(
+        keep_records=2,
+        group_id_col=" grid_id ",
+    )
+
+    pdt.assert_frame_equal(sampled, expected)
+
+
 def test_sparse_by_group_returns_sorted_copy() -> None:
     dataset = pd.DataFrame(
         {
