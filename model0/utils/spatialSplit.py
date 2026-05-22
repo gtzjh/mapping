@@ -6,7 +6,7 @@ import math
 import warnings
 from collections.abc import Sequence
 from pathlib import Path
-from typing import Annotated, Any, Self
+from typing import Annotated, Any, Self, cast
 
 import duckdb
 import numpy as np
@@ -22,6 +22,7 @@ _INTERNAL_ID_COL = "_spatialsplit_internal_id"
 _LON_BIN_COL = "_spatialsplit_lon_bin"
 _LAT_BIN_COL = "_spatialsplit_lat_bin"
 _GROUP_COL = "_spatialsplit_group"
+_PUBLIC_GRID_ID_COL = "grid_id"
 _ASSIGNED_REGION_COL = "_spatialsplit_region"
 _CENTER_LON_COL = "_spatialsplit_center_lon"
 _CENTER_LAT_COL = "_spatialsplit_center_lat"
@@ -65,6 +66,7 @@ class _SpatialSplitConfig(BaseModel):
     ) = 0.2
     random_state: int = 42
     label_col: str | None = Field(default=None, pattern=r"\S")
+    keep_grid_id: bool = False
     drop_na_coords: bool = True
 
     @model_validator(mode="after")
@@ -88,6 +90,11 @@ class _SpatialSplitConfig(BaseModel):
             raise ValueError(
                 "Input DataFrame already contains reserved internal columns: "
                 f"{', '.join(sorted(collisions))}"
+            )
+        if self.keep_grid_id and _PUBLIC_GRID_ID_COL in self.df.columns:
+            raise ValueError(
+                "Input DataFrame already contains the public grid ID output column "
+                f"{_PUBLIC_GRID_ID_COL!r}."
             )
         if not self.df.index.is_unique:
             raise ValueError("df.index must be unique.")
@@ -137,6 +144,7 @@ def train_test_spatialsplit(
     test_size: int | float = 0.2,
     random_state: int = 42,
     label_col: str | None = None,
+    keep_grid_id: bool = False,
     drop_na_coords: bool = True,
     region_simplify_tolerance: float | None = None,
 ) -> tuple[Any, Any]:
@@ -155,6 +163,8 @@ def train_test_spatialsplit(
         random_state: Random seed for grouped train/test splitting.
         label_col: Optional class label column used to drop missing labels
             and warn when test labels are absent from train labels.
+        keep_grid_id: Whether to include the public ``grid_id`` column in
+            returned train/test DataFrames.
         drop_na_coords: Whether to drop rows with missing coordinates.
         region_simplify_tolerance: Optional geometry simplification
             tolerance in EPSG:4326 degree units.
@@ -180,13 +190,14 @@ def train_test_spatialsplit(
         df=df,
         lon_col=lon_col,
         lat_col=lat_col,
-        region_path=region_path,
+        region_path=cast(Path, region_path),
         region_col=region_col,
         lon_step=lon_step,
         lat_step=lat_step,
         test_size=test_size,
         random_state=random_state,
         label_col=label_col,
+        keep_grid_id=keep_grid_id,
         drop_na_coords=drop_na_coords,
         region_simplify_tolerance=region_simplify_tolerance,
     )
@@ -194,7 +205,7 @@ def train_test_spatialsplit(
     # Copy and prepare the input DataFrame, including stable internal IDs.
     data = _prepare_input_dataframe(config.df, config)
 
-    # Generate clamped lon/lat grid bins and the public spatial group column.
+    # Generate clamped lon/lat grid bins and the internal spatial group column.
     data = _generate_lonlat_grid(data, config)
 
     # Build one centroid per unique grid.
@@ -258,7 +269,7 @@ def _generate_lonlat_grid(
     data: Any,
     config: _SpatialSplitConfig,
 ) -> Any:
-    """Add internal lon/lat bin columns and the public spatial group column."""
+    """Add internal lon/lat bin columns and the internal spatial group column."""
     result = data.copy()
     # Compute lon bins using floor-based binning with upper-bound clamping.
     result[_LON_BIN_COL] = _compute_clamped_bin(
@@ -349,7 +360,7 @@ def _assign_region_by_grid_centroid_duckdb(
         _load_duckdb_spatial(con)
 
         # Inspect region file schema and CRS metadata before spatial joins.
-        has_region_col, geom_col, source_crs = con.execute(
+        metadata_row = con.execute(
             """
             SELECT
                 list_contains(list_transform(layers[1].fields, f -> f.name), ?),
@@ -363,6 +374,9 @@ def _assign_region_by_grid_centroid_duckdb(
             """,
             [config.region_col, path],
         ).fetchone()
+        if metadata_row is None:
+            raise ValueError("Region file metadata could not be read.")
+        has_region_col, geom_col, source_crs = metadata_row
 
         # Validate required region attributes and explicit CRS availability.
         if not has_region_col:
@@ -373,13 +387,16 @@ def _assign_region_by_grid_centroid_duckdb(
             raise ValueError("Region file must contain a geometry column.")
         if not source_crs:
             raise ValueError("Region file must define an explicit CRS.")
-        has_geojson_crs = (
-            config.region_path.suffix.lower() not in (".geojson", ".json")
-            or con.execute(
+        has_geojson_crs = config.region_path.suffix.lower() not in (
+            ".geojson",
+            ".json",
+        )
+        if not has_geojson_crs:
+            geojson_crs_row = con.execute(
                 r"""SELECT regexp_matches(content, '"crs"\s*:') FROM read_text(?)""",
                 [path],
-            ).fetchone()[0]
-        )
+            ).fetchone()
+            has_geojson_crs = bool(geojson_crs_row is not None and geojson_crs_row[0])
         if not has_geojson_crs:
             raise ValueError("Region file must define an explicit CRS.")
 
@@ -596,6 +613,10 @@ def _finalize_output(
     # removing split bookkeeping columns from the public outputs.
     _validate_split_invariants(train_df, test_df, config)
     _warn_if_test_has_unseen_labels(train_df, test_df, config)
+
+    if config.keep_grid_id:
+        train_df[_PUBLIC_GRID_ID_COL] = train_df[_GROUP_COL]
+        test_df[_PUBLIC_GRID_ID_COL] = test_df[_GROUP_COL]
 
     # Drop internal bookkeeping, intermediate grid/centroid, and split columns.
     drop_columns = list(_INTERNAL_RESERVED_COLUMNS)

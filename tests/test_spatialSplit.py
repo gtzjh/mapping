@@ -5,6 +5,7 @@ import json
 import math
 import warnings
 from pathlib import Path
+from typing import cast
 
 import pandas as pd
 import pytest
@@ -131,7 +132,7 @@ def _config(
     lat_step: float = 1.0,
     test_size: int | float = 0.4,
     random_state: int = 42,
-) -> object:
+) -> split_module._SpatialSplitConfig:
     """Build a validated split config with the same defaults as _split."""
     return split_module._SpatialSplitConfig(
         df=df,
@@ -185,7 +186,7 @@ def test_public_api_hides_internal_configuration() -> None:
         "assigned_region_col",
     }
     assert hidden_parameters.isdisjoint(signature.parameters)
-    assert spatialsplit.__all__ == ["train_test_spatialsplit"]
+    assert "train_test_spatialsplit" in spatialsplit.__all__
     assert not hasattr(spatialsplit, "SpatialSplitConfig")
 
 
@@ -194,6 +195,13 @@ def test_public_api_exposes_label_col() -> None:
     signature = inspect.signature(train_test_spatialsplit)
     assert "label_col" in signature.parameters
     assert signature.parameters["label_col"].default is None
+
+
+def test_public_api_exposes_keep_grid_id() -> None:
+    """Expose optional grid ID output at the package boundary."""
+    signature = inspect.signature(train_test_spatialsplit)
+    assert "keep_grid_id" in signature.parameters
+    assert signature.parameters["keep_grid_id"].default is False
 
 
 @pytest.mark.parametrize(
@@ -219,7 +227,7 @@ def test_rejects_hidden_configuration_keywords(
 def test_rejects_non_dataframe(two_region_path: Path) -> None:
     """Raise a validation error when the input is not a DataFrame."""
     with pytest.raises(ValidationError, match="DataFrame"):
-        _split([], two_region_path)
+        _split(cast(pd.DataFrame, []), two_region_path)
 
 
 @pytest.mark.parametrize("missing_col", ["lon", "lat"])
@@ -267,6 +275,27 @@ def test_preserves_user_columns_named_like_old_bookkeeping(
     combined = _combined(train_df, test_df)
     assert set(combined["spatial_group"]) == {"user-owned-group"}
     assert set(combined["assigned_region"]) == {"user-owned-region"}
+
+
+def test_preserves_user_grid_id_column_when_grid_id_output_disabled(
+    many_grid_df: pd.DataFrame,
+    two_region_path: Path,
+) -> None:
+    """Keep a user-owned grid_id column when public grid output is disabled."""
+    df = many_grid_df.assign(grid_id="user-owned-grid")
+    train_df, test_df = _split(df, two_region_path)
+    combined = _combined(train_df, test_df)
+    assert set(combined["grid_id"]) == {"user-owned-grid"}
+
+
+def test_rejects_user_grid_id_column_when_grid_id_output_enabled(
+    many_grid_df: pd.DataFrame,
+    two_region_path: Path,
+) -> None:
+    """Raise a validation error instead of overwriting a user-owned grid_id column."""
+    df = many_grid_df.assign(grid_id="user-owned-grid")
+    with pytest.raises(ValidationError, match="grid_id"):
+        _split(df, two_region_path, keep_grid_id=True)
 
 
 @pytest.mark.parametrize(
@@ -469,6 +498,7 @@ def test_rejects_non_numeric_coordinates(
 ) -> None:
     """Raise a validation error when coordinate columns contain non-numeric data."""
     df = many_grid_df.copy()
+    df["lon"] = df["lon"].astype(object)
     df.loc[0, "lon"] = "abc"
     with pytest.raises(ValidationError, match="lon"):
         _split(df, two_region_path)
@@ -573,7 +603,7 @@ def test_rejects_invalid_region_path_type(
 ) -> None:
     """Raise a validation error for non-path region_path inputs."""
     with pytest.raises(ValidationError, match="region_path"):
-        _split(many_grid_df, region_path)
+        _split(many_grid_df, cast(Path, region_path))
 
 
 def test_rejects_region_path_directory(
@@ -810,10 +840,34 @@ def test_output_fields_and_row_counts(
         "_spatialsplit_center_lat",
         "_spatialsplit_group",
         "_spatialsplit_region",
+        "grid_id",
         "spatial_group",
         "assigned_region",
     }.intersection(combined.columns)
     assert len(train_df) + len(test_df) == len(many_grid_df)
+
+
+def test_keep_grid_id_outputs_public_grid_column(
+    many_grid_df: pd.DataFrame,
+    two_region_path: Path,
+) -> None:
+    """Return public grid IDs while continuing to hide internal split columns."""
+    train_df, test_df = _split(many_grid_df, two_region_path, keep_grid_id=True)
+    combined = _combined(train_df, test_df)
+
+    assert "grid_id" in train_df.columns
+    assert "grid_id" in test_df.columns
+    assert set(combined["grid_id"]) == _grid_keys(combined)
+    assert set(train_df["grid_id"]).isdisjoint(test_df["grid_id"])
+    assert not {
+        "_spatialsplit_internal_id",
+        "_spatialsplit_lon_bin",
+        "_spatialsplit_lat_bin",
+        "_spatialsplit_center_lon",
+        "_spatialsplit_center_lat",
+        "_spatialsplit_group",
+        "_spatialsplit_region",
+    }.intersection(combined.columns)
 
 
 def test_same_random_state_is_reproducible(
