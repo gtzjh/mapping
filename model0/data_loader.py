@@ -5,9 +5,10 @@
    - species：目标物种→种名，其余→background
    - genus：目标属→属名，其余→background
    - family：目标科→科名，其余→background
-3. 使用空间隔离策略划分初始训练/测试集，并从初始测试集生成非 iNaturalist 测试集
-4. 仅基于初始训练集中的 iNaturalist 数据划分训练/验证集，并对训练、验证、测试集负样本按网格稀疏化
-5. 最终输出仅保留特征列（A00-A63）和标签列
+3. 使用空间隔离策略划分初始训练/测试集，并在训练侧继续划分训练/验证集
+4. 基于初始训练集继续划分训练/验证集，并对训练集负样本按网格稀疏化
+5. 为验证集和测试集同时生成负样本稀疏化副本与完整版本
+6. 最终输出仅保留特征列（A00-A63）和标签列，顺序为训练、稀疏验证、完整验证、稀疏测试、完整测试
 """
 
 from __future__ import annotations
@@ -19,8 +20,7 @@ from typing import Literal, cast
 import pandas as pd
 
 from taxon_config import load_target_taxon
-from utils import Sampler
-from utils import train_test_spatialsplit
+from utils import Sampler, train_test_spatialsplit
 
 
 TargetLevel = Literal["species", "genus", "family"]
@@ -272,7 +272,7 @@ def sparse_negatives_by_grid(
     label_col: str,
     target_taxon: tuple[str, ...],
     group_id_col: str,
-    keep_records_per_group: int = 1000,
+    keep_records_per_group: int = 5,
 ) -> pd.DataFrame:
     """对数据集负样本按空间网格进行稀疏化。
 
@@ -326,7 +326,13 @@ def load_dataset(
     target_taxon: str | list[str] | tuple[str, ...],
     negative_keep_records_per_grid: int = 1000,
     grid_step: float = 0.1,
-) -> tuple[pd.DataFrame, pd.DataFrame, pd.DataFrame]:
+) -> tuple[
+    pd.DataFrame,
+    pd.DataFrame,
+    pd.DataFrame,
+    pd.DataFrame,
+    pd.DataFrame,
+]:
     """加载并组装 model0 训练数据。
 
     Args:
@@ -340,7 +346,8 @@ def load_dataset(
         grid_step: 空间划分时使用的方形经纬度网格边长，默认为 0.1 度。
 
     Returns:
-        训练集、验证集和非 iNaturalist 测试集，均仅保留特征列与 ``label`` 列。
+        训练集、稀疏化验证集、完整验证集、稀疏化测试集和完整测试集，
+        均仅保留特征列与 ``label`` 列。
     """
 
     # 校验输入
@@ -379,7 +386,7 @@ def load_dataset(
     )
 
     # 划分空间上隔离的初始训练和测试集
-    initial_train_df, initial_test_df = train_test_spatialsplit(
+    train_df, test_df = train_test_spatialsplit(
         df=dataset,
         lon_col=LONGITUDE_COLUMN,
         lat_col=LATITUDE_COLUMN,
@@ -392,19 +399,21 @@ def load_dataset(
         keep_grid_id=True,
     )
 
+    '''
     # 从初始测试集中生成最终使用的非 iNaturalist 测试集。
-    test_data = initial_test_df.loc[
-        initial_test_df[DATASETKEY_COLUMN] != INATURALIST_DATASET_KEY
+    test_df = test_df.loc[
+        test_df[DATASETKEY_COLUMN] != INATURALIST_DATASET_KEY
     ]
 
     # 训练和验证只使用初始训练集中的 iNaturalist 数据。
-    train_source_df = initial_train_df.loc[
-        initial_train_df[DATASETKEY_COLUMN] == INATURALIST_DATASET_KEY
+    train_df = train_df.loc[
+        train_df[DATASETKEY_COLUMN] == INATURALIST_DATASET_KEY
     ]
+    '''
 
     # 在训练集的基础上，划分空间上隔离的训练和验证集
-    train_data, val_data = train_test_spatialsplit(
-        df=train_source_df,
+    train_df, val_df = train_test_spatialsplit(
+        df=train_df,
         lon_col=LONGITUDE_COLUMN,
         lat_col=LATITUDE_COLUMN,
         region_path="data/GISData/regions/ISO3166A2_4326.shp",
@@ -416,26 +425,26 @@ def load_dataset(
     )
 
     # 对训练集负样本按空间网格稀疏化。
-    train_data = sparse_negatives_by_grid(
-        train_data,
+    train_df = sparse_negatives_by_grid(
+        train_df,
         label_col=LABEL_COLUMN,
         target_taxon=target_taxon,
         group_id_col=GRID_ID_COLUMN,
         keep_records_per_group=negative_keep_records_per_grid,
     )
 
-    # 对验证集负样本按空间网格稀疏化。
-    val_data = sparse_negatives_by_grid(
-        val_data,
+    # 对验证集负样本按空间网格稀疏化，同时保留完整验证集。
+    val_df_sparse = sparse_negatives_by_grid(
+        val_df.copy(),
         label_col=LABEL_COLUMN,
         target_taxon=target_taxon,
         group_id_col=GRID_ID_COLUMN,
         keep_records_per_group=negative_keep_records_per_grid,
     )
 
-    # 对测试集负样本按空间网格稀疏化。
-    test_data = sparse_negatives_by_grid(
-        test_data,
+    # 对测试集负样本按空间网格稀疏化，同时保留完整测试集。
+    test_df_sparse = sparse_negatives_by_grid(
+        test_df.copy(),
         label_col=LABEL_COLUMN,
         target_taxon=target_taxon,
         group_id_col=GRID_ID_COLUMN,
@@ -444,19 +453,27 @@ def load_dataset(
 
     # 描述性统计
     logger.info("Training set:")
-    log_description(dataset=train_data)
+    log_description(dataset=train_df)
+
+    logger.info("Validation sparse set:")
+    log_description(dataset=val_df_sparse)
 
     logger.info("Validation set:")
-    log_description(dataset=val_data)
+    log_description(dataset=val_df)
+
+    logger.info("Test sparse set:")
+    log_description(dataset=test_df_sparse)
 
     logger.info("Test set:")
-    log_description(dataset=test_data)
+    log_description(dataset=test_df)
 
     # 只保留 FEATURE_COLUMNS + LABEL_COLUMN
     return (
-        train_data.loc[:, [*FEATURE_COLUMNS, LABEL_COLUMN]],
-        val_data.loc[:, [*FEATURE_COLUMNS, LABEL_COLUMN]],
-        test_data.loc[:, [*FEATURE_COLUMNS, LABEL_COLUMN]],
+        train_df.loc[:, [*FEATURE_COLUMNS, LABEL_COLUMN]],
+        val_df_sparse.loc[:, [*FEATURE_COLUMNS, LABEL_COLUMN]],
+        val_df.sort_index().loc[:, [*FEATURE_COLUMNS, LABEL_COLUMN]],
+        test_df_sparse.loc[:, [*FEATURE_COLUMNS, LABEL_COLUMN]],
+        test_df.sort_index().loc[:, [*FEATURE_COLUMNS, LABEL_COLUMN]],
     )
 
 

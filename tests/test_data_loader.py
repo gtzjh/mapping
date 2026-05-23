@@ -87,24 +87,24 @@ def test_sparse_negatives_by_grid_returns_copy_when_groups_are_under_limit() -> 
     assert dataset.loc[0, "value"] == 1
 
 
-def test_load_dataset_returns_only_non_inaturalist_test_split(
+def test_load_dataset_returns_sparse_and_full_validation_and_test_splits(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """Propagate first-split grid IDs and return one final test split."""
+    """Return sparse and full validation/test splits without losing grid IDs."""
     base_columns: dict[str, list[Any]] = {
-        "id": list(range(14)),
-        "year": [2024] * 14,
-        "continent": ["Europe"] * 14,
-        "decimalLatitude": [10.0] * 14,
-        "decimalLongitude": [20.0] * 14,
-        "family": ["Target family", *["Other family"] * 13],
-        "genus": ["Target genus", *["Other genus"] * 13],
-        "species": ["Target species", *["Other species"] * 13],
-        DATASETKEY_COLUMN: [INATURALIST_DATASET_KEY] * 14,
-        URBAN_COLUMN: [False] * 14,
+        "id": list(range(8)),
+        "year": [2024] * 8,
+        "continent": ["Europe"] * 8,
+        "decimalLatitude": [10.0] * 8,
+        "decimalLongitude": [20.0] * 8,
+        "family": ["Target family", *["Other family"] * 7],
+        "genus": ["Target genus", *["Other genus"] * 7],
+        "species": ["Target species", *["Other species"] * 7],
+        DATASETKEY_COLUMN: [INATURALIST_DATASET_KEY] * 8,
+        URBAN_COLUMN: [False] * 8,
     }
     for feature_column in FEATURE_COLUMNS:
-        base_columns[feature_column] = [0.0] * 14
+        base_columns[feature_column] = [0.0] * 8
     source_df = pd.DataFrame(base_columns).set_index("id")
     labeled_source_df = data_loader.create_y_label(
         source_df,
@@ -128,19 +128,18 @@ def test_load_dataset_returns_only_non_inaturalist_test_split(
     initial_train_df = pd.concat(
         [
             with_rows([0], grid_id="train_target_grid"),
-            with_rows([1, 2], grid_id="train_background_grid"),
-            with_rows([3, 4], grid_id="val_background_grid"),
+            with_rows([2, 1], grid_id="train_background_grid"),
+            with_rows([4, 3], grid_id="val_background_grid"),
         ]
     )
     initial_test_df = pd.concat(
         [
-            with_rows([6, 5], dataset_key="non-inaturalist", grid_id="non_inat_grid"),
-            with_rows([7, 8], grid_id="inat_grid"),
-            with_rows([9, 10], urban=True, grid_id="urban_grid"),
+            with_rows([6, 5], grid_id="test_background_grid"),
+            with_rows([7], grid_id="second_test_background_grid"),
         ]
     )
     train_df = initial_train_df.loc[[0, 1, 2]].copy()
-    val_df = initial_train_df.loc[[3, 4]].copy()
+    val_df = initial_train_df.loc[[4, 3]].copy()
     split_calls = 0
 
     def fake_train_test_spatialsplit(
@@ -167,7 +166,13 @@ def test_load_dataset_returns_only_non_inaturalist_test_split(
         data_loader, "train_test_spatialsplit", fake_train_test_spatialsplit
     )
 
-    train_data, val_data, test_data = data_loader.load_dataset(
+    (
+        train_data,
+        val_sparse_data,
+        val_data,
+        test_sparse_data,
+        test_data,
+    ) = data_loader.load_dataset(
         "unused.parquet",
         target_level="species",
         target_taxon=("Target species",),
@@ -175,12 +180,28 @@ def test_load_dataset_returns_only_non_inaturalist_test_split(
     )
 
     train_background = train_data.loc[train_data[LABEL_COLUMN] == BACKGROUND_LABEL]
+    val_sparse_background = val_sparse_data.loc[
+        val_sparse_data[LABEL_COLUMN] == BACKGROUND_LABEL
+    ]
     val_background = val_data.loc[val_data[LABEL_COLUMN] == BACKGROUND_LABEL]
+    test_sparse_background = test_sparse_data.loc[
+        test_sparse_data[LABEL_COLUMN] == BACKGROUND_LABEL
+    ]
     test_background = test_data.loc[test_data[LABEL_COLUMN] == BACKGROUND_LABEL]
+    expected_output_columns = [*FEATURE_COLUMNS, LABEL_COLUMN]
 
     assert split_calls == 2
     assert len(train_background) == 1
-    assert len(val_background) == 1
-    assert len(test_background) == 1
-    assert test_data.index.tolist() == [5]
-    assert set(test_data.columns) == {*FEATURE_COLUMNS, LABEL_COLUMN}
+    assert len(val_sparse_background) == 1
+    assert len(val_background) == 2
+    assert len(test_sparse_background) == 2
+    assert len(test_background) == 3
+    assert val_sparse_data.index.tolist() == [3]
+    assert val_data.index.tolist() == [3, 4]
+    assert test_sparse_data.index.tolist() == [5, 7]
+    assert test_data.index.tolist() == [5, 6, 7]
+    assert list(train_data.columns) == expected_output_columns
+    assert list(val_sparse_data.columns) == expected_output_columns
+    assert list(val_data.columns) == expected_output_columns
+    assert list(test_sparse_data.columns) == expected_output_columns
+    assert list(test_data.columns) == expected_output_columns

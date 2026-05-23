@@ -3,15 +3,13 @@ from __future__ import annotations
 import logging
 from collections.abc import Hashable, Sequence
 from pathlib import Path
-from typing import Any, Protocol, cast
+from typing import Any, cast
 
 import matplotlib.pyplot as plt
 import pandas as pd
 from autogluon.tabular import TabularPredictor  # type: ignore[import-not-found]
 from sklearn.metrics import (  # type: ignore[import-untyped]
-    ConfusionMatrixDisplay,
     classification_report,
-    confusion_matrix,
     precision_recall_curve,
 )
 
@@ -21,88 +19,59 @@ BACKGROUND_LABEL = "background"
 if not logging.getLogger().handlers:
     logging.basicConfig(
         level=logging.INFO,
-        format="%(asctime)s | %(levelname)s | %(message)s",
+        format="%(asctime)s %(levelname)s %(message)s",
         handlers=[logging.StreamHandler()],
     )
 
 
-class ProbabilityPredictor(Protocol):
-    """Minimal predictor interface needed for PR curve probabilities."""
-
-    def predict_proba(
-        self,
-        data: pd.DataFrame,
-        *,
-        as_multiclass: bool,
-    ) -> Any: ...
-
-
 def log_classification_evaluation(
     y_true: pd.Series,
-    y_pred: pd.Series,
+    y_pred: pd.Series | None,
     split_name: str,
-    class_labels: Sequence[str] | None = None,
-    confusion_matrix_figure_path: Path | None = None,
+    *,
+    predictor: Any | None = None,
+    data: pd.DataFrame | None = None,
+    y_name: str | None = None,
+    positive_class: Hashable | None = None,
+    pr_curve_figure_path: Path | None = None,
+    background_label: str = BACKGROUND_LABEL,
 ) -> None:
-    """Log classification metrics and optionally save the confusion matrix figure.
+    """Log classification metrics and optionally save a PR curve figure.
 
     Args:
         y_true: Ground-truth labels.
-        y_pred: Predicted labels.
+        y_pred: Predicted labels. When ``None``, only optional PR output is saved.
         split_name: Dataset name used in the log title.
-        class_labels: Label order used by the confusion matrix and plot.
-        confusion_matrix_figure_path: Output path for the confusion matrix image.
+        predictor: Predictor used to output class probabilities for PR curves.
+        data: Dataset passed to the predictor for PR curve probabilities.
+        y_name: Label column name in ``data``.
+        positive_class: Positive class label plotted in the PR curve.
+        pr_curve_figure_path: Output path for the PR curve image.
+        background_label: Background label plotted as the negative PR curve.
     """
-    logger.info(f"=== {split_name} Classification Report ===")
-    logger.info(f"\n{classification_report(y_true, y_pred, zero_division=0)}")
+    # 记录分类报告；测试集跳过预测时只输出可选 PR 图。
+    if y_pred is not None:
+        logger.info(f"=== {split_name} Classification Report ===")
+        logger.info(f"\n{classification_report(y_true, y_pred, zero_division=0)}")
 
-    if confusion_matrix_figure_path is None:
+    if pr_curve_figure_path is None:
         return
 
-    evaluation_labels = (
-        class_labels if class_labels is not None else sorted(y_true.unique())
+    # PR 图需要模型概率、标签列和正类标签共同确定。
+    if predictor is None or data is None or y_name is None or positive_class is None:
+        raise ValueError(
+            "PR curve output requires predictor, data, y_name, and positive_class."
+        )
+
+    _save_precision_recall_curve(
+        predictor=predictor,
+        data=data,
+        y_name=y_name,
+        split_name=split_name,
+        positive_class=positive_class,
+        figure_path=pr_curve_figure_path,
+        background_label=background_label,
     )
-    evaluated_confusion_matrix = confusion_matrix(
-        y_true, y_pred, labels=evaluation_labels
-    )
-
-    confusion_matrix_display = ConfusionMatrixDisplay(
-        confusion_matrix=evaluated_confusion_matrix,
-        display_labels=evaluation_labels,
-    )
-    figure, axis = plt.subplots(figsize=(8, 8))
-    confusion_matrix_display.plot(
-        ax=axis, cmap="Blues", xticks_rotation=45, colorbar=False
-    )
-    figure.tight_layout()
-    figure.savefig(confusion_matrix_figure_path, dpi=300, bbox_inches="tight")
-    plt.close(figure)
-    logger.info(
-        f"Saved {split_name.lower()} confusion matrix figure to {confusion_matrix_figure_path}"
-    )
-
-
-def should_skip_test_evaluation(
-    data_test: pd.DataFrame,
-    *,
-    split_name: str,
-    y_name: str,
-    background_label: str = BACKGROUND_LABEL,
-) -> bool:
-    """Return whether a test split should be skipped before prediction."""
-    if y_name not in data_test.columns:
-        raise ValueError(f"{split_name} is missing label column: {y_name}")
-
-    if data_test.empty:
-        logger.warning(f"Skipping {split_name}: test data is empty.")
-        return True
-
-    positive_count = int((data_test[y_name] != background_label).sum())
-    if positive_count == 0:
-        logger.warning(f"Skipping {split_name}: no target positive samples.")
-        return True
-
-    return False
 
 
 def _get_pr_positive_label(
@@ -166,9 +135,9 @@ def _plot_precision_recall_curve_for_label(
     return True
 
 
-def save_precision_recall_curve(
+def _save_precision_recall_curve(
     *,
-    predictor: ProbabilityPredictor,
+    predictor: Any,
     data: pd.DataFrame,
     y_name: str,
     split_name: str,
@@ -220,38 +189,66 @@ def save_precision_recall_curve(
     logger.info(f"Saved {split_name.lower()} PR curve figure to {figure_path}")
 
 
+def _prepare_evaluation_data(
+    split_data: pd.DataFrame,
+    x_list: Sequence[Hashable],
+    y_name: str,
+    split_name: str,
+) -> pd.DataFrame | None:
+    """Return copied model columns for a non-empty evaluation split."""
+    if y_name not in split_data.columns:
+        raise ValueError(f"{split_name} is missing label column: {y_name}")
+
+    if split_data.empty:
+        logger.warning(f"Skipping {split_name}: evaluation data is empty.")
+        return None
+
+    return split_data[[*x_list, y_name]].copy()
+
+
 def run_autogluon(
     train_data: pd.DataFrame,
+    val_sparse_data: pd.DataFrame,
     val_data: pd.DataFrame,
+    test_sparse_data: pd.DataFrame,
     test_data: pd.DataFrame,
     results_dir: Path,
     y_name: str = "label",
     positive_class: Hashable | None = None,
-) -> dict:
+) -> None:
     """Train and evaluate a binary model using AutoGluon.
 
     Args:
         train_data: Training data with features and the label column.
-        val_data: Validation data passed to AutoGluon as tuning data.
+        val_sparse_data: Sparse validation data passed to AutoGluon as tuning data.
+        val_data: Validation data evaluated after training.
+        test_sparse_data: Sparse test data evaluated after training.
         test_data: Test data evaluated after training.
         results_dir: Directory where AutoGluon outputs and figures are written.
         y_name: Label column name.
         positive_class: Label value AutoGluon should treat as the positive class.
             When ``None``, AutoGluon uses its default binary positive class.
     """
+    if y_name not in train_data.columns:
+        raise ValueError(f"Train is missing label column: {y_name}")
+
     x_list = [column for column in train_data.columns if column != y_name]
 
-    results_dir = Path(results_dir) / "autogluon"
+    results_dir = results_dir / "autogluon"
     results_dir.mkdir(parents=True, exist_ok=True)
 
     try:
         data_train = train_data[[*x_list, y_name]].copy()
-        data_val = val_data[[*x_list, y_name]].copy()
+        data_val_sparse = val_sparse_data[[*x_list, y_name]].copy()
+        if data_val_sparse.empty:
+            raise ValueError(
+                "Validation Sparse is empty and cannot be used as tuning data."
+            )
         test_sample_count = len(test_data)
 
         logger.info(
             f"Training AutoGluon model with {len(data_train)} train samples, "
-            f"{len(data_val)} validation samples, "
+            f"{len(data_val_sparse)} sparse validation samples, "
             f"{test_sample_count} total test samples, and {len(x_list)} features"
         )
         predictor = TabularPredictor(
@@ -265,8 +262,8 @@ def run_autogluon(
             positive_class=positive_class,
         ).fit(
             data_train,
-            tuning_data=data_val,
-            presets="best_v150",  # 默认为 medium_quality
+            tuning_data=data_val_sparse,
+            presets="high_quality_v150",  # 默认为 medium_quality
             num_cpus=100,
             time_limit=3600 * 24,
             keep_only_best=True,
@@ -277,9 +274,7 @@ def run_autogluon(
             use_bag_holdout=True,
             ag_args_ensemble={"fold_fitting_strategy": "sequential_local"},
             excluded_model_types=[
-                # 'FASTAI',
                 "AG_AUTOMM",
-                # 'XGB'
             ],
             hyperparameter_tune_kwargs="auto",
         )
@@ -287,85 +282,45 @@ def run_autogluon(
         logger.info(f"AutoGluon positive class: {predictor.positive_class}")
         pr_positive_class = _get_pr_positive_label(predictor, positive_class)
 
-        # 训练结果
-        y_pred_train = predictor.predict(data_train)
-        y_true_train = data_train[y_name]
-        # 验证结果
-        y_pred_val = predictor.predict(data_val)
-        y_true_val = data_val[y_name]
+        # 各数据集结果
+        evaluation_splits = [
+            ("Train", data_train, "train_pr_curve.jpg"),
+            (
+                "Validation Sparse",
+                data_val_sparse,
+                "validation_sparse_pr_curve.jpg",
+            ),
+            ("Validation", val_data, "validation_pr_curve.jpg"),
+            ("Test Sparse", test_sparse_data, "test_sparse_pr_curve.jpg"),
+            ("Test", test_data, "test_pr_curve.jpg"),
+        ]
+        for split_name, split_data, pr_curve_file_name in evaluation_splits:
+            data_evaluation: pd.DataFrame | None
+            if split_name in {"Train", "Validation Sparse"}:
+                data_evaluation = split_data
+            else:
+                data_evaluation = _prepare_evaluation_data(
+                    split_data, x_list, y_name, split_name
+                )
 
-        # 训练集结果
-        log_classification_evaluation(
-            y_true_train,
-            y_pred_train,
-            split_name="Train",
-            class_labels=predictor.class_labels,
-        )
-        save_precision_recall_curve(
-            predictor=predictor,
-            data=data_train,
-            y_name=y_name,
-            split_name="Train",
-            positive_class=pr_positive_class,
-            figure_path=results_dir / "train_pr_curve.jpg",
-        )
-        # 验证集结果
-        log_classification_evaluation(
-            y_true_val,
-            y_pred_val,
-            split_name="Validation",
-            class_labels=predictor.class_labels,
-        )
-        save_precision_recall_curve(
-            predictor=predictor,
-            data=data_val,
-            y_name=y_name,
-            split_name="Validation",
-            positive_class=pr_positive_class,
-            figure_path=results_dir / "validation_pr_curve.jpg",
-        )
-        # 测试集结果
-        split_name = "Test"
-        if y_name not in test_data.columns:
-            raise ValueError(f"{split_name} is missing label column: {y_name}")
-        if test_data.empty:
-            logger.warning(f"Skipping {split_name}: test data is empty.")
-        else:
-            data_test = test_data[[*x_list, y_name]].copy()
-            if not should_skip_test_evaluation(
-                data_test,
+            if data_evaluation is None:
+                continue
+
+            y_pred = predictor.predict(data_evaluation)
+            log_classification_evaluation(
+                data_evaluation[y_name],
+                y_pred,
                 split_name=split_name,
-                y_name=y_name,
-            ):
-                y_pred_test = predictor.predict(data_test)
-                y_true_test = data_test[y_name]
-                test_confusion_matrix_figure_path = (
-                    results_dir / "test_confusion_matrix.jpg"
-                )
-                log_classification_evaluation(
-                    y_true_test,
-                    y_pred_test,
-                    split_name=split_name,
-                    class_labels=predictor.class_labels,
-                    confusion_matrix_figure_path=test_confusion_matrix_figure_path,
-                )
-            save_precision_recall_curve(
                 predictor=predictor,
-                data=data_test,
+                data=data_evaluation,
                 y_name=y_name,
-                split_name=split_name,
                 positive_class=pr_positive_class,
-                figure_path=results_dir / "test_pr_curve.jpg",
+                pr_curve_figure_path=results_dir / pr_curve_file_name,
             )
 
         # 清理空间
         predictor.delete_models(models_to_keep="best", dry_run=False)
         predictor.save_space()
-
-        logger.info(
-            "==================AutoGluon training completed successfully==================\n\n"
-        )
-        return {}
 
     except Exception as exc:
         logger.exception(f"run_autogluon failed: {type(exc).__name__}: {exc}")

@@ -13,7 +13,7 @@ import numpy as np
 import pandas as pd
 from pydantic import BaseModel, ConfigDict, Field, FilePath, InstanceOf
 from pydantic import model_validator
-from sklearn.model_selection import GroupShuffleSplit
+from sklearn.model_selection import GroupShuffleSplit  # type: ignore[import-untyped]
 
 
 _LON_ORIGIN = -180.0

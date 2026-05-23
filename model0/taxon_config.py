@@ -5,7 +5,7 @@ from __future__ import annotations
 from pathlib import Path
 from typing import Literal
 
-import yaml
+import yaml  # type: ignore[import-untyped]
 
 
 _DEFAULT_CONFIG_PATH = Path(__file__).with_name("target_taxon.yaml")

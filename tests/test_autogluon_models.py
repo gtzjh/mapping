@@ -12,6 +12,7 @@ import pytest
 
 class FakeTabularPredictor:
     init_kwargs: ClassVar[list[dict[str, object]]] = []
+    fit_kwargs: ClassVar[list[dict[str, object]]] = []
     last_instance: ClassVar[FakeTabularPredictor | None] = None
 
     def __init__(self, **kwargs: object) -> None:
@@ -23,9 +24,11 @@ class FakeTabularPredictor:
         self.decision_threshold = 0.5
         self.calibrate_decision_threshold_calls = 0
         self.set_decision_threshold_calls = 0
+        self.predict_call_count = 0
         self.predict_proba_call_count = 0
 
-    def fit(self, *_args: object, **_kwargs: object) -> FakeTabularPredictor:
+    def fit(self, *_args: object, **kwargs: object) -> FakeTabularPredictor:
+        self.fit_kwargs.append(kwargs)
         return self
 
     def calibrate_decision_threshold(self, *, metric: object) -> float:
@@ -37,6 +40,7 @@ class FakeTabularPredictor:
         self.decision_threshold = threshold
 
     def predict(self, data: pd.DataFrame) -> pd.Series:
+        self.predict_call_count += 1
         return pd.Series(["target"] * len(data), index=data.index, name="label")
 
     def predict_proba(
@@ -64,6 +68,9 @@ class FakeTabularPredictor:
 
 
 def _load_models_module(monkeypatch: pytest.MonkeyPatch) -> types.ModuleType:
+    FakeTabularPredictor.init_kwargs.clear()
+    FakeTabularPredictor.fit_kwargs.clear()
+    FakeTabularPredictor.last_instance = None
     autogluon_module = types.ModuleType("autogluon")
     tabular_module = types.ModuleType("autogluon.tabular")
     setattr(tabular_module, "TabularPredictor", FakeTabularPredictor)
@@ -87,7 +94,9 @@ def test_run_autogluon_forwards_positive_class_to_tabular_predictor(
 
     models.run_autogluon(
         train_data=dataset,
+        val_sparse_data=dataset,
         val_data=dataset,
+        test_sparse_data=dataset,
         test_data=dataset,
         results_dir=tmp_path,
         positive_class="target",
@@ -107,10 +116,18 @@ def test_run_autogluon_uses_default_threshold_and_saves_pr_curves(
             "label": ["target", "background"],
         }
     )
+    val_sparse_data = pd.DataFrame(
+        {
+            "feature": [91, 92],
+            "label": ["background", "target"],
+        }
+    )
 
     models.run_autogluon(
         train_data=dataset,
+        val_sparse_data=val_sparse_data,
         val_data=dataset,
+        test_sparse_data=dataset,
         test_data=dataset,
         results_dir=tmp_path,
         positive_class="target",
@@ -121,9 +138,15 @@ def test_run_autogluon_uses_default_threshold_and_saves_pr_curves(
     assert predictor.calibrate_decision_threshold_calls == 0
     assert predictor.set_decision_threshold_calls == 0
     assert predictor.decision_threshold == 0.5
-    assert predictor.predict_proba_call_count == 3
+    assert predictor.predict_call_count == 5
+    assert predictor.predict_proba_call_count == 5
+    tuning_data = FakeTabularPredictor.fit_kwargs[-1]["tuning_data"]
+    assert isinstance(tuning_data, pd.DataFrame)
+    assert tuning_data["feature"].tolist() == [91, 92]
     assert (tmp_path / "autogluon" / "train_pr_curve.jpg").is_file()
+    assert (tmp_path / "autogluon" / "validation_sparse_pr_curve.jpg").is_file()
     assert (tmp_path / "autogluon" / "validation_pr_curve.jpg").is_file()
+    assert (tmp_path / "autogluon" / "test_sparse_pr_curve.jpg").is_file()
     assert (tmp_path / "autogluon" / "test_pr_curve.jpg").is_file()
 
 
@@ -147,7 +170,9 @@ def test_run_autogluon_saves_test_pr_curve_when_test_has_only_background(
 
     models.run_autogluon(
         train_data=train_val_data,
+        val_sparse_data=train_val_data,
         val_data=train_val_data,
+        test_sparse_data=test_data,
         test_data=test_data,
         results_dir=tmp_path,
         positive_class="target",
@@ -155,12 +180,43 @@ def test_run_autogluon_saves_test_pr_curve_when_test_has_only_background(
 
     predictor = FakeTabularPredictor.last_instance
     assert predictor is not None
-    assert predictor.predict_proba_call_count == 3
+    assert predictor.predict_proba_call_count == 5
+    assert (tmp_path / "autogluon" / "test_sparse_pr_curve.jpg").is_file()
     assert (tmp_path / "autogluon" / "test_pr_curve.jpg").is_file()
     assert not (tmp_path / "autogluon" / "test_confusion_matrix.jpg").exists()
 
 
-def test_save_precision_recall_curve_uses_positive_probability_column(
+def test_run_autogluon_rejects_empty_sparse_validation_before_fit(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    models = cast(Any, _load_models_module(monkeypatch))
+    dataset = pd.DataFrame(
+        {
+            "feature": [0, 1],
+            "label": ["target", "background"],
+        }
+    )
+    empty_val_sparse_data = pd.DataFrame({"feature": [], "label": []})
+
+    with pytest.raises(
+        ValueError,
+        match="Validation Sparse is empty and cannot be used as tuning data.",
+    ):
+        models.run_autogluon(
+            train_data=dataset,
+            val_sparse_data=empty_val_sparse_data,
+            val_data=dataset,
+            test_sparse_data=dataset,
+            test_data=dataset,
+            results_dir=tmp_path,
+            positive_class="target",
+        )
+
+    assert FakeTabularPredictor.fit_kwargs == []
+
+
+def test_log_classification_evaluation_uses_positive_probability_column_for_pr_curve(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
@@ -180,17 +236,17 @@ def test_save_precision_recall_curve_uses_positive_probability_column(
         probability_scores.append(y_score.tolist())
         return [1.0, 0.5], [0.0, 1.0], [0.5]
 
-    monkeypatch.setattr(
-        models, "precision_recall_curve", fake_precision_recall_curve
-    )
+    monkeypatch.setattr(models, "precision_recall_curve", fake_precision_recall_curve)
 
-    models.save_precision_recall_curve(
+    models.log_classification_evaluation(
+        dataset["label"],
+        pd.Series(["target", "background"], index=dataset.index),
+        split_name="Test",
         predictor=FakeTabularPredictor(positive_class="target"),
         data=dataset,
         y_name="label",
-        split_name="Test",
         positive_class="target",
-        figure_path=tmp_path / "test_pr_curve.jpg",
+        pr_curve_figure_path=tmp_path / "test_pr_curve.jpg",
     )
 
-    assert probability_scores[0] == [0.2, 0.8]
+    assert probability_scores == [[0.2, 0.8], [0.8, 0.2]]

@@ -19,14 +19,13 @@ logging.basicConfig(
 logger = logging.getLogger(__name__)
 
 
-TARGET_LEVEL: Literal["species", "genus", "family"] = (
-    "species"                                # 目标分类级别："species" / "genus" / "family"
-)
+# 目标分类级别："species" / "genus" / "family"
+TARGET_LEVEL: Literal["species", "genus", "family"] = ("species")
 DATASET_PATH = Path("data/GBIF_after_GEE/")  # 训练数据目录，需包含 parquet 文件
 YEAR = (2024,)                               # 年份筛选，None 表示不限制
 CONTINENT = ("Europe",)                      # 大洲筛选，None 表示不限制
 Y_NAME = "label"                             # 标签列名
-NEGATIVE_KEEP_RECORDS_PER_GRID = 1000        # 每个空间网格最多保留的负样本记录数
+NEGATIVE_KEEP_RECORDS_PER_GRID = 5           # 每个空间网格最多保留的负样本记录数
 GRID_STEP = 0.1                              # 按网格划分时的网格边长（单位：度）
 BOUNDING_BOX: dict[str, float | None] = {    # 经纬度边界框筛选，None 表示不限制该方向
     "lon_min": -10.0,
@@ -44,7 +43,9 @@ def main() -> None:
 
         (
             train_data,
+            val_sparse_data,
             val_data,
+            test_sparse_data,
             test_data,
         ) = load_dataset(
             dataset_path=DATASET_PATH,
@@ -57,15 +58,21 @@ def main() -> None:
             grid_step=GRID_STEP,
         )
 
+        '''
         # 保存数据
         train_data.to_csv(results_dir / "train.csv", encoding="utf-8")
+        val_sparse_data.to_csv(results_dir / "val_sparse.csv", encoding="utf-8")
         val_data.to_csv(results_dir / "val.csv", encoding="utf-8")
+        test_sparse_data.to_csv(results_dir / "test_sparse.csv", encoding="utf-8")
         test_data.to_csv(results_dir / "test.csv", encoding="utf-8")
+        '''
 
         # 训练和评估
         run_autogluon(
             train_data=train_data,
+            val_sparse_data=val_sparse_data,
             val_data=val_data,
+            test_sparse_data=test_sparse_data,
             test_data=test_data,
             results_dir=results_dir,
             y_name=Y_NAME,
