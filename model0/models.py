@@ -1,70 +1,28 @@
 from __future__ import annotations
 
 import logging
-from collections.abc import Hashable, Mapping, Sequence
+from collections.abc import Hashable, Sequence
 from pathlib import Path
 
 import matplotlib.pyplot as plt
 import pandas as pd
-from autogluon.core.metrics import make_scorer  # type: ignore[import-not-found]
 from autogluon.tabular import TabularPredictor  # type: ignore[import-not-found]
 from sklearn.metrics import (  # type: ignore[import-untyped]
     ConfusionMatrixDisplay,
     classification_report,
     confusion_matrix,
-    fbeta_score,
+    precision_recall_curve,
 )
 
 
 logger = logging.getLogger(__name__)
 BACKGROUND_LABEL = "background"
-DECISION_THRESHOLD_METRIC_NAME = "f2"
-DECISION_THRESHOLD_F_BETA = 2.0
 if not logging.getLogger().handlers:
     logging.basicConfig(
         level=logging.INFO,
         format="%(asctime)s | %(levelname)s | %(message)s",
         handlers=[logging.StreamHandler()],
     )
-
-
-def _make_f2_decision_threshold_scorer(positive_class: Hashable) -> object:
-    """Build the AutoGluon scorer used for positive-class F2 threshold tuning."""
-    return make_scorer(
-        name=DECISION_THRESHOLD_METRIC_NAME,
-        score_func=fbeta_score,
-        optimum=1,
-        greater_is_better=True,
-        needs_class=True,
-        beta=DECISION_THRESHOLD_F_BETA,
-        pos_label=positive_class,
-        zero_division=0,
-    )
-
-
-def _get_decision_threshold_positive_label(predictor: object) -> Hashable:
-    """Return the positive label in AutoGluon's threshold-calibration label space."""
-    positive_class = getattr(predictor, "positive_class")
-    internal_label_map = getattr(predictor, "class_labels_internal_map", None)
-
-    if not isinstance(internal_label_map, Mapping):
-        if not isinstance(positive_class, Hashable):
-            raise ValueError("AutoGluon positive_class is not hashable.")
-        return positive_class
-
-    if positive_class not in internal_label_map:
-        raise ValueError(
-            f"AutoGluon positive_class {positive_class!r} is missing from "
-            "class_labels_internal_map."
-        )
-
-    internal_positive_label = internal_label_map[positive_class]
-    if not isinstance(internal_positive_label, Hashable):
-        raise ValueError(
-            "AutoGluon internal positive class label is not hashable: "
-            f"{internal_positive_label!r}"
-        )
-    return internal_positive_label
 
 
 def log_classification_evaluation(
@@ -135,10 +93,125 @@ def should_skip_test_evaluation(
     return False
 
 
+def _get_pr_positive_label(
+    predictor: object,
+    requested_positive_class: Hashable | None,
+) -> Hashable:
+    """Return the original positive label used for PR curve probabilities."""
+    if requested_positive_class is not None:
+        return requested_positive_class
+
+    predictor_positive_class = getattr(predictor, "positive_class", None)
+    if isinstance(predictor_positive_class, Hashable):
+        return predictor_positive_class
+
+    class_labels = getattr(predictor, "class_labels", None)
+    if not isinstance(class_labels, Sequence) or isinstance(class_labels, str):
+        raise ValueError("Cannot determine positive class for PR curve output.")
+
+    for class_label in class_labels:
+        if class_label != BACKGROUND_LABEL and isinstance(class_label, Hashable):
+            return class_label
+
+    raise ValueError("Cannot determine positive class for PR curve output.")
+
+
+def _plot_precision_recall_curve_for_label(
+    *,
+    axis: plt.Axes,
+    y_true: pd.Series,
+    probability_data: pd.DataFrame,
+    target_label: Hashable,
+    display_name: str,
+    split_name: str,
+) -> bool:
+    """Plot one PR curve and return whether it was drawn."""
+    if target_label not in probability_data.columns:
+        logger.warning(
+            f"Skipping {split_name} {display_name} PR curve: "
+            f"probability column {target_label!r} is missing."
+        )
+        return False
+
+    y_binary = y_true.eq(target_label)
+    if not y_binary.any():
+        logger.warning(
+            f"Skipping {split_name} {display_name} PR curve: "
+            f"no true samples for label {target_label!r}."
+        )
+        return False
+
+    precision, recall, _ = precision_recall_curve(
+        y_binary,
+        probability_data[target_label],
+    )
+    axis.plot(
+        recall,
+        precision,
+        linewidth=2,
+        label=display_name,
+    )
+    return True
+
+
+def save_precision_recall_curve(
+    *,
+    predictor: object,
+    data: pd.DataFrame,
+    y_name: str,
+    split_name: str,
+    positive_class: Hashable,
+    figure_path: Path,
+    background_label: str = BACKGROUND_LABEL,
+) -> None:
+    """Save positive and background precision-recall curves in one figure."""
+    probability_data = predictor.predict_proba(data, as_multiclass=True)
+    if not isinstance(probability_data, pd.DataFrame):
+        probability_data = pd.DataFrame(probability_data, index=data.index)
+
+    figure, axis = plt.subplots(figsize=(8, 6))
+    curve_drawn = False
+    y_true = data[y_name]
+
+    curve_drawn |= _plot_precision_recall_curve_for_label(
+        axis=axis,
+        y_true=y_true,
+        probability_data=probability_data,
+        target_label=positive_class,
+        display_name=f"Positive ({positive_class})",
+        split_name=split_name,
+    )
+    curve_drawn |= _plot_precision_recall_curve_for_label(
+        axis=axis,
+        y_true=y_true,
+        probability_data=probability_data,
+        target_label=background_label,
+        display_name=f"Negative ({background_label})",
+        split_name=split_name,
+    )
+
+    if not curve_drawn:
+        plt.close(figure)
+        logger.warning(f"Skipping {split_name} PR curve: no curves were drawable.")
+        return
+
+    axis.set_title(f"{split_name} Precision-Recall Curve")
+    axis.set_xlabel("Recall")
+    axis.set_ylabel("Precision")
+    axis.set_xlim(0.0, 1.0)
+    axis.set_ylim(0.0, 1.05)
+    axis.grid(True, alpha=0.3)
+    axis.legend(loc="best")
+    figure.tight_layout()
+    figure.savefig(figure_path, dpi=300, bbox_inches="tight")
+    plt.close(figure)
+    logger.info(f"Saved {split_name.lower()} PR curve figure to {figure_path}")
+
+
 def run_autogluon(
     train_data: pd.DataFrame,
     val_data: pd.DataFrame,
-    test_data: Mapping[str, pd.DataFrame],
+    test_data: pd.DataFrame,
     results_dir: Path,
     y_name: str = "label",
     positive_class: Hashable | None = None,
@@ -148,7 +221,7 @@ def run_autogluon(
     Args:
         train_data: Training data with features and the label column.
         val_data: Validation data passed to AutoGluon as tuning data.
-        test_data: Named test splits evaluated after training.
+        test_data: Test data evaluated after training.
         results_dir: Directory where AutoGluon outputs and figures are written.
         y_name: Label column name.
         positive_class: Label value AutoGluon should treat as the positive class.
@@ -162,9 +235,7 @@ def run_autogluon(
     try:
         data_train = train_data[[*x_list, y_name]].copy()
         data_val = val_data[[*x_list, y_name]].copy()
-        test_sample_count = sum(
-            len(raw_test_data) for raw_test_data in test_data.values()
-        )
+        test_sample_count = len(test_data)
 
         logger.info(
             f"Training AutoGluon model with {len(data_train)} train samples, "
@@ -202,20 +273,7 @@ def run_autogluon(
         )
         logger.info(f"AutoGluon class labels: {predictor.class_labels}")
         logger.info(f"AutoGluon positive class: {predictor.positive_class}")
-
-        # 使用 F2 调整置信度阈值，让阈值选择比 F1 更重视正类召回。
-        threshold_positive_label = _get_decision_threshold_positive_label(predictor)
-        logger.info(
-            f"AutoGluon threshold calibration positive label: {threshold_positive_label}"
-        )
-        threshold_metric = _make_f2_decision_threshold_scorer(
-            positive_class=threshold_positive_label
-        )
-        _optimal_threshold = predictor.calibrate_decision_threshold(
-            metric=threshold_metric
-        )
-        logger.info(f"AutoGluon 找到的最佳 F2 置信度阈值是: {_optimal_threshold}")
-        predictor.set_decision_threshold(_optimal_threshold)
+        pr_positive_class = _get_pr_positive_label(predictor, positive_class)
 
         # 训练结果
         y_pred_train = predictor.predict(data_train)
@@ -231,6 +289,14 @@ def run_autogluon(
             split_name="Train",
             class_labels=predictor.class_labels,
         )
+        save_precision_recall_curve(
+            predictor=predictor,
+            data=data_train,
+            y_name=y_name,
+            split_name="Train",
+            positive_class=pr_positive_class,
+            figure_path=results_dir / "train_pr_curve.jpg",
+        )
         # 验证集结果
         log_classification_evaluation(
             y_true_val,
@@ -238,21 +304,26 @@ def run_autogluon(
             split_name="Validation",
             class_labels=predictor.class_labels,
         )
+        save_precision_recall_curve(
+            predictor=predictor,
+            data=data_val,
+            y_name=y_name,
+            split_name="Validation",
+            positive_class=pr_positive_class,
+            figure_path=results_dir / "validation_pr_curve.jpg",
+        )
         # 测试集结果
-        for test_key, raw_test_data in test_data.items():
-            split_name = f"Test {test_key}"
-            if should_skip_test_evaluation(
-                raw_test_data,
-                split_name=split_name,
-                y_name=y_name,
-            ):
-                continue
-
-            data_test = raw_test_data[[*x_list, y_name]].copy()
+        split_name = "Test"
+        if not should_skip_test_evaluation(
+            test_data,
+            split_name=split_name,
+            y_name=y_name,
+        ):
+            data_test = test_data[[*x_list, y_name]].copy()
             y_pred_test = predictor.predict(data_test)
             y_true_test = data_test[y_name]
             test_confusion_matrix_figure_path = (
-                results_dir / f"test_{test_key}_confusion_matrix.jpg"
+                results_dir / "test_confusion_matrix.jpg"
             )
             log_classification_evaluation(
                 y_true_test,
@@ -260,6 +331,14 @@ def run_autogluon(
                 split_name=split_name,
                 class_labels=predictor.class_labels,
                 confusion_matrix_figure_path=test_confusion_matrix_figure_path,
+            )
+            save_precision_recall_curve(
+                predictor=predictor,
+                data=data_test,
+                y_name=y_name,
+                split_name=split_name,
+                positive_class=pr_positive_class,
+                figure_path=results_dir / "test_pr_curve.jpg",
             )
 
         # 清理空间
