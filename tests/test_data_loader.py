@@ -87,11 +87,10 @@ def test_sparse_negatives_by_grid_returns_copy_when_groups_are_under_limit() -> 
     assert dataset.loc[0, "value"] == 1
 
 
-def test_load_dataset_sparsifies_all_final_splits_by_propagated_grid_id(
+def test_load_dataset_returns_only_non_inaturalist_test_split(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """Propagate first-split grid IDs and sparsify every final split."""
-    # Build the smallest source frame that exercises all loader branches.
+    """Propagate first-split grid IDs and return one final test split."""
     base_columns: dict[str, list[Any]] = {
         "id": list(range(14)),
         "year": [2024] * 14,
@@ -135,16 +134,15 @@ def test_load_dataset_sparsifies_all_final_splits_by_propagated_grid_id(
     )
     initial_test_df = pd.concat(
         [
-            with_rows([5, 6], dataset_key="non-inaturalist", grid_id="non_inat_grid"),
+            with_rows([6, 5], dataset_key="non-inaturalist", grid_id="non_inat_grid"),
             with_rows([7, 8], grid_id="inat_grid"),
-            with_rows([9, 10], urban=True, grid_id="inat_grid"),
+            with_rows([9, 10], urban=True, grid_id="urban_grid"),
         ]
     )
     train_df = initial_train_df.loc[[0, 1, 2]].copy()
     val_df = initial_train_df.loc[[3, 4]].copy()
     split_calls = 0
 
-    # The first split must create grid IDs; the second must preserve them.
     def fake_train_test_spatialsplit(
         df: pd.DataFrame,
         *args: object,
@@ -169,27 +167,20 @@ def test_load_dataset_sparsifies_all_final_splits_by_propagated_grid_id(
         data_loader, "train_test_spatialsplit", fake_train_test_spatialsplit
     )
 
-    # Each returned frame should have its own per-grid background cap applied.
-    train_data, val_data, non_inat_data, inat_data, urban_data = (
-        data_loader.load_dataset(
-            "unused.parquet",
-            target_level="species",
-            target_taxon=("Target species",),
-            negative_keep_records_per_grid=1,
-        )
+    train_data, val_data, test_data = data_loader.load_dataset(
+        "unused.parquet",
+        target_level="species",
+        target_taxon=("Target species",),
+        negative_keep_records_per_grid=1,
     )
 
     train_background = train_data.loc[train_data[LABEL_COLUMN] == BACKGROUND_LABEL]
     val_background = val_data.loc[val_data[LABEL_COLUMN] == BACKGROUND_LABEL]
-    non_inat_background = non_inat_data.loc[
-        non_inat_data[LABEL_COLUMN] == BACKGROUND_LABEL
-    ]
-    inat_background = inat_data.loc[inat_data[LABEL_COLUMN] == BACKGROUND_LABEL]
-    urban_background = urban_data.loc[urban_data[LABEL_COLUMN] == BACKGROUND_LABEL]
+    test_background = test_data.loc[test_data[LABEL_COLUMN] == BACKGROUND_LABEL]
 
     assert split_calls == 2
     assert len(train_background) == 1
     assert len(val_background) == 1
-    assert len(non_inat_background) == 1
-    assert len(inat_background) == 1
-    assert len(urban_background) == 1
+    assert len(test_background) == 1
+    assert test_data.index.tolist() == [5]
+    assert set(test_data.columns) == {*FEATURE_COLUMNS, LABEL_COLUMN}

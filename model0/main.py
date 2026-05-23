@@ -45,9 +45,7 @@ def main() -> None:
         (
             train_data,
             val_data,
-            test_non_inaturalist_data,
-            test_inaturalist_data,
-            test_urban_data,
+            test_data,
         ) = load_dataset(
             dataset_path=DATASET_PATH,
             year=YEAR,
@@ -62,23 +60,13 @@ def main() -> None:
         # 保存数据
         train_data.to_csv(results_dir / "train.csv", encoding="utf-8")
         val_data.to_csv(results_dir / "val.csv", encoding="utf-8")
-        test_non_inaturalist_data.to_csv(
-            results_dir / "test_non_inaturalist.csv", encoding="utf-8"
-        )
-        test_inaturalist_data.to_csv(
-            results_dir / "test_inaturalist.csv", encoding="utf-8"
-        )
-        test_urban_data.to_csv(results_dir / "test_urban.csv", encoding="utf-8")
+        test_data.to_csv(results_dir / "test.csv", encoding="utf-8")
 
         # 训练和评估
         run_autogluon(
             train_data=train_data,
             val_data=val_data,
-            test_data={
-                "non_inaturalist": test_non_inaturalist_data,
-                "inaturalist": test_inaturalist_data,
-                "urban": test_urban_data,
-            },
+            test_data=test_data,
             results_dir=results_dir,
             y_name=Y_NAME,
             positive_class=i,
