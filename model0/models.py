@@ -3,6 +3,7 @@ from __future__ import annotations
 import logging
 from collections.abc import Hashable, Sequence
 from pathlib import Path
+from typing import Any, Protocol, cast
 
 import matplotlib.pyplot as plt
 import pandas as pd
@@ -23,6 +24,17 @@ if not logging.getLogger().handlers:
         format="%(asctime)s | %(levelname)s | %(message)s",
         handlers=[logging.StreamHandler()],
     )
+
+
+class ProbabilityPredictor(Protocol):
+    """Minimal predictor interface needed for PR curve probabilities."""
+
+    def predict_proba(
+        self,
+        data: pd.DataFrame,
+        *,
+        as_multiclass: bool,
+    ) -> Any: ...
 
 
 def log_classification_evaluation(
@@ -133,7 +145,7 @@ def _plot_precision_recall_curve_for_label(
         )
         return False
 
-    y_binary = y_true.eq(target_label)
+    y_binary = y_true.eq(cast(Any, target_label))
     if not y_binary.any():
         logger.warning(
             f"Skipping {split_name} {display_name} PR curve: "
@@ -156,7 +168,7 @@ def _plot_precision_recall_curve_for_label(
 
 def save_precision_recall_curve(
     *,
-    predictor: object,
+    predictor: ProbabilityPredictor,
     data: pd.DataFrame,
     y_name: str,
     split_name: str,
