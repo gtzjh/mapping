@@ -125,3 +125,39 @@ def test_run_autogluon_uses_default_threshold_and_saves_pr_curves(
     assert (tmp_path / "autogluon" / "train_pr_curve.jpg").is_file()
     assert (tmp_path / "autogluon" / "validation_pr_curve.jpg").is_file()
     assert (tmp_path / "autogluon" / "test_pr_curve.jpg").is_file()
+
+
+def test_save_precision_recall_curve_uses_positive_probability_column(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    models = cast(Any, _load_models_module(monkeypatch))
+    dataset = pd.DataFrame(
+        {
+            "feature": [0, 1],
+            "label": ["target", "background"],
+        }
+    )
+    probability_scores: list[list[float]] = []
+
+    def fake_precision_recall_curve(
+        _y_true: pd.Series,
+        y_score: pd.Series,
+    ) -> tuple[list[float], list[float], list[float]]:
+        probability_scores.append(y_score.tolist())
+        return [1.0, 0.5], [0.0, 1.0], [0.5]
+
+    monkeypatch.setattr(
+        models, "precision_recall_curve", fake_precision_recall_curve
+    )
+
+    models.save_precision_recall_curve(
+        predictor=FakeTabularPredictor(positive_class="target"),
+        data=dataset,
+        y_name="label",
+        split_name="Test",
+        positive_class="target",
+        figure_path=tmp_path / "test_pr_curve.jpg",
+    )
+
+    assert probability_scores[0] == [0.2, 0.8]

@@ -181,9 +181,9 @@ def save_precision_recall_curve(
     if not isinstance(probability_data, pd.DataFrame):
         probability_data = pd.DataFrame(probability_data, index=data.index)
 
+    y_true = data[y_name]
     figure, axis = plt.subplots(figsize=(8, 6))
     curve_drawn = False
-    y_true = data[y_name]
 
     curve_drawn |= _plot_precision_recall_curve_for_label(
         axis=axis,
