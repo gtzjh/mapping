@@ -127,6 +127,39 @@ def test_run_autogluon_uses_default_threshold_and_saves_pr_curves(
     assert (tmp_path / "autogluon" / "test_pr_curve.jpg").is_file()
 
 
+def test_run_autogluon_saves_test_pr_curve_when_test_has_only_background(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    models = cast(Any, _load_models_module(monkeypatch))
+    train_val_data = pd.DataFrame(
+        {
+            "feature": [0, 1],
+            "label": ["target", "background"],
+        }
+    )
+    test_data = pd.DataFrame(
+        {
+            "feature": [2, 3],
+            "label": ["background", "background"],
+        }
+    )
+
+    models.run_autogluon(
+        train_data=train_val_data,
+        val_data=train_val_data,
+        test_data=test_data,
+        results_dir=tmp_path,
+        positive_class="target",
+    )
+
+    predictor = FakeTabularPredictor.last_instance
+    assert predictor is not None
+    assert predictor.predict_proba_call_count == 3
+    assert (tmp_path / "autogluon" / "test_pr_curve.jpg").is_file()
+    assert not (tmp_path / "autogluon" / "test_confusion_matrix.jpg").exists()
+
+
 def test_save_precision_recall_curve_uses_positive_probability_column(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,

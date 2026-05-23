@@ -326,24 +326,29 @@ def run_autogluon(
         )
         # 测试集结果
         split_name = "Test"
-        if not should_skip_test_evaluation(
-            test_data,
-            split_name=split_name,
-            y_name=y_name,
-        ):
+        if y_name not in test_data.columns:
+            raise ValueError(f"{split_name} is missing label column: {y_name}")
+        if test_data.empty:
+            logger.warning(f"Skipping {split_name}: test data is empty.")
+        else:
             data_test = test_data[[*x_list, y_name]].copy()
-            y_pred_test = predictor.predict(data_test)
-            y_true_test = data_test[y_name]
-            test_confusion_matrix_figure_path = (
-                results_dir / "test_confusion_matrix.jpg"
-            )
-            log_classification_evaluation(
-                y_true_test,
-                y_pred_test,
+            if not should_skip_test_evaluation(
+                data_test,
                 split_name=split_name,
-                class_labels=predictor.class_labels,
-                confusion_matrix_figure_path=test_confusion_matrix_figure_path,
-            )
+                y_name=y_name,
+            ):
+                y_pred_test = predictor.predict(data_test)
+                y_true_test = data_test[y_name]
+                test_confusion_matrix_figure_path = (
+                    results_dir / "test_confusion_matrix.jpg"
+                )
+                log_classification_evaluation(
+                    y_true_test,
+                    y_pred_test,
+                    split_name=split_name,
+                    class_labels=predictor.class_labels,
+                    confusion_matrix_figure_path=test_confusion_matrix_figure_path,
+                )
             save_precision_recall_curve(
                 predictor=predictor,
                 data=data_test,
