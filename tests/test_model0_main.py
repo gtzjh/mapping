@@ -21,19 +21,18 @@ def _load_main_module(monkeypatch: pytest.MonkeyPatch) -> types.ModuleType:
     val_data = pd.DataFrame({"feature": [3], "label": ["Target species"]})
     test_sparse_data = pd.DataFrame({"feature": [4], "label": ["background"]})
     test_data = pd.DataFrame({"feature": [5], "label": ["background"]})
-    threshold_result = object()
     events: list[tuple[str, object]] = []
     run_kwargs: dict[str, Any] = {}
     evaluator_instances: list[Any] = []
 
     class FakePredictor:
-        def delete_models(self, *, models_to_keep: str, dry_run: bool) -> None:
-            events.append(
-                (
-                    "delete_models",
-                    {"models_to_keep": models_to_keep, "dry_run": dry_run},
-                )
-            )
+        def __init__(self) -> None:
+            self.calibrate_kwargs: dict[str, Any] = {}
+
+        def calibrate_decision_threshold(self, **kwargs: Any) -> float:
+            self.calibrate_kwargs = kwargs
+            events.append(("calibrate_decision_threshold", kwargs["data"]))
+            return 0.42
 
         def save_space(self) -> None:
             events.append(("save_space", self))
@@ -57,15 +56,9 @@ def _load_main_module(monkeypatch: pytest.MonkeyPatch) -> types.ModuleType:
     class FakeEvaluator:
         def __init__(self, **kwargs: Any) -> None:
             self.init_kwargs = kwargs
-            self.select_threshold_kwargs: dict[str, Any] = {}
             self.evaluate_split_kwargs: list[dict[str, Any]] = []
             evaluator_instances.append(self)
             events.append(("evaluator_init", kwargs["predictor"]))
-
-        def select_threshold(self, **kwargs: Any) -> object:
-            self.select_threshold_kwargs = kwargs
-            events.append(("select_threshold", kwargs["data"]))
-            return threshold_result
 
         def evaluate_split(self, **kwargs: Any) -> object:
             self.evaluate_split_kwargs.append(kwargs)
@@ -97,11 +90,10 @@ def _load_main_module(monkeypatch: pytest.MonkeyPatch) -> types.ModuleType:
     setattr(main_module, "_test_events", events)
     setattr(main_module, "_test_evaluator_instances", evaluator_instances)
     setattr(main_module, "_test_predictor", predictor)
-    setattr(main_module, "_test_threshold_result", threshold_result)
     return main_module
 
 
-def test_main_trains_selects_threshold_evaluates_five_splits_and_cleans_up(
+def test_main_trains_calibrates_threshold_evaluates_five_splits_and_cleans_up(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
@@ -136,9 +128,12 @@ def test_main_trains_selects_threshold_evaluates_five_splits_and_cleans_up(
         "predictor": main_module._test_predictor,
         "positive_class": "Target species",
     }
-    assert evaluator.select_threshold_kwargs["data"] is val_data
-    assert evaluator.select_threshold_kwargs["y_name"] == "label"
-    assert evaluator.select_threshold_kwargs["metric"] is main_module.f1_score
+    predictor = cast(Any, main_module._test_predictor)
+    assert predictor.calibrate_kwargs == {
+        "data": val_data,
+        "metric": "f1",
+        "verbose": False,
+    }
 
     split_calls = evaluator.evaluate_split_kwargs
     assert [call["split_name"] for call in split_calls] == [
@@ -176,13 +171,12 @@ def test_main_trains_selects_threshold_evaluates_five_splits_and_cleans_up(
         results_dir / "test_sparse_confusion_matrix.jpg",
         results_dir / "test_confusion_matrix.jpg",
     ]
-    assert all(
-        call["threshold_result"] is main_module._test_threshold_result
-        for call in split_calls
-    )
+    assert all(call["decision_threshold"] == 0.42 for call in split_calls)
+    assert all("threshold_result" not in call for call in split_calls)
     assert all(call["precision_at_k_values"] == (1, 3, 5, 10) for call in split_calls)
 
+    assert ("calibrate_decision_threshold", val_data) in events
     assert events[-2:] == [
-        ("delete_models", {"models_to_keep": "best", "dry_run": False}),
+        ("evaluate_split", "Test"),
         ("save_space", main_module._test_predictor),
     ]

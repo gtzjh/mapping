@@ -5,7 +5,7 @@ from collections.abc import Hashable
 from pathlib import Path
 
 import pandas as pd
-from autogluon.tabular import TabularPredictor  # type: ignore[import-not-found]
+from autogluon.tabular import TabularPredictor
 
 
 logger = logging.getLogger(__name__)

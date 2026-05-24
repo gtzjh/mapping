@@ -25,3 +25,5 @@ dependencies:
   - pyyaml
   - scikit-learn
   - imbalanced-learn
+
+  # 另外用pip安装了autogluon

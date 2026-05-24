@@ -1,28 +1,33 @@
-"""Evaluate fitted binary predictors with a shared positive-class threshold.
+"""Evaluate fitted binary predictors with a supplied decision threshold.
 
-The public entrypoint is :class:`Evaluator`. It selects a positive-class
-probability threshold from one validation-like split, then applies that same
-threshold to each requested split while saving per-sample predictions and
-diagnostic plots.
+The public entrypoint is :class:`Evaluator`. It applies a caller-supplied
+positive-class decision threshold to requested splits while saving per-sample
+predictions and diagnostic plots.
 """
 
 from __future__ import annotations
 
 import logging
-from collections.abc import Callable, Hashable, Sequence
-from functools import partial
+from collections.abc import Hashable, Sequence
 from pathlib import Path
 from typing import Any, Self, cast
 
 import matplotlib.pyplot as plt
 import pandas as pd
 from imblearn.metrics import classification_report_imbalanced  # type: ignore[import-untyped]
-from pydantic import BaseModel, ConfigDict, Field, InstanceOf, model_validator
+from pydantic import (
+    BaseModel,
+    ConfigDict,
+    Field,
+    InstanceOf,
+    StrictFloat,
+    field_validator,
+    model_validator,
+)
 from sklearn.metrics import (  # type: ignore[import-untyped]
     ConfusionMatrixDisplay,
     average_precision_score,
     confusion_matrix,
-    f1_score,
     precision_recall_curve,
     precision_score,
     recall_score,
@@ -46,44 +51,24 @@ class _EvaluatorConfig(BaseModel):
         return self
 
 
-class _SelectThresholdConfig(BaseModel):
-    model_config = ConfigDict(arbitrary_types_allowed=True, strict=True)
-
-    data: InstanceOf[pd.DataFrame]
-    y_name: str = Field(pattern=r"\S")
-    metric: Callable[..., float]
-
-    @model_validator(mode="after")
-    def _validate_data_contract(self) -> Self:
-        if self.data.empty:
-            raise ValueError("data must not be empty.")
-        if self.y_name not in self.data.columns:
-            raise ValueError(f"data is missing label column: {self.y_name}")
-        return self
-
-
-class _ThresholdSelectionResult(BaseModel):
-    model_config = ConfigDict(frozen=True)
-
-    threshold: float = Field(ge=0, le=1)
-    metric_name: str
-    metric_value: float
-    precision: float = Field(ge=0, le=1)
-    recall: float = Field(ge=0, le=1)
-    f1: float = Field(ge=0, le=1)
-
-
 class _EvaluateSplitConfig(BaseModel):
     model_config = ConfigDict(arbitrary_types_allowed=True, strict=True)
 
     split_name: str = Field(pattern=r"\S")
     data: InstanceOf[pd.DataFrame]
     y_name: str = Field(pattern=r"\S")
-    threshold_result: InstanceOf[_ThresholdSelectionResult]
+    decision_threshold: StrictFloat = Field(ge=0.0, le=1.0)
     prediction_csv_path: Path
     pr_curve_path: Path
     confusion_matrix_path: Path
     precision_at_k_values: tuple[int, ...]
+
+    @field_validator("decision_threshold", mode="before")
+    @classmethod
+    def _validate_decision_threshold_type(cls, value: object) -> object:
+        if type(value) is not float:
+            raise ValueError("decision_threshold must be a float.")
+        return value
 
     @model_validator(mode="after")
     def _validate_split_contract(self) -> Self:
@@ -113,7 +98,7 @@ class _SplitEvaluationResult(BaseModel):
 
 
 class Evaluator:
-    """Evaluate a fitted predictor with one selected positive-class threshold.
+    """Evaluate a fitted predictor with caller-supplied decision thresholds.
 
     Args:
         predictor: Fitted predictor with a callable ``predict_proba`` method.
@@ -129,7 +114,6 @@ class Evaluator:
 
     Examples:
         >>> import pandas as pd
-        >>> from sklearn.metrics import f1_score
         >>> class DemoPredictor:
         ...     def __init__(self, probabilities):
         ...         self.probabilities = probabilities
@@ -146,13 +130,8 @@ class Evaluator:
         ...     predictor=DemoPredictor(probabilities),
         ...     positive_class="target",
         ... )
-        >>> result = evaluator.select_threshold(
-        ...     data=data,
-        ...     y_name="label",
-        ...     metric=f1_score,
-        ... )
-        >>> result.threshold
-        0.6
+        >>> evaluator.positive_class
+        'target'
     """
 
     def __init__(
@@ -173,111 +152,13 @@ class Evaluator:
         self.positive_class = config.positive_class
         self.background_label = config.background_label
 
-    def select_threshold(
-        self,
-        *,
-        data: pd.DataFrame,
-        y_name: str,
-        metric: Callable[..., float],
-    ) -> _ThresholdSelectionResult:
-        """Select a positive-class threshold from one validation-like split.
-
-        Args:
-            data: Non-empty evaluation data containing the label column.
-            y_name: Name of the label column in ``data``.
-            metric: Sklearn-style metric callable used to rank threshold
-                candidates. It must accept ``zero_division=0``.
-
-        Returns:
-            A private threshold-selection result containing the selected
-            threshold, metric name/value, precision, recall, and F1 score.
-
-        Raises:
-            pydantic.ValidationError: If input arguments fail validation.
-            ValueError: If ``data`` has no positive labels, the predictor output
-                lacks the positive-class probability column, or no threshold
-                candidate can be selected.
-
-        Examples:
-            >>> import pandas as pd
-            >>> from sklearn.metrics import f1_score
-            >>> class DemoPredictor:
-            ...     def __init__(self, probabilities):
-            ...         self.probabilities = probabilities
-            ...     def predict_proba(self, data, *, as_multiclass):
-            ...         return self.probabilities.loc[data.index]
-            >>> data = pd.DataFrame(
-            ...     {"label": ["target", "background", "target"]}
-            ... )
-            >>> probabilities = pd.DataFrame({"target": [0.9, 0.2, 0.6]})
-            >>> evaluator = Evaluator(
-            ...     predictor=DemoPredictor(probabilities),
-            ...     positive_class="target",
-            ... )
-            >>> result = evaluator.select_threshold(
-            ...     data=data,
-            ...     y_name="label",
-            ...     metric=f1_score,
-            ... )
-            >>> (result.threshold, result.metric_name, result.metric_value)
-            (0.6, 'f1_score', 1.0)
-        """
-        config = _SelectThresholdConfig.model_validate(
-            {"data": data, "y_name": y_name, "metric": metric}
-        )
-        probability_data = self._predict_proba(config.data)
-        positive_scores = self._positive_scores(probability_data)
-        y_true_binary = config.data[config.y_name].eq(cast(Any, self.positive_class))
-        if not y_true_binary.any():
-            raise ValueError("data must contain at least one positive label.")
-
-        _precision, _recall, thresholds = precision_recall_curve(
-            y_true_binary,
-            positive_scores,
-        )
-        best: tuple[float, float, float, float, float, float] | None = None
-        for threshold in thresholds:
-            # Rank thresholds by metric, then precision, then the threshold value.
-            y_pred_binary = positive_scores >= threshold
-            metric_value = float(
-                config.metric(y_true_binary, y_pred_binary, zero_division=0)
-            )
-            precision = float(
-                precision_score(y_true_binary, y_pred_binary, zero_division=0)
-            )
-            recall = float(recall_score(y_true_binary, y_pred_binary, zero_division=0))
-            selected_f1 = float(f1_score(y_true_binary, y_pred_binary, zero_division=0))
-            candidate = (
-                metric_value,
-                precision,
-                float(threshold),
-                recall,
-                selected_f1,
-                float(threshold),
-            )
-            if best is None or candidate[:3] > best[:3]:
-                best = candidate
-
-        if best is None:
-            raise ValueError("cannot select threshold without threshold candidates.")
-
-        metric_value, precision, threshold, recall, selected_f1, _ = best
-        return _ThresholdSelectionResult(
-            threshold=threshold,
-            metric_name=_metric_name(config.metric),
-            metric_value=metric_value,
-            precision=precision,
-            recall=recall,
-            f1=selected_f1,
-        )
-
     def evaluate_split(
         self,
         *,
         split_name: str,
         data: pd.DataFrame,
         y_name: str,
-        threshold_result: _ThresholdSelectionResult,
+        decision_threshold: float,
         prediction_csv_path: Path,
         pr_curve_path: Path,
         confusion_matrix_path: Path,
@@ -289,7 +170,9 @@ class Evaluator:
             split_name: Non-empty name used in logs and plot titles.
             data: Non-empty split data containing the label column.
             y_name: Name of the label column in ``data``.
-            threshold_result: Result returned by :meth:`select_threshold`.
+            decision_threshold: Strict float threshold in ``[0.0, 1.0]``.
+                Predictions use AutoGluon's positive-class rule:
+                ``positive_probability > decision_threshold``.
             prediction_csv_path: Output path for per-sample predictions.
             pr_curve_path: Output path for the positive-class PR curve image.
             confusion_matrix_path: Output path for the confusion matrix image.
@@ -309,7 +192,6 @@ class Evaluator:
             >>> import tempfile
             >>> from pathlib import Path
             >>> import pandas as pd
-            >>> from sklearn.metrics import f1_score
             >>> class DemoPredictor:
             ...     def __init__(self, probabilities):
             ...         self.probabilities = probabilities
@@ -328,18 +210,13 @@ class Evaluator:
             ...     predictor=DemoPredictor(probabilities),
             ...     positive_class="target",
             ... )
-            >>> threshold = evaluator.select_threshold(
-            ...     data=data,
-            ...     y_name="label",
-            ...     metric=f1_score,
-            ... )
             >>> with tempfile.TemporaryDirectory() as directory:
             ...     output_dir = Path(directory)
             ...     result = evaluator.evaluate_split(
             ...         split_name="Validation",
             ...         data=data,
             ...         y_name="label",
-            ...         threshold_result=threshold,
+            ...         decision_threshold=0.5,
             ...         prediction_csv_path=output_dir / "predictions.csv",
             ...         pr_curve_path=output_dir / "pr_curve.jpg",
             ...         confusion_matrix_path=output_dir / "confusion_matrix.jpg",
@@ -355,7 +232,7 @@ class Evaluator:
                 "split_name": split_name,
                 "data": data,
                 "y_name": y_name,
-                "threshold_result": threshold_result,
+                "decision_threshold": decision_threshold,
                 "prediction_csv_path": prediction_csv_path,
                 "pr_curve_path": pr_curve_path,
                 "confusion_matrix_path": confusion_matrix_path,
@@ -366,7 +243,7 @@ class Evaluator:
         positive_scores = self._positive_scores(probability_data)
         y_true = config.data[config.y_name]
         y_true_binary = y_true.eq(cast(Any, self.positive_class))
-        y_pred_binary = positive_scores >= config.threshold_result.threshold
+        y_pred_binary = positive_scores > config.decision_threshold
 
         # Collapse all non-positive predictions to the configured background label.
         y_pred = pd.Series(
@@ -391,7 +268,7 @@ class Evaluator:
                 "predicted_label": y_pred,
                 "positive_probability": positive_scores,
                 "background_probability": background_probability,
-                "prediction_threshold": config.threshold_result.threshold,
+                "decision_threshold": config.decision_threshold,
                 "TP": y_true_binary & y_pred_binary,
                 "FP": ~y_true_binary & y_pred_binary,
                 "FN": y_true_binary & ~y_pred_binary,
@@ -420,11 +297,7 @@ class Evaluator:
 
         # Log aggregate metrics only; per-sample outputs stay in the CSV.
         logger.info(f"=== {config.split_name} Evaluation ===")
-        logger.info(f"Selected threshold: {config.threshold_result.threshold:.6f}")
-        logger.info(
-            f"Threshold metric: {config.threshold_result.metric_name}="
-            f"{config.threshold_result.metric_value:.6f}"
-        )
+        logger.info(f"Decision threshold: {config.decision_threshold:.6f}")
         logger.info(f"Samples: {len(config.data)}")
         logger.info(f"Positive samples: {int(y_true_binary.sum())}")
         logger.info(f"Average precision: {average_precision:.6f}")
@@ -439,7 +312,7 @@ class Evaluator:
         self._save_positive_pr_curve(
             y_true_binary=y_true_binary,
             positive_scores=positive_scores,
-            threshold_result=config.threshold_result,
+            decision_threshold=config.decision_threshold,
             output_path=config.pr_curve_path,
             split_name=config.split_name,
         )
@@ -479,11 +352,11 @@ class Evaluator:
         *,
         y_true_binary: pd.Series,
         positive_scores: pd.Series,
-        threshold_result: _ThresholdSelectionResult,
+        decision_threshold: float,
         output_path: Path,
         split_name: str,
     ) -> None:
-        """Save the positive-class PR curve with the selected-threshold point."""
+        """Save the positive-class PR curve with the decision-threshold point."""
         precision, recall, _thresholds = precision_recall_curve(
             y_true_binary,
             positive_scores,
@@ -492,7 +365,7 @@ class Evaluator:
             average_precision_score(y_true_binary, positive_scores)
         )
         pr_baseline = float(y_true_binary.mean())
-        selected_predictions = positive_scores >= threshold_result.threshold
+        selected_predictions = positive_scores > decision_threshold
         selected_precision = float(
             precision_score(y_true_binary, selected_predictions, zero_division=0)
         )
@@ -520,7 +393,7 @@ class Evaluator:
             [selected_precision],
             color="red",
             zorder=3,
-            label=f"Threshold={threshold_result.threshold:.3f}",
+            label=f"Threshold={decision_threshold:.3f}",
         )
         axis.set_title(f"{split_name} Positive Precision-Recall")
         axis.set_xlabel("Recall")
@@ -555,14 +428,6 @@ class Evaluator:
         figure.tight_layout()
         figure.savefig(output_path, dpi=300, bbox_inches="tight")
         plt.close(figure)
-
-
-def _metric_name(metric: Callable[..., float]) -> str:
-    """Return a readable name for a metric callable."""
-    if isinstance(metric, partial):
-        return getattr(metric.func, "__name__", metric.func.__class__.__name__)
-    return getattr(metric, "__name__", metric.__class__.__name__)
-
 
 def _precision_at_k(
     *,

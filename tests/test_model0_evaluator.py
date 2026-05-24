@@ -1,7 +1,6 @@
 from __future__ import annotations
 
 from collections.abc import Hashable
-from functools import partial
 from pathlib import Path
 from typing import Any, cast
 
@@ -9,7 +8,6 @@ import pandas as pd
 import pytest
 import matplotlib.pyplot as plt
 from pydantic import ValidationError
-from sklearn.metrics import f1_score
 
 from model0.evaluator import Evaluator
 
@@ -57,10 +55,6 @@ def _evaluator(
     )
 
 
-def _threshold_result(evaluator: Evaluator, data: pd.DataFrame) -> Any:
-    return evaluator.select_threshold(data=data, y_name="label", metric=f1_score)
-
-
 def test_evaluator_accepts_predictor_with_predict_proba() -> None:
     evaluator = _evaluator(_probabilities([0.8, 0.2]))
 
@@ -80,148 +74,15 @@ def test_evaluator_rejects_unhashable_positive_class() -> None:
         )
 
 
-def test_select_threshold_rejects_non_dataframe_data() -> None:
-    evaluator = _evaluator(_probabilities([0.8]))
-
-    with pytest.raises(ValidationError):
-        evaluator.select_threshold(
-            data=cast(Any, {"label": ["target"]}),
-            y_name="label",
-            metric=f1_score,
-        )
-
-
-def test_select_threshold_rejects_empty_data() -> None:
-    evaluator = _evaluator(_probabilities([]))
-
-    with pytest.raises(ValidationError):
-        evaluator.select_threshold(
-            data=pd.DataFrame({"label": []}),
-            y_name="label",
-            metric=f1_score,
-        )
-
-
-def test_select_threshold_rejects_missing_label_column() -> None:
-    evaluator = _evaluator(_probabilities([0.8]))
-
-    with pytest.raises(ValidationError):
-        evaluator.select_threshold(
-            data=pd.DataFrame({"feature": [1]}),
-            y_name="label",
-            metric=f1_score,
-        )
-
-
-def test_select_threshold_rejects_non_callable_metric() -> None:
-    evaluator = _evaluator(_probabilities([0.8]))
-
-    with pytest.raises(ValidationError):
-        evaluator.select_threshold(
-            data=_dataset(["target"]),
-            y_name="label",
-            metric=cast(Any, "f1"),
-        )
-
-
-def test_select_threshold_rejects_data_without_positive_labels() -> None:
-    evaluator = _evaluator(_probabilities([0.2, 0.1]))
-
-    with pytest.raises(ValueError, match="positive"):
-        evaluator.select_threshold(
-            data=_dataset(["background", "background"]),
-            y_name="label",
-            metric=f1_score,
-        )
-
-
-def test_select_threshold_rejects_missing_positive_probability_column() -> None:
-    evaluator = _evaluator(pd.DataFrame({"background": [0.2, 0.8]}))
-
-    with pytest.raises(ValueError, match="probability column"):
-        evaluator.select_threshold(
-            data=_dataset(["target", "background"]),
-            y_name="label",
-            metric=f1_score,
-        )
-
-
-def test_select_threshold_uses_metric_callable() -> None:
-    evaluator = _evaluator(_probabilities([0.9, 0.2]))
-    calls: list[tuple[list[bool], list[bool], int]] = []
-
-    def metric(
-        y_true: pd.Series,
-        y_pred: pd.Series,
-        *,
-        zero_division: int,
-    ) -> float:
-        calls.append((y_true.tolist(), y_pred.tolist(), zero_division))
-        return 1.0
-
-    evaluator.select_threshold(
-        data=_dataset(["target", "background"]),
-        y_name="label",
-        metric=metric,
-    )
-
-    assert calls
-    assert calls[0][0] == [True, False]
-    assert all(isinstance(value, bool) for value in calls[0][1])
-    assert {call[2] for call in calls} == {0}
-
-
-def test_select_threshold_selects_best_f1_threshold() -> None:
-    data = _dataset(["target", "background", "target", "background"])
-    evaluator = _evaluator(_probabilities([0.9, 0.8, 0.7, 0.1]))
-
-    result = evaluator.select_threshold(data=data, y_name="label", metric=f1_score)
-
-    assert result.threshold == pytest.approx(0.7)
-    assert result.precision == pytest.approx(2 / 3)
-    assert result.recall == pytest.approx(1.0)
-    assert result.f1 == pytest.approx(0.8)
-    assert result.metric_name == "f1_score"
-
-
-def test_select_threshold_tie_breaks_by_precision_then_threshold() -> None:
-    data = _dataset(["target", "target"])
-    evaluator = _evaluator(_probabilities([0.2, 0.4]))
-
-    result = evaluator.select_threshold(
-        data=data,
-        y_name="label",
-        metric=lambda *_args, **_kwargs: 1.0,
-    )
-
-    assert result.threshold == pytest.approx(0.4)
-    assert result.precision == pytest.approx(1.0)
-
-
-def test_select_threshold_infers_metric_name_from_partial() -> None:
-    data = _dataset(["target", "background"])
-    evaluator = _evaluator(_probabilities([0.8, 0.2]))
-
-    result = evaluator.select_threshold(
-        data=data,
-        y_name="label",
-        metric=partial(f1_score),
-    )
-
-    assert result.metric_name == "f1_score"
-
-
 def test_evaluate_split_rejects_empty_data() -> None:
-    data = _dataset(["target"])
     evaluator = _evaluator(_probabilities([0.8]))
-    threshold_result = _threshold_result(evaluator, data)
 
     with pytest.raises(ValidationError):
         evaluator.evaluate_split(
             split_name="Test",
             data=pd.DataFrame({"label": []}),
             y_name="label",
-            threshold_result=threshold_result,
+            decision_threshold=0.5,
             prediction_csv_path=Path("predictions.csv"),
             pr_curve_path=Path("pr.jpg"),
             confusion_matrix_path=Path("matrix.jpg"),
@@ -230,16 +91,14 @@ def test_evaluate_split_rejects_empty_data() -> None:
 
 
 def test_evaluate_split_rejects_missing_label_column() -> None:
-    data = _dataset(["target"])
     evaluator = _evaluator(_probabilities([0.8]))
-    threshold_result = _threshold_result(evaluator, data)
 
     with pytest.raises(ValidationError):
         evaluator.evaluate_split(
             split_name="Test",
             data=pd.DataFrame({"feature": [1]}),
             y_name="label",
-            threshold_result=threshold_result,
+            decision_threshold=0.5,
             prediction_csv_path=Path("predictions.csv"),
             pr_curve_path=Path("pr.jpg"),
             confusion_matrix_path=Path("matrix.jpg"),
@@ -247,7 +106,7 @@ def test_evaluate_split_rejects_missing_label_column() -> None:
         )
 
 
-def test_evaluate_split_rejects_invalid_threshold_result() -> None:
+def test_evaluate_split_rejects_integer_decision_threshold() -> None:
     evaluator = _evaluator(_probabilities([0.8]))
 
     with pytest.raises(ValidationError):
@@ -255,7 +114,23 @@ def test_evaluate_split_rejects_invalid_threshold_result() -> None:
             split_name="Test",
             data=_dataset(["target"]),
             y_name="label",
-            threshold_result=cast(Any, {"threshold": 0.5}),
+            decision_threshold=cast(Any, 1),
+            prediction_csv_path=Path("predictions.csv"),
+            pr_curve_path=Path("pr.jpg"),
+            confusion_matrix_path=Path("matrix.jpg"),
+            precision_at_k_values=(1,),
+        )
+
+
+def test_evaluate_split_rejects_out_of_range_decision_threshold() -> None:
+    evaluator = _evaluator(_probabilities([0.8]))
+
+    with pytest.raises(ValidationError):
+        evaluator.evaluate_split(
+            split_name="Test",
+            data=_dataset(["target"]),
+            y_name="label",
+            decision_threshold=1.1,
             prediction_csv_path=Path("predictions.csv"),
             pr_curve_path=Path("pr.jpg"),
             confusion_matrix_path=Path("matrix.jpg"),
@@ -266,14 +141,13 @@ def test_evaluate_split_rejects_invalid_threshold_result() -> None:
 def test_evaluate_split_rejects_non_positive_k() -> None:
     data = _dataset(["target"])
     evaluator = _evaluator(_probabilities([0.8]))
-    threshold_result = _threshold_result(evaluator, data)
 
     with pytest.raises(ValidationError):
         evaluator.evaluate_split(
             split_name="Test",
             data=data,
             y_name="label",
-            threshold_result=threshold_result,
+            decision_threshold=0.5,
             prediction_csv_path=Path("predictions.csv"),
             pr_curve_path=Path("pr.jpg"),
             confusion_matrix_path=Path("matrix.jpg"),
@@ -284,14 +158,13 @@ def test_evaluate_split_rejects_non_positive_k() -> None:
 def test_evaluate_split_rejects_duplicate_k_values() -> None:
     data = _dataset(["target"])
     evaluator = _evaluator(_probabilities([0.8]))
-    threshold_result = _threshold_result(evaluator, data)
 
     with pytest.raises(ValidationError):
         evaluator.evaluate_split(
             split_name="Test",
             data=data,
             y_name="label",
-            threshold_result=threshold_result,
+            decision_threshold=0.5,
             prediction_csv_path=Path("predictions.csv"),
             pr_curve_path=Path("pr.jpg"),
             confusion_matrix_path=Path("matrix.jpg"),
@@ -302,14 +175,13 @@ def test_evaluate_split_rejects_duplicate_k_values() -> None:
 def test_evaluate_split_rejects_non_iterable_k_values_with_validation_error() -> None:
     data = _dataset(["target"])
     evaluator = _evaluator(_probabilities([0.8]))
-    threshold_result = _threshold_result(evaluator, data)
 
     with pytest.raises(ValidationError):
         evaluator.evaluate_split(
             split_name="Test",
             data=data,
             y_name="label",
-            threshold_result=threshold_result,
+            decision_threshold=0.5,
             prediction_csv_path=Path("predictions.csv"),
             pr_curve_path=Path("pr.jpg"),
             confusion_matrix_path=Path("matrix.jpg"),
@@ -320,14 +192,13 @@ def test_evaluate_split_rejects_non_iterable_k_values_with_validation_error() ->
 def test_evaluate_split_saves_prediction_csv(tmp_path: Path) -> None:
     data = _dataset(["target", "background"])
     evaluator = _evaluator(_probabilities([0.8, 0.2]))
-    threshold_result = _threshold_result(evaluator, data)
     prediction_csv_path = tmp_path / "nested" / "predictions.csv"
 
     evaluator.evaluate_split(
         split_name="Test",
         data=data,
         y_name="label",
-        threshold_result=threshold_result,
+        decision_threshold=0.5,
         prediction_csv_path=prediction_csv_path,
         pr_curve_path=tmp_path / "pr.jpg",
         confusion_matrix_path=tmp_path / "matrix.jpg",
@@ -340,7 +211,7 @@ def test_evaluate_split_saves_prediction_csv(tmp_path: Path) -> None:
         "predicted_label",
         "positive_probability",
         "background_probability",
-        "prediction_threshold",
+        "decision_threshold",
         "TP",
         "FP",
         "FN",
@@ -348,18 +219,17 @@ def test_evaluate_split_saves_prediction_csv(tmp_path: Path) -> None:
     ]
 
 
-def test_evaluate_split_uses_selected_threshold_for_predictions(
+def test_evaluate_split_uses_autogluon_decision_threshold_semantics(
     tmp_path: Path,
 ) -> None:
     data = _dataset(["target", "background", "target"])
     evaluator = _evaluator(_probabilities([0.6, 0.5, 0.49]))
-    threshold_result = _threshold_result(evaluator, data)
 
     evaluator.evaluate_split(
         split_name="Test",
         data=data,
         y_name="label",
-        threshold_result=threshold_result.model_copy(update={"threshold": 0.5}),
+        decision_threshold=0.5,
         prediction_csv_path=tmp_path / "predictions.csv",
         pr_curve_path=tmp_path / "pr.jpg",
         confusion_matrix_path=tmp_path / "matrix.jpg",
@@ -369,7 +239,7 @@ def test_evaluate_split_uses_selected_threshold_for_predictions(
     prediction_data = pd.read_csv(tmp_path / "predictions.csv")
     assert prediction_data["predicted_label"].tolist() == [
         "target",
-        "target",
+        "background",
         "background",
     ]
 
@@ -377,15 +247,12 @@ def test_evaluate_split_uses_selected_threshold_for_predictions(
 def test_evaluate_split_marks_binary_outcomes(tmp_path: Path) -> None:
     data = _dataset(["target", "background", "target", "background"])
     evaluator = _evaluator(_probabilities([0.9, 0.8, 0.4, 0.1]))
-    threshold_result = _threshold_result(evaluator, data).model_copy(
-        update={"threshold": 0.5}
-    )
 
     evaluator.evaluate_split(
         split_name="Test",
         data=data,
         y_name="label",
-        threshold_result=threshold_result,
+        decision_threshold=0.5,
         prediction_csv_path=tmp_path / "predictions.csv",
         pr_curve_path=tmp_path / "pr.jpg",
         confusion_matrix_path=tmp_path / "matrix.jpg",
@@ -404,13 +271,12 @@ def test_evaluate_split_writes_positive_and_background_probabilities(
 ) -> None:
     data = _dataset(["target", "background"])
     evaluator = _evaluator(_probabilities([0.75, 0.25]))
-    threshold_result = _threshold_result(evaluator, data)
 
     evaluator.evaluate_split(
         split_name="Test",
         data=data,
         y_name="label",
-        threshold_result=threshold_result,
+        decision_threshold=0.5,
         prediction_csv_path=tmp_path / "predictions.csv",
         pr_curve_path=tmp_path / "pr.jpg",
         confusion_matrix_path=tmp_path / "matrix.jpg",
@@ -427,13 +293,12 @@ def test_evaluate_split_allows_missing_background_probability_column(
 ) -> None:
     data = _dataset(["target", "background"])
     evaluator = _evaluator(_probabilities([0.75, 0.25], include_background=False))
-    threshold_result = _threshold_result(evaluator, data)
 
     evaluator.evaluate_split(
         split_name="Test",
         data=data,
         y_name="label",
-        threshold_result=threshold_result,
+        decision_threshold=0.5,
         prediction_csv_path=tmp_path / "predictions.csv",
         pr_curve_path=tmp_path / "pr.jpg",
         confusion_matrix_path=tmp_path / "matrix.jpg",
@@ -447,13 +312,12 @@ def test_evaluate_split_allows_missing_background_probability_column(
 def test_evaluate_split_saves_pr_curve_and_confusion_matrix(tmp_path: Path) -> None:
     data = _dataset(["target", "background"])
     evaluator = _evaluator(_probabilities([0.8, 0.2]))
-    threshold_result = _threshold_result(evaluator, data)
 
     evaluator.evaluate_split(
         split_name="Test",
         data=data,
         y_name="label",
-        threshold_result=threshold_result,
+        decision_threshold=0.5,
         prediction_csv_path=tmp_path / "predictions.csv",
         pr_curve_path=tmp_path / "nested" / "pr.jpg",
         confusion_matrix_path=tmp_path / "nested" / "matrix.jpg",
@@ -470,9 +334,6 @@ def test_pr_curve_marker_uses_actual_selected_threshold_predictions(
 ) -> None:
     data = _dataset(["target", "background", "target"])
     evaluator = _evaluator(_probabilities([0.9, 0.8, 0.1]))
-    threshold_result = _threshold_result(evaluator, data).model_copy(
-        update={"threshold": 0.84}
-    )
     scatter_coordinates: list[tuple[list[float], list[float]]] = []
 
     original_subplots = plt.subplots
@@ -494,7 +355,7 @@ def test_pr_curve_marker_uses_actual_selected_threshold_predictions(
         split_name="Test",
         data=data,
         y_name="label",
-        threshold_result=threshold_result,
+        decision_threshold=0.84,
         prediction_csv_path=tmp_path / "predictions.csv",
         pr_curve_path=tmp_path / "pr.jpg",
         confusion_matrix_path=tmp_path / "matrix.jpg",
@@ -507,15 +368,12 @@ def test_pr_curve_marker_uses_actual_selected_threshold_predictions(
 def test_evaluate_split_returns_result_paths_and_metrics(tmp_path: Path) -> None:
     data = _dataset(["target", "background", "target"])
     evaluator = _evaluator(_probabilities([0.9, 0.8, 0.7]))
-    threshold_result = _threshold_result(evaluator, data).model_copy(
-        update={"threshold": 0.75}
-    )
 
     result = evaluator.evaluate_split(
         split_name="Test",
         data=data,
         y_name="label",
-        threshold_result=threshold_result,
+        decision_threshold=0.75,
         prediction_csv_path=tmp_path / "predictions.csv",
         pr_curve_path=tmp_path / "pr.jpg",
         confusion_matrix_path=tmp_path / "matrix.jpg",
@@ -539,14 +397,13 @@ def test_evaluate_split_logs_imbalanced_report_and_metrics(
 ) -> None:
     data = _dataset(["target", "background", "target", "background"])
     evaluator = _evaluator(_probabilities([0.9, 0.8, 0.7, 0.1]))
-    threshold_result = _threshold_result(evaluator, data)
 
     with caplog.at_level("INFO", logger="model0.evaluator"):
         evaluator.evaluate_split(
             split_name="Test",
             data=data,
             y_name="label",
-            threshold_result=threshold_result,
+            decision_threshold=0.5,
             prediction_csv_path=tmp_path / "predictions.csv",
             pr_curve_path=tmp_path / "pr.jpg",
             confusion_matrix_path=tmp_path / "matrix.jpg",
@@ -555,6 +412,7 @@ def test_evaluate_split_logs_imbalanced_report_and_metrics(
 
     log_text = caplog.text
     assert "=== Test Evaluation ===" in log_text
+    assert "Decision threshold:" in log_text
     assert "Average precision:" in log_text
     assert "PR baseline:" in log_text
     assert "precision@1:" in log_text
@@ -569,15 +427,12 @@ def test_evaluate_split_precision_at_k_uses_probability_ranking(
 ) -> None:
     data = _dataset(["background", "target", "background", "target", "target"])
     evaluator = _evaluator(_probabilities([0.95, 0.9, 0.85, 0.2, 0.1]))
-    threshold_result = _threshold_result(evaluator, data).model_copy(
-        update={"threshold": 0.5}
-    )
 
     result = evaluator.evaluate_split(
         split_name="Test",
         data=data,
         y_name="label",
-        threshold_result=threshold_result,
+        decision_threshold=0.5,
         prediction_csv_path=tmp_path / "predictions.csv",
         pr_curve_path=tmp_path / "pr.jpg",
         confusion_matrix_path=tmp_path / "matrix.jpg",
@@ -592,13 +447,12 @@ def test_evaluate_split_precision_at_k_clamps_k_to_sample_count(
 ) -> None:
     data = _dataset(["target", "background"])
     evaluator = _evaluator(_probabilities([0.9, 0.8]))
-    threshold_result = _threshold_result(evaluator, data)
 
     result = evaluator.evaluate_split(
         split_name="Test",
         data=data,
         y_name="label",
-        threshold_result=threshold_result,
+        decision_threshold=0.5,
         prediction_csv_path=tmp_path / "predictions.csv",
         pr_curve_path=tmp_path / "pr.jpg",
         confusion_matrix_path=tmp_path / "matrix.jpg",

@@ -6,7 +6,6 @@ from typing import Literal
 from data_loader import load_dataset
 from evaluator import Evaluator
 from models import run_autogluon
-from sklearn.metrics import f1_score  # type: ignore[import-untyped]
 from taxon_config import load_target_taxon
 
 
@@ -84,11 +83,17 @@ def main() -> None:
             predictor=predictor,
             positive_class=i,
         )
-        # 模型输出正类的阈值筛选
-        threshold_result = evaluator.select_threshold(
-            data=val_data,
-            y_name=Y_NAME,
-            metric=f1_score,
+        # 使用完整验证集通过 AutoGluon 筛选正类决策阈值
+        decision_threshold = float(
+            predictor.calibrate_decision_threshold(
+                data=val_data,
+                metric="f1",
+                verbose=False,
+            )
+        )
+        logger.info(
+            f"Selected decision threshold by AutoGluon f1: "
+            f"{decision_threshold:.6f}"
         )
         # 使用筛选后的阈值评估
         evaluation_splits = (
@@ -103,7 +108,7 @@ def main() -> None:
                 split_name=split_name,
                 data=split_data,
                 y_name=Y_NAME,
-                threshold_result=threshold_result,
+                decision_threshold=decision_threshold,
                 prediction_csv_path=results_dir / f"{_file_stem}_predictions.csv",
                 pr_curve_path=results_dir / f"{_file_stem}_pr_curve.jpg",
                 confusion_matrix_path=results_dir
@@ -111,8 +116,7 @@ def main() -> None:
                 precision_at_k_values=(1, 3, 5, 10),
             )
 
-        # 清除多余的文件
-        predictor.delete_models(models_to_keep="best", dry_run=False)
+        # 清除多余的文件释放空间
         predictor.save_space()
 
 
