@@ -324,7 +324,7 @@ def load_dataset(
     *,
     target_level: TargetLevel,
     target_taxon: str | list[str] | tuple[str, ...],
-    negative_keep_records_per_grid: int = 1000,
+    negative_keep_records_per_grid: int = 100,
     grid_step: float = 0.1,
 ) -> tuple[
     pd.DataFrame,
@@ -480,10 +480,10 @@ def load_dataset(
 if __name__ == "__main__":
     # 西班牙大陆范围
     _BOUNDING_BOX: dict[str, float | None] = {
-        "lon_min": -9.30,
-        "lon_max": 3.32,
-        "lat_min": 36.00,
-        "lat_max": 43.78,
+        "lon_min": -10.0,
+        "lon_max": 50.0,
+        "lat_min": 35.0,
+        "lat_max": 70.0,
     }
 
     _level: TargetLevel = "species"
@@ -496,5 +496,5 @@ if __name__ == "__main__":
         bounding_box=_BOUNDING_BOX,
         target_level=_level,
         target_taxon=taxon_tuple,
-        negative_keep_records_per_grid=5,
+        negative_keep_records_per_grid=100,
     )

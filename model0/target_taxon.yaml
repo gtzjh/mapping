@@ -43,9 +43,9 @@ target_genus:
 
 target_species:
   - Juniperus oxycedrus
-  - Juglans regia
+  # - Juglans regia
   - Olea europaea
-  - Parietaria judaica
+  # - Parietaria judaica
   # Species kept out after earlier low-accuracy runs:
   # - Castanea sativa
   # - Corylus avellana
