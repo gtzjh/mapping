@@ -5,7 +5,7 @@
 #   2. 提交层返回 SubmittedTask。
 #   3. 进度层记录 ProgressEvent，并可携带 next_retry_at 控制延迟重试。
 # 参考文档：
-#   1. step6_readme.md
+#   1. docs/dev/datapreparation_step6.md
 # 输入目录与命名：
 #   1. 不直接读取文件；字段由上游模块传入。
 # 输出目录与命名：

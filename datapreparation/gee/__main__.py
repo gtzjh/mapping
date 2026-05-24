@@ -4,7 +4,7 @@
 #   1. 调用 main.py 中的 main()。
 #   2. main() 只输出使用提示，不解析命令行参数。
 # 参考文档：
-#   1. step6_readme.md
+#   1. docs/dev/datapreparation_step6.md
 # 输入目录与命名：
 #   1. 不读取输入；项目脚本负责读取文件并向 GEEcrawler 传入 input_df。
 # 输出目录与命名：

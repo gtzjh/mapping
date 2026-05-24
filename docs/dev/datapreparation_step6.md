@@ -981,7 +981,7 @@ conda run -n mapping python datapreparation/step6_fetch_GEE.py
 - 使用 subagent 协助只读检查、执行、失败分析和验收复核；主 agent 负责编排、集成和最终判断。
 - 如果中途失败，先定位失败原因，再按最小完整修复原则修改内部实现，并把失败原因、修复内容和验证结果
   同步记录到本节或后续新的 Step6 变更记录中。
-- 验收成功后，把本次长测成功事实、关键证据和最终状态同步记录到 `step6_readme.md`。
+- 验收成功后，把本次长测成功事实、关键证据和最终状态同步记录到 `docs/dev/datapreparation_step6.md`。
 - 修改后的静态检查、动态检查和测试必须使用 `conda run -n mapping` 执行。
 
 ## 与旧设计的区别

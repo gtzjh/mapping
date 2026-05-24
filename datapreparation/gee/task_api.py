@@ -6,7 +6,7 @@
 #   3. 从 ee.batch.Task 提取 task_id、operation_name 等提交结果。
 #   4. 识别 polling/reconcile 阶段可重试的 transient 查询异常。
 # 参考文档：
-#   1. step6_readme.md
+#   1. docs/dev/datapreparation_step6.md
 #   2. Google Earth Engine ee.data operations API
 #   3. Google Earth Engine ee.batch.Task
 # 输入目录与命名：

@@ -5,7 +5,7 @@
 #   2. 逐行生成 GeoJSON Feature，properties 只保留这三列并保持原始列名。
 #   3. 用 ee.FeatureCollection 包装为后续 reduceRegions 可直接使用的对象。
 # 参考文档：
-#   1. step6_readme.md
+#   1. docs/dev/datapreparation_step6.md
 #   2. Google Earth Engine FeatureCollection / Feature / Geometry.Point
 # 输入目录与命名：
 #   1. 调度层或 exporter 传入的清洗后内存 DataFrame。

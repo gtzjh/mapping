@@ -12,6 +12,12 @@ Results/
 
 tests/test_data
 
+
+# Local Superpowers workflow notes.
+docs/superpowers/*
+
+
+
 # Byte-compiled / optimized / DLL files
 __pycache__/
 *.py[codz]
@@ -260,9 +266,6 @@ vignettes/*.pdf
 
 # R Environment Variables
 .Renviron
-
-# pkgdown site
-docs/
 
 # translation temp files
 po/*~

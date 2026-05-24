@@ -1,0 +1,86 @@
+2026-05-23 17:47:44,967 INFO Training set:
+2026-05-23 17:47:44,971 INFO 
+              label  records
+         background    92798
+Juniperus oxycedrus      478
+2026-05-23 17:47:44,971 INFO Validation sparse set:
+2026-05-23 17:47:44,973 INFO 
+              label  records
+         background    31122
+Juniperus oxycedrus      134
+2026-05-23 17:47:44,973 INFO Validation set:
+2026-05-23 17:47:44,977 INFO 
+              label  records
+         background   353543
+Juniperus oxycedrus      134
+2026-05-23 17:47:44,977 INFO Test sparse set:
+2026-05-23 17:47:44,978 INFO 
+              label  records
+         background    30940
+Juniperus oxycedrus      134
+2026-05-23 17:47:44,979 INFO Test set:
+2026-05-23 17:47:44,983 INFO 
+              label  records
+         background   382717
+Juniperus oxycedrus      134
+2026-05-23 17:47:45,940 INFO Training AutoGluon model with 93276 train samples, 31256 sparse validation samples, 382851 total test samples, and 64 features
+2026-05-24 05:17:51,014 INFO AutoGluon class labels: ['background', 'Juniperus oxycedrus']
+2026-05-24 05:17:51,014 INFO AutoGluon positive class: Juniperus oxycedrus
+2026-05-24 05:17:51,240 INFO === Train Classification Report ===
+2026-05-24 05:17:51,942 INFO 
+                     precision    recall  f1-score   support
+
+Juniperus oxycedrus       0.16      1.00      0.28       478
+         background       1.00      0.97      0.99     92798
+
+           accuracy                           0.97     93276
+          macro avg       0.58      0.99      0.63     93276
+       weighted avg       1.00      0.97      0.98     93276
+
+2026-05-24 05:17:52,520 INFO Saved train PR curve figure to Results/Juniperus_oxycedrus/autogluon/train_pr_curve.jpg
+2026-05-24 05:17:52,637 INFO === Validation Sparse Classification Report ===
+2026-05-24 05:17:52,856 INFO 
+                     precision    recall  f1-score   support
+
+Juniperus oxycedrus       0.14      1.00      0.24       134
+         background       1.00      0.97      0.99     31122
+
+           accuracy                           0.97     31256
+          macro avg       0.57      0.99      0.61     31256
+       weighted avg       1.00      0.97      0.98     31256
+
+2026-05-24 05:17:53,216 INFO Saved validation sparse PR curve figure to Results/Juniperus_oxycedrus/autogluon/validation_sparse_pr_curve.jpg
+2026-05-24 05:17:53,811 INFO === Validation Classification Report ===
+2026-05-24 05:17:56,851 INFO 
+                     precision    recall  f1-score   support
+
+Juniperus oxycedrus       0.02      1.00      0.03       134
+         background       1.00      0.98      0.99    353543
+
+           accuracy                           0.98    353677
+          macro avg       0.51      0.99      0.51    353677
+       weighted avg       1.00      0.98      0.99    353677
+
+2026-05-24 05:17:57,944 INFO Saved validation PR curve figure to Results/Juniperus_oxycedrus/autogluon/validation_pr_curve.jpg
+2026-05-24 05:17:58,066 INFO === Test Sparse Classification Report ===
+2026-05-24 05:17:58,287 INFO 
+                     precision    recall  f1-score   support
+
+Juniperus oxycedrus       0.09      0.65      0.15       134
+         background       1.00      0.97      0.98     30940
+
+           accuracy                           0.97     31074
+          macro avg       0.54      0.81      0.57     31074
+       weighted avg       0.99      0.97      0.98     31074
+
+2026-05-24 05:17:58,633 INFO Saved test sparse PR curve figure to Results/Juniperus_oxycedrus/autogluon/test_sparse_pr_curve.jpg
+2026-05-24 05:17:59,373 INFO === Test Classification Report ===
+2026-05-24 05:18:02,617 INFO 
+                     precision    recall  f1-score   support
+
+Juniperus oxycedrus       0.01      0.65      0.02       134
+         background       1.00      0.98      0.99    382717
+
+           accuracy                           0.98    382851
+          macro avg       0.50      0.81      0.50    382851
+       weighted avg       1.00      0.98      0.99    382851

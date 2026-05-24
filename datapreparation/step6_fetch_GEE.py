@@ -7,7 +7,7 @@
   4. main() 把 id 列设为 DataFrame index，再绑定 IMAGE_YEAR 并实例化 GEEcrawler。
   5. main() 调用 crawler.run(MAX_CONCURRENT_TASKS, TILE_SCALE)。
 参考文档：
-  1. step6_readme.md
+  1. docs/dev/datapreparation_step6.md
   2. datapreparation.gee.GEEcrawler 公共契约
 输入目录与命名：
   1. data/GBIF_format/*.parquet

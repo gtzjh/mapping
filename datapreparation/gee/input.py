@@ -6,7 +6,7 @@
 #   3. 清洗 index、latitude、longitude，并按坐标和 UTM 纬度过滤。
 #   4. 校验清洗后的 index 唯一，返回仍保留原始列名的点位表。
 # 参考文档：
-#   1. step6_readme.md
+#   1. docs/dev/datapreparation_step6.md
 #   2. pandas DataFrame / Series 类型转换
 # 输入目录与命名：
 #   1. 不读取本地文件；输入只来自调用方已加载到内存的 pandas.DataFrame。

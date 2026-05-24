@@ -5,7 +5,7 @@
 #   2. 只保留用户关注的进度、summary、状态和错误字段，并对包含空格的值做安全引用。
 #   3. 统一挂载与拆除 Step6 专用 handler，避免重复输出。
 # 参考文档：
-#   1. step6_readme.md
+#   1. docs/dev/datapreparation_step6.md
 # 输入目录与命名：
 #   1. 接收 step6 与 datapreparation.gee.* logger 发出的原始日志消息。
 # 输出目录与命名：

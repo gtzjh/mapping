@@ -6,7 +6,7 @@
   3. run() 配置日志后委托 scheduler.run_scheduler()。
   4. 包级 main() 只提示用户运行项目脚本或直接实例化 GEEcrawler。
 参考文档：
-  1. step6_readme.md
+  1. docs/dev/datapreparation_step6.md
 输入目录与命名：
   1. 不读取本地文件；input_df 由构造器传入并立即复制命名 index 与 2 个经纬度列。
 输出目录与命名：

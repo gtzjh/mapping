@@ -8,7 +8,7 @@
 #   5. 记录 chunk 提交和 SUCCEEDED 进度日志。
 #   6. 所有当前 chunk 与 orphan in-flight 任务处理完后输出摘要日志。
 # 参考文档：
-#   1. step6_readme.md 中的调度主循环、重试预算和 orphan task 对账设计
+#   1. docs/dev/datapreparation_step6.md 中的调度主循环、重试预算和 orphan task 对账设计
 #   2. Python logging / time 标准库
 # 输入目录与命名：
 #   1. input_df 由 RunConfig 提供；progress CSV 由 progress.py 维护。

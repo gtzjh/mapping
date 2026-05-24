@@ -5,7 +5,7 @@
   2. 规范化 Drive folder、代理地址、progress/log 路径。
   3. 基于切块参数计算 partition_version。
 参考文档：
-  1. step6_readme.md
+  1. docs/dev/datapreparation_step6.md
   2. Pydantic v2 validation
 输入目录与命名：
   1. 不读取本地文件；input_df 由调用方传入。

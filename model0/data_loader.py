@@ -478,11 +478,12 @@ def load_dataset(
 
 
 if __name__ == "__main__":
+    # 西班牙大陆范围
     _BOUNDING_BOX: dict[str, float | None] = {
-        "lon_min": -10.0,
-        "lon_max": 50.0,
-        "lat_min": 35.0,
-        "lat_max": 70.0,
+        "lon_min": -9.30,
+        "lon_max": 3.32,
+        "lat_min": 36.00,
+        "lat_max": 43.78,
     }
 
     _level: TargetLevel = "species"

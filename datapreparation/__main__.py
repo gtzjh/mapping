@@ -4,7 +4,7 @@
 #   1. 导入 step6_fetch_GEE 模块。
 #   2. 调用其 main() 启动 Step6 调度。
 # 参考文档：
-#   1. step6_readme.md
+#   1. docs/dev/datapreparation_step6.md
 # 输入目录与命名：
 #   1. 不直接读取；具体输入由 step6_fetch_GEE.py 顶部模块级常量决定。
 # 输出目录与命名：

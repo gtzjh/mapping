@@ -5,7 +5,7 @@
   2. 生成/解析 tile_id，保持 UTM32632_n031_e107 一类稳定格式。
   3. build_chunks() 按 tile 分组、按清洗后 ID 字段稳定排序、按 batch_size 切片并计算 hash。
 参考文档：
-  1. step6_readme.md
+  1. docs/dev/datapreparation_step6.md
   2. UTM EPSG 326xx / 327xx 编码规则
   3. Google Earth Engine Geometry.Rectangle
 输入目录与命名：

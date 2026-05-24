@@ -5,7 +5,7 @@
 #   2. 从 config.py 暴露配置模型与 image_builder 协议。
 #   3. 从 models.py 暴露调度层共享数据结构。
 # 参考文档：
-#   1. step6_readme.md
+#   1. docs/dev/datapreparation_step6.md
 # 输入目录与命名：
 #   1. 不直接读取文件；由调用方传入配置和值对象。
 # 输出目录与命名：

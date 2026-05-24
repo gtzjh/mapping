@@ -4,7 +4,9 @@ from pathlib import Path
 from typing import Literal
 
 from data_loader import load_dataset
+from evaluator import Evaluator
 from models import run_autogluon
+from sklearn.metrics import f1_score  # type: ignore[import-untyped]
 from taxon_config import load_target_taxon
 
 
@@ -67,17 +69,51 @@ def main() -> None:
         test_data.to_csv(results_dir / "test.csv", encoding="utf-8")
         '''
 
-        # 训练和评估
-        run_autogluon(
+        # 训练
+        # 使用完整验证集作为 AutoGluon 调参数据集
+        predictor = run_autogluon(
             train_data=train_data,
-            val_sparse_data=val_sparse_data,
             val_data=val_data,
-            test_sparse_data=test_sparse_data,
-            test_data=test_data,
             results_dir=results_dir,
             y_name=Y_NAME,
             positive_class=i,
         )
+
+        # 评估
+        evaluator = Evaluator(
+            predictor=predictor,
+            positive_class=i,
+        )
+        # 模型输出正类的阈值筛选
+        threshold_result = evaluator.select_threshold(
+            data=val_data,
+            y_name=Y_NAME,
+            metric=f1_score,
+        )
+        # 使用筛选后的阈值评估
+        evaluation_splits = (
+            ("Train", train_data, "train"),
+            ("Validation Sparse", val_sparse_data, "validation_sparse"),
+            ("Validation", val_data, "validation"),
+            ("Test Sparse", test_sparse_data, "test_sparse"),
+            ("Test", test_data, "test"),
+        )
+        for split_name, split_data, _file_stem in evaluation_splits:
+            evaluator.evaluate_split(
+                split_name=split_name,
+                data=split_data,
+                y_name=Y_NAME,
+                threshold_result=threshold_result,
+                prediction_csv_path=results_dir / f"{_file_stem}_predictions.csv",
+                pr_curve_path=results_dir / f"{_file_stem}_pr_curve.jpg",
+                confusion_matrix_path=results_dir
+                / f"{_file_stem}_confusion_matrix.jpg",
+                precision_at_k_values=(1, 3, 5, 10),
+            )
+
+        # 清除多余的文件
+        predictor.delete_models(models_to_keep="best", dry_run=False)
+        predictor.save_space()
 
 
 if __name__ == "__main__":

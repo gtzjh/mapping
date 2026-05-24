@@ -24,3 +24,4 @@ dependencies:
   - mypy
   - pyyaml
   - scikit-learn
+  - imbalanced-learn

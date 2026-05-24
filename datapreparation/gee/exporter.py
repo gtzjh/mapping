@@ -5,7 +5,7 @@
 #   2. 构造 tile geometry 与 UTM projection，并调用外部 image_builder 生成 ee.Image。
 #   3. 对 image 执行 reduceRegions，并通过 Export.table.toDrive 提交任务。
 # 参考文档：
-#   1. step6_readme.md
+#   1. docs/dev/datapreparation_step6.md
 #   2. Google Earth Engine reduceRegions
 #   3. Google Earth Engine Export.table.toDrive
 # 输入目录与命名：

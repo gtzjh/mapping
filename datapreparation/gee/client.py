@@ -6,7 +6,7 @@
 #   3. 初始化完成或确认同一 project 已初始化后记录 gee_client_ready。
 #   4. 重复初始化同一 project 时跳过；若切换 project 则直接报错，避免状态混用。
 # 参考文档：
-#   1. step6_readme.md
+#   1. docs/dev/datapreparation_step6.md
 #   2. Google Earth Engine Python API ee.Initialize
 # 输入目录与命名：
 #   1. 不读取本地数据文件；只接收 RunConfig。

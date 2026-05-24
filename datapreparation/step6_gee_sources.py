@@ -5,7 +5,7 @@
 #   2. 每个 source 内完成 collection 过滤、reduce/select/rename 和投影设置。
 #   3. 将多个 source image 合并为一个带最终 band 名的 ee.Image。
 # 参考文档：
-#   1. step6_readme.md
+#   1. docs/dev/datapreparation_step6.md
 #   2. Google Earth Engine ImageCollection / Terrain / Reducer
 # 输入目录与命名：
 #   1. 不读取本地文件；调用方传入 year、region、projection。

@@ -5,7 +5,7 @@
 #   2. 调度器每次状态切换时只追加新行，不回写旧记录。
 #   3. 运行时按 chunk_id 取最后一条事件，作为当前调度状态。
 # 参考文档：
-#   1. step6_readme.md 中的进度表 schema 与状态机设计
+#   1. docs/dev/datapreparation_step6.md 中的进度表 schema 与状态机设计
 #   2. Python csv / dataclasses / pathlib 标准库
 # 输入目录与命名：
 #   1. 本地 progress CSV；默认文件名由 step6_fetch_GEE.py 控制。
