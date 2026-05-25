@@ -1,14 +1,14 @@
-"""组装 model0 的多分类训练集、验证集和测试集：
+"""组装 model0 的多分类训练集、验证集和两个测试集：
 
 1. 读取 GBIF_after_GEE parquet，按年份、大洲和经纬度范围筛选
 2. 根据指定的目标级别生成标签列：
    - species：目标物种→种名，其余→background
    - genus：目标属→属名，其余→background
    - family：目标科→科名，其余→background
-3. 使用空间隔离策略划分初始训练/测试集，并在训练侧继续划分训练/验证集
-4. 基于初始训练集继续划分训练/验证集，并对训练集负样本按网格稀疏化
-5. 为验证集和测试集同时生成负样本稀疏化副本与完整版本
-6. 最终输出仅保留特征列（A00-A63）和标签列，顺序为训练、稀疏验证、完整验证、稀疏测试、完整测试
+3. 使用空间隔离策略先划分初始训练/测试集
+4. 初始训练集仅保留 iNaturalist 记录，再划分训练/验证集
+5. 初始测试集按 iNaturalist 与非 iNaturalist 拆成两个测试集
+6. 最终输出仅保留特征列（A00-A63）和标签列，顺序为训练、验证、iNaturalist 测试、非 iNaturalist 测试
 """
 
 from __future__ import annotations
@@ -265,7 +265,7 @@ def create_y_label(
 
     return output
 
-
+'''
 def sparse_negatives_by_grid(
     dataset: pd.DataFrame,
     *,
@@ -301,6 +301,98 @@ def sparse_negatives_by_grid(
     )
 
     return pd.concat([target_records, sampled_negatives]).sort_index().copy()
+'''
+
+
+def sparse_by_stratified_target(
+    dataset: pd.DataFrame,
+    *,
+    label_col: str,
+    target_taxon: tuple[str, ...],
+    family_col: str,
+    stratified_col: str,
+    negative_sample_ratio: int = 10,
+    exclude_target_family: bool = True,
+    random_state: int = 42,
+) -> pd.DataFrame:
+    """按目标样本倍数对负样本进行分层下采样。
+
+    目标样本全部保留。默认情况下，与目标样本同科的非目标负样本也全部保留，
+    只有非同科负样本会按 stratified_col 调用 Sampler.stratified_subsample()
+    下采样。若 exclude_target_family 为 False，则所有非目标负样本都会进入
+    分层下采样。
+
+    Args:
+        dataset: 已含标签列、科名列和分层列的数据框。
+        label_col: 标签列名，用于识别目标样本。
+        target_taxon: 目标分类名称，用于从 label_col 中识别目标样本。
+        family_col: 科名列名，用于推断目标科并保留同科非目标样本。
+        stratified_col: 传给 Sampler.stratified_subsample 的分层列名。
+        negative_sample_ratio: 负样本采样目标倍数，必须是正整数，不能是 bool。
+        exclude_target_family: 是否从采样候选中排除并完整保留同科非目标样本。
+        random_state: 传给 Sampler.stratified_subsample 的随机种子。
+
+    Returns:
+        目标样本、可完整保留的负样本和分层下采样负样本合并后的数据框副本。
+
+    Raises:
+        ValueError: 当采样倍数、必要列、目标分类或目标科无法满足采样前提时抛出。
+    """
+
+    if (
+        isinstance(negative_sample_ratio, bool)
+        or not isinstance(negative_sample_ratio, int)
+        or negative_sample_ratio < 1
+    ):
+        raise ValueError("negative_sample_ratio must be a positive integer.")
+
+    missing_columns = [
+        column
+        for column in (label_col, family_col, stratified_col)
+        if column not in dataset.columns
+    ]
+    if missing_columns:
+        raise ValueError(
+            f"dataset is missing required columns: {', '.join(missing_columns)}"
+        )
+
+    normalized_target_taxon = _normalize_string_values(target_taxon)
+    if not normalized_target_taxon:
+        raise ValueError("target_taxon must specify at least one scientific name.")
+
+    target_mask = dataset[label_col].isin(normalized_target_taxon)
+    if not target_mask.any():
+        raise ValueError("No target samples found.")
+
+    target_records = dataset.loc[target_mask]
+    negative_records = dataset.loc[~target_mask]
+    sample_target = len(target_records) * negative_sample_ratio
+
+    preserved_negatives = negative_records.iloc[0:0].copy()
+    sampling_candidates = negative_records
+
+    if exclude_target_family:
+        target_families = pd.Index(target_records[family_col].dropna().unique())
+        if target_families.empty:
+            raise ValueError("No target family values found.")
+
+        same_family_mask = negative_records[family_col].isin(target_families)
+        preserved_negatives = negative_records.loc[same_family_mask]
+        sampling_candidates = negative_records.loc[~same_family_mask]
+
+    sampled_negatives = Sampler(
+        dataset=sampling_candidates,
+        random_state=random_state,
+    ).stratified_subsample(
+        target_num=sample_target,
+        stratified_col=stratified_col,
+    )
+
+    return (
+        pd.concat([target_records, preserved_negatives, sampled_negatives])
+        .sort_index()
+        .copy()
+    )
 
 
 def log_description(
@@ -324,10 +416,11 @@ def load_dataset(
     *,
     target_level: TargetLevel,
     target_taxon: str | list[str] | tuple[str, ...],
-    negative_keep_records_per_grid: int = 100,
-    grid_step: float = 0.05,
+    # negative_keep_records_per_grid: int = 100,
+    negative_sample_ratio: int = 10,
+    negative_stratified_col: str = SPECIES_COLUMN,
+    grid_step: float = 0.1,
 ) -> tuple[
-    pd.DataFrame,
     pd.DataFrame,
     pd.DataFrame,
     pd.DataFrame,
@@ -342,12 +435,16 @@ def load_dataset(
         bounding_box: 可选经纬度范围筛选。
         target_level: 标签粒度，必须显式指定为 ``species``、``genus`` 或 ``family``。
         target_taxon: 目标学名，支持单个字符串、字符串列表或字符串元组。
-        negative_keep_records_per_grid: 每个空间网格最多保留的负样本记录数，默认为 1000。
+        negative_keep_records_per_grid: 保留给稀疏化逻辑的每网格负样本上限，
+            当前 load_dataset 主流程不启用该参数。
+        negative_sample_ratio: 训练集非同科负样本的采样倍数，目标数量为
+            目标样本数乘以该正整数，默认为 10。
+        negative_stratified_col: 训练集负样本分层下采样使用的列名，默认按物种列分层。
         grid_step: 空间划分时使用的方形经纬度网格边长，默认为 0.1 度。
 
     Returns:
-        训练集、稀疏化验证集、完整验证集、稀疏化测试集和完整测试集，
-        均仅保留特征列与 ``label`` 列。
+        训练集、验证集、iNaturalist 测试集和非 iNaturalist 测试集，均仅保留特征列
+        与 ``label`` 列。
     """
 
     # 校验输入
@@ -399,17 +496,20 @@ def load_dataset(
         keep_grid_id=True,
     )
 
-    '''
-    # 从初始测试集中生成最终使用的非 iNaturalist 测试集。
-    test_df = test_df.loc[
-        test_df[DATASETKEY_COLUMN] != INATURALIST_DATASET_KEY
-    ]
-
     # 训练和验证只使用初始训练集中的 iNaturalist 数据。
     train_df = train_df.loc[
         train_df[DATASETKEY_COLUMN] == INATURALIST_DATASET_KEY
-    ]
-    '''
+    ].copy()
+    if train_df.empty:
+        raise ValueError("Initial training split contains no iNaturalist records.")
+
+    # 初始测试集按数据来源拆成两个最终测试集。
+    test_inaturalist_df = test_df.loc[
+        test_df[DATASETKEY_COLUMN] == INATURALIST_DATASET_KEY
+    ].copy()
+    test_non_inaturalist_df = test_df.loc[
+        test_df[DATASETKEY_COLUMN] != INATURALIST_DATASET_KEY
+    ].copy()
 
     # 在训练集的基础上，划分空间上隔离的训练和验证集
     train_df, val_df = train_test_spatialsplit(
@@ -424,69 +524,78 @@ def load_dataset(
         label_col=LABEL_COLUMN,
     )
 
-    # 对训练集负样本按空间网格稀疏化。
-    train_df = sparse_negatives_by_grid(
+    # 训练集进行目标倍数分层负样本下采样
+    train_df = sparse_by_stratified_target(
         train_df,
         label_col=LABEL_COLUMN,
         target_taxon=target_taxon,
-        group_id_col=GRID_ID_COLUMN,
-        keep_records_per_group=negative_keep_records_per_grid,
+        family_col=FAMILY_COLUMN,
+        stratified_col=negative_stratified_col,
+        negative_sample_ratio=negative_sample_ratio,
     )
 
-    # 对验证集负样本按空间网格稀疏化，同时保留完整验证集。
-    val_df_sparse = sparse_negatives_by_grid(
-        val_df.copy(),
+    # 训练集进行目标倍数分层负样本下采样
+    val_df = sparse_by_stratified_target(
+        val_df,
         label_col=LABEL_COLUMN,
         target_taxon=target_taxon,
-        group_id_col=GRID_ID_COLUMN,
-        keep_records_per_group=negative_keep_records_per_grid,
+        family_col=FAMILY_COLUMN,
+        stratified_col=negative_stratified_col,
+        negative_sample_ratio=negative_sample_ratio,
     )
 
-    # 对测试集负样本按空间网格稀疏化，同时保留完整测试集。
-    test_df_sparse = sparse_negatives_by_grid(
-        test_df.copy(),
+    # 训练集进行目标倍数分层负样本下采样
+    test_inaturalist_df = sparse_by_stratified_target(
+        test_inaturalist_df,
         label_col=LABEL_COLUMN,
         target_taxon=target_taxon,
-        group_id_col=GRID_ID_COLUMN,
-        keep_records_per_group=negative_keep_records_per_grid,
+        family_col=FAMILY_COLUMN,
+        stratified_col=negative_stratified_col,
+        negative_sample_ratio=negative_sample_ratio,
+    )
+
+    # 训练集进行目标倍数分层负样本下采样
+    test_non_inaturalist_df = sparse_by_stratified_target(
+        test_non_inaturalist_df,
+        label_col=LABEL_COLUMN,
+        target_taxon=target_taxon,
+        family_col=FAMILY_COLUMN,
+        stratified_col=negative_stratified_col,
+        negative_sample_ratio=negative_sample_ratio,
     )
 
     # 描述性统计
     logger.info("Training set:")
     log_description(dataset=train_df)
 
-    logger.info("Validation sparse set:")
-    log_description(dataset=val_df_sparse)
-
     logger.info("Validation set:")
     log_description(dataset=val_df)
 
-    logger.info("Test sparse set:")
-    log_description(dataset=test_df_sparse)
+    logger.info("Test iNaturalist set:")
+    log_description(dataset=test_inaturalist_df)
 
-    logger.info("Test set:")
-    log_description(dataset=test_df)
+    logger.info("Test non-iNaturalist set:")
+    log_description(dataset=test_non_inaturalist_df)
 
     # 只保留 FEATURE_COLUMNS + LABEL_COLUMN
     return (
         train_df.loc[:, [*FEATURE_COLUMNS, LABEL_COLUMN]],
-        val_df_sparse.loc[:, [*FEATURE_COLUMNS, LABEL_COLUMN]],
         val_df.sort_index().loc[:, [*FEATURE_COLUMNS, LABEL_COLUMN]],
-        test_df_sparse.loc[:, [*FEATURE_COLUMNS, LABEL_COLUMN]],
-        test_df.sort_index().loc[:, [*FEATURE_COLUMNS, LABEL_COLUMN]],
+        test_inaturalist_df.sort_index().loc[:, [*FEATURE_COLUMNS, LABEL_COLUMN]],
+        test_non_inaturalist_df.sort_index().loc[:, [*FEATURE_COLUMNS, LABEL_COLUMN]],
     )
 
 
 if __name__ == "__main__":
     # 西班牙大陆范围
     _BOUNDING_BOX: dict[str, float | None] = {
-        "lon_min": -9.3000,
-        "lon_max": 3.3167,
-        "lat_min": 36.0000,
-        "lat_max": 43.7833,
+        "lon_min": -10.000,
+        "lon_max": 50.000,
+        "lat_min": 35.0000,
+        "lat_max": 70.000,
     }
     # 网格步长
-    _GRID_STEP = 0.05
+    _GRID_STEP = 0.1
 
     _level: TargetLevel = "species"
     taxon_tuple = load_target_taxon(_level)
@@ -498,6 +607,5 @@ if __name__ == "__main__":
         bounding_box=_BOUNDING_BOX,
         target_level=_level,
         target_taxon=taxon_tuple,
-        negative_keep_records_per_grid=10,
-        grid_step = _GRID_STEP
+        grid_step=_GRID_STEP
     )

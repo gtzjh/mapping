@@ -59,6 +59,9 @@ class FakeTabularPredictor:
             index=data.index,
         )
 
+    def leaderboard(self) -> pd.DataFrame:
+        return pd.DataFrame({"model": ["fake"], "score_val": [1.0]})
+
 
 def _load_models_module(monkeypatch: pytest.MonkeyPatch) -> types.ModuleType:
     FakeTabularPredictor.init_kwargs.clear()

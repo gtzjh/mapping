@@ -10,7 +10,7 @@
 
 - 让 `run_autogluon()` 只负责训练并返回 predictor。
 - 由 `model0/main.py` 使用完整 validation set 通过 AutoGluon 校准 decision threshold。
-- 对 Train、Validation Sparse、Validation、Test Sparse、Test 五个 split 应用同一个 decision threshold。
+- 对 Train、Validation、Test iNaturalist、Test non-iNaturalist 四个 split 应用同一个 decision threshold。
 - 每个 split 输出逐样本 prediction CSV、正类 PR 曲线图和混淆矩阵图。
 - 聚合评估指标只写入日志，不额外导出 summary CSV。
 - 使用 `imblearn.metrics.classification_report_imbalanced` 输出不平衡分类报告。
@@ -49,13 +49,13 @@
 `model0/main.py` 显式编排完整实验流程：
 
 1. 加载目标 taxon。
-2. 调用 `load_dataset()` 得到五个 split。
+2. 调用 `load_dataset()` 得到四个 split。
 3. 调用 `run_autogluon()` 训练 predictor。
 4. 实例化 `Evaluator`。
 5. 使用完整 validation set 调用 AutoGluon
    `predictor.calibrate_decision_threshold(data=val_data, metric="f1", verbose=False)`，
    并将返回值转换为 `float`。
-6. 将同一个 `decision_threshold` 传给 `evaluate_split()` 评估五个 split。
+6. 将同一个 `decision_threshold` 传给 `evaluate_split()` 评估四个 split。
 7. 将 evaluator 输出直接写入 `Results/<taxon>/`。
 8. 评估完成后直接调用 `predictor.save_space()`。
 
@@ -155,10 +155,9 @@ def evaluate_split(
 
 ```text
 train_predictions.csv
-validation_sparse_predictions.csv
 validation_predictions.csv
-test_sparse_predictions.csv
-test_predictions.csv
+test_inaturalist_predictions.csv
+test_non_inaturalist_predictions.csv
 ```
 
 CSV 列固定为：
@@ -247,10 +246,9 @@ decision_threshold = float(
 
 evaluation_splits = (
     ("Train", train_data, "train"),
-    ("Validation Sparse", val_sparse_data, "validation_sparse"),
     ("Validation", val_data, "validation"),
-    ("Test Sparse", test_sparse_data, "test_sparse"),
-    ("Test", test_data, "test"),
+    ("Test iNaturalist", test_inaturalist_data, "test_inaturalist"),
+    ("Test non-iNaturalist", test_non_inaturalist_data, "test_non_inaturalist"),
 )
 
 for split_name, split_data, file_stem in evaluation_splits:
@@ -305,8 +303,8 @@ predictor.save_space()
 - 主流程只把训练所需数据传给 `run_autogluon()`。
 - 主流程使用完整 validation set 调用 AutoGluon `calibrate_decision_threshold()`，并传入
   `metric="f1"` 和 `verbose=False`。
-- 主流程把校准结果转换为 `float`，并对五个 split 调用 `evaluate_split()`。
-- 五个 split 的输出路径命名。
+- 主流程把校准结果转换为 `float`，并对四个 split 调用 `evaluate_split()`。
+- 四个 split 的输出路径命名。
 - `precision_at_k_values == (1, 3, 5, 10)`。
 - `predictor.save_space()` 在全部评估之后调用。
 
@@ -316,16 +314,18 @@ predictor.save_space()
 
 ```bash
 conda run -n mapping python -m pytest tests/test_model0_evaluator.py
-conda run -n mapping python -m pytest tests/test_autogluon_models.py tests/test_model0_main.py
-conda run -n mapping python -m mypy model0/evaluator.py model0/models.py model0/main.py
-conda run -n mapping python -m ruff check model0/evaluator.py model0/models.py model0/main.py tests/test_model0_evaluator.py tests/test_autogluon_models.py tests/test_model0_main.py
-conda run -n mapping python -m py_compile model0/evaluator.py model0/models.py model0/main.py
+conda run -n mapping python -m pytest tests/test_autogluon_models.py tests/test_model0_main.py tests/test_data_loader.py
+conda run -n mapping python -m mypy model0/evaluator.py model0/models.py model0/main.py model0/data_loader.py
+conda run -n mapping python -m ruff check model0/evaluator.py model0/models.py model0/main.py model0/data_loader.py tests/test_model0_evaluator.py tests/test_autogluon_models.py tests/test_model0_main.py tests/test_data_loader.py
+conda run -n mapping python -m py_compile model0/evaluator.py model0/models.py model0/main.py model0/data_loader.py
 ```
 
 ## 10. 注意事项
 
 - 完整 validation set 用于 AutoGluon tuning data 和 decision threshold 校准。
 - 所有 split 使用同一个 decision threshold。
+- `load_dataset()` 先做空间划分，再将训练侧筛为 iNaturalist 并继续划分
+  Train/Validation；测试侧拆为 iNaturalist 与 non-iNaturalist 两个测试集。
 - `Evaluator` 不管理 predictor 生命周期；评估完成后由主流程直接调用
   `predictor.save_space()`。
 - prediction CSV 不包含坐标和 taxon metadata。

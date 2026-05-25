@@ -17,10 +17,9 @@ MAIN_PATH = PROJECT_ROOT / "model0" / "main.py"
 def _load_main_module(monkeypatch: pytest.MonkeyPatch) -> types.ModuleType:
     """Load main.py with fake top-level dependencies."""
     train_data = pd.DataFrame({"feature": [1], "label": ["Target species"]})
-    val_sparse_data = pd.DataFrame({"feature": [2], "label": ["background"]})
-    val_data = pd.DataFrame({"feature": [3], "label": ["Target species"]})
-    test_sparse_data = pd.DataFrame({"feature": [4], "label": ["background"]})
-    test_data = pd.DataFrame({"feature": [5], "label": ["background"]})
+    val_data = pd.DataFrame({"feature": [2], "label": ["Target species"]})
+    test_inaturalist_data = pd.DataFrame({"feature": [3], "label": ["background"]})
+    test_non_inaturalist_data = pd.DataFrame({"feature": [4], "label": ["background"]})
     events: list[tuple[str, object]] = []
     run_kwargs: dict[str, Any] = {}
     evaluator_instances: list[Any] = []
@@ -47,10 +46,9 @@ def _load_main_module(monkeypatch: pytest.MonkeyPatch) -> types.ModuleType:
     def fake_load_dataset(**_kwargs: object) -> tuple[pd.DataFrame, ...]:
         return (
             train_data,
-            val_sparse_data,
             val_data,
-            test_sparse_data,
-            test_data,
+            test_inaturalist_data,
+            test_non_inaturalist_data,
         )
 
     class FakeEvaluator:
@@ -73,7 +71,9 @@ def _load_main_module(monkeypatch: pytest.MonkeyPatch) -> types.ModuleType:
     setattr(data_loader_module, "load_dataset", fake_load_dataset)
     setattr(evaluator_module, "Evaluator", FakeEvaluator)
     setattr(models_module, "run_autogluon", fake_run_autogluon)
-    setattr(taxon_config_module, "load_target_taxon", lambda _level: ("Target species",))
+    setattr(
+        taxon_config_module, "load_target_taxon", lambda _level: ("Target species",)
+    )
     monkeypatch.setitem(sys.modules, "data_loader", data_loader_module)
     monkeypatch.setitem(sys.modules, "evaluator", evaluator_module)
     monkeypatch.setitem(sys.modules, "models", models_module)
@@ -93,7 +93,7 @@ def _load_main_module(monkeypatch: pytest.MonkeyPatch) -> types.ModuleType:
     return main_module
 
 
-def test_main_trains_calibrates_threshold_evaluates_five_splits_and_cleans_up(
+def test_main_trains_calibrates_threshold_evaluates_four_splits_and_cleans_up(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
@@ -108,17 +108,14 @@ def test_main_trains_calibrates_threshold_evaluates_five_splits_and_cleans_up(
     results_dir = tmp_path / "Results" / "Target_species"
     (
         train_data,
-        val_sparse_data,
         val_data,
-        test_sparse_data,
-        test_data,
+        test_inaturalist_data,
+        test_non_inaturalist_data,
     ) = dataframes
-    assert val_sparse_data is not val_data
     assert run_kwargs["train_data"] is train_data
     assert run_kwargs["val_data"] is val_data
-    assert "val_sparse_data" not in run_kwargs
-    assert "test_sparse_data" not in run_kwargs
-    assert "test_data" not in run_kwargs
+    assert "test_inaturalist_data" not in run_kwargs
+    assert "test_non_inaturalist_data" not in run_kwargs
     assert (tmp_path / run_kwargs["results_dir"]).resolve() == results_dir
     assert run_kwargs["y_name"] == "label"
     assert run_kwargs["positive_class"] == "Target species"
@@ -138,38 +135,33 @@ def test_main_trains_calibrates_threshold_evaluates_five_splits_and_cleans_up(
     split_calls = evaluator.evaluate_split_kwargs
     assert [call["split_name"] for call in split_calls] == [
         "Train",
-        "Validation Sparse",
         "Validation",
-        "Test Sparse",
-        "Test",
+        "Test iNaturalist",
+        "Test non-iNaturalist",
     ]
     assert [call["data"] for call in split_calls] == [
         train_data,
-        val_sparse_data,
         val_data,
-        test_sparse_data,
-        test_data,
+        test_inaturalist_data,
+        test_non_inaturalist_data,
     ]
     assert [call["prediction_csv_path"].resolve() for call in split_calls] == [
         results_dir / "train_predictions.csv",
-        results_dir / "validation_sparse_predictions.csv",
         results_dir / "validation_predictions.csv",
-        results_dir / "test_sparse_predictions.csv",
-        results_dir / "test_predictions.csv",
+        results_dir / "test_inaturalist_predictions.csv",
+        results_dir / "test_non_inaturalist_predictions.csv",
     ]
     assert [call["pr_curve_path"].resolve() for call in split_calls] == [
         results_dir / "train_pr_curve.jpg",
-        results_dir / "validation_sparse_pr_curve.jpg",
         results_dir / "validation_pr_curve.jpg",
-        results_dir / "test_sparse_pr_curve.jpg",
-        results_dir / "test_pr_curve.jpg",
+        results_dir / "test_inaturalist_pr_curve.jpg",
+        results_dir / "test_non_inaturalist_pr_curve.jpg",
     ]
     assert [call["confusion_matrix_path"].resolve() for call in split_calls] == [
         results_dir / "train_confusion_matrix.jpg",
-        results_dir / "validation_sparse_confusion_matrix.jpg",
         results_dir / "validation_confusion_matrix.jpg",
-        results_dir / "test_sparse_confusion_matrix.jpg",
-        results_dir / "test_confusion_matrix.jpg",
+        results_dir / "test_inaturalist_confusion_matrix.jpg",
+        results_dir / "test_non_inaturalist_confusion_matrix.jpg",
     ]
     assert all(call["decision_threshold"] == 0.42 for call in split_calls)
     assert all("threshold_result" not in call for call in split_calls)
@@ -177,6 +169,6 @@ def test_main_trains_calibrates_threshold_evaluates_five_splits_and_cleans_up(
 
     assert ("calibrate_decision_threshold", val_data) in events
     assert events[-2:] == [
-        ("evaluate_split", "Test"),
+        ("evaluate_split", "Test non-iNaturalist"),
         ("save_space", main_module._test_predictor),
     ]

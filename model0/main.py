@@ -21,37 +21,37 @@ logger = logging.getLogger(__name__)
 
 
 # 目标分类级别："species" / "genus" / "family"
-TARGET_LEVEL: Literal["species", "genus", "family"] = ("species")
+TARGET_LEVEL: Literal["species", "genus", "family"] = "species"
 DATASET_PATH = Path("data/GBIF_after_GEE/")  # 训练数据目录，需包含 parquet 文件
 YEAR = (2024,)                               # 年份筛选，None 表示不限制
 CONTINENT = ("Europe",)                      # 大洲筛选，None 表示不限制
 Y_NAME = "label"                             # 标签列名
-NEGATIVE_KEEP_RECORDS_PER_GRID = 10          # 每个空间网格最多保留的负样本记录数
-GRID_STEP = 0.05                             # 按网格划分时的网格边长（单位：度）
+# NEGATIVE_KEEP_RECORDS_PER_GRID = 10          # 每个空间网格最多保留的负样本记录数
+GRID_STEP = 0.1                              # 按网格划分时的网格边长（单位：度）
 BOUNDING_BOX: dict[str, float | None] = {    # 经纬度边界框筛选，None 表示不限制该方向
-    "lon_min": -9.3000,
-    "lon_max": 3.3167,
-    "lat_min": 36.0000,
-    "lat_max": 43.7833,
+    "lon_min": -10.000,
+    "lon_max": 50.000,
+    "lat_min": 35.0000,
+    "lat_max": 70.000,
 }
-
-# 用来做阈值调优的指标
-THRESHOLD_OPTIMIZED_METRIC = "f1"
+NAGATIVE_SAMPLE_RATIO = 10          # 不同科负样本被下采样到正样本的多少倍
+THRESHOLD_OPTIMIZED_METRIC = "f1"   # 用来做阈值调优的指标
 
 
 def main() -> None:
     for i in load_target_taxon(TARGET_LEVEL):
-        logger.info(f"================================== Start: {str(i)} ==================================")
+        logger.info(
+            f"============================================ Start: {str(i)} ============================================"
+        )
         # 结果保存目录
         results_dir = Path(f"Results/{i.replace(' ', '_')}")
         results_dir.mkdir(parents=True, exist_ok=True)
 
         (
             train_data,
-            val_sparse_data,
             val_data,
-            test_sparse_data,
-            test_data,
+            test_inaturalist_data,
+            test_non_inaturalist_data,
         ) = load_dataset(
             dataset_path=DATASET_PATH,
             year=YEAR,
@@ -59,18 +59,24 @@ def main() -> None:
             bounding_box=BOUNDING_BOX,
             target_level=TARGET_LEVEL,
             target_taxon=i,
-            negative_keep_records_per_grid=NEGATIVE_KEEP_RECORDS_PER_GRID,
+            # negative_keep_records_per_grid=NEGATIVE_KEEP_RECORDS_PER_GRID,
             grid_step=GRID_STEP,
+            negative_sample_ratio=NAGATIVE_SAMPLE_RATIO
         )
 
-        '''
+        """
         # 保存数据
         train_data.to_csv(results_dir / "train.csv", encoding="utf-8")
-        val_sparse_data.to_csv(results_dir / "val_sparse.csv", encoding="utf-8")
         val_data.to_csv(results_dir / "val.csv", encoding="utf-8")
-        test_sparse_data.to_csv(results_dir / "test_sparse.csv", encoding="utf-8")
-        test_data.to_csv(results_dir / "test.csv", encoding="utf-8")
-        '''
+        test_inaturalist_data.to_csv(
+            results_dir / "test_inaturalist.csv",
+            encoding="utf-8",
+        )
+        test_non_inaturalist_data.to_csv(
+            results_dir / "test_non_inaturalist.csv",
+            encoding="utf-8",
+        )
+        """
 
         # 训练
         # 使用完整验证集作为 AutoGluon 调参数据集
@@ -95,32 +101,32 @@ def main() -> None:
                 verbose=False,
             )
         )
-        logger.info(f"Selected decision threshold by AutoGluon {THRESHOLD_OPTIMIZED_METRIC}: {decision_threshold:.6f}")
+        logger.info(
+            f"Selected decision threshold by AutoGluon {THRESHOLD_OPTIMIZED_METRIC}: {decision_threshold:.6f}"
+        )
 
         # 使用筛选后的阈值评估
         evaluation_splits = (
-            ("Train", train_data),
-            ("Validation Sparse", val_sparse_data),
-            ("Validation", val_data),
-            ("Test Sparse", test_sparse_data),
-            ("Test", test_data),
+            ("Train", train_data, "train"),
+            ("Validation", val_data, "validation"),
+            ("Test iNaturalist", test_inaturalist_data, "test_inaturalist"),
+            ("Test non-iNaturalist", test_non_inaturalist_data, "test_non_inaturalist"),
         )
-        for split_name, split_data in evaluation_splits:
+        for split_name, split_data, file_stem in evaluation_splits:
             evaluator.evaluate_split(
                 split_name=split_name,
                 data=split_data,
                 y_name=Y_NAME,
                 decision_threshold=decision_threshold,
-                prediction_csv_path=results_dir / f"{split_name}_predictions.csv",
-                pr_curve_path=results_dir / f"{split_name}_pr_curve.jpg",
-                confusion_matrix_path=results_dir
-                / f"{split_name}_confusion_matrix.jpg",
+                prediction_csv_path=results_dir / f"{file_stem}_predictions.csv",
+                pr_curve_path=results_dir / f"{file_stem}_pr_curve.jpg",
+                confusion_matrix_path=results_dir / f"{file_stem}_confusion_matrix.jpg",
                 precision_at_k_values=(1, 3, 5, 10),
             )
 
         # 清除多余的文件释放空间
         predictor.save_space()
-        logger.info(f"================================== Finished: {str(i)} ==================================\n\n")
+        logger.info(f"============================================ Finished: {str(i)} ============================================\n\n\n")
 
 
 if __name__ == "__main__":
