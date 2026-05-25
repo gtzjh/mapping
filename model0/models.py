@@ -75,8 +75,8 @@ def run_autogluon(
             # presets="high_quality_v150",
             presets="good_quality",
             num_cpus=100,
-            time_limit=3600 * 12,
-            keep_only_best=True,
+            time_limit=3600 * 10,
+            keep_only_best=False,
             # save_bag_folds=True,
             # num_bag_folds=10,
             # refit_full=True,
@@ -90,6 +90,7 @@ def run_autogluon(
         )
         logger.info(f"AutoGluon class labels: {predictor.class_labels}")
         logger.info(f"AutoGluon positive class: {predictor.positive_class}")
+        logger.info(f"\n{predictor.leaderboard()}")
         return predictor
 
     except Exception as exc:

@@ -26,18 +26,22 @@ DATASET_PATH = Path("data/GBIF_after_GEE/")  # 训练数据目录，需包含 pa
 YEAR = (2024,)                               # 年份筛选，None 表示不限制
 CONTINENT = ("Europe",)                      # 大洲筛选，None 表示不限制
 Y_NAME = "label"                             # 标签列名
-NEGATIVE_KEEP_RECORDS_PER_GRID = 100         # 每个空间网格最多保留的负样本记录数
-GRID_STEP = 0.1                              # 按网格划分时的网格边长（单位：度）
+NEGATIVE_KEEP_RECORDS_PER_GRID = 10          # 每个空间网格最多保留的负样本记录数
+GRID_STEP = 0.05                             # 按网格划分时的网格边长（单位：度）
 BOUNDING_BOX: dict[str, float | None] = {    # 经纬度边界框筛选，None 表示不限制该方向
-    "lon_min": -10.0,
-    "lon_max": 50.0,
-    "lat_min": 35.0,
-    "lat_max": 70.0,
+    "lon_min": -9.3000,
+    "lon_max": 3.3167,
+    "lat_min": 36.0000,
+    "lat_max": 43.7833,
 }
+
+# 用来做阈值调优的指标
+THRESHOLD_OPTIMIZED_METRIC = "f1"
 
 
 def main() -> None:
     for i in load_target_taxon(TARGET_LEVEL):
+        logger.info(f"================================== Start: {str(i)} ==================================")
         # 结果保存目录
         results_dir = Path(f"Results/{i.replace(' ', '_')}")
         results_dir.mkdir(parents=True, exist_ok=True)
@@ -87,37 +91,36 @@ def main() -> None:
         decision_threshold = float(
             predictor.calibrate_decision_threshold(
                 data=val_data,
-                metric="f1",
+                metric=THRESHOLD_OPTIMIZED_METRIC,
                 verbose=False,
             )
         )
-        logger.info(
-            f"Selected decision threshold by AutoGluon f1: "
-            f"{decision_threshold:.6f}"
-        )
+        logger.info(f"Selected decision threshold by AutoGluon {THRESHOLD_OPTIMIZED_METRIC}: {decision_threshold:.6f}")
+
         # 使用筛选后的阈值评估
         evaluation_splits = (
-            ("Train", train_data, "train"),
-            ("Validation Sparse", val_sparse_data, "validation_sparse"),
-            ("Validation", val_data, "validation"),
-            ("Test Sparse", test_sparse_data, "test_sparse"),
-            ("Test", test_data, "test"),
+            ("Train", train_data),
+            ("Validation Sparse", val_sparse_data),
+            ("Validation", val_data),
+            ("Test Sparse", test_sparse_data),
+            ("Test", test_data),
         )
-        for split_name, split_data, _file_stem in evaluation_splits:
+        for split_name, split_data in evaluation_splits:
             evaluator.evaluate_split(
                 split_name=split_name,
                 data=split_data,
                 y_name=Y_NAME,
                 decision_threshold=decision_threshold,
-                prediction_csv_path=results_dir / f"{_file_stem}_predictions.csv",
-                pr_curve_path=results_dir / f"{_file_stem}_pr_curve.jpg",
+                prediction_csv_path=results_dir / f"{split_name}_predictions.csv",
+                pr_curve_path=results_dir / f"{split_name}_pr_curve.jpg",
                 confusion_matrix_path=results_dir
-                / f"{_file_stem}_confusion_matrix.jpg",
+                / f"{split_name}_confusion_matrix.jpg",
                 precision_at_k_values=(1, 3, 5, 10),
             )
 
         # 清除多余的文件释放空间
         predictor.save_space()
+        logger.info(f"================================== Finished: {str(i)} ==================================\n\n")
 
 
 if __name__ == "__main__":
