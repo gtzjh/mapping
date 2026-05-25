@@ -72,8 +72,8 @@ def run_autogluon(
         ).fit(
             data_train,
             tuning_data=data_val,
-            # presets="high_quality_v150",
-            presets="good_quality",
+            presets="high_quality_v150",
+            # presets="good_quality",
             num_cpus=100,
             time_limit=3600 * 10,
             keep_only_best=False,
