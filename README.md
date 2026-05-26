@@ -139,7 +139,7 @@ Rscript datapreparation/step8_spThin.R
 
 - 入口：`model0/main.py`
 - 配置：`model0/experiments.yml`
-- 结果目录：`Results/<run_id>/autogluon/`
+- 结果目录：`Results/<target_taxon>_<grid_step>/autogluon/`
 
 运行：
 

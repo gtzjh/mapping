@@ -122,6 +122,7 @@ def test_run_autogluon_trains_only_and_keeps_validation_as_tuning_data(
         val_data=val_data,
         results_dir=tmp_path,
         positive_class="target",
+        random_state=123,
     )
 
     assert predictor is not None
@@ -133,6 +134,14 @@ def test_run_autogluon_trains_only_and_keeps_validation_as_tuning_data(
     tuning_data = FakeTabularPredictor.fit_kwargs[-1]["tuning_data"]
     assert isinstance(tuning_data, pd.DataFrame)
     assert tuning_data["feature"].tolist() == [91, 92]
+    assert FakeTabularPredictor.init_kwargs[-1]["learner_kwargs"] == {
+        "random_state": 123
+    }
+    assert FakeTabularPredictor.fit_kwargs[-1]["ag_args_ensemble"] == {
+        "fold_fitting_strategy": "sequential_local",
+        "model_random_seed": 123,
+        "vary_seed_across_folds": True,
+    }
     assert (tmp_path / "autogluon").is_dir()
 
 

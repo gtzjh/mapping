@@ -1,0 +1,448 @@
+2026-05-26 11:36:20,073 INFO ============================================ Start: Juniperus oxycedrus ============================================
+2026-05-26 11:37:55,943 WARNING Undersampling removed all records for 5574 strata in 'species'. Original strata: 6715, kept strata: 1141.
+2026-05-26 11:37:59,411 WARNING Undersampling removed all records for 4643 strata in 'species'. Original strata: 5268, kept strata: 625.
+2026-05-26 11:38:02,594 WARNING Undersampling removed all records for 4575 strata in 'species'. Original strata: 5105, kept strata: 530.
+2026-05-26 11:38:08,089 WARNING Undersampling removed all records for 3916 strata in 'species'. Original strata: 4426, kept strata: 510.
+2026-05-26 11:38:08,208 INFO Training set:
+2026-05-26 11:38:08,211 INFO 
+              label  records
+         background     2900
+Juniperus oxycedrus      209
+2026-05-26 11:38:08,212 INFO Validation set:
+2026-05-26 11:38:08,213 INFO 
+              label  records
+         background     1069
+Juniperus oxycedrus       79
+2026-05-26 11:38:08,213 INFO Test iNaturalist set:
+2026-05-26 11:38:08,215 INFO 
+              label  records
+         background      974
+Juniperus oxycedrus       67
+2026-05-26 11:38:08,215 INFO Test non-iNaturalist set:
+2026-05-26 11:38:08,216 INFO 
+              label  records
+         background     1408
+Juniperus oxycedrus       67
+2026-05-26 11:38:08,399 INFO Training AutoGluon model with 3109 train samples, 1148 validation samples, and 64 features
+2026-05-26 11:53:18,776 INFO AutoGluon class labels: ['background', 'Juniperus oxycedrus']
+2026-05-26 11:53:18,776 INFO AutoGluon positive class: Juniperus oxycedrus
+2026-05-26 11:53:18,790 INFO 
+                               model  score_val eval_metric  pred_time_val    fit_time  pred_time_val_marginal  fit_time_marginal  stack_level  can_infer  fit_order
+0                WeightedEnsemble_L2   0.591928          f1       0.233639  144.158756                0.002155           0.326627            2       True         18
+1        NeuralNetFastAI_r162_BAG_L1   0.588235          f1       0.094589   36.583973                0.094589          36.583973            1       True         12
+2            LightGBMPrep_r31_BAG_L1   0.579817          f1       0.316036   61.369198                0.316036          61.369198            1       True         11
+3         NeuralNetFastAI_r25_BAG_L1   0.563040          f1       0.119847   46.029484                0.119847          46.029484            1       True          8
+4               LightGBM_r163_BAG_L1   0.549708          f1       0.017998   61.136210                0.017998          61.136210            1       True          7
+5            LightGBMPrep_r47_BAG_L1   0.534687          f1       0.330848   61.483618                0.330848          61.483618            1       True         17
+6            LightGBMPrep_r21_BAG_L1   0.529412          f1       0.016039   61.114985                0.016039          61.114985            1       True         13
+7              CatBoost_c1_BAG_L1/T3   0.526799          f1       0.041416   21.774498                0.041416          21.774498            1       True          3
+8            LightGBMPrep_r17_BAG_L1   0.525612          f1       0.323257   61.525414                0.323257          61.525414            1       True         16
+9            LightGBMPrep_r13_BAG_L1   0.505525          f1       0.302809   61.340015                0.302809          61.340015            1       True          5
+10              LightGBM_r177_BAG_L1   0.502632          f1       0.017048   61.218672                0.017048          61.218672            1       True          6
+11             CatBoost_c1_BAG_L1/T2   0.502035          f1       0.027396   10.136267                0.027396          10.136267            1       True          2
+12             CatBoost_c1_BAG_L1/T1   0.501393          f1       0.039624   14.283873                0.039624          14.283873            1       True          1
+13             CatBoost_c1_BAG_L1/T4   0.499299          f1       0.032864   13.025916                0.032864          13.025916            1       True          4
+14           LightGBMPrep_r41_BAG_L1   0.485564          f1       0.287666   61.295196                0.287666          61.295196            1       True          9
+15               LightGBM_r72_BAG_L1   0.479012          f1       0.015522   61.078000                0.015522          61.078000            1       True         10
+16                LightGBM_r6_BAG_L1   0.470899          f1       0.016331   61.097471                0.016331          61.097471            1       True         15
+17              LightGBM_r120_BAG_L1   0.465854          f1       0.016210   61.092281                0.016210          61.092281            1       True         14
+18          WeightedEnsemble_L2_FULL        NaN          f1            NaN   17.423521                     NaN           0.326627            2       True         36
+19   NeuralNetFastAI_r25_BAG_L1_FULL        NaN          f1            NaN    6.685637                     NaN           6.685637            1       True         26
+20  NeuralNetFastAI_r162_BAG_L1_FULL        NaN          f1            NaN    5.090728                     NaN           5.090728            1       True         30
+21          LightGBM_r72_BAG_L1_FULL        NaN          f1            NaN    4.729895                     NaN           4.729895            1       True         28
+22           LightGBM_r6_BAG_L1_FULL        NaN          f1            NaN    7.573163                     NaN           7.573163            1       True         33
+23         LightGBM_r177_BAG_L1_FULL        NaN          f1            NaN    5.320530                     NaN           5.320530            1       True         24
+24         LightGBM_r163_BAG_L1_FULL        NaN          f1            NaN    9.491277                     NaN           9.491277            1       True         25
+25         LightGBM_r120_BAG_L1_FULL        NaN          f1            NaN    7.710837                     NaN           7.710837            1       True         32
+26      LightGBMPrep_r47_BAG_L1_FULL        NaN          f1            NaN   11.392232                     NaN          11.392232            1       True         35
+27      LightGBMPrep_r41_BAG_L1_FULL        NaN          f1            NaN    3.495117                     NaN           3.495117            1       True         27
+28      LightGBMPrep_r31_BAG_L1_FULL        NaN          f1            NaN    7.278865                     NaN           7.278865            1       True         29
+29      LightGBMPrep_r21_BAG_L1_FULL        NaN          f1            NaN    5.140402                     NaN           5.140402            1       True         31
+30      LightGBMPrep_r17_BAG_L1_FULL        NaN          f1            NaN    2.936072                     NaN           2.936072            1       True         34
+31      LightGBMPrep_r13_BAG_L1_FULL        NaN          f1            NaN    6.858651                     NaN           6.858651            1       True         23
+32        CatBoost_c1_BAG_L1/T4_FULL        NaN          f1            NaN    0.916667                     NaN           0.916667            1       True         22
+33        CatBoost_c1_BAG_L1/T3_FULL        NaN          f1            NaN    0.736874                     NaN           0.736874            1       True         21
+34        CatBoost_c1_BAG_L1/T2_FULL        NaN          f1            NaN    0.137123                     NaN           0.137123            1       True         20
+35        CatBoost_c1_BAG_L1/T1_FULL        NaN          f1            NaN    0.335962                     NaN           0.335962            1       True         19
+2026-05-26 11:53:19,004 INFO Selected decision threshold by AutoGluon f1: 0.378000
+2026-05-26 11:53:19,140 INFO === Train Evaluation ===
+2026-05-26 11:53:19,140 INFO Decision threshold: 0.378000
+2026-05-26 11:53:19,140 INFO Samples: 3109
+2026-05-26 11:53:19,141 INFO Positive samples: 209
+2026-05-26 11:53:19,141 INFO Average precision: 0.649333
+2026-05-26 11:53:19,141 INFO PR baseline: 0.067224
+2026-05-26 11:53:19,141 INFO precision@1: 1.000000
+2026-05-26 11:53:19,142 INFO precision@3: 1.000000
+2026-05-26 11:53:19,142 INFO precision@5: 0.800000
+2026-05-26 11:53:19,142 INFO precision@10: 0.800000
+2026-05-26 11:53:19,142 INFO 
+                           pre       rec       spe        f1       geo       iba       sup
+
+         background       0.99      0.93      0.86      0.96      0.90      0.81      2900
+Juniperus oxycedrus       0.48      0.86      0.93      0.62      0.90      0.80       209
+
+        avg / total       0.96      0.93      0.87      0.94      0.90      0.81      3109
+
+2026-05-26 11:53:19,142 INFO Saved predictions to Results/Juniperus_oxycedrus/train_predictions.csv
+2026-05-26 11:53:19,143 INFO Saved PR curve to Results/Juniperus_oxycedrus/train_pr_curve.jpg
+2026-05-26 11:53:19,143 INFO Saved confusion matrix to Results/Juniperus_oxycedrus/train_confusion_matrix.jpg
+2026-05-26 11:53:19,716 INFO === Validation Evaluation ===
+2026-05-26 11:53:19,717 INFO Decision threshold: 0.378000
+2026-05-26 11:53:19,717 INFO Samples: 1148
+2026-05-26 11:53:19,717 INFO Positive samples: 79
+2026-05-26 11:53:19,717 INFO Average precision: 0.567278
+2026-05-26 11:53:19,717 INFO PR baseline: 0.068815
+2026-05-26 11:53:19,717 INFO precision@1: 1.000000
+2026-05-26 11:53:19,717 INFO precision@3: 1.000000
+2026-05-26 11:53:19,718 INFO precision@5: 0.800000
+2026-05-26 11:53:19,718 INFO precision@10: 0.600000
+2026-05-26 11:53:19,718 INFO 
+                           pre       rec       spe        f1       geo       iba       sup
+
+         background       0.99      0.92      0.89      0.95      0.90      0.82      1069
+Juniperus oxycedrus       0.45      0.89      0.92      0.60      0.90      0.81        79
+
+        avg / total       0.95      0.92      0.89      0.93      0.90      0.82      1148
+
+2026-05-26 11:53:19,718 INFO Saved predictions to Results/Juniperus_oxycedrus/validation_predictions.csv
+2026-05-26 11:53:19,719 INFO Saved PR curve to Results/Juniperus_oxycedrus/validation_pr_curve.jpg
+2026-05-26 11:53:19,719 INFO Saved confusion matrix to Results/Juniperus_oxycedrus/validation_confusion_matrix.jpg
+2026-05-26 11:53:20,296 INFO === Test iNaturalist Evaluation ===
+2026-05-26 11:53:20,297 INFO Decision threshold: 0.378000
+2026-05-26 11:53:20,297 INFO Samples: 1041
+2026-05-26 11:53:20,297 INFO Positive samples: 67
+2026-05-26 11:53:20,297 INFO Average precision: 0.493282
+2026-05-26 11:53:20,297 INFO PR baseline: 0.064361
+2026-05-26 11:53:20,297 INFO precision@1: 1.000000
+2026-05-26 11:53:20,298 INFO precision@3: 1.000000
+2026-05-26 11:53:20,298 INFO precision@5: 0.800000
+2026-05-26 11:53:20,298 INFO precision@10: 0.700000
+2026-05-26 11:53:20,298 INFO 
+                           pre       rec       spe        f1       geo       iba       sup
+
+         background       0.99      0.89      0.81      0.94      0.85      0.73       974
+Juniperus oxycedrus       0.34      0.81      0.89      0.48      0.85      0.71        67
+
+        avg / total       0.94      0.89      0.81      0.91      0.85      0.72      1041
+
+2026-05-26 11:53:20,298 INFO Saved predictions to Results/Juniperus_oxycedrus/test_inaturalist_predictions.csv
+2026-05-26 11:53:20,299 INFO Saved PR curve to Results/Juniperus_oxycedrus/test_inaturalist_pr_curve.jpg
+2026-05-26 11:53:20,299 INFO Saved confusion matrix to Results/Juniperus_oxycedrus/test_inaturalist_confusion_matrix.jpg
+2026-05-26 11:53:20,965 INFO === Test non-iNaturalist Evaluation ===
+2026-05-26 11:53:20,965 INFO Decision threshold: 0.378000
+2026-05-26 11:53:20,965 INFO Samples: 1475
+2026-05-26 11:53:20,966 INFO Positive samples: 67
+2026-05-26 11:53:20,966 INFO Average precision: 0.585130
+2026-05-26 11:53:20,966 INFO PR baseline: 0.045424
+2026-05-26 11:53:20,966 INFO precision@1: 0.000000
+2026-05-26 11:53:20,966 INFO precision@3: 0.666667
+2026-05-26 11:53:20,967 INFO precision@5: 0.400000
+2026-05-26 11:53:20,967 INFO precision@10: 0.400000
+2026-05-26 11:53:20,967 INFO 
+                           pre       rec       spe        f1       geo       iba       sup
+
+         background       0.99      0.97      0.84      0.98      0.90      0.82      1408
+Juniperus oxycedrus       0.57      0.84      0.97      0.67      0.90      0.80        67
+
+        avg / total       0.97      0.96      0.84      0.97      0.90      0.82      1475
+
+2026-05-26 11:53:20,967 INFO Saved predictions to Results/Juniperus_oxycedrus/test_non_inaturalist_predictions.csv
+2026-05-26 11:53:20,967 INFO Saved PR curve to Results/Juniperus_oxycedrus/test_non_inaturalist_pr_curve.jpg
+2026-05-26 11:53:20,968 INFO Saved confusion matrix to Results/Juniperus_oxycedrus/test_non_inaturalist_confusion_matrix.jpg
+2026-05-26 11:53:21,590 INFO ============================================ Finished: Juniperus oxycedrus ============================================
+
+
+
+2026-05-26 11:53:21,590 INFO ============================================ Start: Olea europaea ============================================
+2026-05-26 11:54:43,055 WARNING Undersampling removed all records for 5744 strata in 'species'. Original strata: 6715, kept strata: 971.
+2026-05-26 11:54:46,134 WARNING Undersampling removed all records for 4526 strata in 'species'. Original strata: 5271, kept strata: 745.
+2026-05-26 11:54:49,381 WARNING Undersampling removed all records for 4530 strata in 'species'. Original strata: 5105, kept strata: 575.
+2026-05-26 11:54:52,600 WARNING Undersampling removed all records for 3985 strata in 'species'. Original strata: 4428, kept strata: 443.
+2026-05-26 11:54:52,662 INFO Training set:
+2026-05-26 11:54:52,668 INFO 
+        label  records
+   background     3660
+Olea europaea      159
+2026-05-26 11:54:52,669 INFO Validation set:
+2026-05-26 11:54:52,673 INFO 
+        label  records
+   background     1668
+Olea europaea      101
+2026-05-26 11:54:52,673 INFO Test iNaturalist set:
+2026-05-26 11:54:52,675 INFO 
+        label  records
+   background     1601
+Olea europaea       76
+2026-05-26 11:54:52,676 INFO Test non-iNaturalist set:
+2026-05-26 11:54:52,677 INFO 
+        label  records
+   background     2126
+Olea europaea       55
+2026-05-26 11:54:52,916 INFO Training AutoGluon model with 3819 train samples, 1769 validation samples, and 64 features
+2026-05-26 12:14:00,826 INFO AutoGluon class labels: ['background', 'Olea europaea']
+2026-05-26 12:14:00,827 INFO AutoGluon positive class: Olea europaea
+2026-05-26 12:14:00,858 INFO 
+                               model  score_val eval_metric  pred_time_val    fit_time  pred_time_val_marginal  fit_time_marginal  stack_level  can_infer  fit_order
+0        NeuralNetFastAI_r162_BAG_L1   0.608451          f1       0.098760   40.690488                0.098760          40.690488            1       True         12
+1         NeuralNetFastAI_r25_BAG_L1   0.605505          f1       0.149868   57.124415                0.149868          57.124415            1       True          8
+2        NeuralNetFastAI_r147_BAG_L1   0.564384          f1       0.196041   60.596008                0.196041          60.596008            1       True         19
+3               LightGBM_r163_BAG_L1   0.558352          f1       0.016909   61.232359                0.016909          61.232359            1       True          7
+4            LightGBMPrep_r21_BAG_L1   0.554622          f1       0.016441   61.171403                0.016441          61.171403            1       True         13
+5            LightGBMPrep_r31_BAG_L1   0.553377          f1       0.295411   61.281122                0.295411          61.281122            1       True         11
+6            LightGBMPrep_r17_BAG_L1   0.536986          f1       0.376177   61.589039                0.376177          61.589039            1       True         16
+7            LightGBMPrep_r47_BAG_L1   0.533081          f1       0.443314   61.432344                0.443314          61.432344            1       True         17
+8                WeightedEnsemble_L2   0.531561          f1       0.150627  118.225700                0.002820           0.412283            2       True         21
+9              CatBoost_c1_BAG_L1/T3   0.517056          f1       0.032572   20.512149                0.032572          20.512149            1       True          3
+10             CatBoost_c1_BAG_L1/T4   0.504409          f1       0.032139   15.890570                0.032139          15.890570            1       True          4
+11             CatBoost_c1_BAG_L1/T2   0.497462          f1       0.030660    9.275873                0.030660           9.275873            1       True          2
+12           LightGBMPrep_r13_BAG_L1   0.496599          f1       0.377525   61.455994                0.377525          61.455994            1       True          5
+13             CatBoost_c1_BAG_L1/T1   0.492308          f1       0.036600   12.703327                0.036600          12.703327            1       True          1
+14           LightGBMPrep_r41_BAG_L1   0.487961          f1       0.394143   61.286850                0.394143          61.286850            1       True          9
+15            LightGBMPrep_r1_BAG_L1   0.486043          f1       0.028621   61.097171                0.028621          61.097171            1       True         18
+16                LightGBM_r6_BAG_L1   0.485857          f1       0.017202   61.086464                0.017202          61.086464            1       True         15
+17              LightGBM_r177_BAG_L1   0.476948          f1       0.019190   61.093876                0.019190          61.093876            1       True          6
+18               LightGBM_r72_BAG_L1   0.465331          f1       0.017095   61.084297                0.017095          61.084297            1       True         10
+19              LightGBM_r120_BAG_L1   0.448625          f1       0.015844   61.055418                0.015844          61.055418            1       True         14
+20              LightGBM_r184_BAG_L1   0.420310          f1       0.016717   61.035325                0.016717          61.035325            1       True         20
+21          WeightedEnsemble_L2_FULL        NaN          f1            NaN   13.326781                     NaN           0.412283            2       True         42
+22   NeuralNetFastAI_r25_BAG_L1_FULL        NaN          f1            NaN   13.593581                     NaN          13.593581            1       True         29
+23  NeuralNetFastAI_r162_BAG_L1_FULL        NaN          f1            NaN    6.231123                     NaN           6.231123            1       True         33
+24  NeuralNetFastAI_r147_BAG_L1_FULL        NaN          f1            NaN    7.718145                     NaN           7.718145            1       True         40
+25          LightGBM_r72_BAG_L1_FULL        NaN          f1            NaN    9.336784                     NaN           9.336784            1       True         31
+26           LightGBM_r6_BAG_L1_FULL        NaN          f1            NaN    5.011312                     NaN           5.011312            1       True         36
+27         LightGBM_r184_BAG_L1_FULL        NaN          f1            NaN    5.238691                     NaN           5.238691            1       True         41
+28         LightGBM_r177_BAG_L1_FULL        NaN          f1            NaN    8.379966                     NaN           8.379966            1       True         27
+29         LightGBM_r163_BAG_L1_FULL        NaN          f1            NaN    5.695832                     NaN           5.695832            1       True         28
+30         LightGBM_r120_BAG_L1_FULL        NaN          f1            NaN    5.708642                     NaN           5.708642            1       True         35
+31      LightGBMPrep_r47_BAG_L1_FULL        NaN          f1            NaN    7.541484                     NaN           7.541484            1       True         38
+32      LightGBMPrep_r41_BAG_L1_FULL        NaN          f1            NaN    3.195885                     NaN           3.195885            1       True         30
+33      LightGBMPrep_r31_BAG_L1_FULL        NaN          f1            NaN    9.141216                     NaN           9.141216            1       True         32
+34      LightGBMPrep_r21_BAG_L1_FULL        NaN          f1            NaN    6.915982                     NaN           6.915982            1       True         34
+35       LightGBMPrep_r1_BAG_L1_FULL        NaN          f1            NaN   13.275142                     NaN          13.275142            1       True         39
+36      LightGBMPrep_r17_BAG_L1_FULL        NaN          f1            NaN    7.174308                     NaN           7.174308            1       True         37
+37      LightGBMPrep_r13_BAG_L1_FULL        NaN          f1            NaN   10.181186                     NaN          10.181186            1       True         26
+38        CatBoost_c1_BAG_L1/T4_FULL        NaN          f1            NaN    0.987542                     NaN           0.987542            1       True         25
+39        CatBoost_c1_BAG_L1/T3_FULL        NaN          f1            NaN    1.061194                     NaN           1.061194            1       True         24
+40        CatBoost_c1_BAG_L1/T2_FULL        NaN          f1            NaN    0.228998                     NaN           0.228998            1       True         23
+41        CatBoost_c1_BAG_L1/T1_FULL        NaN          f1            NaN    0.380470                     NaN           0.380470            1       True         22
+2026-05-26 12:14:01,079 INFO Selected decision threshold by AutoGluon f1: 0.535000
+2026-05-26 12:14:01,206 INFO === Train Evaluation ===
+2026-05-26 12:14:01,206 INFO Decision threshold: 0.535000
+2026-05-26 12:14:01,207 INFO Samples: 3819
+2026-05-26 12:14:01,207 INFO Positive samples: 159
+2026-05-26 12:14:01,207 INFO Average precision: 0.178777
+2026-05-26 12:14:01,207 INFO PR baseline: 0.041634
+2026-05-26 12:14:01,208 INFO precision@1: 0.000000
+2026-05-26 12:14:01,208 INFO precision@3: 0.000000
+2026-05-26 12:14:01,208 INFO precision@5: 0.000000
+2026-05-26 12:14:01,208 INFO precision@10: 0.100000
+2026-05-26 12:14:01,208 INFO 
+                     pre       rec       spe        f1       geo       iba       sup
+
+   background       0.98      0.89      0.50      0.93      0.66      0.46      3660
+Olea europaea       0.16      0.50      0.89      0.25      0.66      0.42       159
+
+  avg / total       0.94      0.87      0.51      0.90      0.66      0.46      3819
+
+2026-05-26 12:14:01,209 INFO Saved predictions to Results/Olea_europaea/train_predictions.csv
+2026-05-26 12:14:01,209 INFO Saved PR curve to Results/Olea_europaea/train_pr_curve.jpg
+2026-05-26 12:14:01,209 INFO Saved confusion matrix to Results/Olea_europaea/train_confusion_matrix.jpg
+2026-05-26 12:14:01,672 INFO === Validation Evaluation ===
+2026-05-26 12:14:01,673 INFO Decision threshold: 0.535000
+2026-05-26 12:14:01,673 INFO Samples: 1769
+2026-05-26 12:14:01,673 INFO Positive samples: 101
+2026-05-26 12:14:01,673 INFO Average precision: 0.230615
+2026-05-26 12:14:01,673 INFO PR baseline: 0.057094
+2026-05-26 12:14:01,674 INFO precision@1: 1.000000
+2026-05-26 12:14:01,674 INFO precision@3: 0.666667
+2026-05-26 12:14:01,674 INFO precision@5: 0.400000
+2026-05-26 12:14:01,674 INFO precision@10: 0.200000
+2026-05-26 12:14:01,674 INFO 
+                     pre       rec       spe        f1       geo       iba       sup
+
+   background       0.97      0.87      0.58      0.92      0.71      0.53      1668
+Olea europaea       0.22      0.58      0.87      0.32      0.71      0.50       101
+
+  avg / total       0.93      0.86      0.60      0.89      0.71      0.52      1769
+
+2026-05-26 12:14:01,674 INFO Saved predictions to Results/Olea_europaea/validation_predictions.csv
+2026-05-26 12:14:01,674 INFO Saved PR curve to Results/Olea_europaea/validation_pr_curve.jpg
+2026-05-26 12:14:01,675 INFO Saved confusion matrix to Results/Olea_europaea/validation_confusion_matrix.jpg
+2026-05-26 12:14:02,292 INFO === Test iNaturalist Evaluation ===
+2026-05-26 12:14:02,292 INFO Decision threshold: 0.535000
+2026-05-26 12:14:02,292 INFO Samples: 1677
+2026-05-26 12:14:02,293 INFO Positive samples: 76
+2026-05-26 12:14:02,293 INFO Average precision: 0.172760
+2026-05-26 12:14:02,293 INFO PR baseline: 0.045319
+2026-05-26 12:14:02,293 INFO precision@1: 0.000000
+2026-05-26 12:14:02,293 INFO precision@3: 0.333333
+2026-05-26 12:14:02,293 INFO precision@5: 0.400000
+2026-05-26 12:14:02,293 INFO precision@10: 0.300000
+2026-05-26 12:14:02,293 INFO 
+                     pre       rec       spe        f1       geo       iba       sup
+
+   background       0.97      0.88      0.41      0.92      0.60      0.38      1601
+Olea europaea       0.14      0.41      0.88      0.21      0.60      0.34        76
+
+  avg / total       0.93      0.86      0.43      0.89      0.60      0.38      1677
+
+2026-05-26 12:14:02,294 INFO Saved predictions to Results/Olea_europaea/test_inaturalist_predictions.csv
+2026-05-26 12:14:02,294 INFO Saved PR curve to Results/Olea_europaea/test_inaturalist_pr_curve.jpg
+2026-05-26 12:14:02,294 INFO Saved confusion matrix to Results/Olea_europaea/test_inaturalist_confusion_matrix.jpg
+2026-05-26 12:14:02,948 INFO === Test non-iNaturalist Evaluation ===
+2026-05-26 12:14:02,949 INFO Decision threshold: 0.535000
+2026-05-26 12:14:02,949 INFO Samples: 2181
+2026-05-26 12:14:02,949 INFO Positive samples: 55
+2026-05-26 12:14:02,949 INFO Average precision: 0.136022
+2026-05-26 12:14:02,949 INFO PR baseline: 0.025218
+2026-05-26 12:14:02,950 INFO precision@1: 0.000000
+2026-05-26 12:14:02,950 INFO precision@3: 0.000000
+2026-05-26 12:14:02,950 INFO precision@5: 0.000000
+2026-05-26 12:14:02,950 INFO precision@10: 0.100000
+2026-05-26 12:14:02,950 INFO 
+                     pre       rec       spe        f1       geo       iba       sup
+
+   background       0.98      0.94      0.44      0.96      0.64      0.43      2126
+Olea europaea       0.15      0.44      0.94      0.22      0.64      0.39        55
+
+  avg / total       0.96      0.92      0.45      0.94      0.64      0.43      2181
+
+2026-05-26 12:14:02,950 INFO Saved predictions to Results/Olea_europaea/test_non_inaturalist_predictions.csv
+2026-05-26 12:14:02,950 INFO Saved PR curve to Results/Olea_europaea/test_non_inaturalist_pr_curve.jpg
+2026-05-26 12:14:02,951 INFO Saved confusion matrix to Results/Olea_europaea/test_non_inaturalist_confusion_matrix.jpg
+2026-05-26 12:14:03,668 INFO ============================================ Finished: Olea europaea ============================================
+
+
+
+2026-05-26 12:14:03,668 INFO ============================================ Start: Parietaria judaica ============================================
+2026-05-26 12:15:45,666 WARNING Undersampling removed all records for 5343 strata in 'species'. Original strata: 6724, kept strata: 1381.
+2026-05-26 12:15:48,753 WARNING Undersampling removed all records for 4562 strata in 'species'. Original strata: 5276, kept strata: 714.
+2026-05-26 12:15:54,286 WARNING Undersampling removed all records for 4347 strata in 'species'. Original strata: 5112, kept strata: 765.
+2026-05-26 12:15:58,969 WARNING Undersampling removed all records for 3951 strata in 'species'. Original strata: 4442, kept strata: 491.
+2026-05-26 12:15:59,113 INFO Training set:
+2026-05-26 12:15:59,117 INFO 
+             label  records
+        background     6770
+Parietaria judaica      290
+2026-05-26 12:15:59,117 INFO Validation set:
+2026-05-26 12:15:59,118 INFO 
+             label  records
+        background     2128
+Parietaria judaica       95
+2026-05-26 12:15:59,118 INFO Test iNaturalist set:
+2026-05-26 12:15:59,120 INFO 
+             label  records
+        background     2792
+Parietaria judaica      115
+2026-05-26 12:15:59,120 INFO Test non-iNaturalist set:
+2026-05-26 12:15:59,121 INFO 
+             label  records
+        background     2434
+Parietaria judaica       64
+2026-05-26 12:15:59,354 INFO Training AutoGluon model with 7060 train samples, 2223 validation samples, and 64 features
+2026-05-26 12:49:51,858 INFO AutoGluon class labels: ['background', 'Parietaria judaica']
+2026-05-26 12:49:51,858 INFO AutoGluon positive class: Parietaria judaica
+2026-05-26 12:49:51,869 INFO 
+                           model  score_val eval_metric  pred_time_val    fit_time  pred_time_val_marginal  fit_time_marginal  stack_level  can_infer  fit_order
+0            WeightedEnsemble_L2   0.511628          f1       0.122790  184.014274                0.008416           0.310676            2       True         32
+1    NeuralNetFastAI_r192_BAG_L1   0.481481          f1       0.190915   60.926099                0.190915          60.926099            1       True         22
+2     NeuralNetFastAI_r78_BAG_L1   0.475570          f1       0.208567   60.298289                0.208567          60.298289            1       True         28
+3    NeuralNetFastAI_r162_BAG_L1   0.474048          f1       0.109287   57.236692                0.109287          57.236692            1       True         11
+4    NeuralNetFastAI_r150_BAG_L1   0.471204          f1       0.107946   46.426347                0.107946          46.426347            1       True         29
+..                           ...        ...         ...            ...         ...                     ...                ...          ...        ...        ...
+59  LightGBMPrep_r17_BAG_L1_FULL        NaN          f1            NaN    8.458141                     NaN           8.458141            1       True         47
+60  LightGBMPrep_r13_BAG_L1_FULL        NaN          f1            NaN   12.338449                     NaN          12.338449            1       True         36
+61    CatBoost_c1_BAG_L1/T3_FULL        NaN          f1            NaN    0.761605                     NaN           0.761605            1       True         35
+62    CatBoost_c1_BAG_L1/T2_FULL        NaN          f1            NaN    0.496511                     NaN           0.496511            1       True         34
+63    CatBoost_c1_BAG_L1/T1_FULL        NaN          f1            NaN    0.404750                     NaN           0.404750            1       True         33
+
+[64 rows x 10 columns]
+2026-05-26 12:49:52,068 INFO Selected decision threshold by AutoGluon f1: 0.571000
+2026-05-26 12:49:52,212 INFO === Train Evaluation ===
+2026-05-26 12:49:52,212 INFO Decision threshold: 0.571000
+2026-05-26 12:49:52,213 INFO Samples: 7060
+2026-05-26 12:49:52,213 INFO Positive samples: 290
+2026-05-26 12:49:52,213 INFO Average precision: 0.871870
+2026-05-26 12:49:52,213 INFO PR baseline: 0.041076
+2026-05-26 12:49:52,213 INFO precision@1: 1.000000
+2026-05-26 12:49:52,213 INFO precision@3: 0.666667
+2026-05-26 12:49:52,213 INFO precision@5: 0.800000
+2026-05-26 12:49:52,213 INFO precision@10: 0.900000
+2026-05-26 12:49:52,213 INFO 
+                          pre       rec       spe        f1       geo       iba       sup
+
+        background       1.00      0.99      0.94      0.99      0.96      0.93      6770
+Parietaria judaica       0.79      0.94      0.99      0.86      0.96      0.92       290
+
+       avg / total       0.99      0.99      0.94      0.99      0.96      0.93      7060
+
+2026-05-26 12:49:52,214 INFO Saved predictions to Results/Parietaria_judaica/train_predictions.csv
+2026-05-26 12:49:52,214 INFO Saved PR curve to Results/Parietaria_judaica/train_pr_curve.jpg
+2026-05-26 12:49:52,214 INFO Saved confusion matrix to Results/Parietaria_judaica/train_confusion_matrix.jpg
+2026-05-26 12:49:52,670 INFO === Validation Evaluation ===
+2026-05-26 12:49:52,670 INFO Decision threshold: 0.571000
+2026-05-26 12:49:52,670 INFO Samples: 2223
+2026-05-26 12:49:52,670 INFO Positive samples: 95
+2026-05-26 12:49:52,671 INFO Average precision: 0.920151
+2026-05-26 12:49:52,671 INFO PR baseline: 0.042735
+2026-05-26 12:49:52,671 INFO precision@1: 1.000000
+2026-05-26 12:49:52,671 INFO precision@3: 1.000000
+2026-05-26 12:49:52,671 INFO precision@5: 0.800000
+2026-05-26 12:49:52,671 INFO precision@10: 0.900000
+2026-05-26 12:49:52,671 INFO 
+                          pre       rec       spe        f1       geo       iba       sup
+
+        background       1.00      0.99      0.95      1.00      0.97      0.94      2128
+Parietaria judaica       0.86      0.95      0.99      0.90      0.97      0.94        95
+
+       avg / total       0.99      0.99      0.95      0.99      0.97      0.94      2223
+
+2026-05-26 12:49:52,671 INFO Saved predictions to Results/Parietaria_judaica/validation_predictions.csv
+2026-05-26 12:49:52,671 INFO Saved PR curve to Results/Parietaria_judaica/validation_pr_curve.jpg
+2026-05-26 12:49:52,671 INFO Saved confusion matrix to Results/Parietaria_judaica/validation_confusion_matrix.jpg
+2026-05-26 12:49:53,278 INFO === Test iNaturalist Evaluation ===
+2026-05-26 12:49:53,279 INFO Decision threshold: 0.571000
+2026-05-26 12:49:53,279 INFO Samples: 2907
+2026-05-26 12:49:53,279 INFO Positive samples: 115
+2026-05-26 12:49:53,279 INFO Average precision: 0.553053
+2026-05-26 12:49:53,279 INFO PR baseline: 0.039560
+2026-05-26 12:49:53,279 INFO precision@1: 1.000000
+2026-05-26 12:49:53,279 INFO precision@3: 1.000000
+2026-05-26 12:49:53,280 INFO precision@5: 1.000000
+2026-05-26 12:49:53,280 INFO precision@10: 0.800000
+2026-05-26 12:49:53,280 INFO 
+                          pre       rec       spe        f1       geo       iba       sup
+
+        background       0.98      0.99      0.45      0.98      0.67      0.47      2792
+Parietaria judaica       0.63      0.45      0.99      0.53      0.67      0.42       115
+
+       avg / total       0.96      0.97      0.47      0.97      0.67      0.47      2907
+
+2026-05-26 12:49:53,280 INFO Saved predictions to Results/Parietaria_judaica/test_inaturalist_predictions.csv
+2026-05-26 12:49:53,280 INFO Saved PR curve to Results/Parietaria_judaica/test_inaturalist_pr_curve.jpg
+2026-05-26 12:49:53,280 INFO Saved confusion matrix to Results/Parietaria_judaica/test_inaturalist_confusion_matrix.jpg
+2026-05-26 12:49:53,811 INFO === Test non-iNaturalist Evaluation ===
+2026-05-26 12:49:53,811 INFO Decision threshold: 0.571000
+2026-05-26 12:49:53,811 INFO Samples: 2498
+2026-05-26 12:49:53,812 INFO Positive samples: 64
+2026-05-26 12:49:53,812 INFO Average precision: 0.346999
+2026-05-26 12:49:53,812 INFO PR baseline: 0.025620
+2026-05-26 12:49:53,812 INFO precision@1: 1.000000
+2026-05-26 12:49:53,812 INFO precision@3: 1.000000
+2026-05-26 12:49:53,812 INFO precision@5: 0.800000
+2026-05-26 12:49:53,813 INFO precision@10: 0.600000
+2026-05-26 12:49:53,813 INFO 
+                          pre       rec       spe        f1       geo       iba       sup
+
+        background       0.98      0.99      0.22      0.98      0.47      0.23      2434
+Parietaria judaica       0.35      0.22      0.99      0.27      0.47      0.20        64
+
+       avg / total       0.96      0.97      0.24      0.97      0.47      0.23      2498
+
+2026-05-26 12:49:53,813 INFO Saved predictions to Results/Parietaria_judaica/test_non_inaturalist_predictions.csv
+2026-05-26 12:49:53,813 INFO Saved PR curve to Results/Parietaria_judaica/test_non_inaturalist_pr_curve.jpg
+2026-05-26 12:49:53,813 INFO Saved confusion matrix to Results/Parietaria_judaica/test_non_inaturalist_confusion_matrix.jpg
+2026-05-26 12:49:54,554 INFO ============================================ Finished: Parietaria judaica ============================================
+
+
+

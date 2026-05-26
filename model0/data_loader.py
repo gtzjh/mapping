@@ -265,7 +265,6 @@ def create_y_label(
 
     return output
 
-'''
 def sparse_negatives_by_grid(
     dataset: pd.DataFrame,
     *,
@@ -273,6 +272,7 @@ def sparse_negatives_by_grid(
     target_taxon: tuple[str, ...],
     group_id_col: str,
     keep_records_per_group: int = 5,
+    random_state: int = 42,
 ) -> pd.DataFrame:
     """对数据集负样本按空间网格进行稀疏化。
 
@@ -285,6 +285,7 @@ def sparse_negatives_by_grid(
         target_taxon: 目标分类名称，用于从 label_col 中识别正样本记录。
         group_id_col: 对负样本进行网格稀疏化时依据的分组列。
         keep_records_per_group: 每个空间网格最多保留的负样本记录数。
+        random_state: 传给 Sampler.sparse_by_group 的随机种子，默认为 42。
 
     Returns:
         稀疏化后的数据框，索引与原始输入保持一致。
@@ -295,13 +296,15 @@ def sparse_negatives_by_grid(
     negative_records = dataset.loc[~target_mask]
 
     # 正样本全部保留，只限制每个网格中的负样本数量。
-    sampled_negatives = Sampler(dataset=negative_records).sparse_by_group(
+    sampled_negatives = Sampler(
+        dataset=negative_records,
+        random_state=random_state,
+    ).sparse_by_group(
         keep_records=keep_records_per_group,
         group_id_col=group_id_col,
     )
 
     return pd.concat([target_records, sampled_negatives]).sort_index().copy()
-'''
 
 
 def sparse_by_stratified_target(
@@ -420,6 +423,7 @@ def load_dataset(
     negative_sample_ratio: int = 10,
     negative_stratified_col: str = SPECIES_COLUMN,
     grid_step: float = 0.1,
+    random_state: int = 42,
 ) -> tuple[
     pd.DataFrame,
     pd.DataFrame,
@@ -441,6 +445,7 @@ def load_dataset(
             目标样本数乘以该正整数，默认为 10。
         negative_stratified_col: 训练集负样本分层下采样使用的列名，默认按物种列分层。
         grid_step: 空间划分时使用的方形经纬度网格边长，默认为 0.1 度。
+        random_state: 传给空间切分和负样本下采样流程的随机种子，默认为 42。
 
     Returns:
         训练集、验证集、iNaturalist 测试集和非 iNaturalist 测试集，均仅保留特征列
@@ -494,6 +499,7 @@ def load_dataset(
         test_size=0.2,
         label_col=LABEL_COLUMN,
         keep_grid_id=True,
+        random_state=random_state,
     )
 
     # 训练和验证只使用初始训练集中的 iNaturalist 数据。
@@ -522,6 +528,7 @@ def load_dataset(
         lat_step=grid_step,
         test_size=0.25,
         label_col=LABEL_COLUMN,
+        random_state=random_state,
     )
 
     # 训练集进行目标倍数分层负样本下采样
@@ -532,6 +539,7 @@ def load_dataset(
         family_col=FAMILY_COLUMN,
         stratified_col=negative_stratified_col,
         negative_sample_ratio=negative_sample_ratio,
+        random_state=random_state,
     )
 
     # 训练集进行目标倍数分层负样本下采样
@@ -542,6 +550,7 @@ def load_dataset(
         family_col=FAMILY_COLUMN,
         stratified_col=negative_stratified_col,
         negative_sample_ratio=negative_sample_ratio,
+        random_state=random_state,
     )
 
     # 训练集进行目标倍数分层负样本下采样
@@ -552,6 +561,7 @@ def load_dataset(
         family_col=FAMILY_COLUMN,
         stratified_col=negative_stratified_col,
         negative_sample_ratio=negative_sample_ratio,
+        random_state=random_state,
     )
 
     # 训练集进行目标倍数分层负样本下采样
@@ -562,6 +572,7 @@ def load_dataset(
         family_col=FAMILY_COLUMN,
         stratified_col=negative_stratified_col,
         negative_sample_ratio=negative_sample_ratio,
+        random_state=random_state,
     )
 
     # 描述性统计
@@ -587,7 +598,6 @@ def load_dataset(
 
 
 if __name__ == "__main__":
-    # 西班牙大陆范围
     _BOUNDING_BOX: dict[str, float | None] = {
         "lon_min": -10.000,
         "lon_max": 50.000,
@@ -596,6 +606,8 @@ if __name__ == "__main__":
     }
     # 网格步长
     _GRID_STEP = 0.1
+    # 随机种子
+    _RANDOM_STATE = 42
 
     _level: TargetLevel = "species"
     taxon_tuple = load_target_taxon(_level)
@@ -607,5 +619,6 @@ if __name__ == "__main__":
         bounding_box=_BOUNDING_BOX,
         target_level=_level,
         target_taxon=taxon_tuple,
-        grid_step=_GRID_STEP
+        grid_step=_GRID_STEP,
+        random_state=_RANDOM_STATE,
     )

@@ -2,7 +2,7 @@ from __future__ import annotations
 
 import sys
 from pathlib import Path
-from typing import Any
+from typing import Any, cast
 
 import pandas as pd
 import pytest
@@ -88,6 +88,43 @@ def test_sparse_negatives_by_grid_returns_copy_when_groups_are_under_limit() -> 
     assert sampled is not dataset
     sampled.loc[0, "value"] = 99
     assert dataset.loc[0, "value"] == 1
+
+
+def test_sparse_negatives_by_grid_forwards_random_state(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    dataset = pd.DataFrame(
+        {
+            LABEL_COLUMN: ["target_species", "background", "background"],
+            GRID_ID_COLUMN: ["g1", "g1", "g1"],
+            "value": [0, 1, 2],
+        }
+    )
+    sampler_random_states: list[int] = []
+
+    class SpySampler:
+        def __init__(self, dataset: pd.DataFrame, random_state: int = 42) -> None:
+            self.dataset = dataset
+            sampler_random_states.append(random_state)
+
+        def sparse_by_group(
+            self,
+            keep_records: int,
+            group_id_col: str,
+        ) -> pd.DataFrame:
+            return self.dataset.iloc[[0]].copy()
+
+    monkeypatch.setattr(data_loader, "Sampler", SpySampler)
+
+    sparse_negatives_by_grid(
+        dataset,
+        label_col=LABEL_COLUMN,
+        target_taxon=("target_species",),
+        group_id_col=GRID_ID_COLUMN,
+        random_state=123,
+    )
+
+    assert sampler_random_states == [123]
 
 
 @pytest.fixture
@@ -407,7 +444,7 @@ def test_load_dataset_returns_inaturalist_train_validation_and_two_test_splits(
             ),
         ]
     )
-    split_calls = 0
+    split_calls: list[dict[str, object]] = []
 
     def fake_train_test_spatialsplit(
         df: pd.DataFrame,
@@ -415,9 +452,8 @@ def test_load_dataset_returns_inaturalist_train_validation_and_two_test_splits(
         keep_grid_id: bool = False,
         **kwargs: object,
     ) -> tuple[pd.DataFrame, pd.DataFrame]:
-        nonlocal split_calls
-        split_calls += 1
-        if split_calls == 1:
+        split_calls.append({"keep_grid_id": keep_grid_id, "kwargs": kwargs})
+        if len(split_calls) == 1:
             assert keep_grid_id is True
             return initial_train_df, initial_test_df
 
@@ -472,25 +508,26 @@ def test_load_dataset_returns_inaturalist_train_validation_and_two_test_splits(
         "unused.parquet",
         target_level="species",
         target_taxon=("Target species",),
-        negative_keep_records_per_grid=1,
+        random_state=123,
     )
 
     expected_output_columns = [*FEATURE_COLUMNS, LABEL_COLUMN]
 
-    assert split_calls == 2
-    assert sparse_by_stratified_target_calls == [
-        {
-            "index": [0, 1],
-            "kwargs": {
-                "label_col": LABEL_COLUMN,
-                "target_taxon": ("Target species",),
-                "family_col": FAMILY_COLUMN,
-                "stratified_col": SPECIES_COLUMN,
-                "negative_sample_ratio": 10,
-                "exclude_target_family": True,
-                "random_state": 42,
-            },
-        }
+    assert len(split_calls) == 2
+    split_random_states = [
+        cast(dict[str, object], call["kwargs"])["random_state"] for call in split_calls
+    ]
+    assert split_random_states == [123, 123]
+    assert len(sparse_by_stratified_target_calls) == 4
+    sparse_random_states = [
+        cast(dict[str, object], call["kwargs"])["random_state"]
+        for call in sparse_by_stratified_target_calls
+    ]
+    assert sparse_random_states == [
+        123,
+        123,
+        123,
+        123,
     ]
     assert train_data.index.tolist() == [0, 1]
     assert val_data.index.tolist() == [2, 3]

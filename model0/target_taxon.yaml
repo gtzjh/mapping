@@ -45,7 +45,6 @@ target_species:
   - Juniperus oxycedrus
   - Olea europaea
   - Parietaria judaica
-  # Species kept out after earlier low-accuracy runs:
   # - Juglans regia
   # - Castanea sativa
   # - Corylus avellana
@@ -53,7 +52,7 @@ target_species:
   # - Alnus glutinosa
   # - Betula pendula
   # - Daucus carota
-  #  Ligustrum vulgare
+  # - Ligustrum vulgare
   # - Syringa vulgaris
   # - Prunus avium
   # - Chenopodium album

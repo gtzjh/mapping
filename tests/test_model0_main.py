@@ -21,6 +21,7 @@ def _load_main_module(monkeypatch: pytest.MonkeyPatch) -> types.ModuleType:
     test_inaturalist_data = pd.DataFrame({"feature": [3], "label": ["background"]})
     test_non_inaturalist_data = pd.DataFrame({"feature": [4], "label": ["background"]})
     events: list[tuple[str, object]] = []
+    load_kwargs: dict[str, Any] = {}
     run_kwargs: dict[str, Any] = {}
     evaluator_instances: list[Any] = []
 
@@ -43,7 +44,8 @@ def _load_main_module(monkeypatch: pytest.MonkeyPatch) -> types.ModuleType:
     models_module = types.ModuleType("models")
     taxon_config_module = types.ModuleType("taxon_config")
 
-    def fake_load_dataset(**_kwargs: object) -> tuple[pd.DataFrame, ...]:
+    def fake_load_dataset(**kwargs: object) -> tuple[pd.DataFrame, ...]:
+        load_kwargs.update(kwargs)
         return (
             train_data,
             val_data,
@@ -86,6 +88,7 @@ def _load_main_module(monkeypatch: pytest.MonkeyPatch) -> types.ModuleType:
     spec.loader.exec_module(main_module)
 
     setattr(main_module, "_test_dataframes", fake_load_dataset())
+    setattr(main_module, "_test_load_kwargs", load_kwargs)
     setattr(main_module, "_test_run_kwargs", run_kwargs)
     setattr(main_module, "_test_events", events)
     setattr(main_module, "_test_evaluator_instances", evaluator_instances)
@@ -112,6 +115,7 @@ def test_main_trains_calibrates_threshold_evaluates_four_splits_and_cleans_up(
         test_inaturalist_data,
         test_non_inaturalist_data,
     ) = dataframes
+    load_kwargs = cast(dict[str, Any], main_module._test_load_kwargs)
     assert run_kwargs["train_data"] is train_data
     assert run_kwargs["val_data"] is val_data
     assert "test_inaturalist_data" not in run_kwargs
@@ -119,6 +123,8 @@ def test_main_trains_calibrates_threshold_evaluates_four_splits_and_cleans_up(
     assert (tmp_path / run_kwargs["results_dir"]).resolve() == results_dir
     assert run_kwargs["y_name"] == "label"
     assert run_kwargs["positive_class"] == "Target species"
+    assert load_kwargs["random_state"] == main_module.RANDOM_STATE
+    assert run_kwargs["random_state"] == main_module.RANDOM_STATE
 
     evaluator = cast(list[Any], main_module._test_evaluator_instances)[0]
     assert evaluator.init_kwargs == {
@@ -129,6 +135,7 @@ def test_main_trains_calibrates_threshold_evaluates_four_splits_and_cleans_up(
     assert predictor.calibrate_kwargs == {
         "data": val_data,
         "metric": "f1",
+        "subsample_size": None,
         "verbose": False,
     }
 

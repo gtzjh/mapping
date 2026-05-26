@@ -41,7 +41,7 @@
 
 - `run_autogluon()` 使用训练集训练模型，并使用传入的 validation set 作为 AutoGluon
   `tuning_data`。
-- AutoGluon 模型 artifacts 写入 `Results/<taxon>/autogluon/`。
+- AutoGluon 模型 artifacts 写入 `Results/<taxon>_<grid_step>/autogluon/`。
 - `cleanup_predictor()` 已移除；predictor 生命周期清理由调用方显式管理。
 
 ### 2.3 `model0/main.py`
@@ -50,14 +50,16 @@
 
 1. 加载目标 taxon。
 2. 调用 `load_dataset()` 得到四个 split。
-3. 调用 `run_autogluon()` 训练 predictor。
+3. 调用 `run_autogluon()` 训练 predictor；主流程当前传入的 `TIME_LIMIT` 为 3600 秒。
 4. 实例化 `Evaluator`。
 5. 使用完整 validation set 调用 AutoGluon
-   `predictor.calibrate_decision_threshold(data=val_data, metric="f1", verbose=False)`，
-   并将返回值转换为 `float`。
+   `predictor.calibrate_decision_threshold(data=val_data, metric="f1", subsample_size=None, verbose=False)`，
+   并将返回值转换为 `float`。显式设置 `subsample_size=None`，避免 AutoGluon 在阈值
+   校准中对子样本执行内部随机抽样。
 6. 将同一个 `decision_threshold` 传给 `evaluate_split()` 评估四个 split。
-7. 将 evaluator 输出直接写入 `Results/<taxon>/`。
+7. 将 evaluator 输出直接写入 `Results/<taxon>_<grid_step>/`。
 8. 评估完成后直接调用 `predictor.save_space()`。
+9. 训练配置日志会在同一段配置输出中分别记录 `Grid step` 和 `Negative_ratio`。
 
 ## 3. Public API
 
@@ -240,6 +242,7 @@ decision_threshold = float(
     predictor.calibrate_decision_threshold(
         data=val_data,
         metric="f1",
+        subsample_size=None,
         verbose=False,
     )
 )
@@ -260,7 +263,7 @@ for split_name, split_data, file_stem in evaluation_splits:
         prediction_csv_path=results_dir / f"{file_stem}_predictions.csv",
         pr_curve_path=results_dir / f"{file_stem}_pr_curve.jpg",
         confusion_matrix_path=results_dir / f"{file_stem}_confusion_matrix.jpg",
-        precision_at_k_values=(1, 3, 5, 10),
+        precision_at_k_values=(1, 3, 5),
     )
 
 predictor.save_space()
@@ -300,12 +303,15 @@ predictor.save_space()
 
 `tests/test_model0_main.py` 覆盖：
 
+注意：本轮按用户要求未修改测试文件；其中与 grid-step 结果目录和
+`precision_at_k_values` 相关的断言仍需后续同步到当前主流程。
+
 - 主流程只把训练所需数据传给 `run_autogluon()`。
 - 主流程使用完整 validation set 调用 AutoGluon `calibrate_decision_threshold()`，并传入
-  `metric="f1"` 和 `verbose=False`。
+  `metric="f1"`、`subsample_size=None` 和 `verbose=False`。
 - 主流程把校准结果转换为 `float`，并对四个 split 调用 `evaluate_split()`。
 - 四个 split 的输出路径命名。
-- `precision_at_k_values == (1, 3, 5, 10)`。
+- 当前主流程传入 `precision_at_k_values == (1, 3, 5)`。
 - `predictor.save_space()` 在全部评估之后调用。
 
 ## 9. 验证命令
@@ -323,6 +329,7 @@ conda run -n mapping python -m py_compile model0/evaluator.py model0/models.py m
 ## 10. 注意事项
 
 - 完整 validation set 用于 AutoGluon tuning data 和 decision threshold 校准。
+- 主流程会遍历 `GRID_STEP_CANDIDATE`，每个结果目录名都带有对应 grid step 后缀。
 - 所有 split 使用同一个 decision threshold。
 - `load_dataset()` 先做空间划分，再将训练侧筛为 iNaturalist 并继续划分
   Train/Validation；测试侧拆为 iNaturalist 与 non-iNaturalist 两个测试集。

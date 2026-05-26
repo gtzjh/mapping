@@ -14,7 +14,7 @@ from typing import Any, Self, cast
 
 import matplotlib.pyplot as plt
 import pandas as pd
-from imblearn.metrics import classification_report_imbalanced  # type: ignore[import-untyped]
+from imblearn.metrics import classification_report_imbalanced
 from pydantic import (
     BaseModel,
     ConfigDict,
@@ -24,7 +24,7 @@ from pydantic import (
     field_validator,
     model_validator,
 )
-from sklearn.metrics import (  # type: ignore[import-untyped]
+from sklearn.metrics import (
     ConfusionMatrixDisplay,
     average_precision_score,
     confusion_matrix,
