@@ -42,32 +42,64 @@ target_genus:
   # - Secale
 
 target_species:
-  - Juniperus oxycedrus
-  - Olea europaea
-  - Parietaria judaica
-  # - Juglans regia
-  # - Castanea sativa
-  # - Corylus avellana
-  # - Quercus ilex
+  # Tree
   # - Alnus glutinosa
   # - Betula pendula
-  # - Daucus carota
+  # - Castanea sativa
+  # - Juniperus virginiana
+  # - Juniperus ashei
+  # - Platanus orientalis
+  # - Quercus acutissima
+  # - Chamaecyparis obtusa
+  # - Cryptomeria japonica
+  # - Cupressus sempervirens
+  - Olea europaea
+  # - Prunus persica
+  
+  # Tree/Shrub
+  # - Corylus avellana
+  - Juniperus oxycedrus
+  # - Quercus ilex
+  # - Prosopis juliflora
+  # - Vachellia farnesiana
+  # - Coffea arabica
+  
+  # Shrub
   # - Ligustrum vulgare
   # - Syringa vulgaris
-  # - Prunus avium
-  # - Chenopodium album
-  # - Amaranthus retroflexus
-  # - Sinapis alba
-  # - Papaver somniferum
-  # - Brassica rapa
-  # - Fagopyrum esculentum
-  # - Sorghum halepense
-  # - Plantago lanceolata
-  # - Malus domestica
-  # - Dactylis glomerata
+  
+  # Shrub/Herb
+  # - Artemisia desertorum
+  # - Artemisia gmelinii
+  
+  # Herb
+  # - Ambrosia trifida
   # - Ambrosia artemisiifolia
+  # - Artemisia argyi
+  # - Artemisia capillaris
   # - Artemisia vulgaris
+  # - Artemisia sieversiana
+  # - Artemisia annua
+  - Parietaria judaica
+  # - Plantago lanceolata
+  # - Triticum aestivum
+  # - Helianthus annuus
+  # - Cynodon dactylon
+  # - Dactylis glomerata
   # - Holcus lanatus
+  # - Hordeum vulgare
+  # - Lolium perenne
+  # - Oryza sativa
+  # - Phalaris aquatica
   # - Phleum pratense
   # - Poa pratensis
-  # - Lolium perenne
+  # - Secale cereale
+  # - Sorghum halepense
+  # - Zea mays
+  # - Glycine max
+  # - Amaranthus retroflexus
+  # - Bassia scoparia
+  # - Beta vulgaris
+  # - Chenopodium album
+  # - Salsola kali
+  # - Cannabis sativa
