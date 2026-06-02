@@ -10,14 +10,7 @@ RECORD_COUNT_COLUMN = "record_count"
 def main() -> None:
     """Load the configured parquet file for manual inspection."""
     df = pd.read_parquet(PARQUET_PATH)
-    df.set_index("id", inplace=True)
-    dataset_counts = (
-        df.groupby(DATASET_KEY_COLUMN, dropna=False)
-        .size()
-        .reset_index(name=RECORD_COUNT_COLUMN)
-        .sort_values(RECORD_COUNT_COLUMN, ascending=False)
-    )
-    print(dataset_counts)
+    print(df.info())
 
 
 if __name__ == "__main__":
