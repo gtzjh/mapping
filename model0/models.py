@@ -104,6 +104,7 @@ def run_autogluon(
             excluded_model_types=[
                 "AG_AUTOMM",
             ],
+            feature_prune_kwargs={},
             hyperparameter_tune_kwargs="auto",
         )
         logger.info(f"AutoGluon class labels: {predictor.class_labels}")

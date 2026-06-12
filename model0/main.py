@@ -28,7 +28,10 @@ CONTINENT = ("Europe",)                      # 大洲筛选，None 表示不限�
 Y_NAME = "label"                             # 标签列名
 # NEGATIVE_KEEP_RECORDS_PER_GRID = 10        # 每个空间网格最多保留的负样本记录数
 # GRID_STEP = 0.1                            # 按网格划分时的网格边长（单位：度）
-GRID_STEP_CANDIDATE = (0.01, 0.05, 0.1, 0.5)
+GRID_STEP_CANDIDATE = (
+    # 0.01, 0.05, 0.5
+    0.1,
+)
 BOUNDING_BOX: dict[str, float | None] = {    # 经纬度边界框筛选，None 表示不限制该方向
     "lon_min": -10.000,
     "lon_max": 50.000,
@@ -39,8 +42,8 @@ NAGATIVE_SAMPLE_RATIO = 10                   # 不同科负样本被下采样到
 
 PROBLEM_TYPE = "binary"                      # AutoGluon 训练任务类型
 EVAL_METRIC = "average_precision"            # AutoGluon 调参与模型选择指标
-PRESETS = "high_quality_v150"                # AutoGluon 训练预设
-TIME_LIMIT = 3600                            # AutoGluon 最大训练时间（秒）
+PRESETS = "high_quality"                     # AutoGluon 训练预设
+TIME_LIMIT = 3600 * 10                       # AutoGluon 最大训练时间（秒）
 NUM_CPUS = 100                               # AutoGluon 可使用的 CPU 数量
 
 THRESHOLD_OPTIMIZED_METRIC = "f1"            # 用来做阈值调优的指标
