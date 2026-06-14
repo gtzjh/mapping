@@ -13,11 +13,6 @@ Results/
 tests/test_data
 
 
-# Local Superpowers workflow notes.
-docs/superpowers/
-
-
-
 # Byte-compiled / optimized / DLL files
 __pycache__/
 *.py[codz]
