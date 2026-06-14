@@ -42,8 +42,8 @@ target_genus:
   # - Secale
 
 target_species:
-  - Olea europaea
   - Juniperus oxycedrus
+  - Olea europaea
   - Parietaria judaica
 
   # Tree
@@ -74,33 +74,33 @@ target_species:
   - Artemisia gmelinii
 
   # Herb
-  - Artemisia desertorum
-  - Ambrosia trifida
-  - Ambrosia artemisiifolia
-  - Artemisia argyi
-  - Artemisia capillaris
-  - Artemisia vulgaris
-  - Artemisia sieversiana
-  - Artemisia annua
-  - Plantago lanceolata
-  - Triticum aestivum
-  - Helianthus annuus
-  - Cynodon dactylon
-  - Dactylis glomerata
-  - Holcus lanatus
-  - Hordeum vulgare
-  - Lolium perenne
-  - Oryza sativa
-  - Phalaris aquatica
-  - Phleum pratense
-  - Poa pratensis
-  - Secale cereale
-  - Sorghum halepense
-  - Zea mays
-  - Glycine max
-  - Amaranthus retroflexus
-  - Bassia scoparia
-  - Beta vulgaris
-  - Chenopodium album
-  - Salsola kali
-  - Cannabis sativa
+  # - Artemisia desertorum
+  # - Ambrosia trifida
+  # - Ambrosia artemisiifolia
+  # - Artemisia argyi
+  # - Artemisia capillaris
+  # - Artemisia vulgaris
+  # - Artemisia sieversiana
+  # - Artemisia annua
+  # - Plantago lanceolata
+  # - Triticum aestivum
+  # - Helianthus annuus
+  # - Cynodon dactylon
+  # - Dactylis glomerata
+  # - Holcus lanatus
+  # - Hordeum vulgare
+  # - Lolium perenne
+  # - Oryza sativa
+  # - Phalaris aquatica
+  # - Phleum pratense
+  # - Poa pratensis
+  # - Secale cereale
+  # - Sorghum halepense
+  # - Zea mays
+  # - Glycine max
+  # - Amaranthus retroflexus
+  # - Bassia scoparia
+  # - Beta vulgaris
+  # - Chenopodium album
+  # - Salsola kali
+  # - Cannabis sativa

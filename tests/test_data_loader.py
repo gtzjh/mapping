@@ -5,6 +5,7 @@ from pathlib import Path
 from typing import Any, cast
 
 import pandas as pd
+import pandas.testing as pdt
 import pytest
 
 
@@ -16,17 +17,18 @@ if str(MODEL0_DIR) not in sys.path:
 import data_loader  # noqa: E402
 from data_loader import (  # noqa: E402
     BACKGROUND_LABEL,
-    DATASETKEY_COLUMN,
     FAMILY_COLUMN,
     FEATURE_COLUMNS,
     GRID_ID_COLUMN,
-    INATURALIST_DATASET_KEY,
     LABEL_COLUMN,
     SPECIES_COLUMN,
     URBAN_COLUMN,
     sparse_by_stratified_target,
     sparse_negatives_by_grid,
 )
+
+DATASETKEY_COLUMN = "datasetKey"
+PRIMARY_DATASET_KEY = "primary-dataset-key"
 
 
 def test_sparse_negatives_by_grid_keeps_targets_and_limits_background_per_grid() -> (
@@ -288,96 +290,10 @@ def test_sparse_by_stratified_target_keeps_insufficient_negatives() -> None:
     assert set(sampled["value"]) == {0, 1, 2, 3, 4}
 
 
-@pytest.mark.parametrize("negative_sample_ratio", [0, -1, 1.5, True])
-def test_sparse_by_stratified_target_rejects_invalid_ratio(
-    stratified_target_dataset: pd.DataFrame,
-    negative_sample_ratio: Any,
-) -> None:
-    with pytest.raises(ValueError, match="negative_sample_ratio"):
-        sparse_by_stratified_target(
-            stratified_target_dataset,
-            label_col=LABEL_COLUMN,
-            target_taxon=("Target species",),
-            family_col=FAMILY_COLUMN,
-            stratified_col=SPECIES_COLUMN,
-            negative_sample_ratio=negative_sample_ratio,
-        )
-
-
-@pytest.mark.parametrize(
-    ("label_col", "family_col", "stratified_col", "message"),
-    [
-        ("missing_label", FAMILY_COLUMN, SPECIES_COLUMN, "missing_label"),
-        (LABEL_COLUMN, "missing_family", SPECIES_COLUMN, "missing_family"),
-        (LABEL_COLUMN, FAMILY_COLUMN, "missing_species", "missing_species"),
-    ],
-)
-def test_sparse_by_stratified_target_rejects_missing_columns(
-    stratified_target_dataset: pd.DataFrame,
-    label_col: str,
-    family_col: str,
-    stratified_col: str,
-    message: str,
-) -> None:
-    with pytest.raises(ValueError, match=message):
-        sparse_by_stratified_target(
-            stratified_target_dataset,
-            label_col=label_col,
-            target_taxon=("Target species",),
-            family_col=family_col,
-            stratified_col=stratified_col,
-        )
-
-
-def test_sparse_by_stratified_target_rejects_empty_target_taxon(
-    stratified_target_dataset: pd.DataFrame,
-) -> None:
-    with pytest.raises(ValueError, match="target_taxon"):
-        sparse_by_stratified_target(
-            stratified_target_dataset,
-            label_col=LABEL_COLUMN,
-            target_taxon=(),
-            family_col=FAMILY_COLUMN,
-            stratified_col=SPECIES_COLUMN,
-        )
-
-
-def test_sparse_by_stratified_target_rejects_missing_targets(
-    stratified_target_dataset: pd.DataFrame,
-) -> None:
-    with pytest.raises(ValueError, match="No target samples found"):
-        sparse_by_stratified_target(
-            stratified_target_dataset,
-            label_col=LABEL_COLUMN,
-            target_taxon=("Absent species",),
-            family_col=FAMILY_COLUMN,
-            stratified_col=SPECIES_COLUMN,
-        )
-
-
-def test_sparse_by_stratified_target_rejects_missing_target_family() -> None:
-    dataset = pd.DataFrame(
-        {
-            LABEL_COLUMN: ["Target species", BACKGROUND_LABEL],
-            FAMILY_COLUMN: [None, "Other family"],
-            SPECIES_COLUMN: ["Target species", "Other species"],
-        }
-    )
-
-    with pytest.raises(ValueError, match="No target family values found"):
-        sparse_by_stratified_target(
-            dataset,
-            label_col=LABEL_COLUMN,
-            target_taxon=("Target species",),
-            family_col=FAMILY_COLUMN,
-            stratified_col=SPECIES_COLUMN,
-        )
-
-
-def test_load_dataset_returns_inaturalist_train_validation_and_two_test_splits(
+def test_load_dataset_returns_train_validation_and_merged_test_splits(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """Split first, then keep iNaturalist train/validation and two test sources."""
+    """Downsample once globally, then split train/validation/test."""
     base_columns: dict[str, list[Any]] = {
         "id": list(range(8)),
         "year": [2024] * 8,
@@ -402,7 +318,7 @@ def test_load_dataset_returns_inaturalist_train_validation_and_two_test_splits(
             "Target species",
             *["Other species"] * 2,
         ],
-        DATASETKEY_COLUMN: [INATURALIST_DATASET_KEY] * 8,
+        DATASETKEY_COLUMN: [PRIMARY_DATASET_KEY] * 8,
         URBAN_COLUMN: [False] * 8,
     }
     for feature_column in FEATURE_COLUMNS:
@@ -413,11 +329,13 @@ def test_load_dataset_returns_inaturalist_train_validation_and_two_test_splits(
         "species",
         ("Target species",),
     )
+    sampled_df = labeled_source_df.loc[[0, 1, 2, 3, 5, 6, 7]].copy()
+    sampled_df.loc[:, GRID_ID_COLUMN] = "sampled_grid"
 
     def with_rows(
         indexes: list[int],
         *,
-        dataset_key: str = INATURALIST_DATASET_KEY,
+        dataset_key: str = PRIMARY_DATASET_KEY,
         urban: bool = False,
         grid_id: str,
     ) -> pd.DataFrame:
@@ -431,12 +349,11 @@ def test_load_dataset_returns_inaturalist_train_validation_and_two_test_splits(
         [
             with_rows([0, 1], grid_id="train_grid"),
             with_rows([2, 3], grid_id="val_grid"),
-            with_rows([4], dataset_key="other-dataset-key", grid_id="dropped_grid"),
         ]
     )
     initial_test_df = pd.concat(
         [
-            with_rows([5], grid_id="test_inaturalist_grid"),
+            with_rows([5], grid_id="test_primary_grid"),
             with_rows(
                 [6, 7],
                 dataset_key="other-dataset-key",
@@ -452,14 +369,20 @@ def test_load_dataset_returns_inaturalist_train_validation_and_two_test_splits(
         keep_grid_id: bool = False,
         **kwargs: object,
     ) -> tuple[pd.DataFrame, pd.DataFrame]:
-        split_calls.append({"keep_grid_id": keep_grid_id, "kwargs": kwargs})
+        split_calls.append(
+            {
+                "index": df.index.tolist(),
+                "keep_grid_id": keep_grid_id,
+                "kwargs": kwargs,
+            }
+        )
         if len(split_calls) == 1:
             assert keep_grid_id is True
+            assert df.index.tolist() == sampled_df.index.tolist()
             return initial_train_df, initial_test_df
 
         assert keep_grid_id is False
         assert df.index.tolist() == [0, 1, 2, 3]
-        assert df[DATASETKEY_COLUMN].eq(INATURALIST_DATASET_KEY).all()
         assert GRID_ID_COLUMN in df.columns
         return df.loc[[0, 1]].copy(), df.loc[[2, 3]].copy()
 
@@ -477,11 +400,12 @@ def test_load_dataset_returns_inaturalist_train_validation_and_two_test_splits(
     ) -> pd.DataFrame:
         sparse_by_stratified_target_calls.append(
             {
+                "dataset": dataset.copy(),
                 "index": dataset.index.tolist(),
                 "kwargs": kwargs,
             }
         )
-        return dataset.copy()
+        return sampled_df.copy()
 
     monkeypatch.setattr(
         data_loader, "read_parquet_files", lambda dataset_path: source_df
@@ -502,8 +426,7 @@ def test_load_dataset_returns_inaturalist_train_validation_and_two_test_splits(
     (
         train_data,
         val_data,
-        test_inaturalist_data,
-        test_non_inaturalist_data,
+        test_data,
     ) = data_loader.load_dataset(
         "unused.parquet",
         target_level="species",
@@ -518,22 +441,23 @@ def test_load_dataset_returns_inaturalist_train_validation_and_two_test_splits(
         cast(dict[str, object], call["kwargs"])["random_state"] for call in split_calls
     ]
     assert split_random_states == [123, 123]
-    assert len(sparse_by_stratified_target_calls) == 4
-    sparse_random_states = [
-        cast(dict[str, object], call["kwargs"])["random_state"]
-        for call in sparse_by_stratified_target_calls
-    ]
-    assert sparse_random_states == [
-        123,
-        123,
-        123,
-        123,
-    ]
+    assert len(sparse_by_stratified_target_calls) == 1
+    assert sparse_by_stratified_target_calls[0]["index"] == list(range(8))
+    captured_dataset = cast(
+        pd.DataFrame,
+        sparse_by_stratified_target_calls[0]["dataset"],
+    )
+    pdt.assert_frame_equal(captured_dataset, labeled_source_df)
+    sparse_kwargs = cast(
+        dict[str, object],
+        sparse_by_stratified_target_calls[0]["kwargs"],
+    )
+    assert sparse_kwargs["random_state"] == 123
+    assert sparse_kwargs["negative_sample_ratio"] == 10
+    assert sparse_kwargs["stratified_col"] == SPECIES_COLUMN
     assert train_data.index.tolist() == [0, 1]
     assert val_data.index.tolist() == [2, 3]
-    assert test_inaturalist_data.index.tolist() == [5]
-    assert test_non_inaturalist_data.index.tolist() == [6, 7]
+    assert test_data.index.tolist() == [5, 6, 7]
     assert list(train_data.columns) == expected_output_columns
     assert list(val_data.columns) == expected_output_columns
-    assert list(test_inaturalist_data.columns) == expected_output_columns
-    assert list(test_non_inaturalist_data.columns) == expected_output_columns
+    assert list(test_data.columns) == expected_output_columns

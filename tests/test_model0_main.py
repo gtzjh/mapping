@@ -18,8 +18,7 @@ def _load_main_module(monkeypatch: pytest.MonkeyPatch) -> types.ModuleType:
     """Load main.py with fake top-level dependencies."""
     train_data = pd.DataFrame({"feature": [1], "label": ["Target species"]})
     val_data = pd.DataFrame({"feature": [2], "label": ["Target species"]})
-    test_inaturalist_data = pd.DataFrame({"feature": [3], "label": ["background"]})
-    test_non_inaturalist_data = pd.DataFrame({"feature": [4], "label": ["background"]})
+    test_data = pd.DataFrame({"feature": [3], "label": ["background"]})
     events: list[tuple[str, object]] = []
     load_kwargs: dict[str, Any] = {}
     run_kwargs: dict[str, Any] = {}
@@ -49,8 +48,7 @@ def _load_main_module(monkeypatch: pytest.MonkeyPatch) -> types.ModuleType:
         return (
             train_data,
             val_data,
-            test_inaturalist_data,
-            test_non_inaturalist_data,
+            test_data,
         )
 
     class FakeEvaluator:
@@ -96,7 +94,7 @@ def _load_main_module(monkeypatch: pytest.MonkeyPatch) -> types.ModuleType:
     return main_module
 
 
-def test_main_trains_calibrates_threshold_evaluates_four_splits_and_cleans_up(
+def test_main_trains_calibrates_threshold_evaluates_three_splits_and_cleans_up(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
@@ -112,18 +110,17 @@ def test_main_trains_calibrates_threshold_evaluates_four_splits_and_cleans_up(
     (
         train_data,
         val_data,
-        test_inaturalist_data,
-        test_non_inaturalist_data,
+        test_data,
     ) = dataframes
     load_kwargs = cast(dict[str, Any], main_module._test_load_kwargs)
     assert run_kwargs["train_data"] is train_data
     assert run_kwargs["val_data"] is val_data
-    assert "test_inaturalist_data" not in run_kwargs
-    assert "test_non_inaturalist_data" not in run_kwargs
+    assert "test_data" not in run_kwargs
     assert (tmp_path / run_kwargs["results_dir"]).resolve() == results_dir
     assert run_kwargs["y_name"] == "label"
     assert run_kwargs["positive_class"] == "Target species"
     assert load_kwargs["random_state"] == main_module.RANDOM_STATE
+    assert load_kwargs["grid_step"] == main_module.GRID_STEP
     assert run_kwargs["random_state"] == main_module.RANDOM_STATE
 
     evaluator = cast(list[Any], main_module._test_evaluator_instances)[0]
@@ -143,39 +140,34 @@ def test_main_trains_calibrates_threshold_evaluates_four_splits_and_cleans_up(
     assert [call["split_name"] for call in split_calls] == [
         "Train",
         "Validation",
-        "Test iNaturalist",
-        "Test non-iNaturalist",
+        "Test",
     ]
     assert [call["data"] for call in split_calls] == [
         train_data,
         val_data,
-        test_inaturalist_data,
-        test_non_inaturalist_data,
+        test_data,
     ]
     assert [call["prediction_csv_path"].resolve() for call in split_calls] == [
         results_dir / "train_predictions.csv",
         results_dir / "validation_predictions.csv",
-        results_dir / "test_inaturalist_predictions.csv",
-        results_dir / "test_non_inaturalist_predictions.csv",
+        results_dir / "test_predictions.csv",
     ]
     assert [call["pr_curve_path"].resolve() for call in split_calls] == [
         results_dir / "train_pr_curve.jpg",
         results_dir / "validation_pr_curve.jpg",
-        results_dir / "test_inaturalist_pr_curve.jpg",
-        results_dir / "test_non_inaturalist_pr_curve.jpg",
+        results_dir / "test_pr_curve.jpg",
     ]
     assert [call["confusion_matrix_path"].resolve() for call in split_calls] == [
         results_dir / "train_confusion_matrix.jpg",
         results_dir / "validation_confusion_matrix.jpg",
-        results_dir / "test_inaturalist_confusion_matrix.jpg",
-        results_dir / "test_non_inaturalist_confusion_matrix.jpg",
+        results_dir / "test_confusion_matrix.jpg",
     ]
     assert all(call["decision_threshold"] == 0.42 for call in split_calls)
     assert all("threshold_result" not in call for call in split_calls)
-    assert all(call["precision_at_k_values"] == (1, 3, 5, 10) for call in split_calls)
+    assert all(call["precision_at_k_values"] == (1, 3, 5) for call in split_calls)
 
     assert ("calibrate_decision_threshold", val_data) in events
     assert events[-2:] == [
-        ("evaluate_split", "Test non-iNaturalist"),
+        ("evaluate_split", "Test"),
         ("save_space", main_module._test_predictor),
     ]

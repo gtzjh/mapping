@@ -1,21 +1,21 @@
-"""组装 model0 的多分类训练集、验证集和两个测试集：
+"""组装 model0 的多分类训练集、验证集和测试集：
 
 1. 读取 GBIF_after_GEE parquet，按年份、大洲和经纬度范围筛选
 2. 根据指定的目标级别生成标签列：
    - species：目标物种→种名，其余→background
    - genus：目标属→属名，其余→background
    - family：目标科→科名，其余→background
-3. 使用空间隔离策略先划分初始训练/测试集
-4. 初始训练集仅保留 iNaturalist 记录，再划分训练/验证集
-5. 初始测试集按 iNaturalist 与非 iNaturalist 拆成两个测试集
-6. 最终输出仅保留特征列（A00-A63）和标签列，顺序为训练、验证、iNaturalist 测试、非 iNaturalist 测试
+3. 在完整标注数据集上统一下采样负样本
+4. 使用空间隔离策略先划分初始训练/测试集
+5. 初始训练集不区分数据来源，再划分训练/验证集
+6. 最终输出仅保留特征列（A00-A63）和标签列，顺序为训练、验证、测试
 """
 
 from __future__ import annotations
 
 import logging
 from pathlib import Path
-from typing import Literal, cast
+from typing import Literal
 
 import pandas as pd
 
@@ -45,12 +45,8 @@ LABEL_COLUMN = "label"
 GRID_ID_COLUMN = "grid_id"
 LATITUDE_COLUMN = "decimalLatitude"
 LONGITUDE_COLUMN = "decimalLongitude"
-DATASETKEY_COLUMN = "datasetKey"
 URBAN_COLUMN = "URBAN"
 FEATURE_COLUMNS = tuple(f"A{i:02d}" for i in range(64))
-
-# iNaturalist 在 GBIF 中的 datasetKey，用于按数据来源划分训练/测试集合。
-INATURALIST_DATASET_KEY = "50c9509d-22c7-4a22-a47d-8c48425ef4a7"
 
 # 输出列
 BASE_OUTPUT_COLUMNS = (
@@ -68,72 +64,11 @@ OUTPUT_COLUMNS = (
 
 # 目标分类级别
 TARGET_LEVEL_SPECIES = SPECIES_COLUMN  # 与 species 列同名
-TARGET_LEVEL_GENUS = GENUS_COLUMN  # 与 genus 列同名
-TARGET_LEVEL_FAMILY = FAMILY_COLUMN  # 与 family 列同名
+TARGET_LEVEL_GENUS = GENUS_COLUMN      # 与 genus 列同名
+TARGET_LEVEL_FAMILY = FAMILY_COLUMN    # 与 family 列同名
 
 # 负样本统一标签
 BACKGROUND_LABEL = "background"
-
-
-def validate(
-    dataset_path: Path | str,
-    year: list[int] | tuple[int, ...] | None,
-    continent: str | list[str] | tuple[str, ...] | set[str] | None,
-    target_level: str,
-    target_taxon: str | list[str] | tuple[str, ...],
-    bounding_box: dict[str, float | None] | None,
-) -> tuple[
-    Path,
-    tuple[int, ...] | None,
-    tuple[str, ...] | None,
-    TargetLevel,
-    tuple[str, ...],
-    dict[str, float | None] | None,
-]:
-    """整理 load_dataset 输入，避免在主流程里处理类型分支。"""
-
-    dataset_path = Path(dataset_path)
-    normalized_year = None if year is None else tuple(dict.fromkeys(year))
-
-    if target_level not in ("species", "genus", "family"):
-        raise ValueError("target_level must be 'species', 'genus', or 'family'.")
-    normalized_target_level = cast(TargetLevel, target_level)
-
-    normalized_continent = _normalize_string_values(continent)
-    normalized_target_taxon = _normalize_string_values(target_taxon)
-    if not normalized_target_taxon:
-        raise ValueError("target_taxon must specify at least one scientific name.")
-
-    # 全空 bbox 等价于不做经纬度筛选。
-    normalized_bounding_box: dict[str, float | None] | None = bounding_box
-    if bounding_box is not None and all(
-        bounding_box.get(key) is None
-        for key in ("lon_min", "lon_max", "lat_min", "lat_max")
-    ):
-        normalized_bounding_box = None
-
-    return (
-        dataset_path,
-        normalized_year,
-        normalized_continent,
-        normalized_target_level,
-        normalized_target_taxon,
-        normalized_bounding_box,
-    )
-
-
-def _normalize_string_values(
-    value: str | list[str] | tuple[str, ...] | set[str] | None,
-) -> tuple[str, ...] | None:
-    """把字符串筛选条件统一转成去重 tuple。"""
-    if value is None:
-        return None
-    seq = (
-        (value,)
-        if isinstance(value, str)
-        else (sorted(value) if isinstance(value, set) else value)
-    )
-    return tuple(dict.fromkeys(item.strip() for item in seq if item.strip()))
 
 
 def read_parquet_files(dataset_path: Path) -> pd.DataFrame:
@@ -150,25 +85,19 @@ def read_parquet_files(dataset_path: Path) -> pd.DataFrame:
         FAMILY_COLUMN,
         GENUS_COLUMN,
         SPECIES_COLUMN,
-        DATASETKEY_COLUMN,
         *FEATURE_COLUMNS,
     )
 
-    try:
-        df = pd.read_parquet(dataset_path, columns=list(required_input_columns))
-        df.set_index(INDEX_COLUMN, inplace=True)
-        return df
-    except Exception as exc:
-        raise ValueError(
-            f"Failed to read parquet files from {dataset_path}: {exc}"
-        ) from exc
+    df = pd.read_parquet(dataset_path, columns=list(required_input_columns))
+    df.set_index(INDEX_COLUMN, inplace=True)
+    return df
 
 
 def filters(
     dataset: pd.DataFrame,
     *,
-    year: tuple[int, ...] | None,
-    continent: tuple[str, ...] | None,
+    year: list[int] | tuple[int, ...] | None,
+    continent: str | list[str] | tuple[str, ...] | set[str] | None,
     bounding_box: dict[str, float | None] | None = None,
 ) -> pd.DataFrame:
     """应用年份、大洲和经纬度范围过滤条件。
@@ -186,7 +115,8 @@ def filters(
 
     # 按大洲筛选
     if continent is not None:
-        filtered = filtered.loc[filtered[CONTINENT_COLUMN].isin(continent)]
+        continent_values = (continent,) if isinstance(continent, str) else continent
+        filtered = filtered.loc[filtered[CONTINENT_COLUMN].isin(continent_values)]
 
     # 按经纬度范围筛选
     if bounding_box:
@@ -199,9 +129,6 @@ def filters(
         if (lon_max := bounding_box.get("lon_max")) is not None:
             filtered = filtered.loc[filtered[LONGITUDE_COLUMN] <= lon_max]
 
-    # 如果筛选后为空，则抛出错误
-    if filtered.empty:
-        raise ValueError("Loaded dataset is empty.")
     return filtered
 
 
@@ -238,15 +165,7 @@ def create_y_label(
         增加了 ``label`` 列且只保留训练所需列的数据框。
     """
 
-    if target_level not in (
-        TARGET_LEVEL_SPECIES,
-        TARGET_LEVEL_GENUS,
-        TARGET_LEVEL_FAMILY,
-    ):
-        raise ValueError("target_level must be 'species', 'genus', or 'family'.")
-    normalized_target_taxon = _normalize_string_values(target_taxon)
-    if not normalized_target_taxon:
-        raise ValueError("target_taxon must specify at least one scientific name.")
+    target_taxa = (target_taxon,) if isinstance(target_taxon, str) else target_taxon
 
     level_col = {
         TARGET_LEVEL_SPECIES: species_col,
@@ -257,9 +176,7 @@ def create_y_label(
     output = dataset.copy()
     output.loc[:, label_col] = background_label
 
-    target_mask = output[level_col].isin(normalized_target_taxon)
-    if not target_mask.any():
-        raise ValueError(f"No target {target_level} samples found.")
+    target_mask = output[level_col].isin(target_taxa)
 
     output.loc[target_mask, label_col] = output.loc[target_mask, level_col]
 
@@ -311,7 +228,7 @@ def sparse_by_stratified_target(
     dataset: pd.DataFrame,
     *,
     label_col: str,
-    target_taxon: tuple[str, ...],
+    target_taxon: str | list[str] | tuple[str, ...],
     family_col: str,
     stratified_col: str,
     negative_sample_ratio: int = 10,
@@ -331,41 +248,18 @@ def sparse_by_stratified_target(
         target_taxon: 目标分类名称，用于从 label_col 中识别目标样本。
         family_col: 科名列名，用于推断目标科并保留同科非目标样本。
         stratified_col: 传给 Sampler.stratified_subsample 的分层列名。
-        negative_sample_ratio: 负样本采样目标倍数，必须是正整数，不能是 bool。
+        negative_sample_ratio: 负样本采样目标倍数。
         exclude_target_family: 是否从采样候选中排除并完整保留同科非目标样本。
         random_state: 传给 Sampler.stratified_subsample 的随机种子。
 
     Returns:
         目标样本、可完整保留的负样本和分层下采样负样本合并后的数据框副本。
 
-    Raises:
-        ValueError: 当采样倍数、必要列、目标分类或目标科无法满足采样前提时抛出。
     """
 
-    if (
-        isinstance(negative_sample_ratio, bool)
-        or not isinstance(negative_sample_ratio, int)
-        or negative_sample_ratio < 1
-    ):
-        raise ValueError("negative_sample_ratio must be a positive integer.")
+    target_taxa = (target_taxon,) if isinstance(target_taxon, str) else target_taxon
 
-    missing_columns = [
-        column
-        for column in (label_col, family_col, stratified_col)
-        if column not in dataset.columns
-    ]
-    if missing_columns:
-        raise ValueError(
-            f"dataset is missing required columns: {', '.join(missing_columns)}"
-        )
-
-    normalized_target_taxon = _normalize_string_values(target_taxon)
-    if not normalized_target_taxon:
-        raise ValueError("target_taxon must specify at least one scientific name.")
-
-    target_mask = dataset[label_col].isin(normalized_target_taxon)
-    if not target_mask.any():
-        raise ValueError("No target samples found.")
+    target_mask = dataset[label_col].isin(target_taxa)
 
     target_records = dataset.loc[target_mask]
     negative_records = dataset.loc[~target_mask]
@@ -376,8 +270,6 @@ def sparse_by_stratified_target(
 
     if exclude_target_family:
         target_families = pd.Index(target_records[family_col].dropna().unique())
-        if target_families.empty:
-            raise ValueError("No target family values found.")
 
         same_family_mask = negative_records[family_col].isin(target_families)
         preserved_negatives = negative_records.loc[same_family_mask]
@@ -428,46 +320,29 @@ def load_dataset(
     pd.DataFrame,
     pd.DataFrame,
     pd.DataFrame,
-    pd.DataFrame,
 ]:
     """加载并组装 model0 训练数据。
 
     Args:
-        dataset_path: parquet 数据目录或文件路径。
-        year: 可选年份筛选。
-        continent: 可选大洲筛选。
-        bounding_box: 可选经纬度范围筛选。
+        dataset_path: parquet 数据目录或文件路径，支持 ``Path`` 或字符串。
+        year: 可选年份筛选，支持整数列表、整数元组或 ``None``。
+        continent: 可选大洲筛选，支持字符串、字符串列表、字符串元组、字符串集合或
+            ``None``。
+        bounding_box: 可选经纬度范围筛选，支持包含 ``lon_min``、``lon_max``、
+            ``lat_min``、``lat_max`` 的字典或 ``None``。
         target_level: 标签粒度，必须显式指定为 ``species``、``genus`` 或 ``family``。
         target_taxon: 目标学名，支持单个字符串、字符串列表或字符串元组。
         negative_keep_records_per_grid: 保留给稀疏化逻辑的每网格负样本上限，
             当前 load_dataset 主流程不启用该参数。
-        negative_sample_ratio: 训练集非同科负样本的采样倍数，目标数量为
+        negative_sample_ratio: 完整标注数据集中非同科负样本的采样倍数，目标数量为
             目标样本数乘以该正整数，默认为 10。
-        negative_stratified_col: 训练集负样本分层下采样使用的列名，默认按物种列分层。
+        negative_stratified_col: 完整标注数据集负样本分层下采样使用的列名，默认按物种列分层。
         grid_step: 空间划分时使用的方形经纬度网格边长，默认为 0.1 度。
         random_state: 传给空间切分和负样本下采样流程的随机种子，默认为 42。
 
     Returns:
-        训练集、验证集、iNaturalist 测试集和非 iNaturalist 测试集，均仅保留特征列
-        与 ``label`` 列。
+        训练集、验证集和测试集，均仅保留特征列与 ``label`` 列。
     """
-
-    # 校验输入
-    (
-        dataset_path,
-        year,
-        continent,
-        target_level,
-        target_taxon,
-        bounding_box,
-    ) = validate(
-        dataset_path=dataset_path,
-        year=year,
-        continent=continent,
-        target_level=target_level,
-        target_taxon=target_taxon,
-        bounding_box=bounding_box,
-    )
 
     # 读取 parquet 数据。
     dataset = read_parquet_files(dataset_path)
@@ -487,6 +362,17 @@ def load_dataset(
         target_taxon,
     )
 
+    # 完整数据先进行目标倍数分层负样本下采样，再划分训练、验证和测试集。
+    dataset = sparse_by_stratified_target(
+        dataset,
+        label_col=LABEL_COLUMN,
+        target_taxon=target_taxon,
+        family_col=FAMILY_COLUMN,
+        stratified_col=negative_stratified_col,
+        negative_sample_ratio=negative_sample_ratio,
+        random_state=random_state,
+    )
+
     # 划分空间上隔离的初始训练和测试集
     train_df, test_df = train_test_spatialsplit(
         df=dataset,
@@ -502,22 +388,7 @@ def load_dataset(
         random_state=random_state,
     )
 
-    # 训练和验证只使用初始训练集中的 iNaturalist 数据。
-    train_df = train_df.loc[
-        train_df[DATASETKEY_COLUMN] == INATURALIST_DATASET_KEY
-    ].copy()
-    if train_df.empty:
-        raise ValueError("Initial training split contains no iNaturalist records.")
-
-    # 初始测试集按数据来源拆成两个最终测试集。
-    test_inaturalist_df = test_df.loc[
-        test_df[DATASETKEY_COLUMN] == INATURALIST_DATASET_KEY
-    ].copy()
-    test_non_inaturalist_df = test_df.loc[
-        test_df[DATASETKEY_COLUMN] != INATURALIST_DATASET_KEY
-    ].copy()
-
-    # 在训练集的基础上，划分空间上隔离的训练和验证集
+    # 在初始训练集的基础上，划分空间上隔离的训练和验证集，不按数据来源过滤。
     train_df, val_df = train_test_spatialsplit(
         df=train_df,
         lon_col=LONGITUDE_COLUMN,
@@ -531,50 +402,6 @@ def load_dataset(
         random_state=random_state,
     )
 
-    # 训练集进行目标倍数分层负样本下采样
-    train_df = sparse_by_stratified_target(
-        train_df,
-        label_col=LABEL_COLUMN,
-        target_taxon=target_taxon,
-        family_col=FAMILY_COLUMN,
-        stratified_col=negative_stratified_col,
-        negative_sample_ratio=negative_sample_ratio,
-        random_state=random_state,
-    )
-
-    # 训练集进行目标倍数分层负样本下采样
-    val_df = sparse_by_stratified_target(
-        val_df,
-        label_col=LABEL_COLUMN,
-        target_taxon=target_taxon,
-        family_col=FAMILY_COLUMN,
-        stratified_col=negative_stratified_col,
-        negative_sample_ratio=negative_sample_ratio,
-        random_state=random_state,
-    )
-
-    # 训练集进行目标倍数分层负样本下采样
-    test_inaturalist_df = sparse_by_stratified_target(
-        test_inaturalist_df,
-        label_col=LABEL_COLUMN,
-        target_taxon=target_taxon,
-        family_col=FAMILY_COLUMN,
-        stratified_col=negative_stratified_col,
-        negative_sample_ratio=negative_sample_ratio,
-        random_state=random_state,
-    )
-
-    # 训练集进行目标倍数分层负样本下采样
-    test_non_inaturalist_df = sparse_by_stratified_target(
-        test_non_inaturalist_df,
-        label_col=LABEL_COLUMN,
-        target_taxon=target_taxon,
-        family_col=FAMILY_COLUMN,
-        stratified_col=negative_stratified_col,
-        negative_sample_ratio=negative_sample_ratio,
-        random_state=random_state,
-    )
-
     # 描述性统计
     logger.info("Training set:")
     log_description(dataset=train_df)
@@ -582,18 +409,14 @@ def load_dataset(
     logger.info("Validation set:")
     log_description(dataset=val_df)
 
-    logger.info("Test iNaturalist set:")
-    log_description(dataset=test_inaturalist_df)
-
-    logger.info("Test non-iNaturalist set:")
-    log_description(dataset=test_non_inaturalist_df)
+    logger.info("Test set:")
+    log_description(dataset=test_df)
 
     # 只保留 FEATURE_COLUMNS + LABEL_COLUMN
     return (
         train_df.loc[:, [*FEATURE_COLUMNS, LABEL_COLUMN]],
         val_df.sort_index().loc[:, [*FEATURE_COLUMNS, LABEL_COLUMN]],
-        test_inaturalist_df.sort_index().loc[:, [*FEATURE_COLUMNS, LABEL_COLUMN]],
-        test_non_inaturalist_df.sort_index().loc[:, [*FEATURE_COLUMNS, LABEL_COLUMN]],
+        test_df.sort_index().loc[:, [*FEATURE_COLUMNS, LABEL_COLUMN]],
     )
 
 

@@ -57,9 +57,6 @@ def run_autogluon(
 
     x_list = [column for column in train_data.columns if column != y_name]
 
-    results_dir = results_dir / "autogluon"
-    results_dir.mkdir(parents=True, exist_ok=True)
-
     try:
         data_train = train_data[[*x_list, y_name]].copy()
         data_val = val_data[[*x_list, y_name]].copy()
@@ -79,7 +76,7 @@ def run_autogluon(
             eval_metric=eval_metric,  # 将会按照 positive_class 或 AutoGluon 默认正类计算 eval_metric
             sample_weight="balance_weight",
             weight_evaluation=False,
-            path=str(results_dir),
+            path=results_dir / "autogluon",
             verbosity=1,
             positive_class=positive_class,
             learner_kwargs={"random_state": random_state},
@@ -87,7 +84,6 @@ def run_autogluon(
             data_train,
             tuning_data=data_val,
             presets=presets,
-            # presets="good_quality",
             num_cpus=num_cpus,
             time_limit=time_limit,
             keep_only_best=False,
