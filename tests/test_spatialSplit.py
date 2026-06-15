@@ -809,6 +809,34 @@ def test_group_folds_region_aware_warns_when_region_has_too_few_grids(
     assert set(assignment["_spatial_fold"]) == {0, 1, 2}
 
 
+def test_group_folds_region_aware_drops_unmatched_grids_with_warning(
+    tmp_path: Path,
+) -> None:
+    """Drop region-aware fold rows whose grid centroid has no region match."""
+    region_path = _write_regions(
+        tmp_path, [("Region_A", _rectangle_polygon(0, 0, 10, 10))]
+    )
+    df = pd.DataFrame(
+        {
+            "lon": [1.2, 2.2, 30.2],
+            "lat": [1.2, 1.2, 1.2],
+            "label": ["a", "b", "a"],
+        },
+        index=["matched_a", "matched_b", "unmatched"],
+    )
+
+    with pytest.warns(UserWarning, match="unmatched"):
+        assignment = _group_folds(
+            df,
+            n_splits=2,
+            region_path=region_path,
+            region_col="region",
+        )
+
+    assert assignment.index.tolist() == ["matched_a", "matched_b"]
+    assert set(assignment["_spatial_fold"]) == {0, 1}
+
+
 @pytest.mark.parametrize(
     ("column", "value", "expected_message"),
     [
@@ -1362,6 +1390,33 @@ def test_projected_crs_split_uses_meter_grid_and_region_assignment(
     )
     assert set(combined["grid_id"]) == set(expected_grid_ids)
     assert set(train_df["grid_id"]).isdisjoint(test_df["grid_id"])
+
+
+def test_group_folds_projected_crs_uses_projected_grid_coordinates() -> None:
+    """Use projected CRS coordinates when assigning spatial fold groups."""
+    df = pd.DataFrame(
+        {
+            "lon": [0.0, 0.02, 10.0, 10.02],
+            "lat": [50.0, 50.0, 50.0, 50.0],
+            "label": ["a", "b", "a", "b"],
+        }
+    )
+    projected = _project_points(df[["lon", "lat"]], crs=3035)
+    grid_keys = (
+        (projected["x"] / 10_000).map(math.floor).astype(str)
+        + "_"
+        + (projected["y"] / 10_000).map(math.floor).astype(str)
+    )
+
+    assignment = _group_folds(df, grid_size=10_000, crs=3035, n_splits=2)
+    fold_counts_per_grid = (
+        pd.DataFrame({"grid": grid_keys, "fold": assignment["_spatial_fold"]})
+        .groupby("grid")["fold"]
+        .nunique()
+    )
+
+    assert set(assignment["_spatial_fold"]) == {0, 1}
+    assert fold_counts_per_grid.max() == 1
 
 
 def test_projected_coordinate_helper_preserves_non_default_index_alignment(
