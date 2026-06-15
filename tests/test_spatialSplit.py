@@ -125,6 +125,25 @@ def _split(
     return SpatialSplitter(grid_size=grid_size, crs=crs).split(df, **kwargs)
 
 
+def _group_folds(
+    df: pd.DataFrame,
+    *,
+    grid_size: float = 1.0,
+    crs: int | None = None,
+    **overrides: object,
+) -> pd.DataFrame:
+    """Call SpatialSplitter.group_folds with concise defaults."""
+    kwargs = {
+        "lon_col": "lon",
+        "lat_col": "lat",
+        "n_splits": 4,
+        "label_col": "label",
+        "random_state": 42,
+    }
+    kwargs.update(overrides)
+    return SpatialSplitter(grid_size=grid_size, crs=crs).group_folds(df, **kwargs)
+
+
 def _config(
     df: pd.DataFrame,
     region_path: Path,
@@ -235,6 +254,94 @@ def test_spatial_split_method_exposes_per_split_options() -> None:
     assert signature.parameters["label_col"].default is None
     assert signature.parameters["keep_grid_id"].default is False
     assert signature.parameters["buffer_distance"].default is None
+
+
+def test_group_folds_method_exposes_fold_options() -> None:
+    """Expose spatial fold assignment options without changing split options."""
+    signature = inspect.signature(SpatialSplitter.group_folds)
+    assert list(signature.parameters) == [
+        "self",
+        "df",
+        "lon_col",
+        "lat_col",
+        "n_splits",
+        "label_col",
+        "random_state",
+        "drop_na_coords",
+        "region_path",
+        "region_col",
+        "region_simplify_tolerance",
+    ]
+    assert signature.parameters["random_state"].default == 42
+    assert signature.parameters["drop_na_coords"].default is True
+    assert signature.parameters["region_path"].default is None
+    assert signature.parameters["region_col"].default is None
+    assert signature.parameters["region_simplify_tolerance"].default is None
+
+
+def test_group_folds_returns_lightweight_assignment_dataframe() -> None:
+    """Return only original row index and integer spatial fold assignments."""
+    df = pd.DataFrame(
+        {
+            "lon": [0.2, 1.2, 2.2, 3.2],
+            "lat": [1.2, 1.2, 1.2, 1.2],
+            "label": ["a", "b", "a", "b"],
+            "feature": [10, 11, 12, 13],
+        },
+        index=["row_0", "row_1", "row_2", "row_3"],
+    )
+
+    assignment = _group_folds(df, n_splits=2)
+
+    assert list(assignment.columns) == ["_spatial_fold"]
+    assert assignment.index.tolist() == df.index.tolist()
+    assert set(assignment["_spatial_fold"]) == {0, 1}
+    assert pd.api.types.is_integer_dtype(assignment["_spatial_fold"])
+    assert "feature" not in assignment.columns
+
+
+def test_group_folds_keeps_each_grid_in_one_fold_and_balances_grid_counts() -> None:
+    """Assign each grid atomically and balance fold grid counts."""
+    df = pd.DataFrame(
+        {
+            "lon": [0.2, 0.8, 1.2, 2.2, 3.2, 4.2, 5.2, 6.2, 7.2],
+            "lat": [1.2] * 9,
+            "label": ["a", "a", "b", "a", "b", "a", "b", "a", "b"],
+        }
+    )
+
+    assignment = _group_folds(df, n_splits=4)
+    combined = df.join(assignment)
+    grid_keys = pd.Series(
+        [
+            "180_91",
+            "180_91",
+            "181_91",
+            "182_91",
+            "183_91",
+            "184_91",
+            "185_91",
+            "186_91",
+            "187_91",
+        ],
+        index=df.index,
+    )
+
+    fold_counts_by_grid = (
+        pd.DataFrame({"grid": grid_keys, "fold": combined["_spatial_fold"]})
+        .drop_duplicates()
+        .groupby("fold")["grid"]
+        .nunique()
+    )
+    fold_counts_per_grid = (
+        pd.DataFrame({"grid": grid_keys, "fold": combined["_spatial_fold"]})
+        .groupby("grid")["fold"]
+        .nunique()
+    )
+
+    assert set(assignment["_spatial_fold"]) == set(range(4))
+    assert fold_counts_per_grid.max() == 1
+    assert fold_counts_by_grid.max() - fold_counts_by_grid.min() <= 1
 
 
 @pytest.mark.parametrize(
