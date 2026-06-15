@@ -738,6 +738,77 @@ def test_group_folds_warns_when_class_cannot_cover_every_fold() -> None:
     assert set(assignment["_spatial_fold"]) == {0, 1, 2}
 
 
+def test_group_folds_rejects_partial_region_arguments(
+    two_region_path: Path,
+) -> None:
+    """Require region_path and region_col to be provided together."""
+    df = pd.DataFrame(
+        {
+            "lon": [0.2, 1.2, 2.2, 3.2],
+            "lat": [1.2, 1.2, 1.2, 1.2],
+            "label": ["a", "b", "a", "b"],
+        }
+    )
+
+    with pytest.raises(ValidationError, match="provided together"):
+        _group_folds(df, n_splits=2, region_path=two_region_path)
+    with pytest.raises(ValidationError, match="provided together"):
+        _group_folds(df, n_splits=2, region_col="region")
+
+
+def test_group_folds_region_aware_balances_each_region_across_global_folds(
+    two_region_path: Path,
+) -> None:
+    """Distribute grids from each matched region into the same global fold IDs."""
+    df = pd.DataFrame(
+        {
+            "lon": [0.2, 1.2, 2.2, 10.2, 11.2, 12.2],
+            "lat": [1.2] * 6,
+            "label": ["a", "b", "a", "a", "b", "a"],
+        }
+    )
+
+    assignment = _group_folds(
+        df,
+        n_splits=3,
+        region_path=two_region_path,
+        region_col="region",
+    )
+    combined = df.join(assignment)
+    matched_region = combined["lon"].map(
+        lambda lon: "Region_A" if lon < 10 else "Region_B"
+    )
+    regions_by_fold = combined.assign(matched_region=matched_region).groupby(
+        "_spatial_fold"
+    )["matched_region"].agg(set)
+
+    assert set(assignment["_spatial_fold"]) == {0, 1, 2}
+    assert regions_by_fold.map(lambda regions: regions == {"Region_A", "Region_B"}).all()
+
+
+def test_group_folds_region_aware_warns_when_region_has_too_few_grids(
+    two_region_path: Path,
+) -> None:
+    """Warn when a region cannot contribute grids to every fold."""
+    df = pd.DataFrame(
+        {
+            "lon": [0.2, 10.2, 11.2, 12.2],
+            "lat": [1.2, 1.2, 1.2, 1.2],
+            "label": ["a", "a", "b", "a"],
+        }
+    )
+
+    with pytest.warns(UserWarning, match="fewer than n_splits"):
+        assignment = _group_folds(
+            df,
+            n_splits=3,
+            region_path=two_region_path,
+            region_col="region",
+        )
+
+    assert set(assignment["_spatial_fold"]) == {0, 1, 2}
+
+
 @pytest.mark.parametrize(
     ("column", "value", "expected_message"),
     [
