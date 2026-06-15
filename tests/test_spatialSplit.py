@@ -7,14 +7,17 @@ import warnings
 from pathlib import Path
 from typing import cast
 
+import duckdb
 import pandas as pd
 import pytest
 from pydantic import ValidationError
 
-import model0.utils as spatialsplit
 import model0.utils.spatialSplit as split_module
-from model0.utils import train_test_spatialsplit
-from model0.utils.spatialSplit import _assign_region_by_grid_centroid_duckdb
+from model0.utils.spatialSplit import (
+    SpatialSplitter,
+    _add_projected_grid_coordinates_duckdb,
+    _assign_region_by_grid_centroid_duckdb,
+)
 
 
 def _rectangle_polygon(
@@ -104,44 +107,48 @@ def many_grid_df() -> pd.DataFrame:
 def _split(
     df: pd.DataFrame,
     region_path: Path,
+    *,
+    grid_size: float = 1.0,
+    crs: int | None = None,
     **overrides: object,
 ) -> tuple[pd.DataFrame, pd.DataFrame]:
-    """Call the splitter with defaults that keep tests concise."""
+    """Call SpatialSplitter with defaults that keep tests concise."""
     kwargs = {
         "lon_col": "lon",
         "lat_col": "lat",
         "region_path": region_path,
         "region_col": "region",
-        "lon_step": 1.0,
-        "lat_step": 1.0,
         "test_size": 0.4,
         "random_state": 42,
     }
     kwargs.update(overrides)
-    return train_test_spatialsplit(df, **kwargs)
+    return SpatialSplitter(grid_size=grid_size, crs=crs).split(df, **kwargs)
 
 
 def _config(
     df: pd.DataFrame,
     region_path: Path,
     *,
+    grid_size: float = 1.0,
+    crs: int | None = None,
     lon_col: str = "lon",
     lat_col: str = "lat",
     region_col: str = "region",
-    lon_step: float = 1.0,
-    lat_step: float = 1.0,
     test_size: int | float = 0.4,
     random_state: int = 42,
 ) -> split_module._SpatialSplitConfig:
     """Build a validated split config with the same defaults as _split."""
+    splitter = SpatialSplitter(grid_size=grid_size, crs=crs)
     return split_module._SpatialSplitConfig(
         df=df,
         lon_col=lon_col,
         lat_col=lat_col,
         region_path=region_path,
         region_col=region_col,
-        lon_step=lon_step,
-        lat_step=lat_step,
+        grid_size=splitter.grid_size,
+        crs=splitter.crs,
+        x_origin=splitter.x_origin,
+        y_origin=splitter.y_origin,
         test_size=test_size,
         random_state=random_state,
     )
@@ -155,15 +162,47 @@ def _combined(train_df: pd.DataFrame, test_df: pd.DataFrame) -> pd.DataFrame:
 def _grid_keys(
     df: pd.DataFrame,
     *,
-    lon_origin: float = -180.0,
-    lat_origin: float = -90.0,
-    lon_step: float = 1.0,
-    lat_step: float = 1.0,
+    x_origin: float = -180.0,
+    y_origin: float = -90.0,
+    grid_size: float = 1.0,
 ) -> set[str]:
-    """Compute expected grid keys from public lon/lat output columns."""
-    lon_bins = ((df["lon"] - lon_origin) / lon_step).map(math.floor).astype(str)
-    lat_bins = ((df["lat"] - lat_origin) / lat_step).map(math.floor).astype(str)
-    return set(lon_bins + "_" + lat_bins)
+    """Compute expected lon/lat grid keys from public lon/lat output columns."""
+    x_bins = ((df["lon"] - x_origin) / grid_size).map(math.floor).astype(str)
+    y_bins = ((df["lat"] - y_origin) / grid_size).map(math.floor).astype(str)
+    return set(x_bins + "_" + y_bins)
+
+
+def _project_points(points: pd.DataFrame, crs: int) -> pd.DataFrame:
+    """Return projected x/y coordinates for lon/lat points using DuckDB spatial."""
+    con = duckdb.connect(database=":memory:")
+    try:
+        split_module._load_duckdb_spatial(con)
+        con.register("points", points)
+        return con.execute(
+            """
+            SELECT
+                ST_X(
+                    ST_Transform(
+                        ST_Point(lon, lat),
+                        'EPSG:4326',
+                        ?,
+                        true
+                    )
+                ) AS x,
+                ST_Y(
+                    ST_Transform(
+                        ST_Point(lon, lat),
+                        'EPSG:4326',
+                        ?,
+                        true
+                    )
+                ) AS y
+            FROM points
+            """,
+            [f"EPSG:{crs}", f"EPSG:{crs}"],
+        ).fetchdf()
+    finally:
+        con.close()
 
 
 def _assert_core_split_invariants(
@@ -175,33 +214,27 @@ def _assert_core_split_invariants(
     assert _grid_keys(train_df).isdisjoint(_grid_keys(test_df))
 
 
-def test_public_api_hides_internal_configuration() -> None:
-    """Expose only user-facing split parameters at the package boundary."""
-    signature = inspect.signature(train_test_spatialsplit)
-    hidden_parameters = {
-        "index_col",
-        "lon_origin",
-        "lat_origin",
-        "group_col",
-        "assigned_region_col",
-    }
-    assert hidden_parameters.isdisjoint(signature.parameters)
-    assert "train_test_spatialsplit" in spatialsplit.__all__
-    assert not hasattr(spatialsplit, "SpatialSplitConfig")
+def test_public_api_exposes_spatial_splitter_only() -> None:
+    """Expose the reusable splitter and remove the old one-shot function."""
+    assert hasattr(split_module, "SpatialSplitter")
+    assert not hasattr(split_module, "train_test_spatialsplit")
 
 
-def test_public_api_exposes_label_col() -> None:
-    """Expose optional label coverage checking at the package boundary."""
-    signature = inspect.signature(train_test_spatialsplit)
-    assert "label_col" in signature.parameters
+def test_spatial_splitter_constructor_owns_grid_definition() -> None:
+    """Keep reusable grid settings on the splitter constructor."""
+    signature = inspect.signature(SpatialSplitter)
+    assert list(signature.parameters) == ["grid_size", "crs"]
+    assert signature.parameters["crs"].default is None
+
+
+def test_spatial_split_method_exposes_per_split_options() -> None:
+    """Expose split-specific options on SpatialSplitter.split."""
+    signature = inspect.signature(SpatialSplitter.split)
+    assert "grid_size" not in signature.parameters
+    assert "crs" not in signature.parameters
     assert signature.parameters["label_col"].default is None
-
-
-def test_public_api_exposes_keep_grid_id() -> None:
-    """Expose optional grid ID output at the package boundary."""
-    signature = inspect.signature(train_test_spatialsplit)
-    assert "keep_grid_id" in signature.parameters
     assert signature.parameters["keep_grid_id"].default is False
+    assert signature.parameters["buffer_distance"].default is None
 
 
 @pytest.mark.parametrize(
@@ -302,12 +335,14 @@ def test_rejects_user_grid_id_column_when_grid_id_output_enabled(
     "reserved_name",
     [
         "_spatialsplit_internal_id",
-        "_spatialsplit_lon_bin",
-        "_spatialsplit_lat_bin",
+        "_spatialsplit_x",
+        "_spatialsplit_y",
+        "_spatialsplit_x_bin",
+        "_spatialsplit_y_bin",
         "_spatialsplit_group",
         "_spatialsplit_region",
-        "_spatialsplit_center_lon",
-        "_spatialsplit_center_lat",
+        "_spatialsplit_center_x",
+        "_spatialsplit_center_y",
     ],
 )
 def test_rejects_input_columns_that_use_internal_reserved_names(
@@ -333,23 +368,67 @@ def test_rejects_invalid_test_size(
 
 
 @pytest.mark.parametrize(
-    ("field", "value"),
-    [
-        ("lon_step", math.nan),
-        ("lon_step", math.inf),
-        ("lat_step", math.nan),
-        ("lat_step", math.inf),
-    ],
+    "buffer_distance",
+    [0, -1, math.nan, math.inf, -math.inf, "10", True],
 )
-def test_rejects_non_finite_grid_parameters(
+def test_rejects_invalid_buffer_distance(
     many_grid_df: pd.DataFrame,
     two_region_path: Path,
-    field: str,
-    value: float,
+    buffer_distance: object,
 ) -> None:
-    """Raise a validation error when grid settings are NaN or infinite."""
-    with pytest.raises(ValidationError, match=field):
-        _split(many_grid_df, two_region_path, **{field: value})
+    """Raise a validation error when buffer_distance is invalid."""
+    with pytest.raises(ValidationError, match="buffer_distance"):
+        _split(
+            many_grid_df,
+            two_region_path,
+            buffer_distance=cast(float, buffer_distance),
+        )
+
+
+@pytest.mark.parametrize("grid_size", [0, -1, math.nan, math.inf, "1.0", True])
+def test_rejects_invalid_grid_size(grid_size: object) -> None:
+    """Raise a validation error when grid_size is invalid."""
+    with pytest.raises(ValidationError, match="grid_size"):
+        SpatialSplitter(grid_size=cast(float, grid_size))
+
+
+@pytest.mark.parametrize("crs", ["EPSG:3035", 3035.0, True, 0, -1])
+def test_rejects_invalid_crs(crs: object) -> None:
+    """Accept only positive integer WKID CRS values or None."""
+    with pytest.raises(ValidationError, match="crs"):
+        SpatialSplitter(grid_size=1.0, crs=cast(int, crs))
+
+
+def test_accepts_lonlat_and_projected_grid_configurations() -> None:
+    """Accept lon/lat degree grids and integer projected CRS grids."""
+    lonlat = SpatialSplitter(grid_size=0.1)
+    projected = SpatialSplitter(grid_size=10_000, crs=3035)
+
+    assert lonlat.grid_size == 0.1
+    assert lonlat.crs is None
+    assert lonlat.x_origin == -180.0
+    assert lonlat.y_origin == -90.0
+    assert projected.grid_size == 10_000
+    assert projected.crs == 3035
+    assert projected.x_origin == 0.0
+    assert projected.y_origin == 0.0
+
+
+def test_constructor_accepts_integer_grid_size() -> None:
+    """Allow integer grid sizes by normalizing them to float."""
+    splitter = SpatialSplitter(grid_size=1)
+    assert splitter.grid_size == 1.0
+
+
+@pytest.mark.parametrize("hidden_parameter", ["lon_step", "lat_step"])
+def test_rejects_old_grid_step_keywords(
+    many_grid_df: pd.DataFrame,
+    two_region_path: Path,
+    hidden_parameter: str,
+) -> None:
+    """Reject old per-call grid step parameters as unexpected keywords."""
+    with pytest.raises(TypeError, match=hidden_parameter):
+        _split(many_grid_df, two_region_path, **{hidden_parameter: 1.0})
 
 
 @pytest.mark.parametrize("test_size", [0.2, 1, 3])
@@ -546,6 +625,176 @@ def test_grid_boundary_points_follow_floor_rule(tmp_path: Path) -> None:
     assert set(train_df.index).isdisjoint(test_df.index)
 
 
+def test_buffer_distance_filters_only_test_grid_edges(tmp_path: Path) -> None:
+    """Remove only test rows that are strictly inside the edge buffer."""
+    region_path = _write_regions(
+        tmp_path,
+        [("Region_A", _rectangle_polygon(0, 0, 4, 1))],
+    )
+    df = pd.DataFrame(
+        {
+            "sample_id": [
+                "train-left-edge",
+                "test-left-edge",
+                "test-exact-buffer",
+                "test-interior",
+            ],
+            "lon": [0.05, 1.05, 1.10, 1.50],
+            "lat": [0.50, 0.50, 0.50, 0.50],
+        }
+    )
+
+    with pytest.warns(UserWarning, match="Dropped 1 test rows"):
+        train_df, test_df = SpatialSplitter(grid_size=1.0).split(
+            df,
+            lon_col="lon",
+            lat_col="lat",
+            region_path=region_path,
+            region_col="region",
+            test_size=1,
+            random_state=42,
+            buffer_distance=0.10,
+            keep_grid_id=True,
+        )
+
+    assert "train-left-edge" in set(train_df["sample_id"])
+    assert set(test_df["sample_id"]) == {"test-exact-buffer", "test-interior"}
+    assert set(test_df["grid_id"]) == {"181_90"}
+
+
+def test_buffer_distance_filters_all_four_edges_without_adjacency_checks(
+    tmp_path: Path,
+) -> None:
+    """Filter edge rows from every test grid without inspecting neighboring grids."""
+    region_path = _write_regions(
+        tmp_path,
+        [("Region_A", _rectangle_polygon(0, 0, 5, 5))],
+    )
+    df = pd.DataFrame(
+        {
+            "sample_id": [
+                "train-grid",
+                "left-edge",
+                "right-edge",
+                "bottom-edge",
+                "top-edge",
+                "center",
+                "isolated-test-left-edge",
+                "isolated-test-center",
+            ],
+            "lon": [0.50, 1.05, 1.95, 1.50, 1.50, 1.50, 4.05, 4.50],
+            "lat": [0.50, 1.50, 1.50, 1.05, 1.95, 1.50, 4.50, 4.50],
+        }
+    )
+
+    with pytest.warns(UserWarning, match="Dropped 5 test rows"):
+        train_df, test_df = SpatialSplitter(grid_size=1.0).split(
+            df,
+            lon_col="lon",
+            lat_col="lat",
+            region_path=region_path,
+            region_col="region",
+            test_size=2,
+            random_state=42,
+            buffer_distance=0.10,
+        )
+
+    assert "train-grid" in set(train_df["sample_id"])
+    assert set(test_df["sample_id"]) == {"center", "isolated-test-center"}
+
+
+def test_buffer_distance_warns_when_at_least_half_grid_size(tmp_path: Path) -> None:
+    """Warn and continue when buffer_distance can erase the grid interior."""
+    region_path = _write_regions(
+        tmp_path,
+        [("Region_A", _rectangle_polygon(0, 0, 3, 1))],
+    )
+    df = pd.DataFrame(
+        {
+            "lon": [0.50, 1.49, 1.50, 1.51],
+            "lat": [0.50, 0.50, 0.50, 0.50],
+        }
+    )
+
+    with pytest.warns(UserWarning, match="half the grid size"):
+        train_df, test_df = SpatialSplitter(grid_size=1.0).split(
+            df,
+            lon_col="lon",
+            lat_col="lat",
+            region_path=region_path,
+            region_col="region",
+            test_size=1,
+            random_state=42,
+            buffer_distance=0.50,
+        )
+
+    assert not train_df.empty
+    assert not test_df.empty
+    assert set(test_df["lon"]) == {1.50}
+
+
+def test_buffer_distance_raises_when_all_test_rows_are_filtered(
+    tmp_path: Path,
+) -> None:
+    """Raise the final empty-test error if edge filtering removes every test row."""
+    region_path = _write_regions(
+        tmp_path,
+        [("Region_A", _rectangle_polygon(0, 0, 3, 1))],
+    )
+    df = pd.DataFrame(
+        {
+            "lon": [0.50, 1.05],
+            "lat": [0.50, 0.50],
+        }
+    )
+
+    with pytest.warns(UserWarning, match="Dropped 1 test rows"):
+        with pytest.raises(ValueError, match="test_df=0"):
+            SpatialSplitter(grid_size=1.0).split(
+                df,
+                lon_col="lon",
+                lat_col="lat",
+                region_path=region_path,
+                region_col="region",
+                test_size=1,
+                random_state=42,
+                buffer_distance=0.10,
+            )
+
+
+def test_buffer_distance_emits_no_drop_warning_when_no_rows_filtered(
+    tmp_path: Path,
+) -> None:
+    """Do not emit a drop-count warning when filtering removes no test rows."""
+    region_path = _write_regions(
+        tmp_path,
+        [("Region_A", _rectangle_polygon(0, 0, 3, 1))],
+    )
+    df = pd.DataFrame(
+        {
+            "lon": [0.50, 1.50],
+            "lat": [0.50, 0.50],
+        }
+    )
+
+    with warnings.catch_warnings(record=True) as caught:
+        warnings.simplefilter("always")
+        train_df, test_df = SpatialSplitter(grid_size=1.0).split(
+            df,
+            lon_col="lon",
+            lat_col="lat",
+            region_path=region_path,
+            region_col="region",
+            test_size=1,
+            random_state=42,
+            buffer_distance=0.10,
+        )
+
+    assert not train_df.empty
+    assert not test_df.empty
+    assert not any("Dropped" in str(warning.message) for warning in caught)
+
+
 def test_lon_lat_max_values_are_clamped_to_last_valid_grid(tmp_path: Path) -> None:
     """Clamp lon=180 and lat=90 to the last valid spatial grid."""
     region_path = _write_regions(
@@ -553,18 +802,41 @@ def test_lon_lat_max_values_are_clamped_to_last_valid_grid(tmp_path: Path) -> No
         [("World", _rectangle_polygon(-180, -90, 180, 90))],
     )
     df = pd.DataFrame({"lon": [178.9, 179.9, 180.0], "lat": [88.9, 89.9, 90.0]})
-    train_df, test_df = train_test_spatialsplit(
+    train_df, test_df = SpatialSplitter(grid_size=1.0).split(
         df,
         lon_col="lon",
         lat_col="lat",
         region_path=region_path,
         region_col="region",
-        lon_step=1.0,
-        lat_step=1.0,
         test_size=1,
     )
     combined = _combined(train_df, test_df)
     assert set(combined.index) == {0, 1, 2}
+
+
+def test_lonlat_partial_last_bin_centers_stay_inside_bounds(tmp_path: Path) -> None:
+    """Keep partial edge-bin centroids inside valid lon/lat bounds."""
+    region_path = _write_regions(
+        tmp_path,
+        [("World", _rectangle_polygon(-180, -90, 180, 90))],
+    )
+    df = pd.DataFrame(
+        {
+            "lon": [172.1, 179.9],
+            "lat": [82.1, 89.9],
+        }
+    )
+
+    train_df, test_df = SpatialSplitter(grid_size=7.0).split(
+        df,
+        lon_col="lon",
+        lat_col="lat",
+        region_path=region_path,
+        region_col="region",
+        test_size=1,
+    )
+
+    assert set(_combined(train_df, test_df).index) == {0, 1}
 
 
 def test_rejects_empty_final_train_or_test(tmp_path: Path) -> None:
@@ -576,14 +848,12 @@ def test_rejects_empty_final_train_or_test(tmp_path: Path) -> None:
     df = pd.DataFrame({"lon": [179.9, 180.0], "lat": [89.9, 90.0]})
     with pytest.warns(UserWarning, match="single"):
         with pytest.raises(ValueError, match="train_df"):
-            train_test_spatialsplit(
+            SpatialSplitter(grid_size=1.0).split(
                 df,
                 lon_col="lon",
                 lat_col="lat",
                 region_path=region_path,
                 region_col="region",
-                lon_step=1.0,
-                lat_step=1.0,
                 test_size=1,
             )
 
@@ -650,17 +920,17 @@ def test_assigns_grid_centers_to_expected_regions(
     """Assign each grid centroid to the expected region polygon."""
     grid_table = pd.DataFrame(
         {
-            "_spatialsplit_group": ["0_1", "10_1"],
-            "_spatialsplit_center_lon": [0.5, 10.5],
-            "_spatialsplit_center_lat": [1.5, 1.5],
+            "_spatialsplit_group": ["180_91", "190_91"],
+            "_spatialsplit_center_x": [0.5, 10.5],
+            "_spatialsplit_center_y": [1.5, 1.5],
         }
     )
     grid_region = _assign_region_by_grid_centroid_duckdb(
         grid_table,
         _config(many_grid_df, two_region_path),
     ).set_index("_spatialsplit_group")
-    assert grid_region.loc["0_1", "_spatialsplit_region"] == "Region_A"
-    assert grid_region.loc["10_1", "_spatialsplit_region"] == "Region_B"
+    assert grid_region.loc["180_91", "_spatialsplit_region"] == "Region_A"
+    assert grid_region.loc["190_91", "_spatialsplit_region"] == "Region_B"
 
 
 def test_multiple_region_matches_warn_and_choose_sorted_first(tmp_path: Path) -> None:
@@ -675,9 +945,9 @@ def test_multiple_region_matches_warn_and_choose_sorted_first(tmp_path: Path) ->
     df = pd.DataFrame({"lon": [1.2, 2.2], "lat": [1.2, 1.2]})
     grid_table = pd.DataFrame(
         {
-            "_spatialsplit_group": ["1_1"],
-            "_spatialsplit_center_lon": [1.5],
-            "_spatialsplit_center_lat": [1.5],
+            "_spatialsplit_group": ["181_91"],
+            "_spatialsplit_center_x": [1.5],
+            "_spatialsplit_center_y": [1.5],
         }
     )
     with pytest.warns(UserWarning, match="multiple"):
@@ -802,6 +1072,100 @@ def test_rejects_invalid_region_simplify_tolerance(
         )
 
 
+def test_projected_crs_split_uses_meter_grid_and_region_assignment(
+    two_region_path: Path,
+) -> None:
+    """Transform lon/lat points to projected CRS before grid assignment."""
+    df = pd.DataFrame(
+        {
+            "lon": [0.2, 0.3, 1.2, 10.2, 10.3, 11.2],
+            "lat": [1.2, 1.3, 1.2, 1.2, 1.3, 1.2],
+        }
+    )
+
+    train_df, test_df = _split(
+        df,
+        two_region_path,
+        grid_size=100_000,
+        crs=3857,
+        test_size=1,
+        keep_grid_id=True,
+    )
+
+    combined = _combined(train_df, test_df)
+    projected = _project_points(combined[["lon", "lat"]], crs=3857)
+    expected_grid_ids = (
+        (projected["x"] / 100_000).map(math.floor).astype(str)
+        + "_"
+        + (projected["y"] / 100_000).map(math.floor).astype(str)
+    )
+    assert set(combined["grid_id"]) == set(expected_grid_ids)
+    assert set(train_df["grid_id"]).isdisjoint(test_df["grid_id"])
+
+
+def test_projected_coordinate_helper_preserves_non_default_index_alignment(
+    two_region_path: Path,
+) -> None:
+    """Restore projected coordinates to their original non-default row indexes."""
+    df = pd.DataFrame(
+        {
+            "lon": [10.2, 0.2, 11.2, 1.2],
+            "lat": [1.2, 1.2, 1.2, 1.2],
+        },
+        index=[30, 10, 40, 20],
+    )
+    config = _config(df, two_region_path, grid_size=100_000, crs=3857)
+    projected = _add_projected_grid_coordinates_duckdb(df, config)
+    expected = _project_points(df[["lon", "lat"]], crs=3857)
+    expected.index = df.index
+
+    assert list(projected.index) == [30, 10, 40, 20]
+    pd.testing.assert_series_equal(
+        projected["_spatialsplit_x"],
+        expected["x"].rename("_spatialsplit_x"),
+    )
+    pd.testing.assert_series_equal(
+        projected["_spatialsplit_y"],
+        expected["y"].rename("_spatialsplit_y"),
+    )
+
+
+def test_reused_splitter_keeps_grid_ids_stable(two_region_path: Path) -> None:
+    """Reuse one splitter across overlapping data without changing grid IDs."""
+    df = pd.DataFrame(
+        {
+            "lon": [0.2, 1.2, 2.2, 10.2, 11.2, 12.2],
+            "lat": [1.2] * 6,
+        }
+    )
+    splitter = SpatialSplitter(grid_size=1.0)
+
+    train_df, test_df = splitter.split(
+        df,
+        lon_col="lon",
+        lat_col="lat",
+        region_path=two_region_path,
+        region_col="region",
+        test_size=1,
+        keep_grid_id=True,
+        random_state=7,
+    )
+    subset_train, subset_test = splitter.split(
+        pd.concat([train_df, test_df]).sort_index().drop(columns=["grid_id"]),
+        lon_col="lon",
+        lat_col="lat",
+        region_path=two_region_path,
+        region_col="region",
+        test_size=1,
+        keep_grid_id=True,
+        random_state=9,
+    )
+
+    first_ids = pd.concat([train_df, test_df]).sort_index()["grid_id"]
+    second_ids = pd.concat([subset_train, subset_test]).sort_index()["grid_id"]
+    pd.testing.assert_series_equal(first_ids, second_ids)
+
+
 def test_single_grid_region_goes_to_test_with_warning(tmp_path: Path) -> None:
     """Assign single-grid regions entirely to test and emit a warning."""
     region_path = _write_regions(
@@ -834,10 +1198,12 @@ def test_output_fields_and_row_counts(
     assert set(many_grid_df.columns).issubset(combined.columns)
     assert not {
         "_spatialsplit_internal_id",
-        "_spatialsplit_lon_bin",
-        "_spatialsplit_lat_bin",
-        "_spatialsplit_center_lon",
-        "_spatialsplit_center_lat",
+        "_spatialsplit_x",
+        "_spatialsplit_y",
+        "_spatialsplit_x_bin",
+        "_spatialsplit_y_bin",
+        "_spatialsplit_center_x",
+        "_spatialsplit_center_y",
         "_spatialsplit_group",
         "_spatialsplit_region",
         "grid_id",
@@ -861,10 +1227,12 @@ def test_keep_grid_id_outputs_public_grid_column(
     assert set(train_df["grid_id"]).isdisjoint(test_df["grid_id"])
     assert not {
         "_spatialsplit_internal_id",
-        "_spatialsplit_lon_bin",
-        "_spatialsplit_lat_bin",
-        "_spatialsplit_center_lon",
-        "_spatialsplit_center_lat",
+        "_spatialsplit_x",
+        "_spatialsplit_y",
+        "_spatialsplit_x_bin",
+        "_spatialsplit_y_bin",
+        "_spatialsplit_center_x",
+        "_spatialsplit_center_y",
         "_spatialsplit_group",
         "_spatialsplit_region",
     }.intersection(combined.columns)

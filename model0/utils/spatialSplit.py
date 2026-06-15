@@ -1,4 +1,4 @@
-"""One-time spatial train/test splitting by lon/lat grid and region."""
+"""Reusable spatial train/test splitting by fixed grid and region."""
 
 from __future__ import annotations
 
@@ -13,34 +13,49 @@ import numpy as np
 import pandas as pd
 from pydantic import BaseModel, ConfigDict, Field, FilePath, InstanceOf
 from pydantic import model_validator
-from sklearn.model_selection import GroupShuffleSplit  # type: ignore[import-untyped]
+from sklearn.model_selection import GroupShuffleSplit
 
 
 _LON_ORIGIN = -180.0
 _LAT_ORIGIN = -90.0
 _INTERNAL_ID_COL = "_spatialsplit_internal_id"
-_LON_BIN_COL = "_spatialsplit_lon_bin"
-_LAT_BIN_COL = "_spatialsplit_lat_bin"
+_X_COORD_COL = "_spatialsplit_x"
+_Y_COORD_COL = "_spatialsplit_y"
+_X_BIN_COL = "_spatialsplit_x_bin"
+_Y_BIN_COL = "_spatialsplit_y_bin"
 _GROUP_COL = "_spatialsplit_group"
 _PUBLIC_GRID_ID_COL = "grid_id"
 _ASSIGNED_REGION_COL = "_spatialsplit_region"
-_CENTER_LON_COL = "_spatialsplit_center_lon"
-_CENTER_LAT_COL = "_spatialsplit_center_lat"
+_CENTER_X_COL = "_spatialsplit_center_x"
+_CENTER_Y_COL = "_spatialsplit_center_y"
+_PROJECTED_ORDER_COL = "_spatialsplit_projection_order"
 _INTERNAL_RESERVED_COLUMNS = frozenset(
     {
         _INTERNAL_ID_COL,
-        _LON_BIN_COL,
-        _LAT_BIN_COL,
+        _X_COORD_COL,
+        _Y_COORD_COL,
+        _X_BIN_COL,
+        _Y_BIN_COL,
         _GROUP_COL,
         _ASSIGNED_REGION_COL,
-        _CENTER_LON_COL,
-        _CENTER_LAT_COL,
+        _CENTER_X_COL,
+        _CENTER_Y_COL,
+        _PROJECTED_ORDER_COL,
     }
 )
 _COORDINATE_BOUNDS = (
     ("lon_col", "longitude", -180, 180),
     ("lat_col", "latitude", -90, 90),
 )
+
+
+class _SpatialSplitterConfig(BaseModel):
+    """Validated reusable grid configuration for spatial splitting."""
+
+    model_config = ConfigDict(strict=True)
+
+    grid_size: float = Field(gt=0, allow_inf_nan=False)
+    crs: Annotated[int, Field(ge=1)] | None = None
 
 
 class _SpatialSplitConfig(BaseModel):
@@ -58,8 +73,15 @@ class _SpatialSplitConfig(BaseModel):
         ge=0,
         allow_inf_nan=False,
     )
-    lon_step: float = Field(gt=0, allow_inf_nan=False)
-    lat_step: float = Field(gt=0, allow_inf_nan=False)
+    buffer_distance: float | None = Field(
+        default=None,
+        gt=0,
+        allow_inf_nan=False,
+    )
+    grid_size: float = Field(gt=0, allow_inf_nan=False)
+    crs: Annotated[int, Field(ge=1)] | None = None
+    x_origin: float = Field(allow_inf_nan=False)
+    y_origin: float = Field(allow_inf_nan=False)
     test_size: (
         Annotated[int, Field(ge=1)]
         | Annotated[float, Field(gt=0, lt=1, allow_inf_nan=False)]
@@ -132,94 +154,58 @@ class _SpatialSplitConfig(BaseModel):
         return self
 
 
-def train_test_spatialsplit(
-    df: Any,
-    lon_col: str,
-    lat_col: str,
-    region_path: str | Path,
-    region_col: str,
-    lon_step: float,
-    lat_step: float,
-    *,
-    test_size: int | float = 0.2,
-    random_state: int = 42,
-    label_col: str | None = None,
-    keep_grid_id: bool = False,
-    drop_na_coords: bool = True,
-    region_simplify_tolerance: float | None = None,
-) -> tuple[Any, Any]:
-    """Split a DataFrame into spatially grouped train and test sets.
+class SpatialSplitter:
+    """Split lon/lat samples by a reusable spatial grid definition."""
 
-    Args:
-        df: Input DataFrame to split.
-        lon_col: Name of the longitude column in ``df``.
-        lat_col: Name of the latitude column in ``df``.
-        region_path: Path to the region boundary file.
-        region_col: Region identifier column in the boundary file.
-        lon_step: Longitude grid size in degrees.
-        lat_step: Latitude grid size in degrees.
-        test_size: Test split size within each region as a fraction or
-            number of spatial groups.
-        random_state: Random seed for grouped train/test splitting.
-        label_col: Optional class label column used to drop missing labels
-            and warn when test labels are absent from train labels.
-        keep_grid_id: Whether to include the public ``grid_id`` column in
-            returned train/test DataFrames.
-        drop_na_coords: Whether to drop rows with missing coordinates.
-        region_simplify_tolerance: Optional geometry simplification
-            tolerance in EPSG:4326 degree units.
+    def __init__(self, grid_size: float, crs: int | None = None) -> None:
+        config = _SpatialSplitterConfig(grid_size=grid_size, crs=crs)
+        self.grid_size = config.grid_size
+        self.crs = config.crs
+        self.x_origin = _LON_ORIGIN if self.crs is None else 0.0
+        self.y_origin = _LAT_ORIGIN if self.crs is None else 0.0
 
-    Returns:
-        A ``(train_df, test_df)`` tuple split by spatial groups within
-        each assigned region.
-
-    Example:
-        train_df, test_df = train_test_spatialsplit(
-            df=data,
-            lon_col="longitude",
-            lat_col="latitude",
-            region_path="regions.geojson",
-            region_col="region_name",
-            lon_step=1.0,
-            lat_step=1.0,
-            test_size=0.2,
+    def split(
+        self,
+        df: Any,
+        lon_col: str,
+        lat_col: str,
+        region_path: str | Path,
+        region_col: str,
+        *,
+        test_size: int | float = 0.2,
+        random_state: int = 42,
+        label_col: str | None = None,
+        keep_grid_id: bool = False,
+        drop_na_coords: bool = True,
+        region_simplify_tolerance: float | None = None,
+        buffer_distance: float | None = None,
+    ) -> tuple[Any, Any]:
+        """Split a DataFrame into train/test sets by reusable spatial grids."""
+        config = _SpatialSplitConfig(
+            df=df,
+            lon_col=lon_col,
+            lat_col=lat_col,
+            region_path=cast(Path, region_path),
+            region_col=region_col,
+            grid_size=self.grid_size,
+            crs=self.crs,
+            x_origin=self.x_origin,
+            y_origin=self.y_origin,
+            test_size=test_size,
+            random_state=random_state,
+            label_col=label_col,
+            keep_grid_id=keep_grid_id,
+            drop_na_coords=drop_na_coords,
+            region_simplify_tolerance=region_simplify_tolerance,
+            buffer_distance=buffer_distance,
         )
-    """
-    # Validate scalar parameters and construct internal split configuration.
-    config = _SpatialSplitConfig(
-        df=df,
-        lon_col=lon_col,
-        lat_col=lat_col,
-        region_path=cast(Path, region_path),
-        region_col=region_col,
-        lon_step=lon_step,
-        lat_step=lat_step,
-        test_size=test_size,
-        random_state=random_state,
-        label_col=label_col,
-        keep_grid_id=keep_grid_id,
-        drop_na_coords=drop_na_coords,
-        region_simplify_tolerance=region_simplify_tolerance,
-    )
-
-    # Copy and prepare the input DataFrame, including stable internal IDs.
-    data = _prepare_input_dataframe(config.df, config)
-
-    # Generate clamped lon/lat grid bins and the internal spatial group column.
-    data = _generate_lonlat_grid(data, config)
-
-    # Build one centroid per unique grid.
-    grid_table = _build_grid_center_table(data, config)
-
-    # Assign grid centroids to regions after region boundary CRS validation.
-    grid_region = _assign_region_by_grid_centroid_duckdb(grid_table, config)
-
-    # Drop unmatched grids with warnings and split groups inside each region.
-    data = _merge_region_assignments(data, grid_region, config)
-    train_ids, test_ids = _split_by_region_group(data, config)
-
-    # Finalize outputs and verify index/group isolation invariants.
-    return _finalize_output(data, train_ids, test_ids, config)
+        data = _prepare_input_dataframe(config.df, config)
+        data = _generate_grid(data, config)
+        grid_table = _build_grid_center_table(data, config)
+        grid_region = _assign_region_by_grid_centroid_duckdb(grid_table, config)
+        data = _merge_region_assignments(data, grid_region, config)
+        train_ids, test_ids = _split_by_region_group(data, config)
+        return _finalize_output(data, train_ids, test_ids, config)
 
 
 def _prepare_input_dataframe(
@@ -265,31 +251,33 @@ def _prepare_input_dataframe(
     return data
 
 
-def _generate_lonlat_grid(
+def _generate_grid(
     data: Any,
     config: _SpatialSplitConfig,
 ) -> Any:
-    """Add internal lon/lat bin columns and the internal spatial group column."""
-    result = data.copy()
-    # Compute lon bins using floor-based binning with upper-bound clamping.
-    result[_LON_BIN_COL] = _compute_clamped_bin(
-        result[config.lon_col],
-        origin=_LON_ORIGIN,
-        step=config.lon_step,
-        lower_bound=-180,
-        upper_bound=180,
+    """Add internal grid coordinates, bins, and spatial group column."""
+    result = _add_grid_coordinates(data, config)
+    result[_X_BIN_COL] = _compute_grid_bin(
+        result[_X_COORD_COL],
+        origin=config.x_origin,
+        grid_size=config.grid_size,
     )
-    # Compute lat bins using floor-based binning with upper-bound clamping.
-    result[_LAT_BIN_COL] = _compute_clamped_bin(
-        result[config.lat_col],
-        origin=_LAT_ORIGIN,
-        step=config.lat_step,
-        lower_bound=-90,
-        upper_bound=90,
+    result[_Y_BIN_COL] = _compute_grid_bin(
+        result[_Y_COORD_COL],
+        origin=config.y_origin,
+        grid_size=config.grid_size,
     )
-    # Compose the internal spatial group key from internal lon/lat bins.
+
+    if config.crs is None:
+        result.loc[np.isclose(result[_X_COORD_COL], 180), _X_BIN_COL] = int(
+            math.ceil((180 - config.x_origin) / config.grid_size) - 1
+        )
+        result.loc[np.isclose(result[_Y_COORD_COL], 90), _Y_BIN_COL] = int(
+            math.ceil((90 - config.y_origin) / config.grid_size) - 1
+        )
+
     result[_GROUP_COL] = (
-        result[_LON_BIN_COL].astype(str) + "_" + result[_LAT_BIN_COL].astype(str)
+        result[_X_BIN_COL].astype(str) + "_" + result[_Y_BIN_COL].astype(str)
     )
 
     group_sizes = result[_GROUP_COL].value_counts()
@@ -302,24 +290,80 @@ def _generate_lonlat_grid(
     return result
 
 
-def _compute_clamped_bin(
+def _add_grid_coordinates(data: Any, config: _SpatialSplitConfig) -> Any:
+    """Add x/y grid coordinate columns in the active grid CRS."""
+    result = data.copy()
+    if config.crs is None:
+        result[_X_COORD_COL] = result[config.lon_col]
+        result[_Y_COORD_COL] = result[config.lat_col]
+        return result
+    return _add_projected_grid_coordinates_duckdb(result, config)
+
+
+def _add_projected_grid_coordinates_duckdb(
+    data: Any,
+    config: _SpatialSplitConfig,
+) -> Any:
+    """Project lon/lat point coordinates to the active grid CRS."""
+    q_lon = _quote_ident(config.lon_col)
+    q_lat = _quote_ident(config.lat_col)
+    q_x = _quote_ident(_X_COORD_COL)
+    q_y = _quote_ident(_Y_COORD_COL)
+    q_order = _quote_ident(_PROJECTED_ORDER_COL)
+    target_crs = _target_crs_name(config)
+    ordered_data = data.copy()
+    ordered_data[_PROJECTED_ORDER_COL] = np.arange(len(ordered_data))
+
+    con = duckdb.connect(database=":memory:")
+    try:
+        _load_duckdb_spatial(con)
+        con.register("input_points", ordered_data)
+        projected = con.execute(
+            f"""
+            SELECT
+                *,
+                ST_X(
+                    ST_Transform(
+                        ST_Point({q_lon}, {q_lat}),
+                        'EPSG:4326',
+                        ?,
+                        true
+                    )
+                ) AS {q_x},
+                ST_Y(
+                    ST_Transform(
+                        ST_Point({q_lon}, {q_lat}),
+                        'EPSG:4326',
+                        ?,
+                        true
+                    )
+                ) AS {q_y}
+            FROM input_points
+            ORDER BY {q_order}
+            """,
+            [target_crs, target_crs],
+        ).fetchdf()
+    finally:
+        con.close()
+
+    projected = projected.drop(columns=[_PROJECTED_ORDER_COL])
+    projected.index = data.index
+    return projected
+
+
+def _target_crs_name(config: _SpatialSplitConfig) -> str:
+    """Return the active grid CRS name used by DuckDB spatial."""
+    return "EPSG:4326" if config.crs is None else f"EPSG:{config.crs}"
+
+
+def _compute_grid_bin(
     values: Any,
     *,
     origin: float,
-    step: float,
-    lower_bound: float,
-    upper_bound: float,
+    grid_size: float,
 ) -> Any:
-    """Compute grid bins and clamp exact upper-bound values to the last valid bin."""
-    # Use floor((value - origin) / step) for ordinary values.
-    raw_bins = np.floor((values - origin) / step).astype(int)
-    last_valid_bin = int(math.ceil((upper_bound - origin) / step) - 1)
-
-    # Clamp exact upper-bound values into the preceding valid bin.
-    upper_mask = np.isclose(values, upper_bound)
-    bins = pd.Series(raw_bins, index=values.index)
-    bins.loc[upper_mask] = last_valid_bin
-    return bins.astype(int)
+    """Compute grid bins with floor-based indexing."""
+    return np.floor((values - origin) / grid_size).astype(int)
 
 
 def _build_grid_center_table(
@@ -327,18 +371,48 @@ def _build_grid_center_table(
     config: _SpatialSplitConfig,
 ) -> Any:
     """Return one grid centroid row per unique spatial group."""
-    # Deduplicate by group and internal lon/lat bins.
-    grid_table = data[[_GROUP_COL, _LON_BIN_COL, _LAT_BIN_COL]].drop_duplicates()
+    # Deduplicate by group and internal x/y bins.
+    grid_table = data[[_GROUP_COL, _X_BIN_COL, _Y_BIN_COL]].drop_duplicates()
     grid_table = grid_table.copy()
 
-    # Add centroid lon/lat from origin, bin index, and step size.
-    grid_table[_CENTER_LON_COL] = (
-        _LON_ORIGIN + (grid_table[_LON_BIN_COL] + 0.5) * config.lon_step
-    )
-    grid_table[_CENTER_LAT_COL] = (
-        _LAT_ORIGIN + (grid_table[_LAT_BIN_COL] + 0.5) * config.lat_step
-    )
-    return grid_table[[_GROUP_COL, _CENTER_LON_COL, _CENTER_LAT_COL]]
+    if config.crs is None:
+        grid_table[_CENTER_X_COL] = _compute_clipped_lonlat_grid_center(
+            grid_table[_X_BIN_COL],
+            origin=config.x_origin,
+            grid_size=config.grid_size,
+            lower_bound=-180,
+            upper_bound=180,
+        )
+        grid_table[_CENTER_Y_COL] = _compute_clipped_lonlat_grid_center(
+            grid_table[_Y_BIN_COL],
+            origin=config.y_origin,
+            grid_size=config.grid_size,
+            lower_bound=-90,
+            upper_bound=90,
+        )
+    else:
+        # Projected grids are unbounded in splitter coordinates.
+        grid_table[_CENTER_X_COL] = (
+            config.x_origin + (grid_table[_X_BIN_COL] + 0.5) * config.grid_size
+        )
+        grid_table[_CENTER_Y_COL] = (
+            config.y_origin + (grid_table[_Y_BIN_COL] + 0.5) * config.grid_size
+        )
+    return grid_table[[_GROUP_COL, _CENTER_X_COL, _CENTER_Y_COL]]
+
+
+def _compute_clipped_lonlat_grid_center(
+    bins: Any,
+    *,
+    origin: float,
+    grid_size: float,
+    lower_bound: float,
+    upper_bound: float,
+) -> Any:
+    """Compute lon/lat grid centers clipped to valid geographic bounds."""
+    lower = np.maximum(origin + bins * grid_size, lower_bound)
+    upper = np.minimum(origin + (bins + 1) * grid_size, upper_bound)
+    return (lower + upper) / 2
 
 
 def _assign_region_by_grid_centroid_duckdb(
@@ -348,10 +422,11 @@ def _assign_region_by_grid_centroid_duckdb(
     """Read regions with DuckDB and assign each grid centroid to a region."""
     # Pre-quote dynamic identifiers for SQL safety and compatibility.
     q_group = _quote_ident(_GROUP_COL)
-    q_center_lon = _quote_ident(_CENTER_LON_COL)
-    q_center_lat = _quote_ident(_CENTER_LAT_COL)
+    q_center_x = _quote_ident(_CENTER_X_COL)
+    q_center_y = _quote_ident(_CENTER_Y_COL)
     q_region = _quote_ident(config.region_col)
     path = str(config.region_path)
+    target_crs = _target_crs_name(config)
 
     # Run region assignment in an isolated in-memory DuckDB connection.
     con = duckdb.connect(database=":memory:")
@@ -403,7 +478,7 @@ def _assign_region_by_grid_centroid_duckdb(
         # Register grid centroids and compute one assigned region per grid.
         con.register("grid_centers", grid_table)
         region_geometry = _region_geometry_expression(geom_col, config)
-        sql_params: list[Any] = [source_crs]
+        sql_params: list[Any] = [source_crs, target_crs]
         if config.region_simplify_tolerance is not None:
             sql_params.append(config.region_simplify_tolerance)
         sql_params.append(path)
@@ -412,7 +487,7 @@ def _assign_region_by_grid_centroid_duckdb(
             grids AS (
                 SELECT
                     {q_group} AS spatial_group_value,
-                    ST_Point({q_center_lon}, {q_center_lat}) AS grid_point
+                    ST_Point({q_center_x}, {q_center_y}) AS grid_point
                 FROM grid_centers
             ),
             regions AS (
@@ -476,7 +551,7 @@ def _assign_region_by_grid_centroid_duckdb(
 
 def _region_geometry_expression(geom_col: str, config: _SpatialSplitConfig) -> str:
     """Return the DuckDB expression used for comparable region geometries."""
-    transformed = f"ST_Transform({_quote_ident(geom_col)}, ?, 'EPSG:4326', true)"
+    transformed = f"ST_Transform({_quote_ident(geom_col)}, ?, ?, true)"
     if config.region_simplify_tolerance is None:
         return transformed
     return f"ST_SimplifyPreserveTopology({transformed}, ?)"
@@ -602,6 +677,7 @@ def _finalize_output(
     test_mask = data[_INTERNAL_ID_COL].isin(test_ids)
     train_df = data.loc[train_mask].copy()
     test_df = data.loc[test_mask].copy()
+    test_df = _filter_test_grid_edges(test_df, config)
 
     if train_df.empty or test_df.empty:
         raise ValueError(
@@ -624,6 +700,47 @@ def _finalize_output(
     test_df = test_df.drop(columns=drop_columns, errors="ignore")
 
     return train_df, test_df
+
+
+def _filter_test_grid_edges(
+    test_df: Any,
+    config: _SpatialSplitConfig,
+) -> Any:
+    """Remove test rows that fall inside the configured grid-edge buffer."""
+    if config.buffer_distance is None:
+        return test_df
+
+    if config.buffer_distance >= config.grid_size / 2:
+        warnings.warn(
+            "buffer_distance is greater than or equal to half the grid size; "
+            "test-set edge filtering may remove all test rows.",
+            UserWarning,
+            stacklevel=2,
+        )
+
+    left = config.x_origin + test_df[_X_BIN_COL] * config.grid_size
+    right = left + config.grid_size
+    bottom = config.y_origin + test_df[_Y_BIN_COL] * config.grid_size
+    top = bottom + config.grid_size
+    edge_distance = pd.concat(
+        [
+            test_df[_X_COORD_COL] - left,
+            right - test_df[_X_COORD_COL],
+            test_df[_Y_COORD_COL] - bottom,
+            top - test_df[_Y_COORD_COL],
+        ],
+        axis=1,
+    ).min(axis=1)
+    edge_mask = edge_distance < config.buffer_distance
+    dropped_count = int(edge_mask.sum())
+    if dropped_count:
+        warnings.warn(
+            "Dropped "
+            f"{dropped_count} test rows within buffer_distance of test grid edges.",
+            UserWarning,
+            stacklevel=2,
+        )
+    return test_df.loc[~edge_mask].copy()
 
 
 def _warn_if_test_has_unseen_labels(
