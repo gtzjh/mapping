@@ -54,10 +54,6 @@ def run_autogluon(
     try:
         data_train = train_data[[*x_list, y_name]].copy()
         data_val = val_data[[*x_list, y_name]].copy()
-        if data_val.empty:
-            raise ValueError(
-                "Validation data is empty and cannot be used as tuning data."
-            )
 
         logger.info(
             f"Training AutoGluon model with {len(data_train)} train samples, "
