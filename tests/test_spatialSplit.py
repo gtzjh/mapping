@@ -474,6 +474,35 @@ def test_rejects_invalid_test_size(
         _split(many_grid_df, two_region_path, test_size=test_size)
 
 
+def test_group_folds_rejects_grid_count_smaller_than_n_splits() -> None:
+    """Raise when there are not enough grids for non-empty fold groups."""
+    df = pd.DataFrame(
+        {
+            "lon": [0.2, 1.2, 2.2],
+            "lat": [1.2, 1.2, 1.2],
+            "label": ["a", "b", "a"],
+        }
+    )
+
+    with pytest.raises(ValueError, match="fewer than n_splits"):
+        _group_folds(df, n_splits=4)
+
+
+@pytest.mark.parametrize("n_splits", [0, 1, "5", True])
+def test_group_folds_rejects_invalid_n_splits(n_splits: object) -> None:
+    """Require an integer fold count of at least two."""
+    df = pd.DataFrame(
+        {
+            "lon": [0.2, 1.2],
+            "lat": [1.2, 1.2],
+            "label": ["a", "b"],
+        }
+    )
+
+    with pytest.raises(ValidationError, match="n_splits"):
+        _group_folds(df, n_splits=cast(int, n_splits))
+
+
 @pytest.mark.parametrize(
     "buffer_distance",
     [0, -1, math.nan, math.inf, -math.inf, "10", True],
@@ -612,6 +641,27 @@ def test_drops_missing_labels_with_warning(
     assert combined["species"].isna().sum() == 0
 
 
+def test_group_folds_drops_missing_labels_and_coordinates_with_warnings() -> None:
+    """Drop invalid rows and return assignments only for retained indices."""
+    df = pd.DataFrame(
+        {
+            "lon": [0.2, 1.2, None, 3.2],
+            "lat": [1.2, 1.2, 1.2, 1.2],
+            "label": ["a", None, "b", "b"],
+        },
+        index=["kept_a", "missing_label", "missing_coord", "kept_b"],
+    )
+
+    with warnings.catch_warnings(record=True) as caught:
+        warnings.simplefilter("always")
+        assignment = _group_folds(df, n_splits=2)
+
+    messages = [str(item.message) for item in caught]
+    assert any("missing labels" in message for message in messages)
+    assert any("missing lon/lat coordinates" in message for message in messages)
+    assert assignment.index.tolist() == ["kept_a", "kept_b"]
+
+
 def test_label_col_none_does_not_drop_missing_labels(
     many_grid_df: pd.DataFrame,
     two_region_path: Path,
@@ -653,6 +703,39 @@ def test_missing_label_rows_are_removed_before_coordinate_validation(
 
     combined = _combined(train_df, test_df)
     assert 0 not in set(combined.index)
+
+
+def test_group_folds_spreads_multiclass_labels_when_possible() -> None:
+    """Use label_col generically and cover all classes in every fold when possible."""
+    df = pd.DataFrame(
+        {
+            "lon": [0.2, 1.2, 2.2, 3.2, 4.2, 5.2, 6.2, 7.2, 8.2],
+            "lat": [1.2] * 9,
+            "label": ["a", "b", "c", "a", "b", "c", "a", "b", "c"],
+        }
+    )
+
+    assignment = _group_folds(df, n_splits=3, random_state=7)
+    labels_by_fold = df.join(assignment).groupby("_spatial_fold")["label"].agg(set)
+
+    assert set(labels_by_fold.index) == {0, 1, 2}
+    assert labels_by_fold.map(lambda labels: labels == {"a", "b", "c"}).all()
+
+
+def test_group_folds_warns_when_class_cannot_cover_every_fold() -> None:
+    """Warn but continue when a class appears in too few spatial grids."""
+    df = pd.DataFrame(
+        {
+            "lon": [0.2, 1.2, 2.2, 3.2, 4.2],
+            "lat": [1.2] * 5,
+            "label": ["rare", "common", "common", "common", "common"],
+        }
+    )
+
+    with pytest.warns(UserWarning, match="fewer spatial grids"):
+        assignment = _group_folds(df, n_splits=3)
+
+    assert set(assignment["_spatial_fold"]) == {0, 1, 2}
 
 
 @pytest.mark.parametrize(
