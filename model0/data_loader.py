@@ -182,6 +182,7 @@ def create_y_label(
 
     return output
 
+''' 下面这个函数不再启用，不用再取消注释
 def sparse_negatives_by_grid(
     dataset: pd.DataFrame,
     *,
@@ -222,7 +223,7 @@ def sparse_negatives_by_grid(
     )
 
     return pd.concat([target_records, sampled_negatives]).sort_index().copy()
-
+'''
 
 def sparse_by_stratified_target(
     dataset: pd.DataFrame,
@@ -311,7 +312,6 @@ def load_dataset(
     *,
     target_level: TargetLevel,
     target_taxon: str | list[str] | tuple[str, ...],
-    # negative_keep_records_per_grid: int = 100,
     negative_sample_ratio: int = 10,
     negative_stratified_col: str = SPECIES_COLUMN,
     grid_step: float = 0.1,
@@ -332,8 +332,6 @@ def load_dataset(
             ``lat_min``、``lat_max`` 的字典或 ``None``。
         target_level: 标签粒度，必须显式指定为 ``species``、``genus`` 或 ``family``。
         target_taxon: 目标学名，支持单个字符串、字符串列表或字符串元组。
-        negative_keep_records_per_grid: 保留给稀疏化逻辑的每网格负样本上限，
-            当前 load_dataset 主流程不启用该参数。
         negative_sample_ratio: 完整标注数据集中非同科负样本的采样倍数，目标数量为
             目标样本数乘以该正整数，默认为 10。
         negative_stratified_col: 完整标注数据集负样本分层下采样使用的列名，默认按物种列分层。
@@ -378,7 +376,7 @@ def load_dataset(
         df=dataset,
         lon_col=LONGITUDE_COLUMN,
         lat_col=LATITUDE_COLUMN,
-        region_path="data/GISData/regions/ISO3166A2_4326.shp",
+        region_path="sync/GISData/regions/ISO3166A2_4326.shp",
         region_col="ISO_A2_EH",
         lon_step=grid_step,
         lat_step=grid_step,
@@ -393,7 +391,7 @@ def load_dataset(
         df=train_df,
         lon_col=LONGITUDE_COLUMN,
         lat_col=LATITUDE_COLUMN,
-        region_path="data/GISData/regions/ISO3166A2_4326.shp",
+        region_path="sync/GISData/regions/ISO3166A2_4326.shp",
         region_col="ISO_A2_EH",
         lon_step=grid_step,
         lat_step=grid_step,
@@ -436,7 +434,7 @@ if __name__ == "__main__":
     taxon_tuple = load_target_taxon(_level)
 
     load_dataset(
-        "data/GBIF_after_GEE/global_2024.parquet",
+        "sync/GBIF_after_GEE/global_2024.parquet",
         year=(2024,),
         continent=("Europe"),
         bounding_box=_BOUNDING_BOX,

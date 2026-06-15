@@ -14,9 +14,9 @@ from tenacity import RetryError, retry, stop_after_attempt, wait_fixed
 
 
 PROJECT_ROOT = Path(__file__).resolve().parent.parent
-INPUT_FILE = PROJECT_ROOT / "data" / "Pollination.xlsx"
-LOG_DIR = PROJECT_ROOT / "data" / ".logs"
-STANDARDIZED_OUTPUT = PROJECT_ROOT / "data" /".cache" / "expand_standardized_taxon.csv"
+INPUT_FILE = PROJECT_ROOT / "sync" / "Pollination.xlsx"
+LOG_DIR = PROJECT_ROOT / "sync" / ".logs"
+STANDARDIZED_OUTPUT = PROJECT_ROOT / "sync" /".cache" / "expand_standardized_taxon.csv"
 LOG_FILE = LOG_DIR / "step1_1_standardize_taxon.log"
 BASE_URL = "https://api.gbif.org/v1"
 

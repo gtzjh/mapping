@@ -21,5 +21,6 @@ dependencies:
   - geemap
   - pyyaml
   - imbalanced-learn
+  - setuptools=80.10
 
   # 另外用pip安装了autogluon

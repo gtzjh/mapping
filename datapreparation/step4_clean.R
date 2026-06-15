@@ -9,10 +9,10 @@
 #   https://cran.r-project.org/web/packages/CoordinateCleaner/refman/CoordinateCleaner.html
 #
 # 输入数据：
-#   data/GBIF_download/[continent]_[year].parquet
-#   data/candidate_species.parquet（候选物种列表）
+#   sync/GBIF_download/[continent]_[year].parquet
+#   sync/candidate_species.parquet（候选物种列表）
 # 
-# 输出数据：data/GBIF_clean/global_[year].parquet
+# 输出数据：sync/GBIF_clean/global_[year].parquet
 #   命名规则：每个年份输出一个全年全球坐标与数据集清洗结果文件
 #   例如：2020 年六个大洲输入 → global_2020.parquet
 # 
@@ -22,7 +22,7 @@
 #   MAX_DELETION_RATIO：各步骤删除比例超过该阈值时记录 warning
 # 
 # 日志输出：
-#   data/.logs/step4_clean.log
+#   sync/.logs/step4_clean.log
 # 
 # 注意：
 # - MAX_UNCERTAINTY 固定为 10m，不再修改
@@ -42,9 +42,9 @@ library(logger)
 
 # =================================================================================================
 # 输入目录
-INPUT_DIR <- "data/GBIF_download"  # 输入目录
-OUTPUT_DIR <- "data/GBIF_clean"  # 输出目录
-CANDIDATE_SPECIES_FILE <- "data/candidate_species.parquet"  # 候选物种文件
+INPUT_DIR <- "sync/GBIF_download"  # 输入目录
+OUTPUT_DIR <- "sync/GBIF_clean"  # 输出目录
+CANDIDATE_SPECIES_FILE <- "sync/candidate_species.parquet"  # 候选物种文件
 
 # 输入输出命名参数
 EXPECTED_CONTINENTS <- c("africa", "asia", "europe", "north_america", "oceania", "south_america")
@@ -65,7 +65,7 @@ MAX_YEAR <- 2025L  # 最大处理年份（含），必须为四位整数且不�
 # =================================================================================================
 # 日志文件路径
 # =================================================================================================
-LOG_FILE <- "data/.logs/step4_clean.log"
+LOG_FILE <- "sync/.logs/step4_clean.log"
 dir.create(dirname(LOG_FILE), showWarnings = FALSE, recursive = TRUE)
 log_appender(appender_tee(LOG_FILE))
 

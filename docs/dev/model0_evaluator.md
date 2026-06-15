@@ -50,7 +50,9 @@
 
 1. 加载目标 taxon。
 2. 调用 `load_dataset()` 得到三个 split。
-3. 调用 `run_autogluon()` 训练 predictor；主流程当前传入的 `TIME_LIMIT` 为 3600 秒。
+3. 调用 `run_autogluon()` 训练 predictor；主流程当前传入的 `TIME_LIMIT` 为 86400 秒。
+   每个 taxon 的 `run_autogluon()` 外层都有独立 `try/except`；单个 taxon 训练失败时
+   记录异常并继续下一个 taxon。
 4. 实例化 `Evaluator`。
 5. 使用完整 validation set 调用 AutoGluon
    `predictor.calibrate_decision_threshold(data=val_data, metric="f1", subsample_size=None, verbose=False)`，
@@ -60,6 +62,8 @@
 7. 将 evaluator 输出直接写入 `Results/<taxon>/`。
 8. 评估完成后直接调用 `predictor.save_space()`。
 9. 训练配置日志会在同一段配置输出中分别记录 `Grid step` 和 `Negative_ratio`。
+10. 脚本入口 `run_entrypoint()` 会捕获 `main()` 的未预期异常并记录日志，之后仍调用
+    `run.sh` 保活脚本。
 
 ## 3. Public API
 
@@ -302,12 +306,14 @@ predictor.save_space()
 `tests/test_model0_main.py` 覆盖：
 
 - 主流程只把训练所需数据传给 `run_autogluon()`。
+- 单个 taxon 的 `run_autogluon()` 失败时，主流程记录异常并继续处理后续 taxon。
 - 主流程使用完整 validation set 调用 AutoGluon `calibrate_decision_threshold()`，并传入
   `metric="f1"`、`subsample_size=None` 和 `verbose=False`。
 - 主流程把校准结果转换为 `float`，并对三个 split 调用 `evaluate_split()`。
 - 三个 split 的输出路径命名。
 - 当前主流程传入 `precision_at_k_values == (1, 3, 5)`。
 - `predictor.save_space()` 在全部评估之后调用。
+- 脚本入口捕获 `main()` 异常后仍调用 `run.sh`。
 
 ## 9. 验证命令
 
@@ -330,6 +336,9 @@ conda run -n mapping python -m py_compile model0/evaluator.py model0/models.py m
   Train/Validation；测试侧不按数据来源拆分。
 - `Evaluator` 不管理 predictor 生命周期；评估完成后由主流程直接调用
   `predictor.save_space()`。
+- 单个 taxon 训练失败只会跳过该 taxon；已成功训练的后续 taxon 仍会进入阈值校准、
+  split 评估和 `save_space()` 清理。
+- 直接执行 `model0/main.py` 时，入口层捕获 `main()` 未预期异常后继续调用保活脚本。
 - prediction CSV 不包含坐标和 taxon metadata。
 - `imbalanced-learn` 是运行 evaluator 所需依赖；本模块直接导入
   `classification_report_imbalanced`。

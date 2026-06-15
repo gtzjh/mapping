@@ -3,10 +3,10 @@
 #   格式化 GBIF 清洗结果，按国家/地区边界过滤样点，并生成稳定文本 ID。
 #
 # 流程
-#   1. 遍历 data/GBIF_clean/*.parquet，每个文件单独打开 DuckDB 连接。
+#   1. 遍历 sync/GBIF_clean/*.parquet，每个文件单独打开 DuckDB 连接。
 #   2. 校验输入列，按 DATA_SCHEMA 指定的输出列名、顺序和类型转换。
-#   3. 用 data/GISData/regions/ISO3166A2_4326.shp 做空间匹配，提出不在陆地范围内的点，并提出国家代码与实际所在国家不符的点
-#   4. 基于行内容生成字符串 id，再用 DuckDB COPY 写入 data/GBIF_format/[input_name].parquet。
+#   3. 用 sync/GISData/regions/ISO3166A2_4326.shp 做空间匹配，提出不在陆地范围内的点，并提出国家代码与实际所在国家不符的点
+#   4. 基于行内容生成字符串 id，再用 DuckDB COPY 写入 sync/GBIF_format/[input_name].parquet。
 #
 # 注意
 #   DATA_SCHEMA 之外的列会被丢弃；id 是 为每一条数据构建唯一的字符串索引；
@@ -23,10 +23,10 @@ import duckdb
 PROJECT_ROOT = Path(__file__).resolve().parent.parent
 
 # 输入 parquet 文件目录；默认处理 step4 生成的清洗结果。
-INPUT_DIR = PROJECT_ROOT / "data" / "GBIF_clean"
+INPUT_DIR = PROJECT_ROOT / "sync" / "GBIF_clean"
 
 # 输出 parquet 文件目录；输出文件名与输入文件名一一对应。
-OUTPUT_DIR = PROJECT_ROOT / "data" / "GBIF_format"
+OUTPUT_DIR = PROJECT_ROOT / "sync" / "GBIF_format"
 
 # 输入目录中需要处理的文件匹配模式。
 INPUT_FILE_PATTERN = "*.parquet"
@@ -38,7 +38,7 @@ ID_COLUMN = "id"
 ID_HASH_FUNCTION = "md5"
 
 # 用于空间链接和国家/地区代码校验的边界面文件。
-REGION_SHAPEFILE = PROJECT_ROOT / "data" / "GISData" / "regions" / "ISO3166A2_4326.shp"
+REGION_SHAPEFILE = PROJECT_ROOT / "sync" / "GISData" / "regions" / "ISO3166A2_4326.shp"
 
 # 样点国家/地区代码列名；上游由 GBIF countrycode 标准化为 countryCode。
 COUNTRY_CODE_COLUMN = "countryCode"

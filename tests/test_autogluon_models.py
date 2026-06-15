@@ -122,7 +122,6 @@ def test_run_autogluon_trains_only_and_keeps_validation_as_tuning_data(
         val_data=val_data,
         results_dir=tmp_path,
         positive_class="target",
-        random_state=123,
     )
 
     assert predictor is not None
@@ -134,15 +133,33 @@ def test_run_autogluon_trains_only_and_keeps_validation_as_tuning_data(
     tuning_data = FakeTabularPredictor.fit_kwargs[-1]["tuning_data"]
     assert isinstance(tuning_data, pd.DataFrame)
     assert tuning_data["feature"].tolist() == [91, 92]
-    assert FakeTabularPredictor.init_kwargs[-1]["learner_kwargs"] == {
-        "random_state": 123
-    }
+    assert "learner_kwargs" not in FakeTabularPredictor.init_kwargs[-1]
     assert FakeTabularPredictor.fit_kwargs[-1]["ag_args_ensemble"] == {
         "fold_fitting_strategy": "sequential_local",
-        "model_random_seed": 123,
         "vary_seed_across_folds": True,
     }
-    assert (tmp_path / "autogluon").is_dir()
+    assert FakeTabularPredictor.init_kwargs[-1]["path"] == tmp_path / "autogluon"
+
+
+def test_run_autogluon_rejects_random_state_argument(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    models = cast(Any, _load_models_module(monkeypatch))
+    dataset = pd.DataFrame(
+        {
+            "feature": [0, 1],
+            "label": ["target", "background"],
+        }
+    )
+
+    with pytest.raises(TypeError):
+        models.run_autogluon(
+            train_data=dataset,
+            val_data=dataset,
+            results_dir=tmp_path,
+            random_state=123,
+        )
 
 
 def test_run_autogluon_is_keyword_only(

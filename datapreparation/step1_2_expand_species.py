@@ -1,4 +1,4 @@
-"""Phase 2 script that reads standardized taxa, expands species in parallel, and writes to `data/.cache/expand_species.parquet` ."""
+"""Phase 2 script that reads standardized taxa, expands species in parallel, and writes to `sync/.cache/expand_species.parquet` ."""
 
 import argparse
 import logging
@@ -15,9 +15,9 @@ from tenacity import RetryError, retry, stop_after_attempt, wait_fixed
 
 
 PROJECT_ROOT = Path(__file__).resolve().parent.parent
-LOG_DIR = PROJECT_ROOT / "data" / ".logs"
-STANDARDIZED_INPUT = PROJECT_ROOT / "data" / ".cache" / "expand_standardized_taxon.csv"
-EXPANDED_OUTPUT = PROJECT_ROOT / "data" / ".cache" / "expand_species.parquet"
+LOG_DIR = PROJECT_ROOT / "sync" / ".logs"
+STANDARDIZED_INPUT = PROJECT_ROOT / "sync" / ".cache" / "expand_standardized_taxon.csv"
+EXPANDED_OUTPUT = PROJECT_ROOT / "sync" / ".cache" / "expand_species.parquet"
 LOG_FILE = LOG_DIR / "step1_2_expand_species.log"
 REQUIRED_COLUMNS = {"gbif_key", "standardized_name", "rank"}
 BASE_URL = "https://api.gbif.org/v1"

@@ -3,18 +3,18 @@
   将 GEE 特征与 GBIF_format 样点按 id 连接，并补充 continent、URBAN 字段，
   最终按 year 输出 Step7 parquet。
 流程：
-  1. 读取 data/GEE/*.parquet，按全列质量过滤、LAND/EVI 筛选规则生成每年需要的 GEE 特征。
-  2. 读取 data/GBIF_format/*.parquet 与 data/ISO_3166-1_alpha-2.csv，按 YEAR_LIST 指定年份生成包含 datasetKey 的窄表。
+  1. 读取 sync/GEE/*.parquet，按全列质量过滤、LAND/EVI 筛选规则生成每年需要的 GEE 特征。
+  2. 读取 sync/GBIF_format/*.parquet 与 sync/ISO_3166-1_alpha-2.csv，按 YEAR_LIST 指定年份生成包含 datasetKey 的窄表。
   3. 每年只用 id、decimalLongitude、decimalLatitude 做 URBAN 空间标注。
-  4. 按 id 连接 GBIF、GEE 特征和 URBAN 标注结果，直接写出 data/GBIF_after_GEE/global_<year>.parquet。
+  4. 按 id 连接 GBIF、GEE 特征和 URBAN 标注结果，直接写出 sync/GBIF_after_GEE/global_<year>.parquet。
   5. 仅处理 YEAR_LIST 指定年份；若某年 GBIF 为空或 GEE 匹配后为空，则记录 WARNING 并跳过。
 输入目录与命名：
-  1. data/GEE/*.parquet
-  2. data/GBIF_format/*.parquet
-  3. data/ISO_3166-1_alpha-2.csv
-  4. data/GISData/UrbanBoundary/GUB_Global_2020.shp
+  1. sync/GEE/*.parquet
+  2. sync/GBIF_format/*.parquet
+  3. sync/ISO_3166-1_alpha-2.csv
+  4. sync/GISData/UrbanBoundary/GUB_Global_2020.shp
 输出目录与命名：
-  1. data/GBIF_after_GEE/global_<year>.parquet
+  1. sync/GBIF_after_GEE/global_<year>.parquet
 重要说明：
   1. id 是全局唯一样点标识，空间标注阶段直接按 id 回连，不额外生成临时行号。
   2. 城市标注保留所有样点，未命中的样点 URBAN 为 FALSE。
@@ -33,15 +33,15 @@ import duckdb
 # 项目根目录；用于拼接默认输入输出路径。
 PROJECT_ROOT = (Path(__file__).resolve().parent.parent)
 # GEE parquet 输入目录；默认读取目录内所有匹配文件。
-GEE_INPUT_DIR = (PROJECT_ROOT / "data" / "GEE")
+GEE_INPUT_DIR = (PROJECT_ROOT / "sync" / "GEE")
 # GBIF_format parquet 输入目录。
-GBIF_INPUT_DIR = PROJECT_ROOT / "data" / "GBIF_format"
+GBIF_INPUT_DIR = PROJECT_ROOT / "sync" / "GBIF_format"
 # ISO 国家码到大洲的映射表；需包含 Code、Continent 列，Code 中的 "NA" 表示 Namibia。
-COUNTRY_CONTINENT_CSV = (PROJECT_ROOT / "data" / "ISO_3166-1_alpha-2.csv")
+COUNTRY_CONTINENT_CSV = (PROJECT_ROOT / "sync" / "ISO_3166-1_alpha-2.csv")
 # 最终按年份输出的目录。
-OUTPUT_DIR = PROJECT_ROOT / "data" / "GBIF_after_GEE"
+OUTPUT_DIR = PROJECT_ROOT / "sync" / "GBIF_after_GEE"
 # 城市建成区边界 shapefile；WGS84；ST_Read 后需包含 geom 列，用于空间判断 URBAN 字段。
-URBAN_BOUNDARY_SHP = (PROJECT_ROOT / "data" / "GISData" / "UrbanBoundary" / "GUB_Global_2020.shp")
+URBAN_BOUNDARY_SHP = (PROJECT_ROOT / "sync" / "GISData" / "UrbanBoundary" / "GUB_Global_2020.shp")
 
 # 需要处理并输出的年份列表；值应能与 GBIF year 字段按整数年份匹配。
 YEAR_LIST = [2024, ]
@@ -50,7 +50,7 @@ YEAR_LIST = [2024, ]
 PARQUET_FILE_PATTERN = "*.parquet"  # GEE 和 GBIF 输入 parquet 文件匹配模式。
 
 # DuckDB 运行参数
-DUCKDB_TEMP_DIR = PROJECT_ROOT / "data" / ".duckdb_tmp"  # DuckDB 临时文件目录。
+DUCKDB_TEMP_DIR = PROJECT_ROOT / "sync" / ".duckdb_tmp"  # DuckDB 临时文件目录。
 DUCKDB_THREADS = 6  # DuckDB 可使用线程数；默认使用当前机器可见 CPU 数。
 DUCKDB_MEMORY_LIMIT = "24GB"  # DuckDB 内存限制；可按机器内存调整。
 DUCKDB_PRESERVE_INSERTION_ORDER = False  # DuckDB 是否保留插入顺序；关闭可减少额外开销。

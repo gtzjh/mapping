@@ -24,109 +24,10 @@ from data_loader import (  # noqa: E402
     SPECIES_COLUMN,
     URBAN_COLUMN,
     sparse_by_stratified_target,
-    sparse_negatives_by_grid,
 )
 
 DATASETKEY_COLUMN = "datasetKey"
 PRIMARY_DATASET_KEY = "primary-dataset-key"
-
-
-def test_sparse_negatives_by_grid_keeps_targets_and_limits_background_per_grid() -> (
-    None
-):
-    dataset = pd.DataFrame(
-        {
-            LABEL_COLUMN: [
-                "target_species",
-                "target_species",
-                "background",
-                "background",
-                "background",
-                "background",
-                "background",
-            ],
-            GRID_ID_COLUMN: ["g1", "g1", "g1", "g1", "g1", "g2", "g2"],
-            "value": [0, 1, 2, 3, 4, 5, 6],
-        },
-        index=[6, 5, 4, 3, 2, 1, 0],
-    )
-
-    sampled = sparse_negatives_by_grid(
-        dataset,
-        label_col=LABEL_COLUMN,
-        target_taxon=("target_species",),
-        group_id_col=GRID_ID_COLUMN,
-        keep_records_per_group=2,
-    )
-
-    assert sampled.index.tolist() == sorted(sampled.index.tolist())
-    assert set(sampled.loc[sampled[LABEL_COLUMN] == "target_species", "value"]) == {
-        0,
-        1,
-    }
-    background = sampled.loc[sampled[LABEL_COLUMN] == "background"]
-    assert background.groupby(GRID_ID_COLUMN).size().to_dict() == {"g1": 2, "g2": 2}
-
-
-def test_sparse_negatives_by_grid_returns_copy_when_groups_are_under_limit() -> None:
-    dataset = pd.DataFrame(
-        {
-            LABEL_COLUMN: ["target_species", "background", "background"],
-            GRID_ID_COLUMN: ["g1", "g1", "g2"],
-            "value": [0, 1, 2],
-        },
-        index=[2, 0, 1],
-    )
-
-    sampled = sparse_negatives_by_grid(
-        dataset,
-        label_col=LABEL_COLUMN,
-        target_taxon=("target_species",),
-        group_id_col=GRID_ID_COLUMN,
-        keep_records_per_group=1000,
-    )
-
-    assert sampled.index.tolist() == [0, 1, 2]
-    assert sampled is not dataset
-    sampled.loc[0, "value"] = 99
-    assert dataset.loc[0, "value"] == 1
-
-
-def test_sparse_negatives_by_grid_forwards_random_state(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    dataset = pd.DataFrame(
-        {
-            LABEL_COLUMN: ["target_species", "background", "background"],
-            GRID_ID_COLUMN: ["g1", "g1", "g1"],
-            "value": [0, 1, 2],
-        }
-    )
-    sampler_random_states: list[int] = []
-
-    class SpySampler:
-        def __init__(self, dataset: pd.DataFrame, random_state: int = 42) -> None:
-            self.dataset = dataset
-            sampler_random_states.append(random_state)
-
-        def sparse_by_group(
-            self,
-            keep_records: int,
-            group_id_col: str,
-        ) -> pd.DataFrame:
-            return self.dataset.iloc[[0]].copy()
-
-    monkeypatch.setattr(data_loader, "Sampler", SpySampler)
-
-    sparse_negatives_by_grid(
-        dataset,
-        label_col=LABEL_COLUMN,
-        target_taxon=("target_species",),
-        group_id_col=GRID_ID_COLUMN,
-        random_state=123,
-    )
-
-    assert sampler_random_states == [123]
 
 
 @pytest.fixture
@@ -386,12 +287,6 @@ def test_load_dataset_returns_train_validation_and_merged_test_splits(
         assert GRID_ID_COLUMN in df.columns
         return df.loc[[0, 1]].copy(), df.loc[[2, 3]].copy()
 
-    def fail_sparse_negatives_by_grid(
-        *_args: object,
-        **_kwargs: object,
-    ) -> pd.DataFrame:
-        raise AssertionError("sparse_negatives_by_grid should not be called")
-
     sparse_by_stratified_target_calls: list[dict[str, object]] = []
 
     def fake_sparse_by_stratified_target(
@@ -413,9 +308,6 @@ def test_load_dataset_returns_train_validation_and_merged_test_splits(
     monkeypatch.setattr(data_loader, "filters", lambda dataset, **kwargs: dataset)
     monkeypatch.setattr(
         data_loader, "train_test_spatialsplit", fake_train_test_spatialsplit
-    )
-    monkeypatch.setattr(
-        data_loader, "sparse_negatives_by_grid", fail_sparse_negatives_by_grid
     )
     monkeypatch.setattr(
         data_loader,

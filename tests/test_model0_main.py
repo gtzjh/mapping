@@ -121,7 +121,8 @@ def test_main_trains_calibrates_threshold_evaluates_three_splits_and_cleans_up(
     assert run_kwargs["positive_class"] == "Target species"
     assert load_kwargs["random_state"] == main_module.RANDOM_STATE
     assert load_kwargs["grid_step"] == main_module.GRID_STEP
-    assert run_kwargs["random_state"] == main_module.RANDOM_STATE
+    assert "negative_keep_records_per_grid" not in load_kwargs
+    assert "random_state" not in run_kwargs
 
     evaluator = cast(list[Any], main_module._test_evaluator_instances)[0]
     assert evaluator.init_kwargs == {
@@ -170,4 +171,61 @@ def test_main_trains_calibrates_threshold_evaluates_three_splits_and_cleans_up(
     assert events[-2:] == [
         ("evaluate_split", "Test"),
         ("save_space", main_module._test_predictor),
+    ]
+
+
+def test_main_continues_to_next_taxon_when_autogluon_training_fails(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.chdir(tmp_path)
+    main_module = _load_main_module(monkeypatch)
+    events = cast(list[tuple[str, object]], main_module._test_events)
+
+    def fake_run_autogluon(**kwargs: Any) -> object:
+        positive_class = kwargs["positive_class"]
+        events.append(("run_autogluon", positive_class))
+        if positive_class == "Failing species":
+            raise RuntimeError("training failed")
+        return main_module._test_predictor
+
+    setattr(
+        main_module,
+        "load_target_taxon",
+        lambda _level: ("Failing species", "Recovered species"),
+    )
+    setattr(main_module, "run_autogluon", fake_run_autogluon)
+
+    main_module.main()
+
+    assert ("run_autogluon", "Failing species") in events
+    assert ("run_autogluon", "Recovered species") in events
+    assert ("save_space", main_module._test_predictor) in events
+
+
+def test_script_entrypoint_catches_main_exception_and_still_runs_keepalive(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.chdir(tmp_path)
+    main_module = _load_main_module(monkeypatch)
+    keepalive_calls: list[dict[str, object]] = []
+
+    def fake_main() -> None:
+        raise RuntimeError("main failed")
+
+    def fake_run(*args: object, **kwargs: object) -> object:
+        keepalive_calls.append({"args": args, "kwargs": kwargs})
+        return object()
+
+    setattr(main_module, "main", fake_main)
+    setattr(main_module.subprocess, "run", fake_run)
+
+    main_module.run_entrypoint()
+
+    assert keepalive_calls == [
+        {
+            "args": (["bash", "./run.sh", "80"],),
+            "kwargs": {"check": True, "cwd": PROJECT_ROOT},
+        }
     ]

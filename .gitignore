@@ -3,7 +3,10 @@
 .logs/
 .DS_Store
 .vscode
-data/
+
+
+# 同步目录
+sync/
 
 Results/
 

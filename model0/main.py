@@ -22,11 +22,10 @@ logger = logging.getLogger(__name__)
 
 # 目标分类级别："species" / "genus" / "family"
 TARGET_LEVEL: Literal["species", "genus", "family"] = "species"
-DATASET_PATH = Path("data/GBIF_after_GEE/")  # 训练数据目录，需包含 parquet 文件
+DATASET_PATH = Path("sync/GBIF_after_GEE/")  # 训练数据目录，需包含 parquet 文件
 YEAR = (2024,)                               # 年份筛选，None 表示不限制
 CONTINENT = ("Europe",)                      # 大洲筛选，None 表示不限制
 Y_NAME = "label"                             # 标签列名
-# NEGATIVE_KEEP_RECORDS_PER_GRID = 10        # 每个空间网格最多保留的负样本记录数
 GRID_STEP = 0.1                              # 按网格划分时的网格边长（单位：度）
 BOUNDING_BOX: dict[str, float | None] = {    # 经纬度边界框筛选，None 表示不限制该方向
     "lon_min": -10.000,
@@ -39,17 +38,17 @@ NAGATIVE_SAMPLE_RATIO = 10                   # 不同科负样本被下采样到
 PROBLEM_TYPE = "binary"                      # AutoGluon 训练任务类型
 EVAL_METRIC = "average_precision"            # AutoGluon 调参与模型选择指标
 PRESETS = "best_quality_v150"                # AutoGluon 训练预设
-TIME_LIMIT = 3600 * 24                       # AutoGluon 最大训练时间（秒）
-NUM_CPUS = 80                               # AutoGluon 可使用的 CPU 数量
+TIME_LIMIT = 3600 * 10                       # AutoGluon 最大训练时间（秒）
+NUM_CPUS = 80                                # AutoGluon 可使用的 CPU 数量
 
 THRESHOLD_OPTIMIZED_METRIC = "f1"            # 用来做阈值调优的指标
-RANDOM_STATE = 42                            # 空间切分、负采样和 AutoGluon 可接收的随机入口共用随机种子。
+RANDOM_STATE = 42                            # 空间切分和负采样共用随机种子。
 
 
 def main() -> None:
     for i in load_target_taxon(TARGET_LEVEL):
         logger.info(
-            f"============================================ Start: {str(i)} | {str(GRID_STEP)} ============================================"
+            f"============================================ Start: {str(i)} ============================================"
         )
         # 结果保存目录
         results_dir = Path(f"Results/{i.replace(' ', '_')}")
@@ -66,7 +65,6 @@ def main() -> None:
             bounding_box=BOUNDING_BOX,
             target_level=TARGET_LEVEL,
             target_taxon=i,
-            # negative_keep_records_per_grid=NEGATIVE_KEEP_RECORDS_PER_GRID,
             grid_step=GRID_STEP,
             random_state=RANDOM_STATE,
             negative_sample_ratio=NAGATIVE_SAMPLE_RATIO,
@@ -92,19 +90,25 @@ def main() -> None:
 
         # 训练
         # 使用完整验证集作为 AutoGluon 调参数据集
-        predictor = run_autogluon(
-            train_data=train_data,
-            val_data=val_data,
-            results_dir=results_dir,
-            y_name=Y_NAME,
-            positive_class=i,
-            problem_type=PROBLEM_TYPE,
-            eval_metric=EVAL_METRIC,
-            presets=PRESETS,
-            time_limit=TIME_LIMIT,
-            num_cpus=NUM_CPUS,
-            random_state=RANDOM_STATE,
-        )
+        try:
+            predictor = run_autogluon(
+                train_data=train_data,
+                val_data=val_data,
+                results_dir=results_dir,
+                y_name=Y_NAME,
+                positive_class=i,
+                problem_type=PROBLEM_TYPE,
+                eval_metric=EVAL_METRIC,
+                presets=PRESETS,
+                time_limit=TIME_LIMIT,
+                num_cpus=NUM_CPUS,
+            )
+        except Exception as exc:
+            logger.exception(
+                f"AutoGluon training failed for {TARGET_LEVEL}: {i}; "
+                f"skipping to next target. Error: {type(exc).__name__}: {exc}"
+            )
+            continue
 
         # 评估
         evaluator = Evaluator(
@@ -144,11 +148,19 @@ def main() -> None:
 
         # 清除多余的文件释放空间
         predictor.save_space()
-        logger.info(f"============================================ Finished: {str(i)} | {str(GRID_STEP)}  ============================================\n\n\n")
+        logger.info(f"============================================ Finished: {str(i)} ============================================\n\n\n")
 
 
-if __name__ == "__main__":
-    main()
+def run_entrypoint() -> None:
+    try:
+        main()
+    except Exception as exc:
+        logger.exception(f"main failed: {type(exc).__name__}: {exc}")
+
     # 实验结束以后，就要启动脚本确保实例在运行，以免被关停
     repo_root = Path(__file__).resolve().parent.parent
     subprocess.run(["bash", "./run.sh", "80"], check=True, cwd=repo_root)
+
+
+if __name__ == "__main__":
+    run_entrypoint()

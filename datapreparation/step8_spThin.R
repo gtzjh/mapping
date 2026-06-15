@@ -4,7 +4,7 @@
 # 对 GBIF_format 年度 parquet 数据按固定网格和物种执行空间稀疏化。
 #
 # 核心流程：
-#   1. 按 YEAR_LIST 构造 data/GBIF_format/global_<year>.parquet 文件路径，逐年读取，
+#   1. 按 YEAR_LIST 构造 sync/GBIF_format/global_<year>.parquet 文件路径，逐年读取，
 #      只保留 id/species/经纬度四列，并校验这四个字段均存在。
 #   2. 按全局记录数统计各物种记录数，从多到少排序，取前 TOP_SPECIES_RATIO 比例的物种
 #      执行后续稀疏化处理；其余物种记录不参与稀疏化，原样直通写出。
@@ -13,18 +13,18 @@
 #   4. 在每个 (网格, 物种) 子集内先折叠完全相同的经纬度，仅保留 id 最小的那行
 #      （其余行包括不同字段值一律丢弃，不做合并或聚合），再调用 spThin 稀疏化；
 #      日志中打印每个网格内各物种的处理进度 [i/n]。
-#   5. 汇总保留记录，按 id 恢复原始行顺序后写入 data/GBIF_spThin。
+#   5. 汇总保留记录，按 id 恢复原始行顺序后写入 sync/GBIF_spThin。
 #
 # 参考文档：
 #   spThin CRAN 文档：https://cran.r-project.org/package=spThin
 #
 # 输入：
-#   data/GBIF_format/global_<year>.parquet，年份由 YEAR_LIST 指定。
+#   sync/GBIF_format/global_<year>.parquet，年份由 YEAR_LIST 指定。
 #   输入数据必须包含全局唯一的 id 列（跨年份绝对唯一）以及 species 列（不应含 NA）。
 #   读取后仅保留 ID_COL、SPECIES_COL、LAT_COL、LON_COL 四列，其余列不参与处理。
 #
 # 输出：
-#   data/GBIF_spThin/global_<year>_index.parquet；若目标文件已存在则直接覆盖；日志打印到终端。
+#   sync/GBIF_spThin/global_<year>_index.parquet；若目标文件已存在则直接覆盖；日志打印到终端。
 #   输出仅含 ID_COL、SPECIES_COL、LAT_COL、LON_COL 四列。
 #
 # 可配置参数：
@@ -47,8 +47,8 @@ library(purrr)
 library(spThin)
 
 
-INPUT_DIR <- "data/GBIF_format"            # 输入目录；读取 GBIF_format 目录下的 parquet 文件。
-OUTPUT_DIR <- "data/GBIF_spThin"           # 输出目录；默认写入空间稀疏化后的 parquet 文件。
+INPUT_DIR <- "sync/GBIF_format"            # 输入目录；读取 GBIF_format 目录下的 parquet 文件。
+OUTPUT_DIR <- "sync/GBIF_spThin"           # 输出目录；默认写入空间稀疏化后的 parquet 文件。
 GRID_CELL_SIZE_DEGREES <- 20               # 固定网格边长；正数，单位为经纬度度数。
 THIN_DISTANCE_KM <- 0.01                   # spThin 稀疏距离；单位为公里。
 THIN_REPS <- 100                           # spThin 重复次数；默认运行 10 次。

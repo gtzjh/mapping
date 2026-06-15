@@ -1,29 +1,28 @@
 """Merge WCVP and Pollination species lists and output candidate species.
 
 Workflow:
-1. Read WCVP data: `data/wcvp/selected_species_from_wcvp_and_GIFT.csv`
-2. Read Pollination data: `data/.cache/expand_species.parquet`
+1. Read WCVP data: `sync/wcvp/selected_species_from_wcvp_and_GIFT.csv`
+2. Read Pollination data: `sync/.cache/expand_species.parquet`
 3. Filter WCVP: keep only gbif_status == ACCEPTED and non-null speciesKey
 4. Filter Pollination: keep only non-null speciesKey
 5. Concat with Pollination first (priority)
 6. Drop duplicates by speciesKey, keeping first occurrence (Pollination)
-7. Output to: data/candidate_species.parquet
+7. Output to: sync/candidate_species.parquet
 """
 
 import logging
 import sys
 import time
 from pathlib import Path
-from typing import Any
 
 import pandas as pd
 
 
 PROJECT_ROOT = Path(__file__).resolve().parent.parent
-LOG_DIR = PROJECT_ROOT / "data" / ".logs"
-WCVP_INPUT = PROJECT_ROOT / "data" / "wcvp" / "selected_species_from_wcvp_and_GIFT.csv"
-POLL_INPUT = PROJECT_ROOT / "data" / ".cache" / "expand_species.parquet"
-OUTPUT = PROJECT_ROOT / "data" / "candidate_species.parquet"
+LOG_DIR = PROJECT_ROOT / "sync" / ".logs"
+WCVP_INPUT = PROJECT_ROOT / "sync" / "wcvp" / "selected_species_from_wcvp_and_GIFT.csv"
+POLL_INPUT = PROJECT_ROOT / "sync" / ".cache" / "expand_species.parquet"
+OUTPUT = PROJECT_ROOT / "sync" / "candidate_species.parquet"
 LOG_FILE = LOG_DIR / "step1_3_combine_species.log"
 OUTPUT_COLUMNS = ["family", "genus", "species", "speciesKey"]
 

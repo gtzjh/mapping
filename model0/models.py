@@ -5,11 +5,10 @@ from collections.abc import Hashable
 from pathlib import Path
 
 import pandas as pd
-from autogluon.tabular import TabularPredictor  # type: ignore[import-untyped]
+from autogluon.tabular import TabularPredictor
 
 
 logger = logging.getLogger(__name__)
-BACKGROUND_LABEL = "background"
 if not logging.getLogger().handlers:
     logging.basicConfig(
         level=logging.INFO,
@@ -27,10 +26,9 @@ def run_autogluon(
     positive_class: Hashable | None = None,
     problem_type: str = "binary",
     eval_metric: str = "average_precision",
-    presets: str = "high_quality_v150",
+    presets: str = "medium_quality",
     time_limit: int = 3600 * 10,
     num_cpus: int = 100,
-    random_state: int = 42,
 ) -> TabularPredictor:
     """Train a binary AutoGluon model and return the fitted predictor.
 
@@ -46,14 +44,10 @@ def run_autogluon(
         presets: AutoGluon preset controlling the training quality/speed trade-off.
         time_limit: Maximum AutoGluon fit time in seconds.
         num_cpus: Number of CPUs AutoGluon can use during fitting.
-        random_state: Random seed forwarded to AutoGluon learner/model seed hooks
-            exposed without expanding presets.
 
     Returns:
         The fitted AutoGluon predictor.
     """
-    if y_name not in train_data.columns:
-        raise ValueError(f"Train is missing label column: {y_name}")
 
     x_list = [column for column in train_data.columns if column != y_name]
 
@@ -79,7 +73,6 @@ def run_autogluon(
             path=results_dir / "autogluon",
             verbosity=1,
             positive_class=positive_class,
-            learner_kwargs={"random_state": random_state},
         ).fit(
             data_train,
             tuning_data=data_val,
@@ -87,21 +80,15 @@ def run_autogluon(
             num_cpus=num_cpus,
             time_limit=time_limit,
             keep_only_best=False,
+            use_bag_holdout=True,
+            ag_args_ensemble={"fold_fitting_strategy": "sequential_local",},
+            excluded_model_types=["AG_AUTOMM",],
+            feature_prune_kwargs={},
             # save_bag_folds=True,
             # num_bag_folds=10,
             # refit_full=True,
             # dynamic_stacking=True,
-            use_bag_holdout=True,
-            ag_args_ensemble={
-                "fold_fitting_strategy": "sequential_local",
-                "model_random_seed": random_state,
-                "vary_seed_across_folds": True,
-            },
-            excluded_model_types=[
-                "AG_AUTOMM",
-            ],
-            feature_prune_kwargs={},
-            hyperparameter_tune_kwargs="auto",
+            # hyperparameter_tune_kwargs="auto",
         )
         logger.info(f"AutoGluon class labels: {predictor.class_labels}")
         logger.info(f"AutoGluon positive class: {predictor.positive_class}")

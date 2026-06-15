@@ -5,25 +5,25 @@
 判断是否有明确临床相关致敏证据，并生成致敏物种 speciesKey 映射表。
 
 核心流程：
-1. 读取 `data/allergen_data.csv`
+1. 读取 `sync/allergen_data.csv`
 2. 筛选 `route_of_allergen_exposure == "Airway"` 的记录
 3. 使用 GPT/custom provider 结合固定示例和记录上下文判断是否存在明确致敏证据，写入 `EXPLICIT`（0/1）
-4. 将 Airway 且带 `EXPLICIT` 的结果写到 `data/allergen_data_explicit.csv`
+4. 将 Airway 且带 `EXPLICIT` 的结果写到 `sync/allergen_data_explicit.csv`
 5. 筛选 `EXPLICIT == 1` 的 `species_name` 列表
-6. 从 `data/candidate_species.parquet` 中匹配并导出到 `data/allergen_data_speciesKey.csv`
+6. 从 `sync/candidate_species.parquet` 中匹配并导出到 `sync/allergen_data_speciesKey.csv`
 
 参考文档：
 - Allergen.org 过敏原记录字段
 - OpenAI-compatible Responses API
 
 输入：
-- `data/allergen_data.csv`
-- `data/candidate_species.parquet`
+- `sync/allergen_data.csv`
+- `sync/candidate_species.parquet`
 
 输出：
-- `data/allergen_data_explicit.csv`
-- `data/allergen_data_speciesKey.csv`
-- `data/.logs/step2_2_fetch_allergenic_speciesKey.log`
+- `sync/allergen_data_explicit.csv`
+- `sync/allergen_data_speciesKey.csv`
+- `sync/.logs/step2_2_fetch_allergenic_speciesKey.log`
 
 需配置参数：
 - `GPT_BASE_URL`、`GPT_MODEL`、`GPT_API_KEY`
@@ -45,8 +45,8 @@ from openai import OpenAI
 
 
 PROJECT_ROOT = Path(__file__).resolve().parent.parent
-DATA_DIR = PROJECT_ROOT / "data"
-LOG_DIR = PROJECT_ROOT / "data" / ".logs"
+DATA_DIR = PROJECT_ROOT / "sync"
+LOG_DIR = PROJECT_ROOT / "sync" / ".logs"
 ALLERGEN_DATA_PATH = DATA_DIR / "allergen_data.csv"
 SPECIES_CATALOG_PATH = DATA_DIR / "candidate_species.parquet"
 EXPLICIT_OUTPUT_PATH = DATA_DIR / "allergen_data_explicit.csv"
