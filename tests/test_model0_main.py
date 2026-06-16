@@ -1,6 +1,8 @@
 from __future__ import annotations
 
 import importlib.util
+import io
+import logging
 import sys
 import types
 from pathlib import Path
@@ -122,13 +124,14 @@ def test_pipeline_trains_calibrates_threshold_evaluates_three_splits_and_cleans_
 ) -> None:
     monkeypatch.chdir(tmp_path)
     main_module = _load_main_module(monkeypatch)
+    main_module.RANDOM_STATES = (42,)
     dataframes = cast(tuple[pd.DataFrame, ...], main_module._test_dataframes)
     run_calls = cast(list[dict[str, Any]], main_module._test_run_calls)
     events = cast(list[tuple[str, object]], main_module._test_events)
 
     main_module.pipeline()
 
-    results_dir = tmp_path / "Results" / "Target_species" / "seed_42"
+    results_dir = tmp_path / "results" / "Target_species" / "seed_42"
     (
         train_data,
         val_data,
@@ -220,7 +223,7 @@ def test_pipeline_runs_configured_random_states_and_writes_summary(
 
     load_calls = cast(list[dict[str, Any]], main_module._test_load_calls)
     run_calls = cast(list[dict[str, Any]], main_module._test_run_calls)
-    taxon_dir = tmp_path / "Results" / "Target_species"
+    taxon_dir = tmp_path / "results" / "Target_species"
     assert [call["random_state"] for call in load_calls] == [1, 100]
     assert [call["random_state"] for call in run_calls] == [1, 100]
     assert [call["results_dir"].resolve() for call in run_calls] == [
@@ -229,6 +232,19 @@ def test_pipeline_runs_configured_random_states_and_writes_summary(
     ]
 
     summary = pd.read_csv(taxon_dir / "metrics_summary.csv")
+    expected_metric_columns = [
+        f"{split}_{metric}_{stat}"
+        for split in ("train", "validation", "test")
+        for metric in ("f1", "precision", "recall", "average_precision")
+        for stat in ("mean", "std")
+    ]
+    assert summary.columns.tolist() == [
+        "taxon",
+        "n_success",
+        "n_failed",
+        "failed_seeds",
+        *expected_metric_columns,
+    ]
     row = summary.iloc[0]
     assert row["taxon"] == "Target species"
     assert row["n_success"] == 2
@@ -258,16 +274,26 @@ def test_pipeline_records_failed_seed_and_continues(
         return original_run_autogluon(**kwargs)
 
     setattr(main_module, "run_autogluon", fake_run_autogluon)
+    log_stream = io.StringIO()
+    log_handler = logging.StreamHandler(log_stream)
+    log_handler.setLevel(logging.ERROR)
+    main_module.logger.addHandler(log_handler)
 
-    main_module.pipeline()
+    try:
+        main_module.pipeline()
+    finally:
+        main_module.logger.removeHandler(log_handler)
 
-    summary = pd.read_csv(tmp_path / "Results" / "Target_species" / "metrics_summary.csv")
+    summary = pd.read_csv(tmp_path / "results" / "Target_species" / "metrics_summary.csv")
     row = summary.iloc[0]
     assert row["n_success"] == 1
     assert row["n_failed"] == 1
     assert str(row["failed_seeds"]) == "1"
     assert row["test_f1_mean"] == pytest.approx(2.33)
     assert pd.isna(row["test_f1_std"])
+    log_text = log_stream.getvalue()
+    assert "Pipeline failed for species: Target species, seed 1" in log_text
+    assert "RuntimeError: training failed" in log_text
 
 
 def test_pipeline_keeps_successful_metrics_when_cleanup_fails(
@@ -276,6 +302,7 @@ def test_pipeline_keeps_successful_metrics_when_cleanup_fails(
 ) -> None:
     monkeypatch.chdir(tmp_path)
     main_module = _load_main_module(monkeypatch)
+    main_module.RANDOM_STATES = (42,)
     original_run_autogluon = main_module.run_autogluon
 
     def fake_run_autogluon(**kwargs: Any) -> object:
@@ -291,7 +318,7 @@ def test_pipeline_keeps_successful_metrics_when_cleanup_fails(
 
     main_module.pipeline()
 
-    summary = pd.read_csv(tmp_path / "Results" / "Target_species" / "metrics_summary.csv")
+    summary = pd.read_csv(tmp_path / "results" / "Target_species" / "metrics_summary.csv")
     row = summary.iloc[0]
     assert row["n_success"] == 1
     assert row["n_failed"] == 0
@@ -315,7 +342,7 @@ def test_pipeline_writes_empty_summary_when_all_seeds_fail(
 
     main_module.pipeline()
 
-    summary = pd.read_csv(tmp_path / "Results" / "Target_species" / "metrics_summary.csv")
+    summary = pd.read_csv(tmp_path / "results" / "Target_species" / "metrics_summary.csv")
     row = summary.iloc[0]
     assert row["n_success"] == 0
     assert row["n_failed"] == 2
@@ -330,6 +357,7 @@ def test_pipeline_continues_to_next_taxon_when_autogluon_training_fails(
 ) -> None:
     monkeypatch.chdir(tmp_path)
     main_module = _load_main_module(monkeypatch)
+    main_module.RANDOM_STATES = (42,)
     events = cast(list[tuple[str, object]], main_module._test_events)
     original_run_autogluon = main_module.run_autogluon
 

@@ -13,7 +13,7 @@ from taxon_config import load_target_taxon
 
 
 # 本轮训练的结果目录
-ROOT_DIR = Path("Results/")
+ROOT_DIR = Path("results/")
 ROOT_DIR.mkdir(parents=True, exist_ok=True)
 
 # 目标分类级别："species" / "genus" / "family"
@@ -43,7 +43,7 @@ TIME_LIMIT = 3600 * 24                       # AutoGluon 最大训练时间（�
 NUM_CPUS = 100                               # AutoGluon 可使用的 CPU 数量
 
 THRESHOLD_OPTIMIZED_METRIC = "f1"            # 用来做阈值调优的指标
-RANDOM_STATES = (42,)                        # repeated spatial holdout 使用的随机种子。
+RANDOM_STATES = (1, 10, 100)                 # repeated spatial holdout 使用的随机种子。
 SUMMARY_METRICS = ("f1", "precision", "recall", "average_precision")
 SUMMARY_SPLITS = ("train", "validation", "test")
 
@@ -56,18 +56,6 @@ logging.basicConfig(
     force=True,
 )
 logger = logging.getLogger(__name__)
-
-
-def _seed_results_dir(taxon_results_dir: Path, seed: int) -> Path:
-    """Return the per-seed output directory without zero-padding."""
-    return taxon_results_dir / f"seed_{seed}"
-
-
-def _failed_seeds_value(failed_seeds: Sequence[int]) -> str | None:
-    """Return a compact CSV cell value for failed seed IDs."""
-    if not failed_seeds:
-        return None
-    return ",".join(str(seed) for seed in failed_seeds)
 
 
 def _write_metrics_summary(
@@ -83,7 +71,9 @@ def _write_metrics_summary(
         "taxon": taxon,
         "n_success": len(successful_seeds),
         "n_failed": len(failed_seeds),
-        "failed_seeds": _failed_seeds_value(failed_seeds),
+        "failed_seeds": ",".join(str(seed) for seed in failed_seeds)
+        if failed_seeds
+        else None,
     }
     for split in SUMMARY_SPLITS:
         split_rows = [
@@ -108,7 +98,7 @@ def pipeline() -> None:
         failed_seeds: list[int] = []
 
         for seed in RANDOM_STATES:
-            results_dir = _seed_results_dir(taxon_results_dir, seed)
+            results_dir = taxon_results_dir / f"seed_{seed}"
             results_dir.mkdir(parents=True, exist_ok=True)
             current_seed_metrics: list[dict[str, object]] = []
 
@@ -235,15 +225,14 @@ def pipeline() -> None:
                     f"keeping evaluated metrics. Error: {type(exc).__name__}: {exc}"
                 )
 
+        # 写入汇总结果
         _write_metrics_summary(
             taxon=i,
             seed_metrics=seed_metrics,
             failed_seeds=failed_seeds,
             output_path=taxon_results_dir / "metrics_summary.csv",
         )
-        logger.info(
-            f"============================================ Finished: {str(i)} ============================================\n\n\n"
-        )
+        logger.info(f"============================================ Finished: {str(i)} ============================================\n\n")
 
 
 def main() -> None:
