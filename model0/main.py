@@ -217,8 +217,6 @@ def pipeline() -> None:
                         }
                     )
 
-                # 清除多余的文件释放空间
-                predictor.save_space()
                 seed_metrics.extend(current_seed_metrics)
             except Exception as exc:
                 failed_seeds.append(seed)
@@ -227,6 +225,15 @@ def pipeline() -> None:
                     f"skipping to next seed. Error: {type(exc).__name__}: {exc}"
                 )
                 continue
+
+            # 清除多余的文件释放空间；清理失败不影响已完成评估的汇总结果。
+            try:
+                predictor.save_space()
+            except Exception as exc:
+                logger.exception(
+                    f"Predictor cleanup failed for {TARGET_LEVEL}: {i}, seed {seed}; "
+                    f"keeping evaluated metrics. Error: {type(exc).__name__}: {exc}"
+                )
 
         _write_metrics_summary(
             taxon=i,

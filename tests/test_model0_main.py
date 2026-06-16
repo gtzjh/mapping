@@ -270,6 +270,36 @@ def test_pipeline_records_failed_seed_and_continues(
     assert pd.isna(row["test_f1_std"])
 
 
+def test_pipeline_keeps_successful_metrics_when_cleanup_fails(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.chdir(tmp_path)
+    main_module = _load_main_module(monkeypatch)
+    original_run_autogluon = main_module.run_autogluon
+
+    def fake_run_autogluon(**kwargs: Any) -> object:
+        predictor = original_run_autogluon(**kwargs)
+
+        def fake_save_space() -> None:
+            raise RuntimeError("cleanup failed")
+
+        predictor.save_space = fake_save_space
+        return predictor
+
+    setattr(main_module, "run_autogluon", fake_run_autogluon)
+
+    main_module.pipeline()
+
+    summary = pd.read_csv(tmp_path / "Results" / "Target_species" / "metrics_summary.csv")
+    row = summary.iloc[0]
+    assert row["n_success"] == 1
+    assert row["n_failed"] == 0
+    assert pd.isna(row["failed_seeds"])
+    assert row["test_f1_mean"] == pytest.approx(42.33)
+    assert pd.isna(row["test_f1_std"])
+
+
 def test_pipeline_writes_empty_summary_when_all_seeds_fail(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
