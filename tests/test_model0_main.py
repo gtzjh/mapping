@@ -26,9 +26,11 @@ def _load_main_module(monkeypatch: pytest.MonkeyPatch) -> types.ModuleType:
     test_data = pd.DataFrame({"feature": [3], "label": ["background"]})
     events: list[tuple[str, object]] = []
     load_calls: list[dict[str, Any]] = []
+    clean_calls: list[dict[str, Any]] = []
     run_calls: list[dict[str, Any]] = []
     evaluator_instances: list[Any] = []
     predictors: list[Any] = []
+    cleaned_dataset = pd.DataFrame({"cleaned": [1]})
 
     class FakePredictor:
         def __init__(self, seed: int) -> None:
@@ -43,6 +45,7 @@ def _load_main_module(monkeypatch: pytest.MonkeyPatch) -> types.ModuleType:
         def save_space(self) -> None:
             events.append(("save_space", self.seed))
 
+    data_clean_module = types.ModuleType("data_clean")
     data_loader_module = types.ModuleType("data_loader")
     evaluator_module = types.ModuleType("evaluator")
     models_module = types.ModuleType("models")
@@ -55,6 +58,10 @@ def _load_main_module(monkeypatch: pytest.MonkeyPatch) -> types.ModuleType:
             val_data,
             test_data,
         )
+
+    def fake_data_clean(**kwargs: object) -> pd.DataFrame:
+        clean_calls.append(dict(kwargs))
+        return cleaned_dataset
 
     class FakeEvaluator:
         def __init__(self, **kwargs: Any) -> None:
@@ -91,12 +98,16 @@ def _load_main_module(monkeypatch: pytest.MonkeyPatch) -> types.ModuleType:
         predictors.append(predictor)
         return predictor
 
+    setattr(data_clean_module, "data_clean", fake_data_clean)
     setattr(data_loader_module, "load_dataset", fake_load_dataset)
     setattr(evaluator_module, "Evaluator", FakeEvaluator)
     setattr(models_module, "run_autogluon", fake_run_autogluon)
     setattr(
-        taxon_config_module, "load_target_taxon", lambda _level: ("Target species",)
+        taxon_config_module,
+        "load_target_taxon",
+        lambda _level: ("Target species", "Second species"),
     )
+    monkeypatch.setitem(sys.modules, "data_clean", data_clean_module)
     monkeypatch.setitem(sys.modules, "data_loader", data_loader_module)
     monkeypatch.setitem(sys.modules, "evaluator", evaluator_module)
     monkeypatch.setitem(sys.modules, "models", models_module)
@@ -110,6 +121,8 @@ def _load_main_module(monkeypatch: pytest.MonkeyPatch) -> types.ModuleType:
 
     setattr(main_module, "_test_dataframes", fake_load_dataset())
     load_calls.clear()
+    setattr(main_module, "_test_clean_calls", clean_calls)
+    setattr(main_module, "_test_cleaned_dataset", cleaned_dataset)
     setattr(main_module, "_test_load_calls", load_calls)
     setattr(main_module, "_test_run_calls", run_calls)
     setattr(main_module, "_test_events", events)
@@ -124,6 +137,7 @@ def test_pipeline_trains_calibrates_threshold_evaluates_three_splits_and_cleans_
 ) -> None:
     monkeypatch.chdir(tmp_path)
     main_module = _load_main_module(monkeypatch)
+    setattr(main_module, "load_target_taxon", lambda _level: ("Target species",))
     main_module.RANDOM_STATES = (42,)
     dataframes = cast(tuple[pd.DataFrame, ...], main_module._test_dataframes)
     run_calls = cast(list[dict[str, Any]], main_module._test_run_calls)
@@ -131,6 +145,8 @@ def test_pipeline_trains_calibrates_threshold_evaluates_three_splits_and_cleans_
 
     main_module.pipeline()
 
+    clean_calls = cast(list[dict[str, Any]], main_module._test_clean_calls)
+    cleaned_dataset = cast(pd.DataFrame, main_module._test_cleaned_dataset)
     results_dir = tmp_path / "results" / "Target_species" / "seed_42"
     (
         train_data,
@@ -142,6 +158,23 @@ def test_pipeline_trains_calibrates_threshold_evaluates_three_splits_and_cleans_
     assert len(run_calls) == 1
     load_kwargs = load_calls[0]
     run_kwargs = run_calls[0]
+    assert clean_calls == [
+        {
+            "dataset_path": main_module.DATASET_PATH,
+            "year": main_module.YEAR,
+            "continent": main_module.CONTINENT,
+            "bounding_box": main_module.BOUNDING_BOX,
+            "target_level": main_module.TARGET_LEVEL,
+            "target_taxon": ("Target species",),
+            "negative_sample_ratio": main_module.NEGATIVE_SAMPLE_RATIO,
+        }
+    ]
+    assert load_kwargs["dataset"] is cleaned_dataset
+    assert "dataset_path" not in load_kwargs
+    assert "year" not in load_kwargs
+    assert "continent" not in load_kwargs
+    assert "bounding_box" not in load_kwargs
+    assert "negative_sample_ratio" not in load_kwargs
     assert run_kwargs["train_data"] is train_data
     assert "val_data" not in run_kwargs
     assert "test_data" not in run_kwargs
@@ -217,6 +250,7 @@ def test_pipeline_runs_configured_random_states_and_writes_summary(
 ) -> None:
     monkeypatch.chdir(tmp_path)
     main_module = _load_main_module(monkeypatch)
+    setattr(main_module, "load_target_taxon", lambda _level: ("Target species",))
     main_module.RANDOM_STATES = (1, 100)
 
     main_module.pipeline()
@@ -259,12 +293,40 @@ def test_pipeline_runs_configured_random_states_and_writes_summary(
     assert row["test_average_precision_mean"] == pytest.approx((1.3 + 100.3) / 2)
 
 
+def test_pipeline_cleans_once_and_reuses_dataframe_for_all_taxa_and_seeds(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.chdir(tmp_path)
+    main_module = _load_main_module(monkeypatch)
+    main_module.RANDOM_STATES = (1, 2)
+
+    main_module.pipeline()
+
+    clean_calls = cast(list[dict[str, Any]], main_module._test_clean_calls)
+    cleaned_dataset = cast(pd.DataFrame, main_module._test_cleaned_dataset)
+    load_calls = cast(list[dict[str, Any]], main_module._test_load_calls)
+
+    assert len(clean_calls) == 1
+    assert "random_state" not in clean_calls[0]
+    assert clean_calls[0]["target_taxon"] == ("Target species", "Second species")
+    assert [call["target_taxon"] for call in load_calls] == [
+        "Target species",
+        "Target species",
+        "Second species",
+        "Second species",
+    ]
+    assert [call["random_state"] for call in load_calls] == [1, 2, 1, 2]
+    assert all(call["dataset"] is cleaned_dataset for call in load_calls)
+
+
 def test_pipeline_records_failed_seed_and_continues(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     monkeypatch.chdir(tmp_path)
     main_module = _load_main_module(monkeypatch)
+    setattr(main_module, "load_target_taxon", lambda _level: ("Target species",))
     main_module.RANDOM_STATES = (1, 2)
     original_run_autogluon = main_module.run_autogluon
 
@@ -302,6 +364,7 @@ def test_pipeline_keeps_successful_metrics_when_cleanup_fails(
 ) -> None:
     monkeypatch.chdir(tmp_path)
     main_module = _load_main_module(monkeypatch)
+    setattr(main_module, "load_target_taxon", lambda _level: ("Target species",))
     main_module.RANDOM_STATES = (42,)
     original_run_autogluon = main_module.run_autogluon
 
@@ -333,6 +396,7 @@ def test_pipeline_writes_empty_summary_when_all_seeds_fail(
 ) -> None:
     monkeypatch.chdir(tmp_path)
     main_module = _load_main_module(monkeypatch)
+    setattr(main_module, "load_target_taxon", lambda _level: ("Target species",))
     main_module.RANDOM_STATES = (1, 2)
 
     def fake_run_autogluon(**_kwargs: Any) -> object:

@@ -6,6 +6,7 @@ from typing import Literal
 
 import pandas as pd
 
+from data_clean import data_clean
 from data_loader import load_dataset
 from evaluator import Evaluator
 from models import run_autogluon
@@ -34,7 +35,7 @@ BOUNDING_BOX: dict[str, float | None] = {    # 经纬度边界框筛选，None �
     "lat_min": 35.0000,
     "lat_max": 70.000,
 }
-NAGATIVE_SAMPLE_RATIO = 10                   # 不同科负样本被下采样到正样本的多少倍
+NEGATIVE_SAMPLE_RATIO = 10                   # 不同科负样本被下采样到正样本的多少倍
 
 PROBLEM_TYPE = "binary"                      # AutoGluon 训练任务类型
 EVAL_METRIC = "average_precision"            # AutoGluon 调参与模型选择指标
@@ -91,7 +92,18 @@ def _write_metrics_summary(
 
 
 def pipeline() -> None:
-    for i in load_target_taxon(TARGET_LEVEL):
+    target_taxa = load_target_taxon(TARGET_LEVEL)
+    cleaned_dataset = data_clean(
+        dataset_path=DATASET_PATH,
+        year=YEAR,
+        continent=CONTINENT,
+        bounding_box=BOUNDING_BOX,
+        target_level=TARGET_LEVEL,
+        target_taxon=target_taxa,
+        negative_sample_ratio=NEGATIVE_SAMPLE_RATIO,
+    )
+
+    for i in target_taxa:
         logger.info(f"============================================ Start: {str(i)} ============================================")
         taxon_results_dir = ROOT_DIR / str(i.replace(" ", "_"))
         seed_metrics: list[dict[str, object]] = []
@@ -108,10 +120,7 @@ def pipeline() -> None:
                     val_data,
                     test_data,
                 ) = load_dataset(
-                    dataset_path=DATASET_PATH,
-                    year=YEAR,
-                    continent=CONTINENT,
-                    bounding_box=BOUNDING_BOX,
+                    dataset=cleaned_dataset,
                     target_level=TARGET_LEVEL,
                     target_taxon=i,
                     spatial_grid_size=SPATIAL_GRID_SIZE,
@@ -121,7 +130,6 @@ def pipeline() -> None:
                     train_fold_count=TRAIN_FOLD_COUNT,
                     train_group_col=TRAIN_GROUP_COL,
                     random_state=seed,
-                    negative_sample_ratio=NAGATIVE_SAMPLE_RATIO,
                 )
                 logger.info(
                     "\n".join(
@@ -135,7 +143,7 @@ def pipeline() -> None:
                             f"  Split buffer:     {SPATIAL_BUFFER_DISTANCE}m",
                             f"  Validation size:  {VALIDATION_SIZE}",
                             f"  Train folds:      {TRAIN_FOLD_COUNT}",
-                            f"  Negative_ratio:   {NAGATIVE_SAMPLE_RATIO}",
+                            f"  Negative_ratio:   {NEGATIVE_SAMPLE_RATIO}",
                             f"  Random_state:     {seed}",
                             f"  AutoGluon:        problem_type: {PROBLEM_TYPE} / eval_metric: {EVAL_METRIC} / presets: {PRESETS}",
                             f"  Time limit:       {TIME_LIMIT}s",

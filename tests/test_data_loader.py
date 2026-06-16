@@ -2,10 +2,9 @@ from __future__ import annotations
 
 import sys
 from pathlib import Path
-from typing import Any, cast
+from typing import Any
 
 import pandas as pd
-import pandas.testing as pdt
 import pytest
 
 
@@ -15,15 +14,15 @@ if str(MODEL0_DIR) not in sys.path:
     sys.path.insert(0, str(MODEL0_DIR))
 
 import data_loader  # noqa: E402
+import data_clean  # noqa: E402
 from data_loader import (  # noqa: E402
     BACKGROUND_LABEL,
     FAMILY_COLUMN,
     FEATURE_COLUMNS,
     LABEL_COLUMN,
     SPECIES_COLUMN,
-    URBAN_COLUMN,
-    sparse_by_stratified_target,
 )
+from data_clean import URBAN_COLUMN, sparse_by_stratified_target  # noqa: E402
 
 DATASETKEY_COLUMN = "datasetKey"
 PRIMARY_DATASET_KEY = "primary-dataset-key"
@@ -90,7 +89,7 @@ def test_sparse_by_stratified_target_preserves_same_family_and_samples_other_neg
             )
             return self.dataset.iloc[[0]].copy()
 
-    monkeypatch.setattr(data_loader, "Sampler", SpySampler)
+    monkeypatch.setattr(data_clean, "Sampler", SpySampler)
 
     sampled = sparse_by_stratified_target(
         stratified_target_dataset,
@@ -133,7 +132,7 @@ def test_sparse_by_stratified_target_can_sample_all_non_targets(
             sampler_calls.append(self.dataset["value"].tolist())
             return self.dataset.iloc[[0]].copy()
 
-    monkeypatch.setattr(data_loader, "Sampler", SpySampler)
+    monkeypatch.setattr(data_clean, "Sampler", SpySampler)
 
     sampled = sparse_by_stratified_target(
         stratified_target_dataset,
@@ -321,34 +320,10 @@ def test_load_dataset_returns_train_validation_and_merged_test_splits(
             )
             return pd.Series([0, 1], index=df.index)
 
-    sparse_by_stratified_target_calls: list[dict[str, object]] = []
-
-    def fake_sparse_by_stratified_target(
-        dataset: pd.DataFrame,
-        **kwargs: object,
-    ) -> pd.DataFrame:
-        sparse_by_stratified_target_calls.append(
-            {
-                "dataset": dataset.copy(),
-                "index": dataset.index.tolist(),
-                "kwargs": kwargs,
-            }
-        )
-        return sampled_df.copy()
-
-    monkeypatch.setattr(
-        data_loader, "read_parquet_files", lambda dataset_path: source_df
-    )
-    monkeypatch.setattr(data_loader, "filters", lambda dataset, **kwargs: dataset)
     monkeypatch.setattr(
         data_loader,
         "SpatialSplitter",
         FakeSpatialSplitter,
-    )
-    monkeypatch.setattr(
-        data_loader,
-        "sparse_by_stratified_target",
-        fake_sparse_by_stratified_target,
     )
 
     (
@@ -356,7 +331,7 @@ def test_load_dataset_returns_train_validation_and_merged_test_splits(
         val_data,
         test_data,
     ) = data_loader.load_dataset(
-        "unused.parquet",
+        dataset=sampled_df,
         target_level="species",
         target_taxon=("Target species",),
         random_state=123,
@@ -376,7 +351,7 @@ def test_load_dataset_returns_train_validation_and_merged_test_splits(
             "test_size": 0.2,
             "random_state": 123,
             "label_col": LABEL_COLUMN,
-            "buffer_distance": 1_000,
+            "buffer_distance": data_loader.DEFAULT_SPATIAL_BUFFER_DISTANCE,
         },
         {
             "index": [0, 1, 2, 3],
@@ -387,24 +362,10 @@ def test_load_dataset_returns_train_validation_and_merged_test_splits(
             "test_size": 0.125,
             "random_state": 123,
             "label_col": LABEL_COLUMN,
-            "buffer_distance": 1_000,
+            "buffer_distance": data_loader.DEFAULT_SPATIAL_BUFFER_DISTANCE,
         },
     ]
     assert group_folds_calls == []
-    assert len(sparse_by_stratified_target_calls) == 1
-    assert sparse_by_stratified_target_calls[0]["index"] == list(range(8))
-    captured_dataset = cast(
-        pd.DataFrame,
-        sparse_by_stratified_target_calls[0]["dataset"],
-    )
-    pdt.assert_frame_equal(captured_dataset, labeled_source_df)
-    sparse_kwargs = cast(
-        dict[str, object],
-        sparse_by_stratified_target_calls[0]["kwargs"],
-    )
-    assert sparse_kwargs["random_state"] == 123
-    assert sparse_kwargs["negative_sample_ratio"] == 10
-    assert sparse_kwargs["stratified_col"] == SPECIES_COLUMN
     assert train_data.index.tolist() == [0, 1]
     assert val_data.index.tolist() == [2, 3]
     assert test_data.index.tolist() == [5, 6, 7]
@@ -483,21 +444,14 @@ def test_load_dataset_materializes_requested_train_group_series(
             )
             return pd.Series([0.0, 1.0], index=df.index)
 
-    monkeypatch.setattr(data_loader, "read_parquet_files", lambda dataset_path: source_df)
-    monkeypatch.setattr(data_loader, "filters", lambda dataset, **kwargs: dataset)
     monkeypatch.setattr(
         data_loader,
         "SpatialSplitter",
         FakeSpatialSplitter,
     )
-    monkeypatch.setattr(
-        data_loader,
-        "sparse_by_stratified_target",
-        lambda dataset, **kwargs: dataset,
-    )
 
     train_data, val_data, test_data = data_loader.load_dataset(
-        "unused.parquet",
+        dataset=labeled_source_df,
         target_level="species",
         target_taxon=("Target species",),
         train_group_col=TRAIN_GROUP_COL,
@@ -619,22 +573,15 @@ def test_load_dataset_rejects_invalid_train_group_assignment(
         ) -> object:
             return fold_assignment
 
-    monkeypatch.setattr(data_loader, "read_parquet_files", lambda dataset_path: source_df)
-    monkeypatch.setattr(data_loader, "filters", lambda dataset, **kwargs: dataset)
     monkeypatch.setattr(
         data_loader,
         "SpatialSplitter",
         FakeSpatialSplitter,
     )
-    monkeypatch.setattr(
-        data_loader,
-        "sparse_by_stratified_target",
-        lambda dataset, **kwargs: dataset,
-    )
 
     with pytest.raises(error_type, match=match):
         data_loader.load_dataset(
-            "unused.parquet",
+            dataset=labeled_source_df,
             target_level="species",
             target_taxon=("Target species",),
             train_group_col=TRAIN_GROUP_COL,
@@ -699,22 +646,15 @@ def test_load_dataset_rejects_existing_train_group_column(
         def group_folds(self, *args: object, **kwargs: object) -> pd.Series:
             raise AssertionError("group_folds should not run after a column collision")
 
-    monkeypatch.setattr(data_loader, "read_parquet_files", lambda dataset_path: source_df)
-    monkeypatch.setattr(data_loader, "filters", lambda dataset, **kwargs: dataset)
     monkeypatch.setattr(
         data_loader,
         "SpatialSplitter",
         FakeSpatialSplitter,
     )
-    monkeypatch.setattr(
-        data_loader,
-        "sparse_by_stratified_target",
-        lambda dataset, **kwargs: dataset,
-    )
 
     with pytest.raises(ValueError, match="already contains group column"):
         data_loader.load_dataset(
-            "unused.parquet",
+            dataset=labeled_source_df,
             target_level="species",
             target_taxon=("Target species",),
             train_group_col=TRAIN_GROUP_COL,
