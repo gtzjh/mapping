@@ -342,8 +342,8 @@ def test_load_dataset_returns_train_validation_and_merged_test_splits(
     monkeypatch.setattr(data_loader, "filters", lambda dataset, **kwargs: dataset)
     monkeypatch.setattr(
         data_loader,
-        "_get_spatial_splitter_class",
-        lambda: FakeSpatialSplitter,
+        "SpatialSplitter",
+        FakeSpatialSplitter,
     )
     monkeypatch.setattr(
         data_loader,
@@ -487,8 +487,8 @@ def test_load_dataset_materializes_requested_train_group_series(
     monkeypatch.setattr(data_loader, "filters", lambda dataset, **kwargs: dataset)
     monkeypatch.setattr(
         data_loader,
-        "_get_spatial_splitter_class",
-        lambda: FakeSpatialSplitter,
+        "SpatialSplitter",
+        FakeSpatialSplitter,
     )
     monkeypatch.setattr(
         data_loader,
@@ -623,8 +623,8 @@ def test_load_dataset_rejects_invalid_train_group_assignment(
     monkeypatch.setattr(data_loader, "filters", lambda dataset, **kwargs: dataset)
     monkeypatch.setattr(
         data_loader,
-        "_get_spatial_splitter_class",
-        lambda: FakeSpatialSplitter,
+        "SpatialSplitter",
+        FakeSpatialSplitter,
     )
     monkeypatch.setattr(
         data_loader,
@@ -703,8 +703,8 @@ def test_load_dataset_rejects_existing_train_group_column(
     monkeypatch.setattr(data_loader, "filters", lambda dataset, **kwargs: dataset)
     monkeypatch.setattr(
         data_loader,
-        "_get_spatial_splitter_class",
-        lambda: FakeSpatialSplitter,
+        "SpatialSplitter",
+        FakeSpatialSplitter,
     )
     monkeypatch.setattr(
         data_loader,

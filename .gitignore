@@ -4,15 +4,17 @@
 .DS_Store
 .vscode
 
-
 # 同步目录
 sync/
 
-Results/
+# 结果目录
+results
 
+# Agent目录
 .agents/
-.codex
+.codex/
 
+# 测试数据目录
 tests/test_data
 
 

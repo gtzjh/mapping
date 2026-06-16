@@ -16,12 +16,13 @@ from __future__ import annotations
 
 import logging
 from pathlib import Path
-from typing import Any, Literal
+from typing import Literal
 
 import pandas as pd
 
 from taxon_config import load_target_taxon
 from utils import Sampler
+from utils.spatialSplit import SpatialSplitter
 
 
 TargetLevel = Literal["species", "genus", "family"]
@@ -76,17 +77,10 @@ REGION_PATH = "sync/GISData/regions/ISO3166A2_4326.shp"  # 国家/地区边界�
 REGION_COLUMN = "ISO_A2_EH"                              # 边界文件中的 ISO alpha-2 区域列
 DEFAULT_SPATIAL_GRID_SIZE = 10_000                       # 投影坐标网格边长，单位：米
 DEFAULT_SPATIAL_CRS = 3035                               # 空间划分使用的投影 CRS
-DEFAULT_SPATIAL_BUFFER_DISTANCE = 1_000                  # 测试/验证缓冲区距离，单位：米
+DEFAULT_SPATIAL_BUFFER_DISTANCE = 100                    # 测试/验证缓冲区距离，单位：米
 DEFAULT_TEST_SIZE = 0.2                                  # 初始测试集比例
 DEFAULT_VALIDATION_SIZE = 0.125                          # 初始训练侧验证集比例
 DEFAULT_TRAIN_FOLD_COUNT = 5                             # 训练集空间 fold 数量
-
-
-def _get_spatial_splitter_class() -> type[Any]:
-    """Lazy-load SpatialSplitter so data-only helpers can import without DuckDB."""
-    from utils.spatialSplit import SpatialSplitter
-
-    return SpatialSplitter
 
 
 def read_parquet_files(dataset_path: Path) -> pd.DataFrame:
@@ -200,48 +194,6 @@ def create_y_label(
 
     return output
 
-''' 下面这个函数不再启用，不用再取消注释
-def sparse_negatives_by_grid(
-    dataset: pd.DataFrame,
-    *,
-    label_col: str,
-    target_taxon: tuple[str, ...],
-    group_id_col: str,
-    keep_records_per_group: int = 5,
-    random_state: int = 42,
-) -> pd.DataFrame:
-    """对数据集负样本按空间网格进行稀疏化。
-
-    以 label_col 中是否属于 target_taxon 区分正负样本，正样本全部保留，
-    负样本按 group_id_col 分组并限制每组最多保留 keep_records_per_group 条。
-
-    Args:
-        dataset: 已含 label_col 的数据框。
-        label_col: 标签列名。
-        target_taxon: 目标分类名称，用于从 label_col 中识别正样本记录。
-        group_id_col: 对负样本进行网格稀疏化时依据的分组列。
-        keep_records_per_group: 每个空间网格最多保留的负样本记录数。
-        random_state: 传给 Sampler.sparse_by_group 的随机种子，默认为 42。
-
-    Returns:
-        稀疏化后的数据框，索引与原始输入保持一致。
-    """
-
-    target_mask = dataset[label_col].isin(target_taxon)
-    target_records = dataset.loc[target_mask]
-    negative_records = dataset.loc[~target_mask]
-
-    # 正样本全部保留，只限制每个网格中的负样本数量。
-    sampled_negatives = Sampler(
-        dataset=negative_records,
-        random_state=random_state,
-    ).sparse_by_group(
-        keep_records=keep_records_per_group,
-        group_id_col=group_id_col,
-    )
-
-    return pd.concat([target_records, sampled_negatives]).sort_index().copy()
-'''
 
 def sparse_by_stratified_target(
     dataset: pd.DataFrame,
@@ -403,8 +355,7 @@ def load_dataset(
     )
 
     # 构建空间网格
-    splitter_class = _get_spatial_splitter_class()
-    splitter = splitter_class(grid_size=spatial_grid_size, crs=spatial_crs)
+    splitter = SpatialSplitter(grid_size=spatial_grid_size, crs=spatial_crs)
 
     # 划分空间上隔离的初始训练和测试集。
     initial_train_df, test_df = splitter.split(
