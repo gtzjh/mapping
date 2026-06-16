@@ -47,31 +47,31 @@ target_species:
   - Parietaria judaica
 
   # Tree
-  - Alnus glutinosa
-  - Betula pendula
-  - Castanea sativa
-  - Juniperus virginiana
-  - Juniperus ashei
-  - Platanus orientalis
-  - Quercus acutissima
-  - Chamaecyparis obtusa
-  - Cryptomeria japonica
-  - Cupressus sempervirens
-  - Prunus persica
+  # - Alnus glutinosa
+  # - Betula pendula
+  # - Castanea sativa
+  # - Juniperus virginiana
+  # - Juniperus ashei
+  # - Platanus orientalis
+  # - Quercus acutissima
+  # - Chamaecyparis obtusa
+  # - Cryptomeria japonica
+  # - Cupressus sempervirens
+  # - Prunus persica
 
   # Tree/Shrub
-  - Corylus avellana
-  - Quercus ilex
-  - Prosopis juliflora
-  - Vachellia farnesiana
-  - Coffea arabica
+  # - Corylus avellana
+  # - Quercus ilex
+  # - Prosopis juliflora
+  # - Vachellia farnesiana
+  # - Coffea arabica
 
   # Shrub
-  - Ligustrum vulgare
-  - Syringa vulgaris
+  # - Ligustrum vulgare
+  # - Syringa vulgaris
 
   # Shrub/Herb
-  - Artemisia gmelinii
+  # - Artemisia gmelinii
 
   # Herb
   # - Artemisia desertorum

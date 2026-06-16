@@ -358,7 +358,7 @@ def test_pipeline_records_failed_seed_and_continues(
     assert "RuntimeError: training failed" in log_text
 
 
-def test_pipeline_keeps_successful_metrics_when_cleanup_fails(
+def test_pipeline_propagates_cleanup_failure(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
@@ -379,15 +379,12 @@ def test_pipeline_keeps_successful_metrics_when_cleanup_fails(
 
     setattr(main_module, "run_autogluon", fake_run_autogluon)
 
-    main_module.pipeline()
+    with pytest.raises(RuntimeError, match="cleanup failed"):
+        main_module.pipeline()
 
-    summary = pd.read_csv(tmp_path / "results" / "Target_species" / "metrics_summary.csv")
-    row = summary.iloc[0]
-    assert row["n_success"] == 1
-    assert row["n_failed"] == 0
-    assert pd.isna(row["failed_seeds"])
-    assert row["test_f1_mean"] == pytest.approx(42.33)
-    assert pd.isna(row["test_f1_std"])
+    assert not (
+        tmp_path / "results" / "Target_species" / "metrics_summary.csv"
+    ).exists()
 
 
 def test_pipeline_writes_empty_summary_when_all_seeds_fail(

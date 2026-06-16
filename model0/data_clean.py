@@ -128,10 +128,10 @@ def sparse_by_stratified_target(
     *,
     label_col: str,
     target_taxon: str | list[str] | tuple[str, ...],
-    family_col: str,
+    genus_col: str,
     stratified_col: str,
     negative_sample_ratio: int = 10,
-    exclude_target_family: bool = True,
+    exclude_target_genus: bool = True,
     random_state: int = 0,
 ) -> pd.DataFrame:
     """按目标样本倍数对负样本进行分层下采样。"""
@@ -147,12 +147,12 @@ def sparse_by_stratified_target(
     preserved_negatives = negative_records.iloc[0:0].copy()
     sampling_candidates = negative_records
 
-    if exclude_target_family:
-        target_families = pd.Index(target_records[family_col].dropna().unique())
+    if exclude_target_genus:
+        target_genera = pd.Index(target_records[genus_col].dropna().unique())
 
-        same_family_mask = negative_records[family_col].isin(target_families)
-        preserved_negatives = negative_records.loc[same_family_mask]
-        sampling_candidates = negative_records.loc[~same_family_mask]
+        same_genus_mask = negative_records[genus_col].isin(target_genera)
+        preserved_negatives = negative_records.loc[same_genus_mask]
+        sampling_candidates = negative_records.loc[~same_genus_mask]
 
     sampled_negatives = Sampler(
         dataset=sampling_candidates,
@@ -203,7 +203,7 @@ def data_clean(
         dataset,
         label_col=LABEL_COLUMN,
         target_taxon=target_taxon,
-        family_col=FAMILY_COLUMN,
+        genus_col=GENUS_COLUMN,
         stratified_col=negative_stratified_col,
         negative_sample_ratio=negative_sample_ratio,
         random_state=random_state,

@@ -158,7 +158,7 @@ def test_data_clean_downsamples_using_all_target_taxa_as_positive_pool(
     assert LABEL_COLUMN not in cleaned.columns
 
 
-def test_sparse_by_stratified_target_preserves_same_family_negatives_and_samples_others(
+def test_sparse_by_stratified_target_preserves_same_genus_negatives_and_samples_others(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     dataset = pd.DataFrame(
@@ -168,22 +168,32 @@ def test_sparse_by_stratified_target_preserves_same_family_negatives_and_samples
                 BACKGROUND_LABEL,
                 BACKGROUND_LABEL,
                 BACKGROUND_LABEL,
+                BACKGROUND_LABEL,
             ],
             FAMILY_COLUMN: [
                 "Target family",
                 "Target family",
+                "Target family",
                 "Other family",
                 "Other family",
+            ],
+            GENUS_COLUMN: [
+                "Target genus",
+                "Target genus",
+                "Other genus",
+                "Other genus",
+                "Other genus",
             ],
             SPECIES_COLUMN: [
                 "Target species",
                 "Related species",
+                "Same family species",
                 "Other species 1",
                 "Other species 2",
             ],
-            "value": [0, 1, 2, 3],
+            "value": [0, 1, 2, 3, 4],
         },
-        index=[10, 11, 12, 13],
+        index=[10, 11, 12, 13, 14],
     )
     sampler_calls: list[list[int]] = []
 
@@ -205,14 +215,14 @@ def test_sparse_by_stratified_target_preserves_same_family_negatives_and_samples
         dataset,
         label_col=LABEL_COLUMN,
         target_taxon="Target species",
-        family_col=FAMILY_COLUMN,
+        genus_col=GENUS_COLUMN,
         stratified_col=SPECIES_COLUMN,
         negative_sample_ratio=2,
     )
 
-    assert sampler_calls == [[2, 3]]
+    assert sampler_calls == [[2, 3, 4]]
     assert sampled.index.tolist() == [10, 11, 13]
-    assert sampled["value"].tolist() == [0, 1, 3]
+    assert set(sampled["value"]) == {0, 1, 3}
 
 
 def test_data_clean_honors_explicit_random_state(

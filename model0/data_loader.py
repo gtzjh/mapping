@@ -14,20 +14,11 @@
 from __future__ import annotations
 
 import logging
+from typing import Literal
 
 import pandas as pd
 
-from data_clean import (
-    BACKGROUND_LABEL,
-    FAMILY_COLUMN,
-    FEATURE_COLUMNS,
-    GENUS_COLUMN,
-    LABEL_COLUMN,
-    LATITUDE_COLUMN,
-    LONGITUDE_COLUMN,
-    SPECIES_COLUMN,
-    TargetLevel,
-)
+from utils.spatialSplit import SpatialSplitter
 
 logger = logging.getLogger(__name__)
 if not logging.getLogger().handlers:
@@ -37,6 +28,20 @@ if not logging.getLogger().handlers:
         handlers=[logging.StreamHandler()],
     )
 
+
+TargetLevel = Literal["species", "genus", "family"]
+
+# 输入列
+SPECIES_COLUMN = "species"
+GENUS_COLUMN = "genus"
+FAMILY_COLUMN = "family"
+LABEL_COLUMN = "label"
+LATITUDE_COLUMN = "decimalLatitude"
+LONGITUDE_COLUMN = "decimalLongitude"
+FEATURE_COLUMNS = tuple(f"A{i:02d}" for i in range(64))
+
+# 负样本统一标签
+BACKGROUND_LABEL = "background"
 
 GRID_ID_COLUMN = "grid_id"
 
@@ -68,14 +73,6 @@ DEFAULT_SPATIAL_BUFFER_DISTANCE = 100                    # 测试/验证缓冲�
 DEFAULT_TEST_SIZE = 0.2                                  # 初始测试集比例
 DEFAULT_VALIDATION_SIZE = 0.125                          # 初始训练侧验证集比例
 DEFAULT_TRAIN_FOLD_COUNT = 5                             # 训练集空间 fold 数量
-
-
-def SpatialSplitter(*args: object, **kwargs: object) -> object:
-    """延迟加载空间划分器，避免导入本模块时加载 geospatial 原生依赖。"""
-
-    from utils.spatialSplit import SpatialSplitter as _SpatialSplitter
-
-    return _SpatialSplitter(*args, **kwargs)
 
 
 def create_y_label(

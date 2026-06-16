@@ -18,9 +18,9 @@ This keeps expensive dataset preparation outside the per-taxon and per-seed `dat
 - `data_clean()` treats all target taxa for the configured level as the positive pool for global downsampling.
 - `data_clean()` returns a dataframe without the training `label` column.
 - `data_clean()` exposes `random_state=0`, but `main.pipeline()` does not pass it, so global downsampling uses the default fixed seed.
-- The existing same-family negative preservation rule remains in place:
+- The same-genus negative preservation rule remains in place:
   - all positive-pool records are kept;
-  - non-target records in families represented by the positive pool are kept;
+  - non-target records in genera represented by the positive pool are kept;
   - other non-target records are stratified-downsampled.
 
 ## Architecture
@@ -32,7 +32,7 @@ This keeps expensive dataset preparation outside the per-taxon and per-seed `dat
 - continent filtering;
 - bounding-box filtering;
 - temporary positive-pool labeling for downsampling;
-- stratified negative downsampling with the existing same-family preservation rule;
+- stratified negative downsampling with the same-genus preservation rule;
 - returning an unlabeled dataframe for downstream per-taxon labeling.
 
 `model0/data_loader.py` owns:
@@ -117,7 +117,7 @@ Add or adjust focused tests for:
 
 - `data_clean()` applies read, year, continent, and bounding-box filters.
 - `data_clean()` uses all YAML-provided target taxa as the downsampling positive pool.
-- `data_clean()` preserves same-family negative records and stratified-samples other negatives.
+- `data_clean()` preserves same-genus negative records and stratified-samples other negatives.
 - `data_clean()` returns no `label` column.
 - `load_dataset()` receives a dataframe and no longer performs reading, filtering, or negative sampling.
 - `main.pipeline()` calls `data_clean()` once outside the taxon and seed loops.

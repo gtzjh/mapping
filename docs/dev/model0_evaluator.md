@@ -65,7 +65,8 @@
    校准中对子样本执行内部随机抽样。
 6. 将该 seed 的同一个 `decision_threshold` 传给 `evaluate_split()` 评估三个 split。
 7. 将 evaluator 输出写入 `results/<taxon>/seed_<seed>/`。
-8. split 评估成功后调用 `predictor.save_space()`；清理失败只记录日志，不丢弃已完成指标。
+8. split 评估成功后调用 `predictor.save_space()`；清理失败会向外抛出，直接调用
+   `main()` 时由入口层记录异常并继续执行保活脚本。
 9. 单个 `taxon + seed` 失败时记录异常和 failed seed，并继续下一个 seed。
 10. 一个 taxon 的所有 seed 结束后写入 `results/<taxon>/metrics_summary.csv`。
 11. 训练配置日志会在同一段配置输出中分别记录空间网格、缓冲区、训练 fold 数和
@@ -320,10 +321,7 @@ for seed in RANDOM_STATES:
             precision_at_k_values=(1, 3, 5),
         )
 
-    try:
-        predictor.save_space()
-    except Exception:
-        logger.exception("Predictor cleanup failed; keeping evaluated metrics.")
+    predictor.save_space()
 ```
 
 ## 9. 测试覆盖范围
@@ -377,6 +375,7 @@ for seed in RANDOM_STATES:
 - 三个 split 的输出路径命名。
 - 当前主流程传入 `precision_at_k_values == (1, 3, 5)`。
 - `predictor.save_space()` 在单个 seed 全部评估成功之后调用。
+- `predictor.save_space()` 清理失败时，`pipeline()` 会向外抛出异常。
 - `main()` 捕获 `pipeline()` 异常后仍调用 `run.sh`。
 
 ## 10. 验证命令
@@ -407,8 +406,8 @@ conda run -n mapping python -m py_compile model0/evaluator.py model0/models.py m
   Train split 中保留 `_spatial_fold`。
 - `Evaluator` 不管理 predictor 生命周期；评估完成后由主流程直接调用
   `predictor.save_space()`。
-- 单个 `taxon + seed` 失败只会跳过该 seed；已成功训练的 seed 仍会进入阈值校准、
-  split 评估、summary 汇总和 `save_space()` 清理。
+- 单个 `taxon + seed` 在训练、阈值校准或 split 评估阶段失败时会跳过该 seed；
+  `save_space()` 清理失败会向外抛出，并由 `main()` 入口层记录。
 - 直接执行 `model0/main.py` 时，`main()` 捕获 `pipeline()` 未预期异常后继续调用保活脚本。
 - prediction CSV 不包含坐标和 taxon metadata。
 - `imbalanced-learn` 是运行 evaluator 所需依赖；本模块直接导入

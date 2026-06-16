@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import sys
+import types
 from pathlib import Path
 from typing import Any
 
@@ -13,12 +14,22 @@ MODEL0_DIR = PROJECT_ROOT / "model0"
 if str(MODEL0_DIR) not in sys.path:
     sys.path.insert(0, str(MODEL0_DIR))
 
+
+class ImportOnlySpatialSplitter:
+    pass
+
+
+spatial_split_module = types.ModuleType("utils.spatialSplit")
+spatial_split_module.SpatialSplitter = ImportOnlySpatialSplitter
+sys.modules["utils.spatialSplit"] = spatial_split_module
+
 import data_loader  # noqa: E402
 import data_clean  # noqa: E402
 from data_loader import (  # noqa: E402
     BACKGROUND_LABEL,
     FAMILY_COLUMN,
     FEATURE_COLUMNS,
+    GENUS_COLUMN,
     LABEL_COLUMN,
     SPECIES_COLUMN,
 )
@@ -49,11 +60,19 @@ def stratified_target_dataset() -> pd.DataFrame:
                 "Other family",
                 "Other family",
             ],
+            GENUS_COLUMN: [
+                "Target genus",
+                "Target genus",
+                "Target genus",
+                "Other genus",
+                "Other genus",
+                "Other genus",
+            ],
             SPECIES_COLUMN: [
                 "Target species",
                 "Target species",
                 "Related species 1",
-                "Related species 2",
+                "Same family species",
                 "Other species 1",
                 "Other species 2",
             ],
@@ -63,7 +82,7 @@ def stratified_target_dataset() -> pd.DataFrame:
     )
 
 
-def test_sparse_by_stratified_target_preserves_same_family_and_samples_other_negatives(
+def test_sparse_by_stratified_target_preserves_same_genus_and_samples_other_negatives(
     stratified_target_dataset: pd.DataFrame,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
@@ -95,23 +114,23 @@ def test_sparse_by_stratified_target_preserves_same_family_and_samples_other_neg
         stratified_target_dataset,
         label_col=LABEL_COLUMN,
         target_taxon=("Target species",),
-        family_col=FAMILY_COLUMN,
+        genus_col=GENUS_COLUMN,
         stratified_col=SPECIES_COLUMN,
         negative_sample_ratio=1,
-        exclude_target_family=True,
+        exclude_target_genus=True,
         random_state=7,
     )
 
     assert sampler_calls == [
         {
-            "values": [4, 5],
+            "values": [3, 4, 5],
             "random_state": 7,
             "target_num": 2,
             "stratified_col": SPECIES_COLUMN,
         }
     ]
-    assert sampled.index.tolist() == [1, 2, 3, 4, 5]
-    assert set(sampled["value"]) == {0, 1, 2, 3, 4}
+    assert sampled.index.tolist() == [2, 3, 4, 5]
+    assert set(sampled["value"]) == {0, 1, 2, 3}
 
 
 def test_sparse_by_stratified_target_can_sample_all_non_targets(
@@ -138,10 +157,10 @@ def test_sparse_by_stratified_target_can_sample_all_non_targets(
         stratified_target_dataset,
         label_col=LABEL_COLUMN,
         target_taxon=("Target species",),
-        family_col=FAMILY_COLUMN,
+        genus_col=GENUS_COLUMN,
         stratified_col=SPECIES_COLUMN,
         negative_sample_ratio=1,
-        exclude_target_family=False,
+        exclude_target_genus=False,
     )
 
     assert sampler_calls == [[2, 3, 4, 5]]
@@ -165,6 +184,13 @@ def test_sparse_by_stratified_target_keeps_insufficient_negatives() -> None:
                 "Other family",
                 "Other family",
             ],
+            GENUS_COLUMN: [
+                "Target genus",
+                "Target genus",
+                "Target genus",
+                "Other genus",
+                "Other genus",
+            ],
             SPECIES_COLUMN: [
                 "Target species",
                 "Target species",
@@ -181,7 +207,7 @@ def test_sparse_by_stratified_target_keeps_insufficient_negatives() -> None:
         dataset,
         label_col=LABEL_COLUMN,
         target_taxon=("Target species",),
-        family_col=FAMILY_COLUMN,
+        genus_col=GENUS_COLUMN,
         stratified_col=SPECIES_COLUMN,
         negative_sample_ratio=10,
     )
