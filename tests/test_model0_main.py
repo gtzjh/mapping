@@ -4,6 +4,7 @@ import importlib.util
 import sys
 import types
 from pathlib import Path
+from types import SimpleNamespace
 from typing import Any, cast
 
 import pandas as pd
@@ -22,23 +23,23 @@ def _load_main_module(monkeypatch: pytest.MonkeyPatch) -> types.ModuleType:
     val_data = pd.DataFrame({"feature": [2], "label": ["Target species"]})
     test_data = pd.DataFrame({"feature": [3], "label": ["background"]})
     events: list[tuple[str, object]] = []
-    load_kwargs: dict[str, Any] = {}
-    run_kwargs: dict[str, Any] = {}
+    load_calls: list[dict[str, Any]] = []
+    run_calls: list[dict[str, Any]] = []
     evaluator_instances: list[Any] = []
+    predictors: list[Any] = []
 
     class FakePredictor:
-        def __init__(self) -> None:
+        def __init__(self, seed: int) -> None:
+            self.seed = seed
             self.calibrate_kwargs: dict[str, Any] = {}
 
         def calibrate_decision_threshold(self, **kwargs: Any) -> float:
             self.calibrate_kwargs = kwargs
-            events.append(("calibrate_decision_threshold", kwargs["data"]))
-            return 0.42
+            events.append(("calibrate_decision_threshold", self.seed))
+            return 0.42 + self.seed / 1000
 
         def save_space(self) -> None:
-            events.append(("save_space", self))
-
-    predictor = FakePredictor()
+            events.append(("save_space", self.seed))
 
     data_loader_module = types.ModuleType("data_loader")
     evaluator_module = types.ModuleType("evaluator")
@@ -46,7 +47,7 @@ def _load_main_module(monkeypatch: pytest.MonkeyPatch) -> types.ModuleType:
     taxon_config_module = types.ModuleType("taxon_config")
 
     def fake_load_dataset(**kwargs: object) -> tuple[pd.DataFrame, ...]:
-        load_kwargs.update(kwargs)
+        load_calls.append(dict(kwargs))
         return (
             train_data,
             val_data,
@@ -62,12 +63,30 @@ def _load_main_module(monkeypatch: pytest.MonkeyPatch) -> types.ModuleType:
 
         def evaluate_split(self, **kwargs: Any) -> object:
             self.evaluate_split_kwargs.append(kwargs)
-            events.append(("evaluate_split", kwargs["split_name"]))
-            return object()
+            seed = self.init_kwargs["predictor"].seed
+            split_name = kwargs["split_name"]
+            events.append(("evaluate_split", (seed, split_name)))
+            split_offsets = {"Train": 0.1, "Validation": 0.2, "Test": 0.3}
+            return SimpleNamespace(
+                split_name=split_name,
+                sample_count=len(kwargs["data"]),
+                positive_count=1,
+                average_precision=seed + split_offsets[split_name],
+                precision=seed + split_offsets[split_name] + 0.01,
+                recall=seed + split_offsets[split_name] + 0.02,
+                f1=seed + split_offsets[split_name] + 0.03,
+                pr_baseline=1.0,
+                precision_at_k={1: 1.0},
+                prediction_csv_path=kwargs["prediction_csv_path"],
+                pr_curve_path=kwargs["pr_curve_path"],
+                confusion_matrix_path=kwargs["confusion_matrix_path"],
+            )
 
     def fake_run_autogluon(**kwargs: Any) -> object:
-        run_kwargs.update(kwargs)
+        run_calls.append(dict(kwargs))
         events.append(("run_autogluon", kwargs["positive_class"]))
+        predictor = FakePredictor(kwargs["random_state"])
+        predictors.append(predictor)
         return predictor
 
     setattr(data_loader_module, "load_dataset", fake_load_dataset)
@@ -88,40 +107,44 @@ def _load_main_module(monkeypatch: pytest.MonkeyPatch) -> types.ModuleType:
     spec.loader.exec_module(main_module)
 
     setattr(main_module, "_test_dataframes", fake_load_dataset())
-    setattr(main_module, "_test_load_kwargs", load_kwargs)
-    setattr(main_module, "_test_run_kwargs", run_kwargs)
+    load_calls.clear()
+    setattr(main_module, "_test_load_calls", load_calls)
+    setattr(main_module, "_test_run_calls", run_calls)
     setattr(main_module, "_test_events", events)
     setattr(main_module, "_test_evaluator_instances", evaluator_instances)
-    setattr(main_module, "_test_predictor", predictor)
+    setattr(main_module, "_test_predictors", predictors)
     return main_module
 
 
-def test_main_trains_calibrates_threshold_evaluates_three_splits_and_cleans_up(
+def test_pipeline_trains_calibrates_threshold_evaluates_three_splits_and_cleans_up(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     monkeypatch.chdir(tmp_path)
     main_module = _load_main_module(monkeypatch)
     dataframes = cast(tuple[pd.DataFrame, ...], main_module._test_dataframes)
-    run_kwargs = cast(dict[str, Any], main_module._test_run_kwargs)
+    run_calls = cast(list[dict[str, Any]], main_module._test_run_calls)
     events = cast(list[tuple[str, object]], main_module._test_events)
 
-    main_module.main()
+    main_module.pipeline()
 
-    results_dir = tmp_path / "Results" / "Target_species"
+    results_dir = tmp_path / "Results" / "Target_species" / "seed_42"
     (
         train_data,
         val_data,
         test_data,
     ) = dataframes
-    load_kwargs = cast(dict[str, Any], main_module._test_load_kwargs)
+    load_calls = cast(list[dict[str, Any]], main_module._test_load_calls)
+    assert len(load_calls) == 1
+    assert len(run_calls) == 1
+    load_kwargs = load_calls[0]
+    run_kwargs = run_calls[0]
     assert run_kwargs["train_data"] is train_data
     assert "val_data" not in run_kwargs
     assert "test_data" not in run_kwargs
     assert (tmp_path / run_kwargs["results_dir"]).resolve() == results_dir
     assert run_kwargs["y_name"] == "label"
     assert run_kwargs["positive_class"] == "Target species"
-    assert load_kwargs["random_state"] == main_module.RANDOM_STATE
     assert load_kwargs["spatial_grid_size"] == main_module.SPATIAL_GRID_SIZE
     assert load_kwargs["spatial_crs"] == main_module.SPATIAL_CRS
     assert load_kwargs["spatial_buffer_distance"] == main_module.SPATIAL_BUFFER_DISTANCE
@@ -130,16 +153,17 @@ def test_main_trains_calibrates_threshold_evaluates_three_splits_and_cleans_up(
     assert main_module.TRAIN_GROUP_COL == "_spatial_fold"
     assert load_kwargs["train_group_col"] == main_module.TRAIN_GROUP_COL
     assert "negative_keep_records_per_grid" not in load_kwargs
-    assert run_kwargs["random_state"] == main_module.RANDOM_STATE
+    assert load_kwargs["random_state"] == 42
+    assert run_kwargs["random_state"] == 42
     assert run_kwargs["group"] == main_module.TRAIN_GROUP_COL
     assert run_kwargs["num_bag_folds"] == main_module.TRAIN_FOLD_COUNT
 
     evaluator = cast(list[Any], main_module._test_evaluator_instances)[0]
+    predictor = cast(list[Any], main_module._test_predictors)[0]
     assert evaluator.init_kwargs == {
-        "predictor": main_module._test_predictor,
+        "predictor": predictor,
         "positive_class": "Target species",
     }
-    predictor = cast(Any, main_module._test_predictor)
     assert predictor.calibrate_kwargs == {
         "data": val_data,
         "metric": "f1",
@@ -173,31 +197,118 @@ def test_main_trains_calibrates_threshold_evaluates_three_splits_and_cleans_up(
         results_dir / "validation_confusion_matrix.jpg",
         results_dir / "test_confusion_matrix.jpg",
     ]
-    assert all(call["decision_threshold"] == 0.42 for call in split_calls)
+    assert all(call["decision_threshold"] == pytest.approx(0.462) for call in split_calls)
     assert all("threshold_result" not in call for call in split_calls)
     assert all(call["precision_at_k_values"] == (1, 3, 5) for call in split_calls)
 
-    assert ("calibrate_decision_threshold", val_data) in events
+    assert ("calibrate_decision_threshold", 42) in events
     assert events[-2:] == [
-        ("evaluate_split", "Test"),
-        ("save_space", main_module._test_predictor),
+        ("evaluate_split", (42, "Test")),
+        ("save_space", 42),
     ]
 
 
-def test_main_continues_to_next_taxon_when_autogluon_training_fails(
+def test_pipeline_runs_configured_random_states_and_writes_summary(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.chdir(tmp_path)
+    main_module = _load_main_module(monkeypatch)
+    main_module.RANDOM_STATES = (1, 100)
+
+    main_module.pipeline()
+
+    load_calls = cast(list[dict[str, Any]], main_module._test_load_calls)
+    run_calls = cast(list[dict[str, Any]], main_module._test_run_calls)
+    taxon_dir = tmp_path / "Results" / "Target_species"
+    assert [call["random_state"] for call in load_calls] == [1, 100]
+    assert [call["random_state"] for call in run_calls] == [1, 100]
+    assert [call["results_dir"].resolve() for call in run_calls] == [
+        taxon_dir / "seed_1",
+        taxon_dir / "seed_100",
+    ]
+
+    summary = pd.read_csv(taxon_dir / "metrics_summary.csv")
+    row = summary.iloc[0]
+    assert row["taxon"] == "Target species"
+    assert row["n_success"] == 2
+    assert row["n_failed"] == 0
+    assert pd.isna(row["failed_seeds"])
+    assert row["train_f1_mean"] == pytest.approx((1.13 + 100.13) / 2)
+    assert row["validation_f1_mean"] == pytest.approx((1.23 + 100.23) / 2)
+    assert row["test_f1_mean"] == pytest.approx((1.33 + 100.33) / 2)
+    assert row["test_f1_std"] == pytest.approx(pd.Series([1.33, 100.33]).std())
+    assert row["test_precision_mean"] == pytest.approx((1.31 + 100.31) / 2)
+    assert row["test_recall_mean"] == pytest.approx((1.32 + 100.32) / 2)
+    assert row["test_average_precision_mean"] == pytest.approx((1.3 + 100.3) / 2)
+
+
+def test_pipeline_records_failed_seed_and_continues(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.chdir(tmp_path)
+    main_module = _load_main_module(monkeypatch)
+    main_module.RANDOM_STATES = (1, 2)
+    original_run_autogluon = main_module.run_autogluon
+
+    def fake_run_autogluon(**kwargs: Any) -> object:
+        if kwargs["random_state"] == 1:
+            raise RuntimeError("training failed")
+        return original_run_autogluon(**kwargs)
+
+    setattr(main_module, "run_autogluon", fake_run_autogluon)
+
+    main_module.pipeline()
+
+    summary = pd.read_csv(tmp_path / "Results" / "Target_species" / "metrics_summary.csv")
+    row = summary.iloc[0]
+    assert row["n_success"] == 1
+    assert row["n_failed"] == 1
+    assert str(row["failed_seeds"]) == "1"
+    assert row["test_f1_mean"] == pytest.approx(2.33)
+    assert pd.isna(row["test_f1_std"])
+
+
+def test_pipeline_writes_empty_summary_when_all_seeds_fail(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.chdir(tmp_path)
+    main_module = _load_main_module(monkeypatch)
+    main_module.RANDOM_STATES = (1, 2)
+
+    def fake_run_autogluon(**_kwargs: Any) -> object:
+        raise RuntimeError("training failed")
+
+    setattr(main_module, "run_autogluon", fake_run_autogluon)
+
+    main_module.pipeline()
+
+    summary = pd.read_csv(tmp_path / "Results" / "Target_species" / "metrics_summary.csv")
+    row = summary.iloc[0]
+    assert row["n_success"] == 0
+    assert row["n_failed"] == 2
+    assert row["failed_seeds"] == "1,2"
+    assert pd.isna(row["test_f1_mean"])
+    assert pd.isna(row["test_f1_std"])
+
+
+def test_pipeline_continues_to_next_taxon_when_autogluon_training_fails(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     monkeypatch.chdir(tmp_path)
     main_module = _load_main_module(monkeypatch)
     events = cast(list[tuple[str, object]], main_module._test_events)
+    original_run_autogluon = main_module.run_autogluon
 
     def fake_run_autogluon(**kwargs: Any) -> object:
         positive_class = kwargs["positive_class"]
         events.append(("run_autogluon", positive_class))
         if positive_class == "Failing species":
             raise RuntimeError("training failed")
-        return main_module._test_predictor
+        return original_run_autogluon(**kwargs)
 
     setattr(
         main_module,
@@ -206,14 +317,14 @@ def test_main_continues_to_next_taxon_when_autogluon_training_fails(
     )
     setattr(main_module, "run_autogluon", fake_run_autogluon)
 
-    main_module.main()
+    main_module.pipeline()
 
     assert ("run_autogluon", "Failing species") in events
     assert ("run_autogluon", "Recovered species") in events
-    assert ("save_space", main_module._test_predictor) in events
+    assert ("save_space", 42) in events
 
 
-def test_script_entrypoint_catches_main_exception_and_still_runs_keepalive(
+def test_main_catches_pipeline_exception_and_still_runs_keepalive(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
@@ -221,17 +332,17 @@ def test_script_entrypoint_catches_main_exception_and_still_runs_keepalive(
     main_module = _load_main_module(monkeypatch)
     keepalive_calls: list[dict[str, object]] = []
 
-    def fake_main() -> None:
+    def fake_pipeline() -> None:
         raise RuntimeError("main failed")
 
     def fake_run(*args: object, **kwargs: object) -> object:
         keepalive_calls.append({"args": args, "kwargs": kwargs})
         return object()
 
-    setattr(main_module, "main", fake_main)
+    setattr(main_module, "pipeline", fake_pipeline)
     setattr(main_module.subprocess, "run", fake_run)
 
-    main_module.run_entrypoint()
+    main_module.main()
 
     assert keepalive_calls == [
         {
