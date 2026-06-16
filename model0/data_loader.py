@@ -6,21 +6,22 @@
    - genus：目标属→属名，其余→background
    - family：目标科→科名，其余→background
 3. 在完整标注数据集上统一下采样负样本
-4. 使用空间隔离策略先划分初始训练/测试集
-5. 初始训练集不区分数据来源，再划分训练/验证集
-6. 最终输出仅保留特征列（A00-A63）和标签列，顺序为训练、验证、测试
+4. 使用 10 km 投影网格和 1 km 缓冲区先划分初始训练/测试集
+5. 初始训练集继续按相同空间规则划分训练/验证集
+6. 可选生成最终训练集空间分组列，供 AutoGluon 分组 bagging 使用
+7. 输出训练集按配置保留特征、标签和可选分组列；验证/测试集仅保留特征和标签
 """
 
 from __future__ import annotations
 
 import logging
 from pathlib import Path
-from typing import Literal
+from typing import Any, Literal
 
 import pandas as pd
 
 from taxon_config import load_target_taxon
-from utils import Sampler, train_test_spatialsplit
+from utils import Sampler
 
 
 TargetLevel = Literal["species", "genus", "family"]
@@ -69,6 +70,23 @@ TARGET_LEVEL_FAMILY = FAMILY_COLUMN    # 与 family 列同名
 
 # 负样本统一标签
 BACKGROUND_LABEL = "background"
+
+# 空间划分默认配置
+REGION_PATH = "sync/GISData/regions/ISO3166A2_4326.shp"  # 国家/地区边界文件路径
+REGION_COLUMN = "ISO_A2_EH"                              # 边界文件中的 ISO alpha-2 区域列
+DEFAULT_SPATIAL_GRID_SIZE = 10_000                       # 投影坐标网格边长，单位：米
+DEFAULT_SPATIAL_CRS = 3035                               # 空间划分使用的投影 CRS
+DEFAULT_SPATIAL_BUFFER_DISTANCE = 1_000                  # 测试/验证缓冲区距离，单位：米
+DEFAULT_TEST_SIZE = 0.2                                  # 初始测试集比例
+DEFAULT_VALIDATION_SIZE = 0.125                          # 初始训练侧验证集比例
+DEFAULT_TRAIN_FOLD_COUNT = 5                             # 训练集空间 fold 数量
+
+
+def _get_spatial_splitter_class() -> type[Any]:
+    """Lazy-load SpatialSplitter so data-only helpers can import without DuckDB."""
+    from utils.spatialSplit import SpatialSplitter
+
+    return SpatialSplitter
 
 
 def read_parquet_files(dataset_path: Path) -> pd.DataFrame:
@@ -314,7 +332,13 @@ def load_dataset(
     target_taxon: str | list[str] | tuple[str, ...],
     negative_sample_ratio: int = 10,
     negative_stratified_col: str = SPECIES_COLUMN,
-    grid_step: float = 0.1,
+    spatial_grid_size: float = DEFAULT_SPATIAL_GRID_SIZE,
+    spatial_crs: int = DEFAULT_SPATIAL_CRS,
+    spatial_buffer_distance: float = DEFAULT_SPATIAL_BUFFER_DISTANCE,
+    test_size: float = DEFAULT_TEST_SIZE,
+    validation_size: float = DEFAULT_VALIDATION_SIZE,
+    train_fold_count: int = DEFAULT_TRAIN_FOLD_COUNT,
+    train_group_col: str | None = None,
     random_state: int = 42,
 ) -> tuple[
     pd.DataFrame,
@@ -335,11 +359,18 @@ def load_dataset(
         negative_sample_ratio: 完整标注数据集中非同科负样本的采样倍数，目标数量为
             目标样本数乘以该正整数，默认为 10。
         negative_stratified_col: 完整标注数据集负样本分层下采样使用的列名，默认按物种列分层。
-        grid_step: 空间划分时使用的方形经纬度网格边长，默认为 0.1 度。
+        spatial_grid_size: 空间划分时使用的投影网格边长，默认 10,000 米。
+        spatial_crs: 空间划分和 fold 分组使用的投影 CRS，默认 EPSG:3035。
+        spatial_buffer_distance: 测试/验证 split 周围排除训练点的缓冲距离，默认 1,000 米。
+        test_size: 初始测试集比例，默认 0.2。
+        validation_size: 初始训练侧验证集比例，默认 0.125。
+        train_fold_count: 最终训练集空间 fold 数量，默认 5。
+        train_group_col: 可选训练集空间分组列名。为 ``None`` 时不生成 fold 分组列。
         random_state: 传给空间切分和负样本下采样流程的随机种子，默认为 42。
 
     Returns:
-        训练集、验证集和测试集，均仅保留特征列与 ``label`` 列。
+        训练集、验证集和测试集。训练集保留特征列、``label`` 和可选分组列；
+        验证集和测试集仅保留特征列与 ``label``。
     """
 
     # 读取 parquet 数据。
@@ -371,34 +402,69 @@ def load_dataset(
         random_state=random_state,
     )
 
-    # 划分空间上隔离的初始训练和测试集
-    train_df, test_df = train_test_spatialsplit(
-        df=dataset,
+    # 构建空间网格
+    splitter_class = _get_spatial_splitter_class()
+    splitter = splitter_class(grid_size=spatial_grid_size, crs=spatial_crs)
+
+    # 划分空间上隔离的初始训练和测试集。
+    initial_train_df, test_df = splitter.split(
+        dataset,
         lon_col=LONGITUDE_COLUMN,
         lat_col=LATITUDE_COLUMN,
-        region_path="sync/GISData/regions/ISO3166A2_4326.shp",
-        region_col="ISO_A2_EH",
-        lon_step=grid_step,
-        lat_step=grid_step,
-        test_size=0.2,
+        region_path=REGION_PATH,
+        region_col=REGION_COLUMN,
+        test_size=test_size,
         label_col=LABEL_COLUMN,
-        keep_grid_id=True,
         random_state=random_state,
+        buffer_distance=spatial_buffer_distance,
     )
 
-    # 在初始训练集的基础上，划分空间上隔离的训练和验证集，不按数据来源过滤。
-    train_df, val_df = train_test_spatialsplit(
-        df=train_df,
+    # 在初始训练集的基础上，继续划分空间上隔离的训练和验证集。
+    train_df, val_df = splitter.split(
+        initial_train_df,
         lon_col=LONGITUDE_COLUMN,
         lat_col=LATITUDE_COLUMN,
-        region_path="sync/GISData/regions/ISO3166A2_4326.shp",
-        region_col="ISO_A2_EH",
-        lon_step=grid_step,
-        lat_step=grid_step,
-        test_size=0.25,
+        region_path=REGION_PATH,
+        region_col=REGION_COLUMN,
+        test_size=validation_size,
         label_col=LABEL_COLUMN,
         random_state=random_state,
+        buffer_distance=spatial_buffer_distance,
     )
+
+    train_output_columns = [*FEATURE_COLUMNS, LABEL_COLUMN]
+    if train_group_col is not None:
+        if train_group_col in train_df.columns:
+            raise ValueError(
+                f"Training data already contains group column {train_group_col!r}."
+            )
+
+        fold_assignment = splitter.group_folds(
+            train_df,
+            lon_col=LONGITUDE_COLUMN,
+            lat_col=LATITUDE_COLUMN,
+            n_splits=train_fold_count,
+            label_col=LABEL_COLUMN,
+            random_state=random_state,
+            region_path=REGION_PATH,
+            region_col=REGION_COLUMN,
+        )
+        if not isinstance(fold_assignment, pd.Series):
+            raise TypeError("Spatial fold assignment must be a pandas Series.")
+        if fold_assignment.name is not None:
+            raise ValueError("Spatial fold assignment Series must be unnamed.")
+        if not fold_assignment.index.equals(train_df.index):
+            raise ValueError("Spatial fold assignment index must match training data.")
+        if fold_assignment.isna().any():
+            raise ValueError("Spatial fold assignment contains missing values.")
+        if fold_assignment.nunique() != train_fold_count:
+            raise ValueError(
+                "Spatial fold assignment must contain exactly "
+                f"{train_fold_count} unique folds."
+            )
+
+        train_df.loc[:, train_group_col] = fold_assignment.astype("int64")
+        train_output_columns.append(train_group_col)
 
     # 描述性统计
     logger.info("Training set:")
@@ -412,7 +478,7 @@ def load_dataset(
 
     # 只保留 FEATURE_COLUMNS + LABEL_COLUMN
     return (
-        train_df.loc[:, [*FEATURE_COLUMNS, LABEL_COLUMN]],
+        train_df.loc[:, train_output_columns],
         val_df.sort_index().loc[:, [*FEATURE_COLUMNS, LABEL_COLUMN]],
         test_df.sort_index().loc[:, [*FEATURE_COLUMNS, LABEL_COLUMN]],
     )
@@ -425,8 +491,16 @@ if __name__ == "__main__":
         "lat_min": 35.0000,
         "lat_max": 70.000,
     }
-    # 网格步长
-    _GRID_STEP = 0.1
+    # 投影网格边长（米）
+    _SPATIAL_GRID_SIZE = DEFAULT_SPATIAL_GRID_SIZE
+    # 投影坐标系
+    _SPATIAL_CRS = DEFAULT_SPATIAL_CRS
+    # split 缓冲区距离（米）
+    _SPATIAL_BUFFER_DISTANCE = DEFAULT_SPATIAL_BUFFER_DISTANCE
+    # 验证集比例
+    _VALIDATION_SIZE = DEFAULT_VALIDATION_SIZE
+    # 训练集空间 fold 数量
+    _TRAIN_FOLD_COUNT = DEFAULT_TRAIN_FOLD_COUNT
     # 随机种子
     _RANDOM_STATE = 42
 
@@ -440,6 +514,10 @@ if __name__ == "__main__":
         bounding_box=_BOUNDING_BOX,
         target_level=_level,
         target_taxon=taxon_tuple,
-        grid_step=_GRID_STEP,
+        spatial_grid_size=_SPATIAL_GRID_SIZE,
+        spatial_crs=_SPATIAL_CRS,
+        spatial_buffer_distance=_SPATIAL_BUFFER_DISTANCE,
+        validation_size=_VALIDATION_SIZE,
+        train_fold_count=_TRAIN_FOLD_COUNT,
         random_state=_RANDOM_STATE,
     )

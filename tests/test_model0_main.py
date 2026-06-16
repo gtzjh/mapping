@@ -16,7 +16,9 @@ MAIN_PATH = PROJECT_ROOT / "model0" / "main.py"
 
 def _load_main_module(monkeypatch: pytest.MonkeyPatch) -> types.ModuleType:
     """Load main.py with fake top-level dependencies."""
-    train_data = pd.DataFrame({"feature": [1], "label": ["Target species"]})
+    train_data = pd.DataFrame(
+        {"feature": [1], "_spatial_fold": [0], "label": ["Target species"]}
+    )
     val_data = pd.DataFrame({"feature": [2], "label": ["Target species"]})
     test_data = pd.DataFrame({"feature": [3], "label": ["background"]})
     events: list[tuple[str, object]] = []
@@ -114,15 +116,23 @@ def test_main_trains_calibrates_threshold_evaluates_three_splits_and_cleans_up(
     ) = dataframes
     load_kwargs = cast(dict[str, Any], main_module._test_load_kwargs)
     assert run_kwargs["train_data"] is train_data
-    assert run_kwargs["val_data"] is val_data
+    assert "val_data" not in run_kwargs
     assert "test_data" not in run_kwargs
     assert (tmp_path / run_kwargs["results_dir"]).resolve() == results_dir
     assert run_kwargs["y_name"] == "label"
     assert run_kwargs["positive_class"] == "Target species"
     assert load_kwargs["random_state"] == main_module.RANDOM_STATE
-    assert load_kwargs["grid_step"] == main_module.GRID_STEP
+    assert load_kwargs["spatial_grid_size"] == main_module.SPATIAL_GRID_SIZE
+    assert load_kwargs["spatial_crs"] == main_module.SPATIAL_CRS
+    assert load_kwargs["spatial_buffer_distance"] == main_module.SPATIAL_BUFFER_DISTANCE
+    assert load_kwargs["validation_size"] == main_module.VALIDATION_SIZE
+    assert load_kwargs["train_fold_count"] == main_module.TRAIN_FOLD_COUNT
+    assert main_module.TRAIN_GROUP_COL == "_spatial_fold"
+    assert load_kwargs["train_group_col"] == main_module.TRAIN_GROUP_COL
     assert "negative_keep_records_per_grid" not in load_kwargs
-    assert "random_state" not in run_kwargs
+    assert run_kwargs["random_state"] == main_module.RANDOM_STATE
+    assert run_kwargs["group"] == main_module.TRAIN_GROUP_COL
+    assert run_kwargs["num_bag_folds"] == main_module.TRAIN_FOLD_COUNT
 
     evaluator = cast(list[Any], main_module._test_evaluator_instances)[0]
     assert evaluator.init_kwargs == {

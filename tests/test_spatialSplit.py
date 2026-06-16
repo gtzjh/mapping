@@ -131,7 +131,7 @@ def _group_folds(
     grid_size: float = 1.0,
     crs: int | None = None,
     **overrides: object,
-) -> pd.DataFrame:
+) -> pd.Series:
     """Call SpatialSplitter.group_folds with concise defaults."""
     kwargs = {
         "lon_col": "lon",
@@ -239,6 +239,17 @@ def test_public_api_exposes_spatial_splitter_only() -> None:
     assert not hasattr(split_module, "train_test_spatialsplit")
 
 
+def test_utils_package_lazily_exports_spatial_splitter() -> None:
+    """Expose SpatialSplitter from model0.utils without the legacy function."""
+    import model0.utils as utils
+
+    assert "SpatialSplitter" not in utils.__dict__
+    assert "SpatialSplitter" in utils.__all__
+    assert "train_test_spatialsplit" not in utils.__all__
+    assert utils.SpatialSplitter is SpatialSplitter
+    assert not hasattr(utils, "train_test_spatialsplit")
+
+
 def test_spatial_splitter_constructor_owns_grid_definition() -> None:
     """Keep reusable grid settings on the splitter constructor."""
     signature = inspect.signature(SpatialSplitter)
@@ -279,7 +290,7 @@ def test_group_folds_method_exposes_fold_options() -> None:
     assert signature.parameters["region_simplify_tolerance"].default is None
 
 
-def test_group_folds_returns_lightweight_assignment_dataframe() -> None:
+def test_group_folds_returns_lightweight_assignment_series() -> None:
     """Return only original row index and integer spatial fold assignments."""
     df = pd.DataFrame(
         {
@@ -290,14 +301,16 @@ def test_group_folds_returns_lightweight_assignment_dataframe() -> None:
         },
         index=["row_0", "row_1", "row_2", "row_3"],
     )
+    df.index.name = "sample_id"
 
     assignment = _group_folds(df, n_splits=2)
 
-    assert list(assignment.columns) == ["_spatial_fold"]
+    assert isinstance(assignment, pd.Series)
+    assert assignment.name is None
     assert assignment.index.tolist() == df.index.tolist()
-    assert set(assignment["_spatial_fold"]) == {0, 1}
-    assert pd.api.types.is_integer_dtype(assignment["_spatial_fold"])
-    assert "feature" not in assignment.columns
+    assert assignment.index.name == "sample_id"
+    assert set(assignment) == {0, 1}
+    assert pd.api.types.is_integer_dtype(assignment)
 
 
 def test_group_folds_keeps_each_grid_in_one_fold_and_balances_grid_counts() -> None:
@@ -311,7 +324,6 @@ def test_group_folds_keeps_each_grid_in_one_fold_and_balances_grid_counts() -> N
     )
 
     assignment = _group_folds(df, n_splits=4)
-    combined = df.join(assignment)
     grid_keys = pd.Series(
         [
             "180_91",
@@ -328,18 +340,18 @@ def test_group_folds_keeps_each_grid_in_one_fold_and_balances_grid_counts() -> N
     )
 
     fold_counts_by_grid = (
-        pd.DataFrame({"grid": grid_keys, "fold": combined["_spatial_fold"]})
+        pd.DataFrame({"grid": grid_keys, "fold": assignment})
         .drop_duplicates()
         .groupby("fold")["grid"]
         .nunique()
     )
     fold_counts_per_grid = (
-        pd.DataFrame({"grid": grid_keys, "fold": combined["_spatial_fold"]})
+        pd.DataFrame({"grid": grid_keys, "fold": assignment})
         .groupby("grid")["fold"]
         .nunique()
     )
 
-    assert set(assignment["_spatial_fold"]) == set(range(4))
+    assert set(assignment) == set(range(4))
     assert fold_counts_per_grid.max() == 1
     assert fold_counts_by_grid.max() - fold_counts_by_grid.min() <= 1
 
@@ -716,7 +728,7 @@ def test_group_folds_spreads_multiclass_labels_when_possible() -> None:
     )
 
     assignment = _group_folds(df, n_splits=3, random_state=7)
-    labels_by_fold = df.join(assignment).groupby("_spatial_fold")["label"].agg(set)
+    labels_by_fold = df.assign(fold=assignment).groupby("fold")["label"].agg(set)
 
     assert set(labels_by_fold.index) == {0, 1, 2}
     assert labels_by_fold.map(lambda labels: labels == {"a", "b", "c"}).all()
@@ -735,7 +747,7 @@ def test_group_folds_warns_when_class_cannot_cover_every_fold() -> None:
     with pytest.warns(UserWarning, match="fewer spatial grids"):
         assignment = _group_folds(df, n_splits=3)
 
-    assert set(assignment["_spatial_fold"]) == {0, 1, 2}
+    assert set(assignment) == {0, 1, 2}
 
 
 def test_group_folds_rejects_partial_region_arguments(
@@ -774,15 +786,15 @@ def test_group_folds_region_aware_balances_each_region_across_global_folds(
         region_path=two_region_path,
         region_col="region",
     )
-    combined = df.join(assignment)
+    combined = df.assign(fold=assignment)
     matched_region = combined["lon"].map(
         lambda lon: "Region_A" if lon < 10 else "Region_B"
     )
     regions_by_fold = combined.assign(matched_region=matched_region).groupby(
-        "_spatial_fold"
+        "fold"
     )["matched_region"].agg(set)
 
-    assert set(assignment["_spatial_fold"]) == {0, 1, 2}
+    assert set(assignment) == {0, 1, 2}
     assert regions_by_fold.map(lambda regions: regions == {"Region_A", "Region_B"}).all()
 
 
@@ -806,7 +818,7 @@ def test_group_folds_region_aware_warns_when_region_has_too_few_grids(
             region_col="region",
         )
 
-    assert set(assignment["_spatial_fold"]) == {0, 1, 2}
+    assert set(assignment) == {0, 1, 2}
 
 
 def test_group_folds_region_aware_drops_unmatched_grids_with_warning(
@@ -834,7 +846,7 @@ def test_group_folds_region_aware_drops_unmatched_grids_with_warning(
         )
 
     assert assignment.index.tolist() == ["matched_a", "matched_b"]
-    assert set(assignment["_spatial_fold"]) == {0, 1}
+    assert set(assignment) == {0, 1}
 
 
 @pytest.mark.parametrize(
@@ -1410,12 +1422,12 @@ def test_group_folds_projected_crs_uses_projected_grid_coordinates() -> None:
 
     assignment = _group_folds(df, grid_size=10_000, crs=3035, n_splits=2)
     fold_counts_per_grid = (
-        pd.DataFrame({"grid": grid_keys, "fold": assignment["_spatial_fold"]})
+        pd.DataFrame({"grid": grid_keys, "fold": assignment})
         .groupby("grid")["fold"]
         .nunique()
     )
 
-    assert set(assignment["_spatial_fold"]) == {0, 1}
+    assert set(assignment) == {0, 1}
     assert fold_counts_per_grid.max() == 1
 
 

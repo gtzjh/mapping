@@ -29,7 +29,6 @@ _ASSIGNED_REGION_COL = "_spatialsplit_region"
 _CENTER_X_COL = "_spatialsplit_center_x"
 _CENTER_Y_COL = "_spatialsplit_center_y"
 _PROJECTED_ORDER_COL = "_spatialsplit_projection_order"
-_PUBLIC_SPATIAL_FOLD_COL = "_spatial_fold"
 _INTERNAL_RESERVED_COLUMNS = frozenset(
     {
         _INTERNAL_ID_COL,
@@ -301,7 +300,7 @@ class SpatialSplitter:
         region_col: str | None = None,
         region_simplify_tolerance: float | None = None,
     ) -> Any:
-        """Assign rows to balanced spatial fold groups by reusable grids."""
+        """Return row-indexed spatial fold assignments by reusable grids."""
         config = _SpatialFoldConfig(
             df=df,
             lon_col=lon_col,
@@ -1035,15 +1034,16 @@ def _warn_about_fold_class_coverage(
 
 
 def _expand_fold_assignments(data: Any, grid_folds: dict[str, int]) -> Any:
-    """Expand grid-level fold IDs back to row-level assignment output."""
-    assignment = pd.DataFrame(
-        {
-            _PUBLIC_SPATIAL_FOLD_COL: data[_GROUP_COL].map(grid_folds).astype(int),
-        },
+    """Expand grid-level fold IDs to a row-indexed fold assignment Series."""
+    assignment = data[[_INTERNAL_ID_COL, _GROUP_COL]].copy()
+    assignment["fold"] = assignment[_GROUP_COL].map(grid_folds)
+    folds = pd.Series(
+        assignment["fold"].to_numpy(dtype=np.int64),
         index=data[_INTERNAL_ID_COL],
+        name=None,
     )
-    assignment.index.name = data.index.name
-    return assignment
+    folds.index.name = data.index.name
+    return folds
 
 
 def _filter_test_grid_edges(

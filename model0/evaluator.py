@@ -111,27 +111,6 @@ class Evaluator:
     Raises:
         pydantic.ValidationError: If constructor arguments do not satisfy the
             evaluator contract.
-
-    Examples:
-        >>> import pandas as pd
-        >>> class DemoPredictor:
-        ...     def __init__(self, probabilities):
-        ...         self.probabilities = probabilities
-        ...     def predict_proba(self, data, *, as_multiclass):
-        ...         return self.probabilities.loc[data.index]
-        >>> data = pd.DataFrame({"label": ["target", "background", "target"]})
-        >>> probabilities = pd.DataFrame(
-        ...     {
-        ...         "background": [0.1, 0.8, 0.4],
-        ...         "target": [0.9, 0.2, 0.6],
-        ...     }
-        ... )
-        >>> evaluator = Evaluator(
-        ...     predictor=DemoPredictor(probabilities),
-        ...     positive_class="target",
-        ... )
-        >>> evaluator.positive_class
-        'target'
     """
 
     def __init__(
@@ -187,45 +166,6 @@ class Evaluator:
             pydantic.ValidationError: If input arguments fail validation.
             ValueError: If the predictor output lacks the positive-class
                 probability column.
-
-        Examples:
-            >>> import tempfile
-            >>> from pathlib import Path
-            >>> import pandas as pd
-            >>> class DemoPredictor:
-            ...     def __init__(self, probabilities):
-            ...         self.probabilities = probabilities
-            ...     def predict_proba(self, data, *, as_multiclass):
-            ...         return self.probabilities.loc[data.index]
-            >>> data = pd.DataFrame(
-            ...     {"label": ["target", "background", "target"]}
-            ... )
-            >>> probabilities = pd.DataFrame(
-            ...     {
-            ...         "background": [0.1, 0.8, 0.4],
-            ...         "target": [0.9, 0.2, 0.6],
-            ...     }
-            ... )
-            >>> evaluator = Evaluator(
-            ...     predictor=DemoPredictor(probabilities),
-            ...     positive_class="target",
-            ... )
-            >>> with tempfile.TemporaryDirectory() as directory:
-            ...     output_dir = Path(directory)
-            ...     result = evaluator.evaluate_split(
-            ...         split_name="Validation",
-            ...         data=data,
-            ...         y_name="label",
-            ...         decision_threshold=0.5,
-            ...         prediction_csv_path=output_dir / "predictions.csv",
-            ...         pr_curve_path=output_dir / "pr_curve.jpg",
-            ...         confusion_matrix_path=output_dir / "confusion_matrix.jpg",
-            ...         precision_at_k_values=(1, 2),
-            ...     )
-            ...     result.sample_count, result.positive_count
-            ...     result.prediction_csv_path.exists()
-            (3, 2)
-            True
         """
         config = _EvaluateSplitConfig.model_validate(
             {

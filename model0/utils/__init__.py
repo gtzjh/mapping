@@ -1,13 +1,15 @@
 """Public package interface for model0 utilities."""
 
+from typing import Any
+
 from .sampler import Sampler
 
-__all__ = ["Sampler", "train_test_spatialsplit"]
+__all__ = ["Sampler", "SpatialSplitter"]
 
 
-def __getattr__(name: str):
-    if name == "train_test_spatialsplit":
-        from .spatialSplit import train_test_spatialsplit
+def __getattr__(name: str) -> Any:
+    if name == "SpatialSplitter":
+        from .spatialSplit import SpatialSplitter
 
-        return train_test_spatialsplit
+        return SpatialSplitter
     raise AttributeError(f"module {__name__!r} has no attribute {name!r}")

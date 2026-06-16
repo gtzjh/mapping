@@ -10,6 +10,11 @@ import pandas as pd
 import pytest
 
 
+PROJECT_ROOT = Path(__file__).resolve().parents[1]
+if str(PROJECT_ROOT) not in sys.path:
+    sys.path.insert(0, str(PROJECT_ROOT))
+
+
 class FakeTabularPredictor:
     init_kwargs: ClassVar[list[dict[str, object]]] = []
     fit_kwargs: ClassVar[list[dict[str, object]]] = []
@@ -27,7 +32,9 @@ class FakeTabularPredictor:
         self.predict_call_count = 0
         self.predict_proba_call_count = 0
 
-    def fit(self, *_args: object, **kwargs: object) -> FakeTabularPredictor:
+    def fit(self, *args: object, **kwargs: object) -> FakeTabularPredictor:
+        if args:
+            kwargs["data_train"] = args[0]
         self.fit_kwargs.append(kwargs)
         return self
 
@@ -90,16 +97,16 @@ def test_run_autogluon_forwards_positive_class_to_tabular_predictor(
 
     predictor = models.run_autogluon(
         train_data=dataset,
-        val_data=dataset,
         results_dir=tmp_path,
         positive_class="target",
     )
 
     assert predictor is FakeTabularPredictor.last_instance
     assert FakeTabularPredictor.init_kwargs[-1]["positive_class"] == "target"
+    assert FakeTabularPredictor.init_kwargs[-1]["groups"] is None
 
 
-def test_run_autogluon_trains_only_and_keeps_validation_as_tuning_data(
+def test_run_autogluon_uses_spatial_groups_and_does_not_use_validation_tuning(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
@@ -107,20 +114,15 @@ def test_run_autogluon_trains_only_and_keeps_validation_as_tuning_data(
     dataset = pd.DataFrame(
         {
             "feature": [0, 1],
+            "_spatial_fold": [0, 1],
             "label": ["target", "background"],
-        }
-    )
-    val_data = pd.DataFrame(
-        {
-            "feature": [91, 92],
-            "label": ["background", "target"],
         }
     )
 
     predictor = models.run_autogluon(
         train_data=dataset,
-        val_data=val_data,
         results_dir=tmp_path,
+        group="_spatial_fold",
         positive_class="target",
     )
 
@@ -130,18 +132,23 @@ def test_run_autogluon_trains_only_and_keeps_validation_as_tuning_data(
     assert predictor.decision_threshold == 0.5
     assert predictor.predict_call_count == 0
     assert predictor.predict_proba_call_count == 0
-    tuning_data = FakeTabularPredictor.fit_kwargs[-1]["tuning_data"]
-    assert isinstance(tuning_data, pd.DataFrame)
-    assert tuning_data["feature"].tolist() == [91, 92]
-    assert "learner_kwargs" not in FakeTabularPredictor.init_kwargs[-1]
+    assert FakeTabularPredictor.init_kwargs[-1]["groups"] == "_spatial_fold"
+    assert FakeTabularPredictor.fit_kwargs[-1]["num_bag_folds"] == 5
+    data_train = FakeTabularPredictor.fit_kwargs[-1]["data_train"]
+    assert isinstance(data_train, pd.DataFrame)
+    assert list(data_train.columns) == ["feature", "_spatial_fold", "label"]
+    assert FakeTabularPredictor.init_kwargs[-1]["learner_kwargs"] == {
+        "random_state": 42,
+    }
     assert FakeTabularPredictor.fit_kwargs[-1]["ag_args_ensemble"] == {
         "fold_fitting_strategy": "sequential_local",
+        "model_random_seed": 42,
         "vary_seed_across_folds": True,
     }
     assert FakeTabularPredictor.init_kwargs[-1]["path"] == tmp_path / "autogluon"
 
 
-def test_run_autogluon_rejects_random_state_argument(
+def test_run_autogluon_forwards_random_state_to_autogluon(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
@@ -149,17 +156,26 @@ def test_run_autogluon_rejects_random_state_argument(
     dataset = pd.DataFrame(
         {
             "feature": [0, 1],
+            "_spatial_fold": [0, 1],
             "label": ["target", "background"],
         }
     )
 
-    with pytest.raises(TypeError):
-        models.run_autogluon(
-            train_data=dataset,
-            val_data=dataset,
-            results_dir=tmp_path,
-            random_state=123,
-        )
+    models.run_autogluon(
+        train_data=dataset,
+        results_dir=tmp_path,
+        group="_spatial_fold",
+        random_state=123,
+    )
+
+    assert FakeTabularPredictor.init_kwargs[-1]["learner_kwargs"] == {
+        "random_state": 123,
+    }
+    assert FakeTabularPredictor.fit_kwargs[-1]["ag_args_ensemble"] == {
+        "fold_fitting_strategy": "sequential_local",
+        "model_random_seed": 123,
+        "vary_seed_across_folds": True,
+    }
 
 
 def test_run_autogluon_is_keyword_only(
@@ -170,12 +186,13 @@ def test_run_autogluon_is_keyword_only(
     dataset = pd.DataFrame(
         {
             "feature": [0, 1],
+            "_spatial_fold": [0, 1],
             "label": ["target", "background"],
         }
     )
 
     with pytest.raises(TypeError):
-        models.run_autogluon(dataset, dataset, tmp_path)
+        models.run_autogluon(dataset, tmp_path)
 
 
 def test_run_autogluon_rejects_removed_evaluation_arguments(
@@ -186,6 +203,7 @@ def test_run_autogluon_rejects_removed_evaluation_arguments(
     dataset = pd.DataFrame(
         {
             "feature": [0, 1],
+            "_spatial_fold": [0, 1],
             "label": ["target", "background"],
         }
     )
@@ -193,13 +211,12 @@ def test_run_autogluon_rejects_removed_evaluation_arguments(
     with pytest.raises(TypeError):
         models.run_autogluon(
             train_data=dataset,
-            val_data=dataset,
             test_data=dataset,
             results_dir=tmp_path,
         )
 
 
-def test_run_autogluon_rejects_empty_validation_before_fit(
+def test_run_autogluon_rejects_missing_spatial_groups_before_fit(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
@@ -210,17 +227,42 @@ def test_run_autogluon_rejects_empty_validation_before_fit(
             "label": ["target", "background"],
         }
     )
-    empty_val_data = pd.DataFrame({"feature": [], "label": []})
 
     with pytest.raises(
         ValueError,
-        match="Validation .* is empty and cannot be used as tuning data.",
+        match=r"Training data must contain group column '_spatial_fold'\.",
     ):
         models.run_autogluon(
             train_data=dataset,
-            val_data=empty_val_data,
             results_dir=tmp_path,
+            group="_spatial_fold",
             positive_class="target",
         )
 
     assert FakeTabularPredictor.fit_kwargs == []
+
+
+def test_run_autogluon_group_none_does_not_require_group_column(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    models = cast(Any, _load_models_module(monkeypatch))
+    dataset = pd.DataFrame(
+        {
+            "feature": [0, 1],
+            "label": ["target", "background"],
+        }
+    )
+
+    predictor = models.run_autogluon(
+        train_data=dataset,
+        results_dir=tmp_path,
+        group=None,
+        positive_class="target",
+    )
+
+    assert predictor is FakeTabularPredictor.last_instance
+    assert FakeTabularPredictor.init_kwargs[-1]["groups"] is None
+    data_train = FakeTabularPredictor.fit_kwargs[-1]["data_train"]
+    assert isinstance(data_train, pd.DataFrame)
+    assert list(data_train.columns) == ["feature", "label"]

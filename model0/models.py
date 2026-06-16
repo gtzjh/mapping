@@ -1,9 +1,11 @@
 from __future__ import annotations
 
 import logging
+import random
 from collections.abc import Hashable
 from pathlib import Path
 
+import numpy as np
 import pandas as pd
 from autogluon.tabular import TabularPredictor
 
@@ -20,23 +22,25 @@ if not logging.getLogger().handlers:
 def run_autogluon(
     *,
     train_data: pd.DataFrame,
-    val_data: pd.DataFrame,
     results_dir: Path,
     y_name: str = "label",
+    group: str | None = None,
     positive_class: Hashable | None = None,
     problem_type: str = "binary",
     eval_metric: str = "average_precision",
     presets: str = "medium_quality",
-    time_limit: int = 3600 * 10,
-    num_cpus: int = 100,
+    time_limit: int = 3600,
+    num_cpus: int = 10,
+    num_bag_folds: int = 5,
+    random_state: int = 42,
 ) -> TabularPredictor:
     """Train a binary AutoGluon model and return the fitted predictor.
 
     Args:
-        train_data: Training data with features and the label column.
-        val_data: Validation data passed to AutoGluon as tuning data.
+        train_data: Training data with features, label column, and optional group column.
         results_dir: Directory where AutoGluon outputs and figures are written.
         y_name: Label column name.
+        group: Optional column passed to AutoGluon as grouped bagging folds.
         positive_class: Label value AutoGluon should treat as the positive class.
             When ``None``, AutoGluon uses its default binary positive class.
         problem_type: AutoGluon problem type used by the predictor.
@@ -44,21 +48,34 @@ def run_autogluon(
         presets: AutoGluon preset controlling the training quality/speed trade-off.
         time_limit: Maximum AutoGluon fit time in seconds.
         num_cpus: Number of CPUs AutoGluon can use during fitting.
+        num_bag_folds: Number of bagging folds AutoGluon should derive from groups.
+        random_state: Seed used for Python, NumPy, and AutoGluon training
+            randomness that is exposed through the lightweight training API.
 
     Returns:
         The fitted AutoGluon predictor.
     """
 
-    x_list = [column for column in train_data.columns if column != y_name]
+    random.seed(random_state)
+    np.random.seed(random_state)
+
+    if group is not None and group not in train_data.columns:
+        raise ValueError(f"Training data must contain group column {group!r}.")
+
+    x_list = [
+        column for column in train_data.columns if column not in {y_name, group}
+    ]
 
     try:
-        data_train = train_data[[*x_list, y_name]].copy()
-        data_val = val_data[[*x_list, y_name]].copy()
+        train_columns = [*x_list, y_name] if group is None else [*x_list, group, y_name]
+        data_train = train_data[train_columns].copy()
 
+        group_message = (
+            f" and group column {group!r}" if group is not None else " without group column"
+        )
         logger.info(
             f"Training AutoGluon model with {len(data_train)} train samples, "
-            f"{len(data_val)} validation samples, "
-            f"and {len(x_list)} features"
+            f"{len(x_list)} predictive features,{group_message}"
         )
         predictor = TabularPredictor(
             label=y_name,
@@ -69,22 +86,26 @@ def run_autogluon(
             path=results_dir / "autogluon",
             verbosity=1,
             positive_class=positive_class,
+            groups=group,
+            learner_kwargs={"random_state": random_state},
         ).fit(
             data_train,
-            tuning_data=data_val,
             presets=presets,
             num_cpus=num_cpus,
             time_limit=time_limit,
             keep_only_best=False,
-            use_bag_holdout=True,
-            ag_args_ensemble={"fold_fitting_strategy": "sequential_local",},
-            excluded_model_types=["AG_AUTOMM",],
+            num_bag_folds=num_bag_folds,
+            # tuning_data=None,       # 用tuning_data就需要配合 use_bag_holdout=True
+            # use_bag_holdout=False,
+            ag_args_ensemble={
+                "fold_fitting_strategy": "sequential_local",
+                "model_random_seed": random_state,
+                "vary_seed_across_folds": True,
+            },
+            excluded_model_types=["AG_AUTOMM"],
             feature_prune_kwargs={},
-            # save_bag_folds=True,
-            # num_bag_folds=10,
-            # refit_full=True,
-            # dynamic_stacking=True,
-            # hyperparameter_tune_kwargs="auto",
+            refit_full="best",
+            set_best_to_refit_full=True,
         )
         logger.info(f"AutoGluon class labels: {predictor.class_labels}")
         logger.info(f"AutoGluon positive class: {predictor.positive_class}")
