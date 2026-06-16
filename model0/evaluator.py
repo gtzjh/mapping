@@ -28,6 +28,7 @@ from sklearn.metrics import (
     ConfusionMatrixDisplay,
     average_precision_score,
     confusion_matrix,
+    f1_score,
     precision_recall_curve,
     precision_score,
     recall_score,
@@ -90,6 +91,9 @@ class _SplitEvaluationResult(BaseModel):
     sample_count: int = Field(ge=0)
     positive_count: int = Field(ge=0)
     average_precision: float
+    precision: float = Field(ge=0, le=1)
+    recall: float = Field(ge=0, le=1)
+    f1: float = Field(ge=0, le=1)
     pr_baseline: float = Field(ge=0, le=1)
     precision_at_k: dict[int, float]
     prediction_csv_path: Path
@@ -222,6 +226,11 @@ class Evaluator:
             average_precision_score(y_true_binary, positive_scores)
         )
         pr_baseline = float(y_true_binary.mean())
+        precision = float(
+            precision_score(y_true_binary, y_pred_binary, zero_division=0)
+        )
+        recall = float(recall_score(y_true_binary, y_pred_binary, zero_division=0))
+        f1 = float(f1_score(y_true_binary, y_pred_binary, zero_division=0))
         precision_at_k = _precision_at_k(
             y_true_binary=y_true_binary,
             positive_scores=positive_scores,
@@ -242,6 +251,9 @@ class Evaluator:
         logger.info(f"Positive samples: {int(y_true_binary.sum())}")
         logger.info(f"Average precision: {average_precision:.6f}")
         logger.info(f"PR baseline: {pr_baseline:.6f}")
+        logger.info(f"Precision: {precision:.6f}")
+        logger.info(f"Recall: {recall:.6f}")
+        logger.info(f"F1: {f1:.6f}")
         for k, value in precision_at_k.items():
             logger.info(f"precision@{k}: {value:.6f}")
         logger.info(f"\n{report}")
@@ -267,6 +279,9 @@ class Evaluator:
             sample_count=len(config.data),
             positive_count=int(y_true_binary.sum()),
             average_precision=average_precision,
+            precision=precision,
+            recall=recall,
+            f1=f1,
             pr_baseline=pr_baseline,
             precision_at_k=precision_at_k,
             prediction_csv_path=config.prediction_csv_path,

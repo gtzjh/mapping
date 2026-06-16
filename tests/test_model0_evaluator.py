@@ -384,6 +384,9 @@ def test_evaluate_split_returns_result_paths_and_metrics(tmp_path: Path) -> None
     assert result.sample_count == 3
     assert result.positive_count == 2
     assert result.average_precision == pytest.approx(5 / 6)
+    assert result.precision == pytest.approx(0.5)
+    assert result.recall == pytest.approx(0.5)
+    assert result.f1 == pytest.approx(0.5)
     assert result.pr_baseline == pytest.approx(2 / 3)
     assert result.precision_at_k == {1: 1.0, 3: 2 / 3, 5: 2 / 3}
     assert result.prediction_csv_path == tmp_path / "predictions.csv"
