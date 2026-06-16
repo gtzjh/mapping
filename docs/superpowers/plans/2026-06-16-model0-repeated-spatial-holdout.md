@@ -731,6 +731,7 @@ def pipeline() -> None:
                     predictor=predictor,
                     positive_class=taxon,
                 )
+                current_seed_metrics: list[dict[str, object]] = []
                 evaluation_splits = (
                     ("Train", train_data, "train"),
                     ("Validation", val_data, "validation"),
@@ -747,7 +748,7 @@ def pipeline() -> None:
                         confusion_matrix_path=results_dir / f"{file_stem}_confusion_matrix.jpg",
                         precision_at_k_values=(1, 3, 5),
                     )
-                    seed_metrics.append(
+                    current_seed_metrics.append(
                         {
                             "seed": seed,
                             "split": file_stem,
@@ -759,6 +760,7 @@ def pipeline() -> None:
                     )
 
                 predictor.save_space()
+                seed_metrics.extend(current_seed_metrics)
                 logger.info(
                     f"-------------------- Finished seed {seed} for {TARGET_LEVEL}: {taxon} --------------------"
                 )
