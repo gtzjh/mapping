@@ -66,25 +66,27 @@ Each individual batch write still uses the existing temporary-file-and-replace p
 
 ## DuckDB Query Design
 
-The script first counts rows in the yearly input parquet with DuckDB, then computes batch ranges from `BATCH_SIZE`.
-
-For each batch, the point-side query uses `row_number() OVER ()` to assign a 1-based row number from the current parquet scan order while still selecting only the required point columns. The batch query is shaped like:
+For each configured year, the script materializes one narrow DuckDB temporary table from the yearly input parquet before processing batches. This one-time query assigns `row_number() OVER ()` once from the current parquet scan order while still selecting only the required point columns:
 
 ```sql
-WITH numbered_points AS (
-    SELECT
-        "id",
-        "decimalLongitude",
-        "decimalLatitude",
-        row_number() OVER () AS "step9_row_number"
-    FROM read_parquet(...)
-),
-points AS (
+CREATE TEMP TABLE "step9_numbered_points_<stable_input_hash>" AS
+SELECT
+    "id",
+    "decimalLongitude",
+    "decimalLatitude",
+    row_number() OVER () AS "step9_row_number"
+FROM read_parquet(...)
+```
+
+The script then counts rows in the yearly input parquet with DuckDB, computes batch ranges from `BATCH_SIZE`, and runs each batch query against the already materialized numbered-points temp table. Batch queries must not re-run `row_number()` against the parquet:
+
+```sql
+WITH points AS (
     SELECT
         "id",
         "decimalLongitude",
         "decimalLatitude"
-    FROM numbered_points
+    FROM "step9_numbered_points_<stable_input_hash>"
     WHERE "step9_row_number" BETWEEN <start_row> AND <end_row>
 )
 SELECT
@@ -101,7 +103,9 @@ INNER JOIN "ecoregion_lookup" AS l
     ON g."ECO_NAME" = l."ECO_NAME"
 ```
 
-The existing `SPATIAL_JOIN` and parquet projection plan checks remain required. Projection validation should still allow only the three GBIF point columns from the parquet scan; the generated row-number column is not a parquet input column.
+After each year finishes or fails, the yearly numbered-points temp table is dropped before moving to the next configured year. This prevents multi-year runs on one DuckDB connection from accumulating large temp tables.
+
+The existing `SPATIAL_JOIN` and parquet projection plan checks remain required, but they apply at different stages. Projection validation applies to the one-time numbered-points creation query and should still allow only the three GBIF point columns from the parquet scan; the generated row-number column is not a parquet input column. Spatial join validation applies to the batch join query that reads from the numbered temp table.
 
 ## Module Shape
 
@@ -125,9 +129,13 @@ Expected helper responsibilities:
 - `count_parquet_rows(con, input_file)`: count yearly input rows.
 - `build_row_batches(total_rows, batch_size)`: return `(start_row, end_row)` 1-based closed ranges.
 - `build_batch_output_file(year_output_dir, start_row, end_row)`: return the zero-padded batch parquet path.
+- `build_year_output_dir(output_dir, year)`: validate a plain integer year and return the safe year output directory under `OUTPUT_DIR`.
 - `reset_year_output_dir(year_output_dir)`: delete and recreate the target year directory.
+- `build_numbered_points_query(input_file)`: build the one-time narrow parquet scan that assigns stable yearly row numbers.
+- `create_numbered_points_table(con, input_file)`: materialize the yearly numbered-points temp table and validate parquet projection.
+- `drop_numbered_points_table(con, input_file)`: drop the yearly numbered-points temp table after success or failure.
 - `build_tagged_ecoregion_query(input_file, start_row, end_row)`: build the batch query.
-- `process_year_file(...)`: reset the year directory, validate the input, count rows, process all batches, and log progress.
+- `process_year_file(...)`: validate the year output directory, reset it, validate the input, create the numbered temp table, count rows, process all batches, drop the numbered temp table in `finally`, and log progress.
 
 ## Validation And Errors
 

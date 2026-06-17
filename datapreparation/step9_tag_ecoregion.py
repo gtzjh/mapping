@@ -1,28 +1,33 @@
 """
 用途：
-  为 GBIF_format 点位数据标注陆地生态区层级字段。
+  为 GBIF_format 年度点位数据分批标注陆地生态区层级字段。
 流程：
   1. 校验输入 parquet、生态区源数据和输出查询的字段契约。
   2. 从生态区 shapefile 建立 ecoregion_geom 与 ecoregion_lookup 临时窄表，并校验 ECO_NAME 映射唯一。
-  3. 逐个读取 sync/GBIF_format/*.parquet，每次只投影 id、decimalLongitude、decimalLatitude 三列。
-  4. 使用 ECO_NAME 与 geom 做 DuckDB SPATIAL_JOIN，再通过 ECO_NAME 小表补充 BIOME_NAME、REALM。
-  5. 校验查询计划只投影三列 GBIF 输入，将六列窄表写出到 sync/step9_tagged_ecoregion/[原文件名].parquet。
+  3. 按 TARGET_YEARS 构造 sync/GBIF_format/global_<year>.parquet，并统计年度输入行数。
+  4. 每个年度先只投影 id、decimalLongitude、decimalLatitude 三列并物化带 step9_row_number 的临时窄表。
+  5. 按 BATCH_SIZE 生成 1-based 输入行号闭区间，逐批从年度临时窄表读取。
+  6. 使用 ECO_NAME 与 geom 做 DuckDB SPATIAL_JOIN，再通过 ECO_NAME 小表补充 BIOME_NAME、REALM。
+  7. 每个年份开始前重建 sync/step9_tagged_ecoregion/<year>/，并将批次六列窄表写出为 rows_<start>_<end>.parquet。
 参考文档：
-  docs/superpowers/specs/2026-06-17-step9-ecoregion-design.md。
+  docs/superpowers/specs/2026-06-17-step9-ecoregion-design.md；
+  docs/superpowers/specs/2026-06-17-step9-ecoregion-batching-design.md。
 输入目录与命名：
-  sync/GBIF_format/*.parquet。
+  sync/GBIF_format/global_<year>.parquet，年份由 TARGET_YEARS 指定。
 输出目录与命名：
-  sync/step9_tagged_ecoregion/[input_file_name].parquet。
+  sync/step9_tagged_ecoregion/<year>/rows_<start>_<end>.parquet。
 可配置参数：
-  输入/输出路径、生态区 shapefile 路径、parquet 匹配模式、DuckDB 线程数、内存限制和临时目录。
+  输入/输出路径、生态区 shapefile 路径、TARGET_YEARS、年度文件名模板、BATCH_SIZE、DuckDB 线程数、内存限制和临时目录。
 重要说明：
-  不读取 GBIF 全部列，不使用 pandas，不要求保持输入顺序；未命中生态区的点由 inner join 丢弃。
+  批次按年度临时窄表中的当前 parquet 读取顺序编号，不额外排序；不读取 GBIF 全部列，不使用 pandas；未命中生态区的点由 inner join 丢弃，零命中批次仍写出空 parquet。
 """
 
 from __future__ import annotations
 
 import logging
+import shutil
 import uuid
+from collections.abc import Sequence
 from pathlib import Path
 
 import duckdb
@@ -40,8 +45,14 @@ OUTPUT_DIR = PROJECT_ROOT / "sync" / "step9_tagged_ecoregion"
 # 生态区 shapefile；需包含 ECO_NAME、BIOME_NAME、REALM、geom。
 ECOREGION_SHAPEFILE = PROJECT_ROOT / "sync" / "GISData" / "Ecoregions2017.shp"
 
-# 输入目录中需要处理的 parquet 文件匹配模式。
-INPUT_FILE_PATTERN = "*.parquet"
+# 需要处理的年份；每个年份对应一个 global_<year>.parquet。
+TARGET_YEARS = (2025,)
+
+# 年度输入文件名模板；year 来自 TARGET_YEARS。
+INPUT_FILE_TEMPLATE = "global_{year}.parquet"
+
+# 每个批次读取和处理的输入行数；按 1-based 闭区间切分。
+BATCH_SIZE = 10_000
 
 # 样点稳定标识列名。
 ID_COLUMN = "id"
@@ -179,8 +190,35 @@ def _build_point_select_list(
     )
 
 
-def build_tagged_ecoregion_query(input_file: Path) -> str:
-    """Build the narrow Step9 ecoregion tagging query for one parquet file."""
+def _build_numbered_points_table_name(input_file: Path) -> str:
+    """Build a deterministic temp-table name for one yearly input file."""
+    return f"step9_numbered_points_{uuid.uuid5(uuid.NAMESPACE_URL, input_file.as_posix()).hex}"
+
+
+def build_numbered_points_query(input_file: Path) -> str:
+    """Build the one-time narrow parquet scan that assigns Step9 row numbers."""
+    point_select = _build_point_select_list()
+    input_literal = _quote_duckdb_string_literal(input_file.as_posix())
+    row_number = _quote_duckdb_identifier("step9_row_number")
+    return f"""
+    SELECT
+        {point_select},
+        row_number() OVER () AS {row_number}
+    FROM read_parquet({input_literal})
+    """
+
+
+def build_tagged_ecoregion_query(
+    input_file: Path,
+    start_row: int,
+    end_row: int,
+) -> str:
+    """Build the narrow Step9 ecoregion tagging query for one input row batch."""
+    if start_row < 1 or end_row < start_row:
+        raise ValueError(
+            "Batch row range must be a valid 1-based closed interval: "
+            f"start_row={start_row}, end_row={end_row}"
+        )
     point_select = _build_point_select_list()
     output_select = ",\n        ".join(
         (
@@ -198,7 +236,10 @@ def build_tagged_ecoregion_query(input_file: Path) -> str:
             f"{_quote_duckdb_identifier(REALM_COLUMN)}",
         )
     )
-    input_literal = _quote_duckdb_string_literal(input_file.as_posix())
+    numbered_table = _quote_duckdb_identifier(
+        _build_numbered_points_table_name(input_file)
+    )
+    row_number = _quote_duckdb_identifier("step9_row_number")
     longitude = _qualified_duckdb_identifier("p", LONGITUDE_COLUMN)
     latitude = _qualified_duckdb_identifier("p", LATITUDE_COLUMN)
     geometry = _qualified_duckdb_identifier("g", GEOMETRY_COLUMN)
@@ -206,7 +247,8 @@ def build_tagged_ecoregion_query(input_file: Path) -> str:
     WITH points AS (
         SELECT
             {point_select}
-        FROM read_parquet({input_literal})
+        FROM {numbered_table}
+        WHERE {row_number} BETWEEN {start_row} AND {end_row}
     )
     SELECT
         {output_select}
@@ -216,6 +258,72 @@ def build_tagged_ecoregion_query(input_file: Path) -> str:
     INNER JOIN "ecoregion_lookup" AS "l"
         ON {_qualified_duckdb_identifier("g", ECO_NAME_COLUMN)} = {_qualified_duckdb_identifier("l", ECO_NAME_COLUMN)}
     """
+
+
+def build_row_batches(
+    total_rows: int,
+    batch_size: int = BATCH_SIZE,
+) -> tuple[tuple[int, int], ...]:
+    """Build 1-based closed row ranges for a parquet input."""
+    if not isinstance(batch_size, int) or batch_size <= 0:
+        raise ValueError(f"batch_size must be a positive integer: {batch_size!r}")
+    if total_rows < 0:
+        raise ValueError(f"total_rows must be non-negative: {total_rows!r}")
+    batches = []
+    for start_row in range(1, total_rows + 1, batch_size):
+        end_row = min(start_row + batch_size - 1, total_rows)
+        batches.append((start_row, end_row))
+    return tuple(batches)
+
+
+def build_batch_output_file(
+    year_output_dir: Path,
+    start_row: int,
+    end_row: int,
+) -> Path:
+    """Build the parquet output path for one 1-based input row range."""
+    if start_row < 1 or end_row < start_row:
+        raise ValueError(
+            "Batch row range must be a valid 1-based closed interval: "
+            f"start_row={start_row}, end_row={end_row}"
+        )
+    return year_output_dir / f"rows_{start_row:010d}_{end_row:010d}.parquet"
+
+
+def build_year_output_dir(output_dir: Path, year: int) -> Path:
+    """Build and validate a yearly output directory under the configured root."""
+    if not isinstance(year, int):
+        raise ValueError(f"year must be an integer: {year!r}")
+    year_output_dir = output_dir / str(year)
+    output_root = output_dir.resolve()
+    resolved_year_output_dir = year_output_dir.resolve()
+    try:
+        resolved_year_output_dir.relative_to(output_root)
+    except ValueError as exc:
+        raise ValueError(
+            f"year output directory must stay under output_dir: {year_output_dir}"
+        ) from exc
+    return year_output_dir
+
+
+def build_input_files(
+    input_dir: Path = INPUT_DIR,
+    target_years: Sequence[int] = TARGET_YEARS,
+    file_template: str = INPUT_FILE_TEMPLATE,
+) -> tuple[Path, ...]:
+    """Build configured yearly GBIF input paths without scanning the directory."""
+    if not target_years:
+        raise ValueError("TARGET_YEARS must contain at least one year")
+
+    input_files = []
+    for year in target_years:
+        input_file = input_dir / file_template.format(year=year)
+        if not input_file.is_file():
+            raise FileNotFoundError(
+                f"Configured Step9 input parquet file not found: {input_file}"
+            )
+        input_files.append(input_file)
+    return tuple(input_files)
 
 
 def validate_query_columns(
@@ -482,6 +590,59 @@ def validate_query_plan(
     )
 
 
+def validate_numbered_points_plan(
+    con: duckdb.DuckDBPyConnection,
+    query_sql: str,
+) -> None:
+    """Validate that numbered point creation reads only required parquet columns."""
+    plan_text = explain_query(con, query_sql)
+    validate_parquet_projection_plan(
+        plan_text,
+        expected_columns=POINT_INPUT_COLUMNS,
+    )
+
+
+def validate_batch_join_plan(
+    con: duckdb.DuckDBPyConnection,
+    query_sql: str,
+) -> None:
+    """Validate that one batch query uses DuckDB's spatial join."""
+    plan_text = explain_query(con, query_sql)
+    validate_spatial_join_plan(plan_text)
+
+
+def create_numbered_points_table(
+    con: duckdb.DuckDBPyConnection,
+    input_file: Path,
+    validate_plan: bool = True,
+) -> None:
+    """Materialize one stable narrow numbered-points temp table for a year."""
+    query_sql = build_numbered_points_query(input_file)
+    if validate_plan:
+        validate_numbered_points_plan(con, query_sql)
+    numbered_table = _quote_duckdb_identifier(
+        _build_numbered_points_table_name(input_file)
+    )
+    con.execute(f"DROP TABLE IF EXISTS {numbered_table}")
+    con.execute(
+        f"""
+        CREATE TEMP TABLE {numbered_table} AS
+        {query_sql.strip()}
+        """
+    )
+
+
+def drop_numbered_points_table(
+    con: duckdb.DuckDBPyConnection,
+    input_file: Path,
+) -> None:
+    """Drop the yearly numbered-points temp table if it exists."""
+    numbered_table = _quote_duckdb_identifier(
+        _build_numbered_points_table_name(input_file)
+    )
+    con.execute(f"DROP TABLE IF EXISTS {numbered_table}")
+
+
 def copy_query_to_parquet(
     con: duckdb.DuckDBPyConnection,
     query_sql: str,
@@ -514,19 +675,22 @@ def process_file(
     con: duckdb.DuckDBPyConnection,
     input_file: Path,
     output_file: Path,
+    start_row: int,
+    end_row: int,
     validate_plan: bool = True,
 ) -> Path:
-    """Tag one GBIF parquet file with ecoregion attributes."""
-    if not input_file.is_file():
-        raise FileNotFoundError(f"Input parquet file not found: {input_file}")
+    """Tag one input row batch with ecoregion attributes."""
     if input_file.resolve() == output_file.resolve():
         raise ValueError(
             "input_file and output_file must be different paths: "
             f"{input_file}"
         )
-    validate_parquet_columns(con, input_file, POINT_INPUT_COLUMNS)
 
-    query_sql = build_tagged_ecoregion_query(input_file)
+    query_sql = build_tagged_ecoregion_query(
+        input_file,
+        start_row=start_row,
+        end_row=end_row,
+    )
     validate_query_columns(
         con,
         query_sql,
@@ -534,38 +698,114 @@ def process_file(
         f"Step9 output query for {input_file}",
     )
     if validate_plan:
-        validate_query_plan(con, query_sql)
+        validate_batch_join_plan(con, query_sql)
     copy_query_to_parquet(con, query_sql, output_file)
-    LOGGER.info("Wrote Step9 ecoregion tags: %s", output_file)
+    LOGGER.info(
+        "Wrote Step9 ecoregion tags: %s (input rows %s-%s)",
+        output_file,
+        start_row,
+        end_row,
+    )
     return output_file
 
 
-def main() -> list[Path]:
-    """Run Step9 ecoregion tagging for all configured GBIF parquet files."""
-    logger = configure_logging()
-    if not INPUT_DIR.is_dir():
-        raise FileNotFoundError(f"Step9 input directory not found: {INPUT_DIR}")
-    input_files = sorted(
-        path for path in INPUT_DIR.glob(INPUT_FILE_PATTERN) if path.is_file()
-    )
-    if not input_files:
-        raise FileNotFoundError(
-            "No Step9 input parquet files matched "
-            f"{INPUT_DIR / INPUT_FILE_PATTERN}"
-        )
+def count_parquet_rows(
+    con: duckdb.DuckDBPyConnection,
+    input_file: Path,
+) -> int:
+    """Count rows in one parquet file without loading it into Python."""
+    row = con.execute(
+        "SELECT count(*) FROM read_parquet(?)",
+        [str(input_file)],
+    ).fetchone()
+    if row is None:
+        raise RuntimeError(f"Failed to count parquet rows: {input_file}")
+    return int(row[0])
 
-    con = create_duckdb_connection()
+
+def reset_year_output_dir(year_output_dir: Path) -> None:
+    """Delete and recreate one Step9 yearly output directory."""
+    if year_output_dir.exists():
+        if not year_output_dir.is_dir():
+            raise NotADirectoryError(
+                f"Step9 year output path is not a directory: {year_output_dir}"
+            )
+        shutil.rmtree(year_output_dir)
+    year_output_dir.mkdir(parents=True, exist_ok=True)
+
+
+def process_year_file(
+    con: duckdb.DuckDBPyConnection,
+    input_file: Path,
+    year: int,
+    output_dir: Path = OUTPUT_DIR,
+    batch_size: int = BATCH_SIZE,
+    validate_plan: bool = True,
+) -> tuple[Path, ...]:
+    """Tag one configured yearly GBIF parquet file in row batches."""
+    year_output_dir = build_year_output_dir(output_dir, year)
+    reset_year_output_dir(year_output_dir)
+    if not input_file.is_file():
+        raise FileNotFoundError(f"Input parquet file not found: {input_file}")
+    validate_parquet_columns(con, input_file, POINT_INPUT_COLUMNS)
+    create_numbered_points_table(con, input_file, validate_plan=validate_plan)
     try:
-        create_ecoregion_tables_from_shapefile(con, ECOREGION_SHAPEFILE)
+        total_rows = count_parquet_rows(con, input_file)
+        batches = build_row_batches(total_rows, batch_size)
+        LOGGER.info(
+            "Processing Step9 year %s: %s rows in %s batches",
+            year,
+            total_rows,
+            len(batches),
+        )
         output_files = []
-        for input_file in input_files:
-            output_file = OUTPUT_DIR / input_file.name
-            logger.info("Processing Step9 file: %s", input_file)
+        for start_row, end_row in batches:
+            output_file = build_batch_output_file(
+                year_output_dir,
+                start_row=start_row,
+                end_row=end_row,
+            )
+            LOGGER.info(
+                "Processing Step9 year %s input rows %s-%s",
+                year,
+                start_row,
+                end_row,
+            )
             output_files.append(
                 process_file(
                     con,
                     input_file=input_file,
                     output_file=output_file,
+                    start_row=start_row,
+                    end_row=end_row,
+                    validate_plan=validate_plan,
+                )
+            )
+        return tuple(output_files)
+    finally:
+        drop_numbered_points_table(con, input_file)
+
+
+def main() -> list[Path]:
+    """Run Step9 ecoregion tagging for all configured yearly GBIF files."""
+    logger = configure_logging()
+    if not INPUT_DIR.is_dir():
+        raise FileNotFoundError(f"Step9 input directory not found: {INPUT_DIR}")
+    input_files = build_input_files(INPUT_DIR, TARGET_YEARS, INPUT_FILE_TEMPLATE)
+
+    con = create_duckdb_connection()
+    try:
+        create_ecoregion_tables_from_shapefile(con, ECOREGION_SHAPEFILE)
+        output_files = []
+        for year, input_file in zip(TARGET_YEARS, input_files, strict=True):
+            logger.info("Processing Step9 year file: %s", input_file)
+            output_files.extend(
+                process_year_file(
+                    con,
+                    input_file=input_file,
+                    year=year,
+                    output_dir=OUTPUT_DIR,
+                    batch_size=BATCH_SIZE,
                 )
             )
     finally:
