@@ -300,6 +300,37 @@ def test_create_ecoregion_tables_validates_unique_eco_name(tmp_path: Path) -> No
         con.close()
 
 
+def test_create_ecoregion_tables_rejects_duplicate_eco_name_rows(
+    tmp_path: Path,
+) -> None:
+    con = step9.create_duckdb_connection()
+    try:
+        con.execute(
+            """
+            CREATE TEMP TABLE "source_ecoregions" AS
+            SELECT
+                'eco-a'::VARCHAR AS "ECO_NAME",
+                'biome-a'::VARCHAR AS "BIOME_NAME",
+                'realm-a'::VARCHAR AS "REALM",
+                ST_GeomFromText('POLYGON ((0 0, 1 0, 1 1, 0 1, 0 0))') AS "geom"
+            UNION ALL
+            SELECT
+                'eco-a'::VARCHAR AS "ECO_NAME",
+                'biome-a'::VARCHAR AS "BIOME_NAME",
+                'realm-a'::VARCHAR AS "REALM",
+                ST_GeomFromText('POLYGON ((2 2, 3 2, 3 3, 2 3, 2 2))') AS "geom"
+            """
+        )
+
+        with pytest.raises(ValueError, match="ECO_NAME"):
+            step9.create_ecoregion_tables(
+                con,
+                source_query='SELECT * FROM "source_ecoregions"',
+            )
+    finally:
+        con.close()
+
+
 def test_validate_parquet_columns_reports_missing_required_column(
     tmp_path: Path,
 ) -> None:
@@ -365,3 +396,20 @@ def test_main_processes_matching_files_with_configured_paths(
 
     assert outputs == [output_dir / "global_test.parquet"]
     assert outputs[0].is_file()
+
+
+def test_main_ignores_directory_matches_when_no_parquet_files(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    input_dir = tmp_path / "input"
+    output_dir = tmp_path / "output"
+    input_dir.mkdir()
+    (input_dir / "fake.parquet").mkdir()
+
+    monkeypatch.setattr(step9, "INPUT_DIR", input_dir)
+    monkeypatch.setattr(step9, "OUTPUT_DIR", output_dir)
+    monkeypatch.setattr(step9, "INPUT_FILE_PATTERN", "*.parquet")
+
+    with pytest.raises(FileNotFoundError, match="No Step9 input parquet files"):
+        step9.main()

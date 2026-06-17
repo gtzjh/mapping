@@ -409,22 +409,11 @@ def create_ecoregion_tables(
         f"""
         WITH source AS (
             {source_sql}
-        ),
-        distinct_lookup AS (
-            SELECT
-                {eco_name},
-                {biome_name},
-                {realm}
-            FROM source
-            GROUP BY
-                {eco_name},
-                {biome_name},
-                {realm}
         )
         SELECT
             {eco_name},
-            COUNT(*) AS mapping_count
-        FROM distinct_lookup
+            COUNT(*) AS row_count
+        FROM source
         GROUP BY {eco_name}
         HAVING COUNT(*) > 1
         LIMIT 5
@@ -432,7 +421,7 @@ def create_ecoregion_tables(
     ).fetchall()
     if duplicate_rows:
         raise ValueError(
-            "ECO_NAME must map to a single BIOME_NAME/REALM combination: "
+            "ECO_NAME must be unique in the ecoregion source: "
             f"{duplicate_rows!r}"
         )
 
@@ -557,7 +546,9 @@ def main() -> list[Path]:
     logger = configure_logging()
     if not INPUT_DIR.is_dir():
         raise FileNotFoundError(f"Step9 input directory not found: {INPUT_DIR}")
-    input_files = sorted(INPUT_DIR.glob(INPUT_FILE_PATTERN))
+    input_files = sorted(
+        path for path in INPUT_DIR.glob(INPUT_FILE_PATTERN) if path.is_file()
+    )
     if not input_files:
         raise FileNotFoundError(
             "No Step9 input parquet files matched "
