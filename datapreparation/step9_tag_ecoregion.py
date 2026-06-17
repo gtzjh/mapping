@@ -123,24 +123,28 @@ def create_duckdb_connection() -> duckdb.DuckDBPyConnection:
     """Create an in-memory DuckDB connection configured for Step9 queries."""
     DUCKDB_TEMP_DIR.mkdir(parents=True, exist_ok=True)
     con = duckdb.connect(database=":memory:")
-    con.execute(f"SET threads = {DUCKDB_THREADS}")
-    con.execute(
-        "SET memory_limit = "
-        f"{_quote_duckdb_string_literal(DUCKDB_MEMORY_LIMIT)}"
-    )
-    con.execute(
-        "SET temp_directory = "
-        f"{_quote_duckdb_string_literal(str(DUCKDB_TEMP_DIR))}"
-    )
-    con.execute(
-        "SET preserve_insertion_order = "
-        f"{str(DUCKDB_PRESERVE_INSERTION_ORDER).lower()}"
-    )
     try:
-        con.execute("LOAD spatial")
-    except duckdb.Error:
-        con.execute("INSTALL spatial")
-        con.execute("LOAD spatial")
+        con.execute(f"SET threads = {DUCKDB_THREADS}")
+        con.execute(
+            "SET memory_limit = "
+            f"{_quote_duckdb_string_literal(DUCKDB_MEMORY_LIMIT)}"
+        )
+        con.execute(
+            "SET temp_directory = "
+            f"{_quote_duckdb_string_literal(str(DUCKDB_TEMP_DIR))}"
+        )
+        con.execute(
+            "SET preserve_insertion_order = "
+            f"{str(DUCKDB_PRESERVE_INSERTION_ORDER).lower()}"
+        )
+        try:
+            con.execute("LOAD spatial")
+        except duckdb.Error:
+            con.execute("INSTALL spatial")
+            con.execute("LOAD spatial")
+    except Exception:
+        con.close()
+        raise
     return con
 
 
@@ -219,26 +223,50 @@ def _clean_plan_line(line: str) -> str:
     return line.strip().strip("|").strip("│").strip()
 
 
+def _split_duckdb_plan_cells(line: str) -> tuple[str, ...]:
+    """Split one DuckDB box-rendered plan row into side-by-side cells."""
+    if "│" not in line:
+        return ()
+    parts = line.split("│")[1:-1]
+    return tuple(part.strip() for part in parts if part != "")
+
+
 def _extract_parquet_projection_columns(plan_text: str) -> tuple[str, ...]:
     """Extract projected parquet columns from the first READ_PARQUET plan block."""
-    lines = plan_text.splitlines()
-    read_parquet_seen = False
+    read_parquet_cell_index = None
     projections_seen = False
     projection_columns = []
 
-    for line in lines:
-        clean_line = _clean_plan_line(line)
-        upper_line = clean_line.upper()
+    for line in plan_text.splitlines():
+        cells = _split_duckdb_plan_cells(line)
+        if cells:
+            if read_parquet_cell_index is None:
+                for index, cell in enumerate(cells):
+                    if "READ_PARQUET" in cell.upper():
+                        read_parquet_cell_index = index
+                        break
+                continue
 
-        if not read_parquet_seen:
-            read_parquet_seen = "READ_PARQUET" in upper_line
+            if read_parquet_cell_index >= len(cells):
+                if projections_seen and projection_columns:
+                    break
+                continue
+            plan_entry = cells[read_parquet_cell_index]
+        else:
+            plan_entry = _clean_plan_line(line)
+
+        if read_parquet_cell_index is None:
+            read_parquet_seen = "READ_PARQUET" in plan_entry.upper()
+            if read_parquet_seen:
+                read_parquet_cell_index = 0
             continue
 
+        upper_entry = plan_entry.upper()
         if not projections_seen:
-            if "PROJECTIONS:" not in upper_line:
+            if "PROJECTIONS:" not in upper_entry:
                 continue
             projections_seen = True
-            after_label = clean_line.split(":", maxsplit=1)[1].strip()
+            after_label = plan_entry.split(":", maxsplit=1)[1].strip()
             if after_label:
                 projection_columns.extend(
                     column.strip()
@@ -247,13 +275,13 @@ def _extract_parquet_projection_columns(plan_text: str) -> tuple[str, ...]:
                 )
             continue
 
-        if not clean_line:
+        if not plan_entry:
             break
-        if ":" in clean_line or clean_line.startswith("~"):
+        if ":" in plan_entry or plan_entry.startswith("~"):
             break
-        if clean_line.upper() in {"READ_PARQUET", "SPATIAL_JOIN"}:
+        if upper_entry in {"READ_PARQUET", "SPATIAL_JOIN"}:
             break
-        projection_columns.append(clean_line)
+        projection_columns.append(plan_entry)
 
     return tuple(projection_columns)
 
