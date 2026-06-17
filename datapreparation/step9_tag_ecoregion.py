@@ -22,6 +22,7 @@
 from __future__ import annotations
 
 import logging
+import uuid
 from pathlib import Path
 
 import duckdb
@@ -224,8 +225,7 @@ def validate_query_columns(
     source_name: str,
 ) -> None:
     """Validate that a query returns exactly the expected column contract."""
-    rows = con.execute(f"DESCRIBE {query_sql.strip()}").fetchall()
-    actual_columns = tuple(str(row[0]) for row in rows)
+    actual_columns = get_query_columns(con, query_sql)
     if actual_columns != expected_columns:
         raise ValueError(
             f"{source_name} columns do not match contract: "
@@ -347,13 +347,7 @@ def get_parquet_columns(
 ) -> tuple[str, ...]:
     """Return parquet column names from file metadata without reading rows."""
     rows = con.execute(
-        """
-        SELECT "name"
-        FROM parquet_schema(?)
-        WHERE "column_id" IS NOT NULL
-          AND "column_id" > 0
-        ORDER BY "column_id"
-        """,
+        "DESCRIBE SELECT * FROM read_parquet(?)",
         [str(input_file)],
     ).fetchall()
     return tuple(str(row[0]) for row in rows)
@@ -462,14 +456,7 @@ def create_ecoregion_tables_from_shapefile(
     if not shapefile.is_file():
         raise FileNotFoundError(f"Ecoregion shapefile not found: {shapefile}")
     shapefile_literal = _quote_duckdb_string_literal(shapefile.as_posix())
-    source_query = f"""
-    SELECT
-        {_quote_duckdb_identifier(ECO_NAME_COLUMN)},
-        {_quote_duckdb_identifier(BIOME_NAME_COLUMN)},
-        {_quote_duckdb_identifier(REALM_COLUMN)},
-        {_quote_duckdb_identifier(GEOMETRY_COLUMN)}
-    FROM ST_Read({shapefile_literal})
-    """
+    source_query = f"SELECT * FROM ST_Read({shapefile_literal})"
     create_ecoregion_tables(con, source_query)
 
 
@@ -502,18 +489,25 @@ def copy_query_to_parquet(
 ) -> None:
     """Write a query result to parquet, replacing any existing output file."""
     output_file.parent.mkdir(parents=True, exist_ok=True)
-    if output_file.exists():
-        output_file.unlink()
-    con.execute(
-        f"""
-        COPY (
-            {query_sql.strip()}
-        )
-        TO ?
-        (FORMAT PARQUET)
-        """,
-        [str(output_file)],
+    temp_file = output_file.with_name(
+        f".{output_file.name}.{uuid.uuid4().hex}.tmp.parquet"
     )
+    try:
+        con.execute(
+            f"""
+            COPY (
+                {query_sql.strip()}
+            )
+            TO ?
+            (FORMAT PARQUET)
+            """,
+            [str(temp_file)],
+        )
+        temp_file.replace(output_file)
+    except Exception:
+        if temp_file.exists():
+            temp_file.unlink()
+        raise
 
 
 def process_file(
@@ -525,6 +519,11 @@ def process_file(
     """Tag one GBIF parquet file with ecoregion attributes."""
     if not input_file.is_file():
         raise FileNotFoundError(f"Input parquet file not found: {input_file}")
+    if input_file.resolve() == output_file.resolve():
+        raise ValueError(
+            "input_file and output_file must be different paths: "
+            f"{input_file}"
+        )
     validate_parquet_columns(con, input_file, POINT_INPUT_COLUMNS)
 
     query_sql = build_tagged_ecoregion_query(input_file)

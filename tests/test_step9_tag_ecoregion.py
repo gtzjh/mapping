@@ -81,6 +81,35 @@ def test_build_tagged_ecoregion_query_outputs_expected_columns(
         con.close()
 
 
+def test_get_parquet_columns_returns_all_input_columns(tmp_path: Path) -> None:
+    con = step9.create_duckdb_connection()
+    try:
+        input_file = tmp_path / "points.parquet"
+        con.execute(
+            """
+            COPY (
+                SELECT
+                    'p1'::VARCHAR AS "id",
+                    1.0::DOUBLE AS "decimalLongitude",
+                    2.0::DOUBLE AS "decimalLatitude",
+                    'unused'::VARCHAR AS "species"
+            )
+            TO ?
+            (FORMAT PARQUET)
+            """,
+            [str(input_file)],
+        )
+
+        assert step9.get_parquet_columns(con, input_file) == (
+            "id",
+            "decimalLongitude",
+            "decimalLatitude",
+            "species",
+        )
+    finally:
+        con.close()
+
+
 def test_validate_plan_accepts_real_three_column_parquet_projection(
     tmp_path: Path,
 ) -> None:
@@ -331,6 +360,46 @@ def test_create_ecoregion_tables_rejects_duplicate_eco_name_rows(
         con.close()
 
 
+def test_copy_query_to_parquet_preserves_existing_output_on_failure(
+    tmp_path: Path,
+) -> None:
+    con = step9.create_duckdb_connection()
+    try:
+        output_file = tmp_path / "tagged.parquet"
+        con.execute(
+            """
+            COPY (
+                SELECT
+                    'original'::VARCHAR AS "id",
+                    1::INTEGER AS "value"
+            )
+            TO ?
+            (FORMAT PARQUET)
+            """,
+            [str(output_file)],
+        )
+
+        with pytest.raises(Exception):
+            step9.copy_query_to_parquet(
+                con,
+                'SELECT "missing_column" FROM "missing_table"',
+                output_file,
+            )
+
+        rows = con.execute(
+            """
+            SELECT
+                "id",
+                "value"
+            FROM read_parquet(?)
+            """,
+            [str(output_file)],
+        ).fetchall()
+        assert rows == [("original", 1)]
+    finally:
+        con.close()
+
+
 def test_validate_parquet_columns_reports_missing_required_column(
     tmp_path: Path,
 ) -> None:
@@ -356,6 +425,52 @@ def test_validate_parquet_columns_reports_missing_required_column(
         con.close()
 
 
+def test_validate_ecoregion_columns_reports_missing_required_column() -> None:
+    con = step9.create_duckdb_connection()
+    try:
+        with pytest.raises(ValueError, match="BIOME_NAME"):
+            step9.validate_ecoregion_columns(
+                con,
+                """
+                SELECT
+                    'eco-a'::VARCHAR AS "ECO_NAME",
+                    'realm-a'::VARCHAR AS "REALM",
+                    ST_GeomFromText('POLYGON ((0 0, 1 0, 1 1, 0 1, 0 0))') AS "geom"
+                """,
+            )
+    finally:
+        con.close()
+
+
+def test_process_file_rejects_same_input_and_output(tmp_path: Path) -> None:
+    con = step9.create_duckdb_connection()
+    try:
+        input_file = tmp_path / "points.parquet"
+        con.execute(
+            """
+            COPY (
+                SELECT
+                    'point'::VARCHAR AS "id",
+                    0.0::DOUBLE AS "decimalLongitude",
+                    0.0::DOUBLE AS "decimalLatitude"
+            )
+            TO ?
+            (FORMAT PARQUET)
+            """,
+            [str(input_file)],
+        )
+
+        with pytest.raises(ValueError, match="input_file and output_file"):
+            step9.process_file(
+                con,
+                input_file=input_file,
+                output_file=input_file,
+                validate_plan=False,
+            )
+    finally:
+        con.close()
+
+
 def test_main_processes_matching_files_with_configured_paths(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
@@ -363,9 +478,7 @@ def test_main_processes_matching_files_with_configured_paths(
     input_dir = tmp_path / "input"
     output_dir = tmp_path / "output"
     input_dir.mkdir()
-    shapefile = Path("sync/GISData/Ecoregions2017.shp")
-    if not shapefile.is_file():
-        pytest.skip("repository ecoregion shapefile is unavailable")
+    shapefile = tmp_path / "fake_ecoregions.shp"
 
     con = step9.create_duckdb_connection()
     try:
@@ -386,16 +499,60 @@ def test_main_processes_matching_files_with_configured_paths(
     finally:
         con.close()
 
+    def create_synthetic_ecoregion_tables(
+        con,
+        _shapefile: Path,
+    ) -> None:
+        con.execute(
+            """
+            CREATE TEMP TABLE "ecoregion_geom" AS
+            SELECT
+                'eco-a'::VARCHAR AS "ECO_NAME",
+                ST_GeomFromText('POLYGON ((-1 -1, 1 -1, 1 1, -1 1, -1 -1))') AS "geom"
+            """
+        )
+        con.execute(
+            """
+            CREATE TEMP TABLE "ecoregion_lookup" AS
+            SELECT
+                'eco-a'::VARCHAR AS "ECO_NAME",
+                'biome-a'::VARCHAR AS "BIOME_NAME",
+                'realm-a'::VARCHAR AS "REALM"
+            """
+        )
+
     monkeypatch.setattr(step9, "INPUT_DIR", input_dir)
     monkeypatch.setattr(step9, "OUTPUT_DIR", output_dir)
     monkeypatch.setattr(step9, "ECOREGION_SHAPEFILE", shapefile)
     monkeypatch.setattr(step9, "INPUT_FILE_PATTERN", "*.parquet")
+    monkeypatch.setattr(
+        step9,
+        "create_ecoregion_tables_from_shapefile",
+        create_synthetic_ecoregion_tables,
+    )
     monkeypatch.setattr(step9, "validate_query_plan", lambda *_args, **_kwargs: None)
 
     outputs = step9.main()
 
     assert outputs == [output_dir / "global_test.parquet"]
-    assert outputs[0].is_file()
+    con = step9.create_duckdb_connection()
+    try:
+        rows = con.execute(
+            """
+            SELECT
+                "id",
+                "decimalLongitude",
+                "decimalLatitude",
+                "ECO_NAME",
+                "BIOME_NAME",
+                "REALM"
+            FROM read_parquet(?)
+            """,
+            [str(outputs[0])],
+        ).fetchall()
+        assert rows == [("point", 0.0, 0.0, "eco-a", "biome-a", "realm-a")]
+    finally:
+        con.close()
 
 
 def test_main_ignores_directory_matches_when_no_parquet_files(
