@@ -111,3 +111,21 @@ def test_validate_parquet_projection_plan_rejects_unexpected_projection() -> Non
             plan_text,
             expected_columns=step9.POINT_INPUT_COLUMNS,
         )
+
+
+def test_validate_parquet_projection_plan_rejects_any_extra_projection() -> None:
+    plan_text = """
+    SPATIAL_JOIN
+      READ_PARQUET
+        Projections:
+          decimalLongitude
+          decimalLatitude
+          id
+          unexpectedExtra
+    """
+
+    with pytest.raises(RuntimeError, match="unexpected parquet projection"):
+        step9.validate_parquet_projection_plan(
+            plan_text,
+            expected_columns=step9.POINT_INPUT_COLUMNS,
+        )

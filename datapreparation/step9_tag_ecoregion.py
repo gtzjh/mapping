@@ -214,22 +214,68 @@ def validate_spatial_join_plan(plan_text: str) -> None:
         raise RuntimeError("DuckDB plan does not contain SPATIAL_JOIN")
 
 
+def _clean_plan_line(line: str) -> str:
+    """Return a readable DuckDB plan line without box-drawing clutter."""
+    return line.strip().strip("|").strip("│").strip()
+
+
+def _extract_parquet_projection_columns(plan_text: str) -> tuple[str, ...]:
+    """Extract projected parquet columns from the first READ_PARQUET plan block."""
+    lines = plan_text.splitlines()
+    read_parquet_seen = False
+    projections_seen = False
+    projection_columns = []
+
+    for line in lines:
+        clean_line = _clean_plan_line(line)
+        upper_line = clean_line.upper()
+
+        if not read_parquet_seen:
+            read_parquet_seen = "READ_PARQUET" in upper_line
+            continue
+
+        if not projections_seen:
+            if "PROJECTIONS:" not in upper_line:
+                continue
+            projections_seen = True
+            after_label = clean_line.split(":", maxsplit=1)[1].strip()
+            if after_label:
+                projection_columns.extend(
+                    column.strip()
+                    for column in after_label.split(",")
+                    if column.strip()
+                )
+            continue
+
+        if not clean_line:
+            break
+        if ":" in clean_line or clean_line.startswith("~"):
+            break
+        if clean_line.upper() in {"READ_PARQUET", "SPATIAL_JOIN"}:
+            break
+        projection_columns.append(clean_line)
+
+    return tuple(projection_columns)
+
+
 def validate_parquet_projection_plan(
     plan_text: str,
     expected_columns: tuple[str, ...] = POINT_INPUT_COLUMNS,
 ) -> None:
     """Validate that the parquet scan projects only expected point columns."""
-    unexpected_columns = []
-    for column in ("species", "scientificName", "countryCode", "datasetKey", "year"):
-        if column in plan_text and column not in expected_columns:
-            unexpected_columns.append(column)
+    projection_columns = _extract_parquet_projection_columns(plan_text)
+    unexpected_columns = [
+        column for column in projection_columns if column not in expected_columns
+    ]
     if unexpected_columns:
         raise RuntimeError(
             "DuckDB plan contains unexpected parquet projection columns: "
             f"{unexpected_columns}"
         )
 
-    missing_columns = [column for column in expected_columns if column not in plan_text]
+    missing_columns = [
+        column for column in expected_columns if column not in projection_columns
+    ]
     if missing_columns:
         raise RuntimeError(
             "DuckDB plan is missing required parquet projection columns: "
