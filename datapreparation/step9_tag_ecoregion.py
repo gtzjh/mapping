@@ -2,10 +2,11 @@
 用途：
   为 GBIF_format 点位数据标注陆地生态区层级字段。
 流程：
-  1. 逐个读取 sync/GBIF_format/*.parquet，每次只投影 id、decimalLongitude、decimalLatitude 三列。
-  2. 使用 sync/GISData/Ecoregions2017.shp 的 ECO_NAME 与 geom 做 DuckDB SPATIAL_JOIN。
-  3. 通过 ECO_NAME 小表补充 BIOME_NAME、REALM。
-  4. 将六列窄表写出到 sync/step9_tagged_ecoregion/[原文件名].parquet，同名文件直接覆盖。
+  1. 校验输入 parquet、生态区源数据和输出查询的字段契约。
+  2. 从生态区 shapefile 建立 ecoregion_geom 与 ecoregion_lookup 临时窄表，并校验 ECO_NAME 映射唯一。
+  3. 逐个读取 sync/GBIF_format/*.parquet，每次只投影 id、decimalLongitude、decimalLatitude 三列。
+  4. 使用 ECO_NAME 与 geom 做 DuckDB SPATIAL_JOIN，再通过 ECO_NAME 小表补充 BIOME_NAME、REALM。
+  5. 校验查询计划只投影三列 GBIF 输入，将六列窄表写出到 sync/step9_tagged_ecoregion/[原文件名].parquet。
 参考文档：
   docs/superpowers/specs/2026-06-17-step9-ecoregion-design.md。
 输入目录与命名：
@@ -146,6 +147,26 @@ def create_duckdb_connection() -> duckdb.DuckDBPyConnection:
         con.close()
         raise
     return con
+
+
+def configure_logging(
+    log_format: str = "{asctime} {levelname} {message}",
+) -> logging.Logger:
+    """Configure and return the Step9 logger."""
+    logger = logging.getLogger(__name__)
+    logger.handlers.clear()
+    logger.setLevel(logging.INFO)
+    logger.propagate = False
+    formatter = logging.Formatter(
+        log_format,
+        datefmt="%Y-%m-%d %H:%M:%S",
+        style="{",
+    )
+    stream_handler = logging.StreamHandler()
+    stream_handler.setLevel(logging.INFO)
+    stream_handler.setFormatter(formatter)
+    logger.addHandler(stream_handler)
+    return logger
 
 
 def _build_point_select_list(
@@ -309,3 +330,258 @@ def validate_parquet_projection_plan(
             "DuckDB plan is missing required parquet projection columns: "
             f"{missing_columns}"
         )
+
+
+def get_query_columns(
+    con: duckdb.DuckDBPyConnection,
+    query_sql: str,
+) -> tuple[str, ...]:
+    """Return the output column names for a DuckDB query."""
+    rows = con.execute(f"DESCRIBE {query_sql.strip()}").fetchall()
+    return tuple(str(row[0]) for row in rows)
+
+
+def get_parquet_columns(
+    con: duckdb.DuckDBPyConnection,
+    input_file: Path,
+) -> tuple[str, ...]:
+    """Return parquet column names from file metadata without reading rows."""
+    rows = con.execute(
+        """
+        SELECT "name"
+        FROM parquet_schema(?)
+        WHERE "column_id" IS NOT NULL
+          AND "column_id" > 0
+        ORDER BY "column_id"
+        """,
+        [str(input_file)],
+    ).fetchall()
+    return tuple(str(row[0]) for row in rows)
+
+
+def validate_parquet_columns(
+    con: duckdb.DuckDBPyConnection,
+    input_file: Path,
+    required_columns: tuple[str, ...],
+) -> None:
+    """Validate that a parquet file contains all required columns."""
+    actual_columns = get_parquet_columns(con, input_file)
+    missing_columns = [
+        column for column in required_columns if column not in actual_columns
+    ]
+    if missing_columns:
+        raise ValueError(
+            f"Parquet file is missing required columns: {missing_columns}; "
+            f"input_file={input_file}"
+        )
+
+
+def validate_ecoregion_columns(
+    con: duckdb.DuckDBPyConnection,
+    source_query: str,
+) -> None:
+    """Validate the ecoregion source query column contract."""
+    required_columns = (*ECOREGION_ATTRIBUTE_COLUMNS, GEOMETRY_COLUMN)
+    actual_columns = get_query_columns(con, source_query)
+    missing_columns = [
+        column for column in required_columns if column not in actual_columns
+    ]
+    if missing_columns:
+        raise ValueError(
+            "Ecoregion source is missing required columns: "
+            f"{missing_columns}; actual={actual_columns!r}"
+        )
+
+
+def create_ecoregion_tables(
+    con: duckdb.DuckDBPyConnection,
+    source_query: str,
+) -> None:
+    """Create narrow ecoregion geometry and lookup tables for tagging."""
+    validate_ecoregion_columns(con, source_query)
+
+    source_sql = source_query.strip()
+    eco_name = _quote_duckdb_identifier(ECO_NAME_COLUMN)
+    biome_name = _quote_duckdb_identifier(BIOME_NAME_COLUMN)
+    realm = _quote_duckdb_identifier(REALM_COLUMN)
+    geom = _quote_duckdb_identifier(GEOMETRY_COLUMN)
+    duplicate_rows = con.execute(
+        f"""
+        WITH source AS (
+            {source_sql}
+        ),
+        distinct_lookup AS (
+            SELECT
+                {eco_name},
+                {biome_name},
+                {realm}
+            FROM source
+            GROUP BY
+                {eco_name},
+                {biome_name},
+                {realm}
+        )
+        SELECT
+            {eco_name},
+            COUNT(*) AS mapping_count
+        FROM distinct_lookup
+        GROUP BY {eco_name}
+        HAVING COUNT(*) > 1
+        LIMIT 5
+        """
+    ).fetchall()
+    if duplicate_rows:
+        raise ValueError(
+            "ECO_NAME must map to a single BIOME_NAME/REALM combination: "
+            f"{duplicate_rows!r}"
+        )
+
+    con.execute('DROP TABLE IF EXISTS "ecoregion_geom"')
+    con.execute('DROP TABLE IF EXISTS "ecoregion_lookup"')
+    con.execute(
+        f"""
+        CREATE TEMP TABLE "ecoregion_geom" AS
+        WITH source AS (
+            {source_sql}
+        )
+        SELECT
+            {eco_name},
+            {geom}
+        FROM source
+        """
+    )
+    con.execute(
+        f"""
+        CREATE TEMP TABLE "ecoregion_lookup" AS
+        WITH source AS (
+            {source_sql}
+        )
+        SELECT DISTINCT
+            {eco_name},
+            {biome_name},
+            {realm}
+        FROM source
+        """
+    )
+
+
+def create_ecoregion_tables_from_shapefile(
+    con: duckdb.DuckDBPyConnection,
+    shapefile: Path = ECOREGION_SHAPEFILE,
+) -> None:
+    """Create ecoregion tables from the configured ecoregion shapefile."""
+    if not shapefile.is_file():
+        raise FileNotFoundError(f"Ecoregion shapefile not found: {shapefile}")
+    shapefile_literal = _quote_duckdb_string_literal(shapefile.as_posix())
+    source_query = f"""
+    SELECT
+        {_quote_duckdb_identifier(ECO_NAME_COLUMN)},
+        {_quote_duckdb_identifier(BIOME_NAME_COLUMN)},
+        {_quote_duckdb_identifier(REALM_COLUMN)},
+        {_quote_duckdb_identifier(GEOMETRY_COLUMN)}
+    FROM ST_Read({shapefile_literal})
+    """
+    create_ecoregion_tables(con, source_query)
+
+
+def explain_query(
+    con: duckdb.DuckDBPyConnection,
+    query_sql: str,
+) -> str:
+    """Return DuckDB's textual EXPLAIN output for a query."""
+    rows = con.execute(f"EXPLAIN {query_sql.strip()}").fetchall()
+    return "\n".join(str(value) for row in rows for value in row)
+
+
+def validate_query_plan(
+    con: duckdb.DuckDBPyConnection,
+    query_sql: str,
+) -> None:
+    """Validate Step9 query plan contracts."""
+    plan_text = explain_query(con, query_sql)
+    validate_spatial_join_plan(plan_text)
+    validate_parquet_projection_plan(
+        plan_text,
+        expected_columns=POINT_INPUT_COLUMNS,
+    )
+
+
+def copy_query_to_parquet(
+    con: duckdb.DuckDBPyConnection,
+    query_sql: str,
+    output_file: Path,
+) -> None:
+    """Write a query result to parquet, replacing any existing output file."""
+    output_file.parent.mkdir(parents=True, exist_ok=True)
+    if output_file.exists():
+        output_file.unlink()
+    con.execute(
+        f"""
+        COPY (
+            {query_sql.strip()}
+        )
+        TO ?
+        (FORMAT PARQUET)
+        """,
+        [str(output_file)],
+    )
+
+
+def process_file(
+    con: duckdb.DuckDBPyConnection,
+    input_file: Path,
+    output_file: Path,
+    validate_plan: bool = True,
+) -> Path:
+    """Tag one GBIF parquet file with ecoregion attributes."""
+    if not input_file.is_file():
+        raise FileNotFoundError(f"Input parquet file not found: {input_file}")
+    validate_parquet_columns(con, input_file, POINT_INPUT_COLUMNS)
+
+    query_sql = build_tagged_ecoregion_query(input_file)
+    validate_query_columns(
+        con,
+        query_sql,
+        OUTPUT_COLUMNS,
+        f"Step9 output query for {input_file}",
+    )
+    if validate_plan:
+        validate_query_plan(con, query_sql)
+    copy_query_to_parquet(con, query_sql, output_file)
+    LOGGER.info("Wrote Step9 ecoregion tags: %s", output_file)
+    return output_file
+
+
+def main() -> list[Path]:
+    """Run Step9 ecoregion tagging for all configured GBIF parquet files."""
+    logger = configure_logging()
+    if not INPUT_DIR.is_dir():
+        raise FileNotFoundError(f"Step9 input directory not found: {INPUT_DIR}")
+    input_files = sorted(INPUT_DIR.glob(INPUT_FILE_PATTERN))
+    if not input_files:
+        raise FileNotFoundError(
+            "No Step9 input parquet files matched "
+            f"{INPUT_DIR / INPUT_FILE_PATTERN}"
+        )
+
+    con = create_duckdb_connection()
+    try:
+        create_ecoregion_tables_from_shapefile(con, ECOREGION_SHAPEFILE)
+        output_files = []
+        for input_file in input_files:
+            output_file = OUTPUT_DIR / input_file.name
+            logger.info("Processing Step9 file: %s", input_file)
+            output_files.append(
+                process_file(
+                    con,
+                    input_file=input_file,
+                    output_file=output_file,
+                )
+            )
+    finally:
+        con.close()
+    return output_files
+
+
+if __name__ == "__main__":
+    main()

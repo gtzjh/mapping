@@ -204,3 +204,164 @@ def test_validate_parquet_projection_plan_rejects_any_extra_projection() -> None
             plan_text,
             expected_columns=step9.POINT_INPUT_COLUMNS,
         )
+
+
+def test_process_file_writes_tagged_points_and_drops_unmatched(
+    tmp_path: Path,
+) -> None:
+    con = step9.create_duckdb_connection()
+    try:
+        input_file = tmp_path / "points.parquet"
+        output_file = tmp_path / "tagged.parquet"
+        con.execute(
+            """
+            COPY (
+                SELECT * FROM (
+                    VALUES
+                        ('inside'::VARCHAR, 0.5::DOUBLE, 0.5::DOUBLE, 'unused'::VARCHAR),
+                        ('outside'::VARCHAR, 3.0::DOUBLE, 3.0::DOUBLE, 'unused'::VARCHAR)
+                ) AS t("id", "decimalLongitude", "decimalLatitude", "species")
+            )
+            TO ?
+            (FORMAT PARQUET)
+            """,
+            [str(input_file)],
+        )
+        con.execute(
+            """
+            CREATE TEMP TABLE "ecoregion_geom" AS
+            SELECT
+                'eco-a'::VARCHAR AS "ECO_NAME",
+                ST_GeomFromText('POLYGON ((0 0, 1 0, 1 1, 0 1, 0 0))') AS "geom"
+            """
+        )
+        con.execute(
+            """
+            CREATE TEMP TABLE "ecoregion_lookup" AS
+            SELECT
+                'eco-a'::VARCHAR AS "ECO_NAME",
+                'biome-a'::VARCHAR AS "BIOME_NAME",
+                'realm-a'::VARCHAR AS "REALM"
+            """
+        )
+
+        result = step9.process_file(
+            con,
+            input_file=input_file,
+            output_file=output_file,
+            validate_plan=False,
+        )
+
+        rows = con.execute(
+            """
+            SELECT
+                "id",
+                "decimalLongitude",
+                "decimalLatitude",
+                "ECO_NAME",
+                "BIOME_NAME",
+                "REALM"
+            FROM read_parquet(?)
+            """,
+            [str(output_file)],
+        ).fetchall()
+        assert result == output_file
+        assert rows == [("inside", 0.5, 0.5, "eco-a", "biome-a", "realm-a")]
+    finally:
+        con.close()
+
+
+def test_create_ecoregion_tables_validates_unique_eco_name(tmp_path: Path) -> None:
+    con = step9.create_duckdb_connection()
+    try:
+        con.execute(
+            """
+            CREATE TEMP TABLE "source_ecoregions" AS
+            SELECT
+                'eco-a'::VARCHAR AS "ECO_NAME",
+                'biome-a'::VARCHAR AS "BIOME_NAME",
+                'realm-a'::VARCHAR AS "REALM",
+                ST_GeomFromText('POLYGON ((0 0, 1 0, 1 1, 0 1, 0 0))') AS "geom"
+            UNION ALL
+            SELECT
+                'eco-a'::VARCHAR AS "ECO_NAME",
+                'biome-b'::VARCHAR AS "BIOME_NAME",
+                'realm-b'::VARCHAR AS "REALM",
+                ST_GeomFromText('POLYGON ((2 2, 3 2, 3 3, 2 3, 2 2))') AS "geom"
+            """
+        )
+
+        with pytest.raises(ValueError, match="ECO_NAME"):
+            step9.create_ecoregion_tables(
+                con,
+                source_query='SELECT * FROM "source_ecoregions"',
+            )
+    finally:
+        con.close()
+
+
+def test_validate_parquet_columns_reports_missing_required_column(
+    tmp_path: Path,
+) -> None:
+    con = step9.create_duckdb_connection()
+    try:
+        input_file = tmp_path / "missing_id.parquet"
+        con.execute(
+            """
+            COPY (
+                SELECT
+                    1.0::DOUBLE AS "decimalLongitude",
+                    2.0::DOUBLE AS "decimalLatitude"
+            )
+            TO ?
+            (FORMAT PARQUET)
+            """,
+            [str(input_file)],
+        )
+
+        with pytest.raises(ValueError, match="id"):
+            step9.validate_parquet_columns(con, input_file, step9.POINT_INPUT_COLUMNS)
+    finally:
+        con.close()
+
+
+def test_main_processes_matching_files_with_configured_paths(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    input_dir = tmp_path / "input"
+    output_dir = tmp_path / "output"
+    input_dir.mkdir()
+    shapefile = Path("sync/GISData/Ecoregions2017.shp")
+    if not shapefile.is_file():
+        pytest.skip("repository ecoregion shapefile is unavailable")
+
+    con = step9.create_duckdb_connection()
+    try:
+        input_file = input_dir / "global_test.parquet"
+        con.execute(
+            """
+            COPY (
+                SELECT
+                    'point'::VARCHAR AS "id",
+                    0.0::DOUBLE AS "decimalLongitude",
+                    0.0::DOUBLE AS "decimalLatitude"
+            )
+            TO ?
+            (FORMAT PARQUET)
+            """,
+            [str(input_file)],
+        )
+    finally:
+        con.close()
+
+    monkeypatch.setattr(step9, "INPUT_DIR", input_dir)
+    monkeypatch.setattr(step9, "OUTPUT_DIR", output_dir)
+    monkeypatch.setattr(step9, "ECOREGION_SHAPEFILE", shapefile)
+    monkeypatch.setattr(step9, "INPUT_FILE_PATTERN", "*.parquet")
+    monkeypatch.setattr(step9, "validate_query_plan", lambda *_args, **_kwargs: None)
+
+    outputs = step9.main()
+
+    assert outputs == [output_dir / "global_test.parquet"]
+    assert outputs[0].is_file()
