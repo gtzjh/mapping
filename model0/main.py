@@ -25,7 +25,7 @@ TARGET_LEVEL: Literal["species", "genus", "family"] = "species"  # 目标分类�
 DATASET_PATH = Path("sync/GBIF_after_GEE/")  # 训练数据目录，需包含 parquet 文件
 YEAR = (2024,)                               # 年份筛选，None 表示不限制
 CONTINENT = ("Europe",)                      # 大洲筛选，None 表示不限制
-NEGATIVE_SAMPLE_RATIO = 5                   # 不同属负样本被下采样到正样本的多少倍
+NEGATIVE_SAMPLE_RATIO = 3                   # 不同属负样本被下采样到正样本的多少倍
 BOUNDING_BOX: dict[str, float | None] = {    # 经纬度边界框筛选，None 表示不限制该方向
     "lon_min": -10.000,
     "lon_max": 50.000,

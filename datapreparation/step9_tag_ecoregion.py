@@ -52,7 +52,7 @@ TARGET_YEARS = (2025,)
 INPUT_FILE_TEMPLATE = "global_{year}.parquet"
 
 # 每个批次读取和处理的输入行数；按 1-based 闭区间切分。
-BATCH_SIZE = 10_000
+BATCH_SIZE = 100_000
 
 # 样点稳定标识列名。
 ID_COLUMN = "id"

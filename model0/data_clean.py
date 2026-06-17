@@ -131,7 +131,7 @@ def sparse_by_stratified_target(
     genus_col: str,
     stratified_col: str,
     negative_sample_ratio: int = 10,
-    exclude_target_genus: bool = True,
+    exclude_target_genus: bool = False,
     random_state: int = 0,
 ) -> pd.DataFrame:
     """按目标样本倍数对负样本进行分层下采样。"""
