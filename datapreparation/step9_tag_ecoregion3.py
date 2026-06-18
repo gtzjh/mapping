@@ -32,15 +32,25 @@ from pathlib import Path
 import duckdb
 
 
+# Project root used to resolve default sync/ input and output paths.
 PROJECT_ROOT = Path(__file__).resolve().parent.parent
+# Directory containing yearly GBIF parquet files named by INPUT_FILE_TEMPLATE.
 INPUT_DIR = PROJECT_ROOT / "sync" / "GBIF_format"
+# Directory where per-year ecoregion parquet folders are recreated.
 OUTPUT_DIR = PROJECT_ROOT / "sync" / "step9_tagged_ecoregion"
+# Source Ecoregions2017 shapefile; must contain ECO_NAME geometries.
 ECOREGION_SHAPEFILE = PROJECT_ROOT / "sync" / "GISData" / "Ecoregions2017.shp"
+# Years to process; defaults to the 2024 global GBIF file.
 TARGET_YEARS = (2024,)
+# Yearly input filename pattern; must include the {year} placeholder.
 INPUT_FILE_TEMPLATE = "global_{year}.parquet"
+# DuckDB spill/temp directory for spatial processing intermediates.
 DUCKDB_TEMP_DIR = PROJECT_ROOT / "sync" / ".duckdb_tmp"
+# DuckDB worker thread count for this preprocessing script.
 DUCKDB_THREADS = 6
+# DuckDB memory limit string, using DuckDB units such as GB.
 DUCKDB_MEMORY_LIMIT = "24GB"
+# Disable insertion-order preservation to reduce DuckDB memory pressure.
 DUCKDB_PRESERVE_INSERTION_ORDER = False
 
 ID_COLUMN = "id"
