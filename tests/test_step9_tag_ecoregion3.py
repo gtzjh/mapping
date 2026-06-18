@@ -39,6 +39,11 @@ def test_build_input_files_uses_configured_years_and_global_filenames(
     }
 
 
+def test_build_input_files_requires_year_placeholder(tmp_path: Path) -> None:
+    with pytest.raises(ValueError, match="year"):
+        step9.build_input_files(tmp_path, (2020,), "global.parquet")
+
+
 def test_build_year_output_dir_rejects_path_like_year(tmp_path: Path) -> None:
     with pytest.raises(ValueError, match="year"):
         step9.build_year_output_dir(tmp_path, "../2024")

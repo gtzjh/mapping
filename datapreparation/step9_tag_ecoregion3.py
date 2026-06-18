@@ -175,6 +175,9 @@ def build_input_files(
     target_years: Sequence[int] = TARGET_YEARS,
     input_file_template: str = INPUT_FILE_TEMPLATE,
 ) -> dict[int, Path]:
+    if "{year}" not in input_file_template:
+        raise ValueError("input_file_template must include {year}")
+
     files: dict[int, Path] = {}
     for year in target_years:
         if not isinstance(year, int):
