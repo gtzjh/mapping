@@ -195,3 +195,146 @@ def reset_year_output_dir(year_output_dir: Path) -> None:
             )
         shutil.rmtree(year_output_dir)
     year_output_dir.mkdir(parents=True, exist_ok=True)
+
+
+def _get_query_columns(
+    con: duckdb.DuckDBPyConnection,
+    query_sql: str,
+) -> tuple[str, ...]:
+    query_sql = query_sql.strip().removesuffix(";")
+    rows = con.execute(
+        f"""
+        DESCRIBE SELECT *
+        FROM ({query_sql}) AS "step9_schema_source"
+        """
+    ).fetchall()
+    return tuple(row[0] for row in rows)
+
+
+def validate_query_columns(
+    con: duckdb.DuckDBPyConnection,
+    query_sql: str,
+    required_columns: Sequence[str],
+    context: str,
+) -> None:
+    columns = set(_get_query_columns(con, query_sql))
+    missing_columns = tuple(
+        column for column in required_columns if column not in columns
+    )
+    if missing_columns:
+        raise ValueError(
+            f"{context} is missing required columns: "
+            f"{', '.join(missing_columns)}"
+        )
+
+
+def get_parquet_columns(
+    con: duckdb.DuckDBPyConnection,
+    input_file: Path,
+) -> tuple[str, ...]:
+    query_sql = (
+        "SELECT * FROM read_parquet("
+        f"{_quote_duckdb_string_literal(str(input_file))}"
+        ")"
+    )
+    return _get_query_columns(con, query_sql)
+
+
+def validate_parquet_columns(
+    con: duckdb.DuckDBPyConnection,
+    input_file: Path,
+    required_columns: Sequence[str] = POINT_INPUT_COLUMNS,
+) -> None:
+    columns = set(get_parquet_columns(con, input_file))
+    missing_columns = tuple(
+        column for column in required_columns if column not in columns
+    )
+    if missing_columns:
+        raise ValueError(
+            f"Parquet file {input_file} is missing required columns: "
+            f"{', '.join(missing_columns)}"
+        )
+
+
+def create_year_points_table(
+    con: duckdb.DuckDBPyConnection,
+    input_file: Path,
+) -> int:
+    validate_parquet_columns(con, input_file)
+    source_sql = (
+        "read_parquet("
+        f"{_quote_duckdb_string_literal(str(input_file))}"
+        ")"
+    )
+
+    con.execute(
+        f"""
+        CREATE OR REPLACE TEMP TABLE {_quote_duckdb_identifier(POINT_TABLE)} AS
+        SELECT
+            {_quote_duckdb_identifier(ID_COLUMN)},
+            {_quote_duckdb_identifier(LONGITUDE_COLUMN)}::DOUBLE
+                AS {_quote_duckdb_identifier(LONGITUDE_COLUMN)},
+            {_quote_duckdb_identifier(LATITUDE_COLUMN)}::DOUBLE
+                AS {_quote_duckdb_identifier(LATITUDE_COLUMN)}
+        FROM {source_sql}
+        WHERE
+            {_quote_duckdb_identifier(LONGITUDE_COLUMN)} IS NOT NULL
+            AND {_quote_duckdb_identifier(LATITUDE_COLUMN)} IS NOT NULL
+            AND {_quote_duckdb_identifier(LONGITUDE_COLUMN)}
+                BETWEEN {MIN_LONGITUDE} AND {MAX_LONGITUDE}
+            AND {_quote_duckdb_identifier(LATITUDE_COLUMN)}
+                BETWEEN {MIN_LATITUDE} AND {MAX_LATITUDE}
+        """
+    )
+    return con.execute(
+        f"SELECT COUNT(*) FROM {_quote_duckdb_identifier(POINT_TABLE)}"
+    ).fetchone()[0]
+
+
+def create_year_ecoregion_table(
+    con: duckdb.DuckDBPyConnection,
+    shapefile: Path = ECOREGION_SHAPEFILE,
+    source_query: str | None = None,
+) -> int:
+    if source_query is None:
+        source_query = (
+            "SELECT * FROM ST_Read("
+            f"{_quote_duckdb_string_literal(str(shapefile))}"
+            ")"
+        )
+    source_query = source_query.strip().removesuffix(";")
+    validate_query_columns(
+        con,
+        source_query,
+        (ECO_NAME_COLUMN, GEOMETRY_COLUMN),
+        "Ecoregion source",
+    )
+
+    con.execute(
+        f"""
+        CREATE OR REPLACE TEMP TABLE {_quote_duckdb_identifier(ECOREGION_TABLE)}
+        AS
+        SELECT
+            {_quote_duckdb_identifier(ECO_NAME_COLUMN)},
+            ST_Union_Agg({_quote_duckdb_identifier(GEOMETRY_COLUMN)})
+                AS {_quote_duckdb_identifier(GEOMETRY_COLUMN)}
+        FROM ({source_query}) AS "source_ecoregions"
+        GROUP BY {_quote_duckdb_identifier(ECO_NAME_COLUMN)}
+        """
+    )
+    return con.execute(
+        f"SELECT COUNT(*) FROM {_quote_duckdb_identifier(ECOREGION_TABLE)}"
+    ).fetchone()[0]
+
+
+def iter_ecoregion_names(
+    con: duckdb.DuckDBPyConnection,
+) -> tuple[str, ...]:
+    rows = con.execute(
+        f"""
+        SELECT {_quote_duckdb_identifier(ECO_NAME_COLUMN)}
+        FROM {_quote_duckdb_identifier(ECOREGION_TABLE)}
+        ORDER BY {_quote_duckdb_identifier(ECO_NAME_COLUMN)}
+        """
+    ).fetchall()
+    return tuple(row[0] for row in rows)
