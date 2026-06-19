@@ -38,8 +38,8 @@ Y_NAME = "label"                             # 标签列名
 SPATIAL_GRID_SIZE = 10_000                   # 空间划分投影网格边长（单位：米）
 SPATIAL_CRS = 3035                           # 空间划分投影坐标系
 SPATIAL_BUFFER_DISTANCE = 500                # 验证/测试 split 缓冲距离（单位：米）
-VALIDATION_SIZE = 0.125                      # 初始训练侧划为验证集的比例
-TRAIN_FOLD_COUNT = 5                         # AutoGluon 空间分组 bagging fold 数量
+VALIDATION_SIZE = 0.25                       # 初始训练侧划为验证集的比例
+TRAIN_FOLD_COUNT = 10                        # AutoGluon 空间分组 bagging fold 数量
 TRAIN_GROUP_COL = "_spatial_fold"            # 训练集空间 fold 分组列
 
 # For model training
@@ -117,7 +117,7 @@ def pipeline() -> None:
         negative_sample_ratio=NEGATIVE_SAMPLE_RATIO,
     )
 
-    print(cleaned_dataset)
+    print(cleaned_dataset.info())
 
     for i in target_taxa:
         logger.info(f"============================================ Start: {str(i)} ============================================")
