@@ -15,13 +15,16 @@ if str(MODEL0_DIR) not in sys.path:
 import data_clean  # noqa: E402
 from data_clean import (  # noqa: E402
     BACKGROUND_LABEL,
+    BIOME_NAME_COLUMN,
     CONTINENT_COLUMN,
+    ECO_NAME_COLUMN,
     FAMILY_COLUMN,
     FEATURE_COLUMNS,
     GENUS_COLUMN,
     LABEL_COLUMN,
     LATITUDE_COLUMN,
     LONGITUDE_COLUMN,
+    REALM_COLUMN,
     SPECIES_COLUMN,
     URBAN_COLUMN,
     YEAR_COLUMN,
@@ -78,12 +81,107 @@ def raw_dataset() -> pd.DataFrame:
     return pd.DataFrame(columns).set_index("id")
 
 
+def write_ecoregion_file(
+    path: Path,
+    rows: list[dict[str, object]],
+) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    pd.DataFrame(rows).to_parquet(path, index=False)
+
+
+def test_join_ecoregion_columns_scans_global_files_and_ignores_tmp(
+    tmp_path: Path,
+) -> None:
+    ecoregion_dir = tmp_path / "step9_tagged_ecoregion"
+    write_ecoregion_file(
+        ecoregion_dir / "global_2024.parquet",
+        [
+            {
+                "id": "1",
+                ECO_NAME_COLUMN: "eco-1",
+                BIOME_NAME_COLUMN: "biome-1",
+                REALM_COLUMN: "realm-1",
+            },
+        ],
+    )
+    write_ecoregion_file(
+        ecoregion_dir / ".tmp" / "2024" / "tmp.parquet",
+        [
+            {
+                "id": "2",
+                ECO_NAME_COLUMN: "tmp-eco",
+                BIOME_NAME_COLUMN: "tmp-biome",
+                REALM_COLUMN: "tmp-realm",
+            },
+        ],
+    )
+    sampled = pd.DataFrame({"value": [10, 20]}, index=pd.Index(["1", "2"], name="id"))
+
+    joined = data_clean.join_ecoregion_columns(sampled, ecoregion_dir=ecoregion_dir)
+
+    assert joined.index.tolist() == ["1"]
+    assert joined[ECO_NAME_COLUMN].tolist() == ["eco-1"]
+    assert joined[BIOME_NAME_COLUMN].tolist() == ["biome-1"]
+    assert joined[REALM_COLUMN].tolist() == ["realm-1"]
+
+
+def test_join_ecoregion_columns_keeps_first_duplicate_id_by_sorted_file(
+    tmp_path: Path,
+) -> None:
+    ecoregion_dir = tmp_path / "step9_tagged_ecoregion"
+    write_ecoregion_file(
+        ecoregion_dir / "global_2023.parquet",
+        [
+            {
+                "id": "shared",
+                ECO_NAME_COLUMN: "first-eco",
+                BIOME_NAME_COLUMN: "first-biome",
+                REALM_COLUMN: "first-realm",
+            },
+        ],
+    )
+    write_ecoregion_file(
+        ecoregion_dir / "global_2024.parquet",
+        [
+            {
+                "id": "shared",
+                ECO_NAME_COLUMN: "second-eco",
+                BIOME_NAME_COLUMN: "second-biome",
+                REALM_COLUMN: "second-realm",
+            },
+        ],
+    )
+    sampled = pd.DataFrame({"value": [1]}, index=pd.Index(["shared"], name="id"))
+
+    joined = data_clean.join_ecoregion_columns(sampled, ecoregion_dir=ecoregion_dir)
+
+    assert joined.index.tolist() == ["shared"]
+    assert joined[ECO_NAME_COLUMN].tolist() == ["first-eco"]
+    assert joined[BIOME_NAME_COLUMN].tolist() == ["first-biome"]
+    assert joined[REALM_COLUMN].tolist() == ["first-realm"]
+
+
 def test_data_clean_filters_year_continent_and_bounding_box(
     raw_dataset: pd.DataFrame,
     tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     dataset_path = tmp_path / "dataset.parquet"
     raw_dataset.reset_index().to_parquet(dataset_path)
+    ecoregion_dir = tmp_path / "step9_tagged_ecoregion"
+    write_ecoregion_file(
+        ecoregion_dir / "global_2024.parquet",
+        [
+            {
+                "id": str(row_id),
+                ECO_NAME_COLUMN: f"eco-{row_id}",
+                BIOME_NAME_COLUMN: f"biome-{row_id}",
+                REALM_COLUMN: f"realm-{row_id}",
+            }
+            for row_id in (0, 1, 2)
+        ],
+    )
+    monkeypatch.setattr(data_clean, "ECOREGION_DIR", ecoregion_dir)
 
     cleaned = data_clean.data_clean(
         dataset_path,
@@ -102,6 +200,9 @@ def test_data_clean_filters_year_continent_and_bounding_box(
 
     assert cleaned.index.tolist() == [0, 1, 2]
     assert LABEL_COLUMN not in cleaned.columns
+    assert cleaned[ECO_NAME_COLUMN].tolist() == ["eco-0", "eco-1", "eco-2"]
+    assert cleaned[BIOME_NAME_COLUMN].tolist() == ["biome-0", "biome-1", "biome-2"]
+    assert cleaned[REALM_COLUMN].tolist() == ["realm-0", "realm-1", "realm-2"]
 
 
 def test_data_clean_downsamples_using_all_target_taxa_as_positive_pool(
@@ -111,6 +212,19 @@ def test_data_clean_downsamples_using_all_target_taxa_as_positive_pool(
 ) -> None:
     dataset_path = tmp_path / "dataset.parquet"
     raw_dataset.reset_index().to_parquet(dataset_path)
+    ecoregion_dir = tmp_path / "step9_tagged_ecoregion"
+    write_ecoregion_file(
+        ecoregion_dir / "global_2024.parquet",
+        [
+            {
+                "id": str(row_id),
+                ECO_NAME_COLUMN: f"eco-{row_id}",
+                BIOME_NAME_COLUMN: f"biome-{row_id}",
+                REALM_COLUMN: f"realm-{row_id}",
+            }
+            for row_id in (0, 1, 2)
+        ],
+    )
     sampler_calls: list[dict[str, object]] = []
 
     class SpySampler:
@@ -134,6 +248,7 @@ def test_data_clean_downsamples_using_all_target_taxa_as_positive_pool(
             return self.dataset.iloc[[0]].copy()
 
     monkeypatch.setattr(data_clean, "Sampler", SpySampler)
+    monkeypatch.setattr(data_clean, "ECOREGION_DIR", ecoregion_dir)
 
     cleaned = data_clean.data_clean(
         dataset_path,
@@ -218,6 +333,7 @@ def test_sparse_by_stratified_target_preserves_same_genus_negatives_and_samples_
         genus_col=GENUS_COLUMN,
         stratified_col=SPECIES_COLUMN,
         negative_sample_ratio=2,
+        exclude_target_genus=True,
     )
 
     assert sampler_calls == [[2, 3, 4]]
@@ -232,6 +348,19 @@ def test_data_clean_honors_explicit_random_state(
 ) -> None:
     dataset_path = tmp_path / "dataset.parquet"
     raw_dataset.reset_index().to_parquet(dataset_path)
+    ecoregion_dir = tmp_path / "step9_tagged_ecoregion"
+    write_ecoregion_file(
+        ecoregion_dir / "global_2024.parquet",
+        [
+            {
+                "id": str(row_id),
+                ECO_NAME_COLUMN: f"eco-{row_id}",
+                BIOME_NAME_COLUMN: f"biome-{row_id}",
+                REALM_COLUMN: f"realm-{row_id}",
+            }
+            for row_id in (0, 1, 2)
+        ],
+    )
     random_states: list[int] = []
 
     class SpySampler:
@@ -247,6 +376,7 @@ def test_data_clean_honors_explicit_random_state(
             return self.dataset.iloc[[0]].copy()
 
     monkeypatch.setattr(data_clean, "Sampler", SpySampler)
+    monkeypatch.setattr(data_clean, "ECOREGION_DIR", ecoregion_dir)
 
     data_clean.data_clean(
         dataset_path,

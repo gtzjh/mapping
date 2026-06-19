@@ -1,9 +1,10 @@
-"""model0 全局数据清理与负样本下采样。
+"""model0 全局数据清理、负样本下采样与生态区拼接。
 
 本模块负责在单个目标分类器的数据划分前完成全局预处理：读取 parquet、
 按年份/大洲/经纬度筛选、基于 YAML 目标池创建临时标签，并按完整目标池
-统一下采样负样本。返回数据不包含临时 ``label`` 列，后续每个 taxon 的
-训练标签由 ``data_loader`` 单独生成。
+统一下采样负样本。下采样后按 ``id`` 从 Step9 年度生态区汇总文件拼接
+``ECO_NAME``、``BIOME_NAME``、``REALM``。返回数据不包含临时 ``label`` 列，
+后续每个 taxon 的训练标签由 ``data_loader`` 单独生成。
 """
 
 from __future__ import annotations
@@ -12,6 +13,9 @@ from pathlib import Path
 from typing import Literal
 
 import pandas as pd
+import pyarrow as pa
+import pyarrow.compute as pc
+import pyarrow.dataset as ds
 
 from utils import Sampler
 
@@ -30,6 +34,16 @@ LATITUDE_COLUMN = "decimalLatitude"
 LONGITUDE_COLUMN = "decimalLongitude"
 URBAN_COLUMN = "URBAN"
 FEATURE_COLUMNS = tuple(f"A{i:02d}" for i in range(64))
+ECOREGION_DIR = Path("sync/step9_tagged_ecoregion")
+ECOREGION_FILE_PATTERN = "global_*.parquet"
+ECO_NAME_COLUMN = "ECO_NAME"
+BIOME_NAME_COLUMN = "BIOME_NAME"
+REALM_COLUMN = "REALM"
+ECOREGION_COLUMNS = (
+    ECO_NAME_COLUMN,
+    BIOME_NAME_COLUMN,
+    REALM_COLUMN,
+)
 
 # 目标分类级别
 TARGET_LEVEL_SPECIES = SPECIES_COLUMN
@@ -169,6 +183,80 @@ def sparse_by_stratified_target(
     )
 
 
+def join_ecoregion_columns(
+    sampled_dataset: pd.DataFrame,
+    *,
+    ecoregion_dir: Path | str | None = None,
+) -> pd.DataFrame:
+    """Join Step9 ecoregion metadata by ``id`` and keep matched sampled rows."""
+
+    if ecoregion_dir is None:
+        ecoregion_dir = ECOREGION_DIR
+
+    ecoregion_path = Path(ecoregion_dir)
+    ecoregion_files = sorted(ecoregion_path.glob(ECOREGION_FILE_PATTERN))
+    if not ecoregion_files:
+        raise FileNotFoundError(
+            f"No {ECOREGION_FILE_PATTERN} files found in {ecoregion_path}"
+        )
+
+    if sampled_dataset.empty:
+        return sampled_dataset.assign(
+            **{column: pd.Series(dtype="string") for column in ECOREGION_COLUMNS}
+        )
+
+    target_ids = pd.Index(sampled_dataset.index.map(str), name=INDEX_COLUMN)
+    target_id_values = target_ids.unique().tolist()
+    matched_frames: list[pd.DataFrame] = []
+    seen_ids: set[str] = set()
+    selected_columns = [INDEX_COLUMN, *ECOREGION_COLUMNS]
+
+    for ecoregion_file in ecoregion_files:
+        remaining_ids = [value for value in target_id_values if value not in seen_ids]
+        if not remaining_ids:
+            break
+
+        id_filter = pc.field(INDEX_COLUMN).isin(
+            pa.array(remaining_ids, type=pa.string())
+        )
+        table = ds.dataset(ecoregion_file, format="parquet").to_table(
+            columns=selected_columns,
+            filter=id_filter,
+        )
+        if table.num_rows == 0:
+            continue
+
+        frame = table.to_pandas()
+        frame[INDEX_COLUMN] = frame[INDEX_COLUMN].astype(str)
+        frame = frame.loc[~frame[INDEX_COLUMN].isin(seen_ids)]
+        if frame.empty:
+            continue
+
+        frame = frame.drop_duplicates(subset=[INDEX_COLUMN], keep="first")
+        matched_frames.append(frame)
+        seen_ids.update(frame[INDEX_COLUMN])
+
+    if not matched_frames:
+        return sampled_dataset.iloc[0:0].assign(
+            **{column: pd.Series(dtype="string") for column in ECOREGION_COLUMNS}
+        )
+
+    ecoregion = pd.concat(matched_frames, ignore_index=True)
+    ecoregion = ecoregion.set_index(INDEX_COLUMN)
+
+    output = sampled_dataset.copy()
+    join_key = f"__{INDEX_COLUMN}_ecoregion_key"
+    output[join_key] = output.index.map(str)
+    joined = output.merge(
+        ecoregion,
+        how="inner",
+        left_on=join_key,
+        right_index=True,
+        sort=False,
+    )
+    return joined.drop(columns=[join_key])
+
+
 def data_clean(
     dataset_path: Path | str,
     year: list[int] | tuple[int, ...] | None = None,
@@ -181,7 +269,7 @@ def data_clean(
     negative_stratified_col: str = SPECIES_COLUMN,
     random_state: int = 0,
 ) -> pd.DataFrame:
-    """读取并清理 model0 全局数据，返回无 ``label`` 列的下采样数据。
+    """读取、清理并拼接生态区信息，返回无 ``label`` 列的下采样数据。
 
     ``random_state`` 仅在显式传入时控制全局负样本下采样；默认值为 0，
     因此 ``main.pipeline()`` 使用默认值即可保持固定、可复现的清理结果。
@@ -207,6 +295,10 @@ def data_clean(
         stratified_col=negative_stratified_col,
         negative_sample_ratio=negative_sample_ratio,
         random_state=random_state,
+    )
+    sampled_dataset = join_ecoregion_columns(
+        sampled_dataset,
+        ecoregion_dir=ECOREGION_DIR,
     )
 
     return sampled_dataset.drop(columns=[LABEL_COLUMN])
