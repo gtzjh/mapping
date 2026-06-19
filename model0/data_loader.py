@@ -14,7 +14,7 @@
 from __future__ import annotations
 
 import logging
-from typing import Literal
+from typing import Literal, TypedDict
 
 import pandas as pd
 
@@ -30,6 +30,16 @@ if not logging.getLogger().handlers:
 
 
 TargetLevel = Literal["species", "genus", "family"]
+
+
+class TestDatasets(TypedDict):
+    test_full: pd.DataFrame
+
+
+class LoadedDataset(TypedDict):
+    train: pd.DataFrame
+    val: pd.DataFrame
+    test: TestDatasets
 
 # 输入列
 SPECIES_COLUMN = "species"
@@ -152,11 +162,7 @@ def load_dataset(
     train_fold_count: int = DEFAULT_TRAIN_FOLD_COUNT,
     train_group_col: str | None = None,
     random_state: int = 42,
-) -> tuple[
-    pd.DataFrame,
-    pd.DataFrame,
-    pd.DataFrame,
-]:
+) -> LoadedDataset:
     """组装单个目标分类器的 model0 训练数据。
 
     Args:
@@ -174,8 +180,10 @@ def load_dataset(
         random_state: 传给空间切分流程的随机种子，默认为 42。
 
     Returns:
-        训练集、验证集和测试集。训练集保留特征列、``label`` 和可选分组列；
-        验证集和测试集仅保留特征列与 ``label``。
+        包含训练集、验证集和测试集映射的字典。``train`` 为训练集；
+        ``val`` 为阈值校准用验证集；``test`` 为测试集字典，目前包含
+        ``test_full``，对应完整 held-out 测试集。训练集保留特征列、
+        ``label`` 和可选分组列；验证集和测试集仅保留特征列与 ``label``。
     """
 
     # 构建标签
@@ -259,8 +267,10 @@ def load_dataset(
     log_description(dataset=test_df)
 
     # 只保留 FEATURE_COLUMNS + LABEL_COLUMN
-    return (
-        train_df.loc[:, train_output_columns],
-        val_df.sort_index().loc[:, [*FEATURE_COLUMNS, LABEL_COLUMN]],
-        test_df.sort_index().loc[:, [*FEATURE_COLUMNS, LABEL_COLUMN]],
-    )
+    return {
+        "train": train_df.loc[:, train_output_columns],
+        "val": val_df.loc[:, [*FEATURE_COLUMNS, LABEL_COLUMN]],
+        "test": {
+            "test_full": test_df.loc[:, [*FEATURE_COLUMNS, LABEL_COLUMN]],
+        },
+    }

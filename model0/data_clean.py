@@ -21,6 +21,7 @@ from utils import Sampler
 
 
 TargetLevel = Literal["species", "genus", "family"]
+YearFilter = list[int] | tuple[int, ...] | None
 
 # 输入列
 INDEX_COLUMN = "id"
@@ -44,6 +45,7 @@ ECOREGION_COLUMNS = (
     BIOME_NAME_COLUMN,
     REALM_COLUMN,
 )
+PARQUET_FILE_PATTERN = "*.parquet"
 
 # 目标分类级别
 TARGET_LEVEL_SPECIES = SPECIES_COLUMN
@@ -54,7 +56,31 @@ TARGET_LEVEL_FAMILY = FAMILY_COLUMN
 BACKGROUND_LABEL = "background"
 
 
-def read_parquet_files(dataset_path: Path | str) -> pd.DataFrame:
+def _matches_year_suffix(parquet_file: Path, year: list[int] | tuple[int, ...]) -> bool:
+    year_suffixes = tuple(f"_{year_value}" for year_value in year)
+    return parquet_file.stem.endswith(year_suffixes)
+
+
+def _select_parquet_input_by_year(
+    dataset_path: Path | str,
+    year: list[int] | tuple[int, ...],
+    *,
+    parquet_file_pattern: str = PARQUET_FILE_PATTERN,
+) -> Path | list[Path]:
+    """Return only yearly parquet files matching the configured year filter."""
+
+    path = Path(dataset_path)
+    if not path.is_dir():
+        return path
+
+    return sorted(
+        parquet_file
+        for parquet_file in path.glob(parquet_file_pattern)
+        if _matches_year_suffix(parquet_file, year)
+    )
+
+
+def read_parquet_files(dataset_path: Path | str, year: YearFilter = None) -> pd.DataFrame:
     """从 parquet 文件或目录读取 model0 清理阶段需要的字段。"""
 
     required_input_columns = (
@@ -70,7 +96,21 @@ def read_parquet_files(dataset_path: Path | str) -> pd.DataFrame:
         *FEATURE_COLUMNS,
     )
 
-    df = pd.read_parquet(dataset_path, columns=list(required_input_columns))
+    if year is None:
+        df = pd.read_parquet(dataset_path, columns=list(required_input_columns))
+    else:
+        selected_input = _select_parquet_input_by_year(dataset_path, year)
+        if not selected_input:
+            df = pd.DataFrame(columns=list(required_input_columns))
+            df.set_index(INDEX_COLUMN, inplace=True)
+            return df
+
+        table = ds.dataset(selected_input, format="parquet").to_table(
+            columns=list(required_input_columns),
+            filter=ds.field(YEAR_COLUMN).isin(year),
+        )
+        df = table.to_pandas()
+
     df.set_index(INDEX_COLUMN, inplace=True)
     return df
 
@@ -187,6 +227,7 @@ def join_ecoregion_columns(
     sampled_dataset: pd.DataFrame,
     *,
     ecoregion_dir: Path | str | None = None,
+    year: YearFilter = None,
 ) -> pd.DataFrame:
     """Join Step9 ecoregion metadata by ``id`` and keep matched sampled rows."""
 
@@ -194,7 +235,14 @@ def join_ecoregion_columns(
         ecoregion_dir = ECOREGION_DIR
 
     ecoregion_path = Path(ecoregion_dir)
-    ecoregion_files = sorted(ecoregion_path.glob(ECOREGION_FILE_PATTERN))
+    if year is None:
+        ecoregion_files = sorted(ecoregion_path.glob(ECOREGION_FILE_PATTERN))
+    else:
+        ecoregion_files = _select_parquet_input_by_year(
+            ecoregion_path,
+            year,
+            parquet_file_pattern=ECOREGION_FILE_PATTERN,
+        )
     if not ecoregion_files:
         raise FileNotFoundError(
             f"No {ECOREGION_FILE_PATTERN} files found in {ecoregion_path}"
@@ -275,10 +323,10 @@ def data_clean(
     因此 ``main.pipeline()`` 使用默认值即可保持固定、可复现的清理结果。
     """
 
-    dataset = read_parquet_files(dataset_path)
+    dataset = read_parquet_files(dataset_path, year=year)
     dataset = filters(
         dataset,
-        year=year,
+        year=None,
         continent=continent,
         bounding_box=bounding_box,
     )
@@ -299,6 +347,7 @@ def data_clean(
     sampled_dataset = join_ecoregion_columns(
         sampled_dataset,
         ecoregion_dir=ECOREGION_DIR,
+        year=year,
     )
 
     return sampled_dataset.drop(columns=[LABEL_COLUMN])

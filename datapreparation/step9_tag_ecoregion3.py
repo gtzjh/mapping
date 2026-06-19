@@ -25,12 +25,10 @@
 
 from __future__ import annotations
 
-import logging
 import json
+import logging
 import re
 import shutil
-import sys
-from ctypes import CDLL, RTLD_GLOBAL
 from collections.abc import Iterable, Sequence
 from pathlib import Path
 
@@ -93,12 +91,6 @@ MIN_LATITUDE = -90.0
 MAX_LATITUDE = 90.0
 
 LOGGER = logging.getLogger(__name__)
-_CONDA_LIBSTDCXX = Path(sys.prefix) / "lib" / "libstdc++.so.6"
-
-
-def _load_conda_cpp_runtime() -> None:
-    if _CONDA_LIBSTDCXX.is_file():
-        CDLL(str(_CONDA_LIBSTDCXX), mode=RTLD_GLOBAL)
 
 
 def configure_logging(
@@ -232,7 +224,6 @@ def read_ecoregion_attributes(
     if not Path(ecoregion_file).is_file():
         raise FileNotFoundError(f"Ecoregion file not found: {ecoregion_file}")
 
-    _load_conda_cpp_runtime()
     try:
         attributes = gpd.read_file(ecoregion_file, ignore_geometry=True)
     except ImportError:
@@ -287,7 +278,6 @@ def load_grouped_ecoregions(
     if not Path(ecoregion_file).is_file():
         raise FileNotFoundError(f"Ecoregion file not found: {ecoregion_file}")
 
-    _load_conda_cpp_runtime()
     try:
         ecoregions = gpd.read_file(ecoregion_file)
     except ImportError:

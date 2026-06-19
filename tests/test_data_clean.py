@@ -161,6 +161,99 @@ def test_join_ecoregion_columns_keeps_first_duplicate_id_by_sorted_file(
     assert joined[REALM_COLUMN].tolist() == ["first-realm"]
 
 
+def test_join_ecoregion_columns_filters_parquet_files_by_year(
+    tmp_path: Path,
+) -> None:
+    ecoregion_dir = tmp_path / "step9_tagged_ecoregion"
+    write_ecoregion_file(
+        ecoregion_dir / "global_2023.parquet",
+        [{"id": "target"}],
+    )
+    write_ecoregion_file(
+        ecoregion_dir / "global_2024.parquet",
+        [
+            {
+                "id": "target",
+                ECO_NAME_COLUMN: "eco-2024",
+                BIOME_NAME_COLUMN: "biome-2024",
+                REALM_COLUMN: "realm-2024",
+            },
+        ],
+    )
+    sampled = pd.DataFrame({"value": [1]}, index=pd.Index(["target"], name="id"))
+
+    joined = data_clean.join_ecoregion_columns(
+        sampled,
+        ecoregion_dir=ecoregion_dir,
+        year=(2024,),
+    )
+
+    assert joined.index.tolist() == ["target"]
+    assert joined[ECO_NAME_COLUMN].tolist() == ["eco-2024"]
+    assert joined[BIOME_NAME_COLUMN].tolist() == ["biome-2024"]
+    assert joined[REALM_COLUMN].tolist() == ["realm-2024"]
+
+
+def test_read_parquet_files_filters_year_during_read(tmp_path: Path) -> None:
+    dataset_path = tmp_path / "dataset.parquet"
+    pd.DataFrame(
+        {
+            "id": [1, 2, 3],
+            YEAR_COLUMN: [2023, 2024, 2025],
+            CONTINENT_COLUMN: ["Europe", "Europe", "Europe"],
+            URBAN_COLUMN: [False, False, False],
+            LATITUDE_COLUMN: [45.0, 46.0, 47.0],
+            LONGITUDE_COLUMN: [10.0, 11.0, 12.0],
+            FAMILY_COLUMN: ["family", "family", "family"],
+            GENUS_COLUMN: ["genus", "genus", "genus"],
+            SPECIES_COLUMN: ["species 1", "species 2", "species 3"],
+            **{feature_column: [0.0, 0.0, 0.0] for feature_column in FEATURE_COLUMNS},
+        }
+    ).to_parquet(dataset_path, index=False)
+
+    filtered = data_clean.read_parquet_files(dataset_path, year=(2024,))
+    full = data_clean.read_parquet_files(dataset_path, year=None)
+
+    assert filtered.index.tolist() == [2]
+    assert filtered[YEAR_COLUMN].tolist() == [2024]
+    assert full.index.tolist() == [1, 2, 3]
+
+
+def test_read_parquet_files_filters_directory_parquet_files_by_year(
+    tmp_path: Path,
+) -> None:
+    dataset_dir = tmp_path / "dataset"
+    dataset_dir.mkdir()
+    base_columns = {
+        CONTINENT_COLUMN: ["Europe"],
+        URBAN_COLUMN: [False],
+        LATITUDE_COLUMN: [45.0],
+        LONGITUDE_COLUMN: [10.0],
+        FAMILY_COLUMN: ["family"],
+        GENUS_COLUMN: ["genus"],
+        SPECIES_COLUMN: ["species"],
+        **{feature_column: [0.0] for feature_column in FEATURE_COLUMNS},
+    }
+    pd.DataFrame(
+        {
+            "id": [2023],
+            YEAR_COLUMN: [2023],
+        }
+    ).to_parquet(dataset_dir / "global_2023.parquet", index=False)
+    pd.DataFrame(
+        {
+            "id": [2024],
+            YEAR_COLUMN: [2024],
+            **base_columns,
+        }
+    ).to_parquet(dataset_dir / "global_2024.parquet", index=False)
+
+    filtered = data_clean.read_parquet_files(dataset_dir, year=(2024,))
+
+    assert filtered.index.tolist() == [2024]
+    assert filtered[YEAR_COLUMN].tolist() == [2024]
+
+
 def test_data_clean_filters_year_continent_and_bounding_box(
     raw_dataset: pd.DataFrame,
     tmp_path: Path,

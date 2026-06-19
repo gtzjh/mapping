@@ -51,13 +51,15 @@ def _load_main_module(monkeypatch: pytest.MonkeyPatch) -> types.ModuleType:
     models_module = types.ModuleType("models")
     taxon_config_module = types.ModuleType("taxon_config")
 
-    def fake_load_dataset(**kwargs: object) -> tuple[pd.DataFrame, ...]:
+    def fake_load_dataset(**kwargs: object) -> dict[str, object]:
         load_calls.append(dict(kwargs))
-        return (
-            train_data,
-            val_data,
-            test_data,
-        )
+        return {
+            "train": train_data,
+            "val": val_data,
+            "test": {
+                "test_full": test_data,
+            },
+        }
 
     def fake_data_clean(**kwargs: object) -> pd.DataFrame:
         clean_calls.append(dict(kwargs))
@@ -75,7 +77,7 @@ def _load_main_module(monkeypatch: pytest.MonkeyPatch) -> types.ModuleType:
             seed = self.init_kwargs["predictor"].seed
             split_name = kwargs["split_name"]
             events.append(("evaluate_split", (seed, split_name)))
-            split_offsets = {"Train": 0.1, "Validation": 0.2, "Test": 0.3}
+            split_offsets = {"train": 0.1, "val": 0.2, "test_full": 0.3}
             return SimpleNamespace(
                 split_name=split_name,
                 sample_count=len(kwargs["data"]),
@@ -139,7 +141,7 @@ def test_pipeline_trains_calibrates_threshold_evaluates_three_splits_and_cleans_
     main_module = _load_main_module(monkeypatch)
     setattr(main_module, "load_target_taxon", lambda _level: ("Target species",))
     main_module.RANDOM_STATES = (42,)
-    dataframes = cast(tuple[pd.DataFrame, ...], main_module._test_dataframes)
+    dataframes = cast(dict[str, Any], main_module._test_dataframes)
     run_calls = cast(list[dict[str, Any]], main_module._test_run_calls)
     events = cast(list[tuple[str, object]], main_module._test_events)
 
@@ -148,11 +150,9 @@ def test_pipeline_trains_calibrates_threshold_evaluates_three_splits_and_cleans_
     clean_calls = cast(list[dict[str, Any]], main_module._test_clean_calls)
     cleaned_dataset = cast(pd.DataFrame, main_module._test_cleaned_dataset)
     results_dir = tmp_path / "results" / "Target_species" / "seed_42"
-    (
-        train_data,
-        val_data,
-        test_data,
-    ) = dataframes
+    train_data = cast(pd.DataFrame, dataframes["train"])
+    val_data = cast(pd.DataFrame, dataframes["val"])
+    test_data = cast(pd.DataFrame, cast(dict[str, pd.DataFrame], dataframes["test"])["test_full"])
     load_calls = cast(list[dict[str, Any]], main_module._test_load_calls)
     assert len(load_calls) == 1
     assert len(run_calls) == 1
@@ -209,9 +209,9 @@ def test_pipeline_trains_calibrates_threshold_evaluates_three_splits_and_cleans_
 
     split_calls = evaluator.evaluate_split_kwargs
     assert [call["split_name"] for call in split_calls] == [
-        "Train",
-        "Validation",
-        "Test",
+        "train",
+        "val",
+        "test_full",
     ]
     assert [call["data"] for call in split_calls] == [
         train_data,
@@ -220,18 +220,18 @@ def test_pipeline_trains_calibrates_threshold_evaluates_three_splits_and_cleans_
     ]
     assert [call["prediction_csv_path"].resolve() for call in split_calls] == [
         results_dir / "train_predictions.csv",
-        results_dir / "validation_predictions.csv",
-        results_dir / "test_predictions.csv",
+        results_dir / "val_predictions.csv",
+        results_dir / "test_full_predictions.csv",
     ]
     assert [call["pr_curve_path"].resolve() for call in split_calls] == [
         results_dir / "train_pr_curve.jpg",
-        results_dir / "validation_pr_curve.jpg",
-        results_dir / "test_pr_curve.jpg",
+        results_dir / "val_pr_curve.jpg",
+        results_dir / "test_full_pr_curve.jpg",
     ]
     assert [call["confusion_matrix_path"].resolve() for call in split_calls] == [
         results_dir / "train_confusion_matrix.jpg",
-        results_dir / "validation_confusion_matrix.jpg",
-        results_dir / "test_confusion_matrix.jpg",
+        results_dir / "val_confusion_matrix.jpg",
+        results_dir / "test_full_confusion_matrix.jpg",
     ]
     assert all(call["decision_threshold"] == pytest.approx(0.462) for call in split_calls)
     assert all("threshold_result" not in call for call in split_calls)
@@ -239,7 +239,7 @@ def test_pipeline_trains_calibrates_threshold_evaluates_three_splits_and_cleans_
 
     assert ("calibrate_decision_threshold", 42) in events
     assert events[-2:] == [
-        ("evaluate_split", (42, "Test")),
+        ("evaluate_split", (42, "test_full")),
         ("save_space", 42),
     ]
 
@@ -268,7 +268,7 @@ def test_pipeline_runs_configured_random_states_and_writes_summary(
     summary = pd.read_csv(taxon_dir / "metrics_summary.csv")
     expected_metric_columns = [
         f"{split}_{metric}_{stat}"
-        for split in ("train", "validation", "test")
+        for split in ("train", "val", "test_full")
         for metric in ("f1", "precision", "recall", "average_precision")
         for stat in ("mean", "std")
     ]
@@ -285,12 +285,12 @@ def test_pipeline_runs_configured_random_states_and_writes_summary(
     assert row["n_failed"] == 0
     assert pd.isna(row["failed_seeds"])
     assert row["train_f1_mean"] == pytest.approx((1.13 + 100.13) / 2)
-    assert row["validation_f1_mean"] == pytest.approx((1.23 + 100.23) / 2)
-    assert row["test_f1_mean"] == pytest.approx((1.33 + 100.33) / 2)
-    assert row["test_f1_std"] == pytest.approx(pd.Series([1.33, 100.33]).std())
-    assert row["test_precision_mean"] == pytest.approx((1.31 + 100.31) / 2)
-    assert row["test_recall_mean"] == pytest.approx((1.32 + 100.32) / 2)
-    assert row["test_average_precision_mean"] == pytest.approx((1.3 + 100.3) / 2)
+    assert row["val_f1_mean"] == pytest.approx((1.23 + 100.23) / 2)
+    assert row["test_full_f1_mean"] == pytest.approx((1.33 + 100.33) / 2)
+    assert row["test_full_f1_std"] == pytest.approx(pd.Series([1.33, 100.33]).std())
+    assert row["test_full_precision_mean"] == pytest.approx((1.31 + 100.31) / 2)
+    assert row["test_full_recall_mean"] == pytest.approx((1.32 + 100.32) / 2)
+    assert row["test_full_average_precision_mean"] == pytest.approx((1.3 + 100.3) / 2)
 
 
 def test_pipeline_cleans_once_and_reuses_dataframe_for_all_taxa_and_seeds(
@@ -351,8 +351,8 @@ def test_pipeline_records_failed_seed_and_continues(
     assert row["n_success"] == 1
     assert row["n_failed"] == 1
     assert str(row["failed_seeds"]) == "1"
-    assert row["test_f1_mean"] == pytest.approx(2.33)
-    assert pd.isna(row["test_f1_std"])
+    assert row["test_full_f1_mean"] == pytest.approx(2.33)
+    assert pd.isna(row["test_full_f1_std"])
     log_text = log_stream.getvalue()
     assert "Pipeline failed for species: Target species, seed 1" in log_text
     assert "RuntimeError: training failed" in log_text
@@ -408,8 +408,8 @@ def test_pipeline_writes_empty_summary_when_all_seeds_fail(
     assert row["n_success"] == 0
     assert row["n_failed"] == 2
     assert row["failed_seeds"] == "1,2"
-    assert pd.isna(row["test_f1_mean"])
-    assert pd.isna(row["test_f1_std"])
+    assert pd.isna(row["test_full_f1_mean"])
+    assert pd.isna(row["test_full_f1_std"])
 
 
 def test_pipeline_continues_to_next_taxon_when_autogluon_training_fails(

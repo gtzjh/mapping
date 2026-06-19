@@ -10,7 +10,7 @@
 
 - 让 `run_autogluon()` 只负责训练并返回 predictor。
 - 由 `model0/main.py` 使用完整 validation set 通过 AutoGluon 校准 decision threshold。
-- 对 Train、Validation、Test 三个 split 应用同一个 decision threshold。
+- 对 `train`、`val`、`test_full` 三个 split 应用同一个 decision threshold。
 - 每个 split 输出逐样本 prediction CSV、正类 PR 曲线图和混淆矩阵图。
 - split 级指标写入日志；跨 seed 核心指标由 `model0/main.py` 汇总到
   `results/<taxon>/metrics_summary.csv`。
@@ -55,7 +55,8 @@
 1. 加载目标 taxon。
 2. 使用 `RANDOM_STATES = (1, 10, 100)` 作为默认 repeated spatial holdout seed 配置；每个
    seed 是一次完整 pipeline repeat。
-3. 对每个 seed 调用 `load_dataset(random_state=seed)` 得到三个 split。
+3. 对每个 seed 调用 `load_dataset(random_state=seed)` 得到包含 `train`、`val`
+   和 `test.test_full` 的 split 映射。
 4. 调用 `run_autogluon(random_state=seed)` 训练 predictor；主流程当前传入的
    `TIME_LIMIT` 为 86400 秒，并把 `group="_spatial_fold"` 和 `num_bag_folds=5`
    传给 AutoGluon 训练。
@@ -63,7 +64,8 @@
    `predictor.calibrate_decision_threshold(data=val_data, metric="f1", subsample_size=None, verbose=False)`，
    并将返回值转换为 `float`。显式设置 `subsample_size=None`，避免 AutoGluon 在阈值
    校准中对子样本执行内部随机抽样。
-6. 将该 seed 的同一个 `decision_threshold` 传给 `evaluate_split()` 评估三个 split。
+6. 将该 seed 的同一个 `decision_threshold` 传给 `evaluate_split()` 评估
+   `train`、`val` 和 `test` 映射中的 `test_full` split。
 7. 将 evaluator 输出写入 `results/<taxon>/seed_<seed>/`。
 8. split 评估成功后调用 `predictor.save_space()`；清理失败会向外抛出，直接调用
    `main()` 时由入口层记录异常并继续执行保活脚本。
@@ -186,7 +188,7 @@ n_failed
 failed_seeds
 ```
 
-指标列覆盖 `train`、`validation`、`test` 三个 split，以及 `f1`、`precision`、
+指标列覆盖 `train`、`val`、`test_full` 三个 split，以及 `f1`、`precision`、
 `recall`、`average_precision` 四个核心指标，列名为：
 
 ```text
@@ -204,8 +206,8 @@ failed seed 写入 `failed_seeds`，指标为空。
 
 ```text
 train_predictions.csv
-validation_predictions.csv
-test_predictions.csv
+val_predictions.csv
+test_full_predictions.csv
 ```
 
 CSV 列固定为：
@@ -274,10 +276,13 @@ from models import run_autogluon
 
 for seed in RANDOM_STATES:
     results_dir = taxon_results_dir / f"seed_{seed}"
-    train_data, val_data, test_data = load_dataset(
+    dataset_bundle = load_dataset(
         target_taxon=target_taxon,
         random_state=seed,
     )
+    train_data = dataset_bundle["train"]
+    val_data = dataset_bundle["val"]
+    test_datasets = dataset_bundle["test"]
 
     predictor = run_autogluon(
         train_data=train_data,
@@ -303,21 +308,21 @@ for seed in RANDOM_STATES:
         )
     )
 
-    evaluation_splits = (
-        ("Train", train_data, "train"),
-        ("Validation", val_data, "validation"),
-        ("Test", test_data, "test"),
-    )
+    evaluation_datasets = {
+        "train": train_data,
+        "val": val_data,
+        **test_datasets,
+    }
 
-    for split_name, split_data, file_stem in evaluation_splits:
+    for split_name, split_data in evaluation_datasets.items():
         result = evaluator.evaluate_split(
             split_name=split_name,
             data=split_data,
             y_name=Y_NAME,
             decision_threshold=decision_threshold,
-            prediction_csv_path=results_dir / f"{file_stem}_predictions.csv",
-            pr_curve_path=results_dir / f"{file_stem}_pr_curve.jpg",
-            confusion_matrix_path=results_dir / f"{file_stem}_confusion_matrix.jpg",
+            prediction_csv_path=results_dir / f"{split_name}_predictions.csv",
+            pr_curve_path=results_dir / f"{split_name}_pr_curve.jpg",
+            confusion_matrix_path=results_dir / f"{split_name}_confusion_matrix.jpg",
             precision_at_k_values=(1, 3, 5),
         )
 

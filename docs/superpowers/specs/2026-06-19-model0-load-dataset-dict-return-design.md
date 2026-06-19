@@ -31,7 +31,9 @@ new test-subset filtering rules yet. The only test dataframe returned by
 
 `load_dataset()` keeps the existing label creation, spatial train/test split,
 secondary train/validation split, optional training fold assignment, logging,
-column selection, and index sorting behavior.
+and column selection behavior. The returned validation and test dataframes
+should preserve the order produced by `SpatialSplitter.split()`; do not call
+`sort_index()` on `val_df` or `test_df` while assembling the return value.
 
 The returned dataframe values remain unchanged except for their container:
 
@@ -55,8 +57,8 @@ split therefore writes files such as:
 - `test_full_pr_curve.jpg`
 - `test_full_confusion_matrix.jpg`
 
-The metrics summary split names also change from `test_*` to `test_full_*`.
-Train and validation summary names stay `train_*` and `validation_*`.
+The metrics summary split names should use the dataset mapping keys directly:
+`train_*`, `val_*`, and `test_full_*`.
 
 ## Tests
 
@@ -64,10 +66,10 @@ Update focused tests for:
 
 - `load_dataset()` returning the new mapping structure.
 - the `train`, `val`, and `test_full` dataframes preserving the previous
-  columns, indexes, sorting, and optional train group behavior.
+  columns, indexes, split output order, and optional train group behavior.
 - `main.pipeline()` training with `train`, calibrating with `val`, evaluating
-  `Train`, `Validation`, and `Test Full`, and writing `test_full_*` output
-  paths and summary columns.
+  `train`, `val`, and `test_full`, and writing output paths and summary columns
+  with those same keys.
 
 ## Compatibility
 

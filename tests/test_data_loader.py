@@ -278,7 +278,7 @@ def test_load_dataset_returns_train_validation_and_merged_test_splits(
         ]
     )
     final_train_df = initial_train_df.loc[[0, 1]].copy()
-    final_val_df = initial_train_df.loc[[2, 3]].copy()
+    final_val_df = initial_train_df.loc[[3, 2]].copy()
     split_calls: list[dict[str, object]] = []
     group_folds_calls: list[dict[str, object]] = []
     splitter_init_calls: list[dict[str, object]] = []
@@ -352,16 +352,15 @@ def test_load_dataset_returns_train_validation_and_merged_test_splits(
         FakeSpatialSplitter,
     )
 
-    (
-        train_data,
-        val_data,
-        test_data,
-    ) = data_loader.load_dataset(
+    dataset_bundle = data_loader.load_dataset(
         dataset=sampled_df,
         target_level="species",
         target_taxon=("Target species",),
         random_state=123,
     )
+    train_data = dataset_bundle["train"]
+    val_data = dataset_bundle["val"]
+    test_data = dataset_bundle["test"]["test_full"]
 
     expected_eval_output_columns = [*FEATURE_COLUMNS, LABEL_COLUMN]
     expected_train_output_columns = [*FEATURE_COLUMNS, LABEL_COLUMN]
@@ -391,9 +390,11 @@ def test_load_dataset_returns_train_validation_and_merged_test_splits(
             "buffer_distance": data_loader.DEFAULT_SPATIAL_BUFFER_DISTANCE,
         },
     ]
+    assert set(dataset_bundle) == {"train", "val", "test"}
+    assert set(dataset_bundle["test"]) == {"test_full"}
     assert group_folds_calls == []
     assert train_data.index.tolist() == [0, 1]
-    assert val_data.index.tolist() == [2, 3]
+    assert val_data.index.tolist() == [3, 2]
     assert test_data.index.tolist() == [5, 6, 7]
     assert list(train_data.columns) == expected_train_output_columns
     assert list(val_data.columns) == expected_eval_output_columns
@@ -476,7 +477,7 @@ def test_load_dataset_materializes_requested_train_group_series(
         FakeSpatialSplitter,
     )
 
-    train_data, val_data, test_data = data_loader.load_dataset(
+    dataset_bundle = data_loader.load_dataset(
         dataset=labeled_source_df,
         target_level="species",
         target_taxon=("Target species",),
@@ -484,6 +485,9 @@ def test_load_dataset_materializes_requested_train_group_series(
         train_fold_count=2,
         random_state=123,
     )
+    train_data = dataset_bundle["train"]
+    val_data = dataset_bundle["val"]
+    test_data = dataset_bundle["test"]["test_full"]
 
     assert group_folds_calls == [
         {

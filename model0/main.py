@@ -73,7 +73,7 @@ def write_metrics_summary(
 ) -> None:
     """Write one wide summary row for a taxon's repeated spatial holdout runs."""
 
-    _SUMMARY_SPLITS = ("train", "validation", "test")
+    _SUMMARY_SPLITS = ("train", "val", "test_full")
     _SUMMARY_METRICS = ("f1", "precision", "recall", "average_precision")
 
     successful_seeds = {int(metric_row["seed"]) for metric_row in seed_metrics}
@@ -115,6 +115,8 @@ def pipeline() -> None:
         negative_sample_ratio=NEGATIVE_SAMPLE_RATIO,
     )
 
+    print(cleaned_dataset)
+
     for i in target_taxa:
         logger.info(f"============================================ Start: {str(i)} ============================================")
         taxon_results_dir = ROOT_DIR / str(i.replace(" ", "_"))
@@ -127,11 +129,7 @@ def pipeline() -> None:
             current_seed_metrics: list[dict[str, object]] = []
 
             try:
-                (
-                    train_data,
-                    val_data,
-                    test_data,
-                ) = load_dataset(
+                dataset_bundle = load_dataset(
                     dataset=cleaned_dataset,
                     target_level=TARGET_LEVEL,
                     target_taxon=i,
@@ -143,6 +141,9 @@ def pipeline() -> None:
                     train_group_col=TRAIN_GROUP_COL,
                     random_state=seed,
                 )
+                train_data = dataset_bundle["train"]
+                val_data = dataset_bundle["val"]
+                test_datasets = dataset_bundle["test"]
                 logger.info(
                     "\n".join(
                         (
@@ -200,26 +201,26 @@ def pipeline() -> None:
                     predictor=predictor,
                     positive_class=i,
                 )
-                evaluation_splits = (
-                    ("Train", train_data, "train"),
-                    ("Validation", val_data, "validation"),
-                    ("Test", test_data, "test"),
-                )
-                for split_name, split_data, file_stem in evaluation_splits:
+                evaluation_datasets = {
+                    "train": train_data,
+                    "val": val_data,
+                    **test_datasets,
+                }
+                for split_name, split_data in evaluation_datasets.items():
                     result = evaluator.evaluate_split(
                         split_name=split_name,
                         data=split_data,
                         y_name=Y_NAME,
                         decision_threshold=decision_threshold,
-                        prediction_csv_path=results_dir / f"{file_stem}_predictions.csv",
-                        pr_curve_path=results_dir / f"{file_stem}_pr_curve.jpg",
-                        confusion_matrix_path=results_dir / f"{file_stem}_confusion_matrix.jpg",
+                        prediction_csv_path=results_dir / f"{split_name}_predictions.csv",
+                        pr_curve_path=results_dir / f"{split_name}_pr_curve.jpg",
+                        confusion_matrix_path=results_dir / f"{split_name}_confusion_matrix.jpg",
                         precision_at_k_values=(1, 3, 5),
                     )
                     current_seed_metrics.append(
                         {
                             "seed": seed,
-                            "split": file_stem,
+                            "split": split_name,
                             "f1": result.f1,
                             "precision": result.precision,
                             "recall": result.recall,

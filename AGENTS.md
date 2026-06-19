@@ -65,11 +65,11 @@ For Step6 / GEE changes, follow this required sequence:
 6. After updating `docs/dev/datapreparation_step6.md`, ask the user to review that document update. If the user does not approve it, revise `docs/dev/datapreparation_step6.md` until the user approves.
 7. After the user approves the `docs/dev/datapreparation_step6.md` update, use the Superpowers planning workflow to write the detailed implementation plan. This plan should include concrete code-level changes, but it does not need another user review before execution.
 8. Use subagents to execute the approved implementation plan when the environment supports subagents. If subagents are unavailable, state that clearly and have the main agent execute the same plan.
-9. After the implementation is complete, run verification until it passes. At minimum, Step6 / GEE Python verification must include relevant `pytest` and `ruff` checks, all run with `conda run -n mapping`.
+9. After the implementation is complete, run verification until it passes. At minimum, Step6 / GEE Python verification must include relevant `pytest` and `ruff` checks, all run with `conda run -n mapping2`.
 10. After writing the `docs/dev/datapreparation_step6.md` change note, ask the user whether to run a long real execution test of at least 30 minutes. If the user agrees, run:
 
     ```bash
-    conda run -n mapping python datapreparation/step6_fetch_GEE.py
+    conda run -n mapping2 python datapreparation/step6_fetch_GEE.py
     ```
 
     If the user declines the long execution test, run only the required `pytest` and `ruff` verification for the change.
@@ -84,7 +84,7 @@ For evaluator changes:
 1. Before editing code, read `docs/dev/model0_evaluator.md` and treat it as the current usage guide for evaluator goals, public APIs, outputs, tests, and notes.
 2. If the change affects evaluator public APIs, output files, logging behavior, or test expectations, update `docs/dev/model0_evaluator.md` in the same change.
 3. Keep evaluator logic separate from AutoGluon training and predictor cleanup; training stays in `model0/models.py`, and orchestration stays in `model0/main.py`.
-4. Run relevant evaluator verification with `conda run -n mapping`, including focused `pytest` and `ruff` checks for changed Python files.
+4. Run relevant evaluator verification with `conda run -n mapping2`, including focused `pytest` and `ruff` checks for changed Python files.
 
 ## Execution Preferences
 
@@ -92,7 +92,7 @@ For evaluator changes:
 
 ## Environment Enforcement
 
-- For this repository, all static checks, dynamic checks, and any test execution must use the local Conda environment named `mapping`.
+- For this repository, all static checks, dynamic checks, and any test execution must use the local Conda environment named `mapping2`.
 - Do not run checks or tests in any default/system environment.
-- When using python, use `conda run -n mapping <command>` (or an equivalent explicit activation of the `mapping` environment) for tools such as linters, type checkers, scripts, and test runners.
-- When excuting R command, just run `Rscript xxxx.R` in the root of the project dir，DO NOT need to execute `conda run -n mapping <command>` for conda activation.
+- When using python, use `conda run -n mapping2 <command>` (or an equivalent explicit activation of the `mapping2` environment) for tools such as linters, type checkers, scripts, and test runners.
+- When excuting R command, just run `Rscript xxxx.R` in the root of the project dir，DO NOT need to execute `conda run -n mapping2 <command>` for conda activation.
