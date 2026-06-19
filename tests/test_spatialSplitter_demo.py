@@ -43,8 +43,6 @@ def main() -> None:
         points,
         lon_col=LONGITUDE_COLUMN,
         lat_col=LATITUDE_COLUMN,
-        region_path=REGION_PATH,
-        region_col=REGION_COLUMN,
         test_size=TEST_SIZE,
         random_state=RANDOM_STATE,
         keep_grid_id=True,
