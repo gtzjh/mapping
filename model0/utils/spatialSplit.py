@@ -132,15 +132,14 @@ class _SpatialSplitConfig(BaseModel):
                 f"Found {int(missing_coords.sum())} rows with missing lon/lat "
                 "coordinates."
             )
+        checked_rows = rows_kept_for_label & ~missing_coords
         if self.group is not None:
-            missing_group = self.df[self.group].isna() & rows_kept_for_label
+            missing_group = self.df[self.group].isna() & checked_rows
             if missing_group.any():
                 raise ValueError(
                     f"Found {int(missing_group.sum())} rows with missing group "
                     f"values in {self.group!r}."
                 )
-
-        checked_rows = rows_kept_for_label & ~missing_coords
         for attr, label, lower, upper in _COORDINATE_BOUNDS:
             column = getattr(self, attr)
             values = pd.to_numeric(self.df[column], errors="coerce")
@@ -728,7 +727,9 @@ def _split_by_group_pool(
     if config.group is None:
         pools = [(None, data)]
     else:
-        pools = list(data.groupby(config.group, sort=True, dropna=False))
+        pools = list(
+            data.groupby(config.group, sort=True, dropna=False, observed=True)
+        )
 
     for pool_value, pool_data in pools:
         n_pool_groups = int(pool_data[_GROUP_COL].nunique())

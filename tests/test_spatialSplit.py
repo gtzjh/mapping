@@ -445,6 +445,42 @@ def test_rejects_missing_group_values(many_grid_df: pd.DataFrame) -> None:
         _split(df, group="split_region")
 
 
+def test_missing_group_on_dropped_coordinate_row_is_ignored(
+    many_grid_df: pd.DataFrame,
+) -> None:
+    """Do not validate group values for rows dropped by coordinate filtering."""
+    df = many_grid_df.assign(split_region="shared")
+    df.loc[df.index[0], "lon"] = pd.NA
+    df.loc[df.index[0], "split_region"] = pd.NA
+
+    with pytest.warns(UserWarning, match="missing lon/lat"):
+        train_df, test_df = _split(df, group="split_region", drop_na_coords=True)
+
+    combined = _combined(train_df, test_df)
+    assert df.index[0] not in combined.index
+    assert not combined["split_region"].isna().any()
+
+
+def test_missing_group_on_dropped_label_row_is_ignored(
+    many_grid_df: pd.DataFrame,
+) -> None:
+    """Do not validate group values for rows dropped by label filtering."""
+    df = many_grid_df.assign(species="known", split_region="shared")
+    df.loc[df.index[0], "species"] = pd.NA
+    df.loc[df.index[0], "split_region"] = pd.NA
+
+    with pytest.warns(UserWarning, match="missing labels"):
+        train_df, test_df = _split(
+            df,
+            group="split_region",
+            label_col="species",
+        )
+
+    combined = _combined(train_df, test_df)
+    assert df.index[0] not in combined.index
+    assert not combined["split_region"].isna().any()
+
+
 def test_group_none_splits_all_grids_globally(many_grid_df: pd.DataFrame) -> None:
     """Use one global split pool when no group column is requested."""
     train_df, test_df = _split(many_grid_df, test_size=2)
@@ -468,6 +504,27 @@ def test_group_column_splits_each_group_independently(
     assert set(test_df["split_region"]) == {"west", "east"}
     assert test_df.loc[test_df["split_region"] == "west", "lon"].nunique() == 2
     assert test_df.loc[test_df["split_region"] == "east", "lon"].nunique() == 2
+    _assert_core_split_invariants(train_df, test_df)
+
+
+def test_group_categorical_ignores_unused_categories_without_future_warning(
+    many_grid_df: pd.DataFrame,
+) -> None:
+    """Ignore unobserved categorical group levels when building split pools."""
+    df = many_grid_df.assign(
+        split_region=pd.Categorical(
+            ["west" if lon < 10 else "east" for lon in many_grid_df["lon"]],
+            categories=["west", "east", "unused"],
+        )
+    )
+
+    with warnings.catch_warnings(record=True) as caught:
+        warnings.simplefilter("always")
+        train_df, test_df = _split(df, group="split_region", test_size=2)
+
+    assert set(train_df["split_region"]) == {"west", "east"}
+    assert set(test_df["split_region"]) == {"west", "east"}
+    assert not any(issubclass(item.category, FutureWarning) for item in caught)
     _assert_core_split_invariants(train_df, test_df)
 
 
