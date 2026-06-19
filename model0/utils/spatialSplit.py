@@ -59,20 +59,14 @@ class _SpatialSplitterConfig(BaseModel):
 
 
 class _SpatialSplitConfig(BaseModel):
-    """Validated configuration for region-stratified spatial group splitting."""
+    """Validated configuration for spatial train/test splitting."""
 
     model_config = ConfigDict(strict=True)
 
     df: InstanceOf[pd.DataFrame]
     lon_col: str = Field(pattern=r"\S")
     lat_col: str = Field(pattern=r"\S")
-    region_path: FilePath = Field(strict=False)
-    region_col: str = Field(pattern=r"\S")
-    region_simplify_tolerance: float | None = Field(
-        default=None,
-        ge=0,
-        allow_inf_nan=False,
-    )
+    group: str | None = Field(default=None, pattern=r"\S")
     buffer_distance: float | None = Field(
         default=None,
         gt=0,
@@ -99,6 +93,8 @@ class _SpatialSplitConfig(BaseModel):
             raise ValueError("lon_col and lat_col must refer to different columns.")
 
         required_columns = [self.lon_col, self.lat_col]
+        if self.group is not None:
+            required_columns.append(self.group)
         if self.label_col is not None:
             required_columns.append(self.label_col)
         required = pd.Index(required_columns)
@@ -136,8 +132,14 @@ class _SpatialSplitConfig(BaseModel):
                 f"Found {int(missing_coords.sum())} rows with missing lon/lat "
                 "coordinates."
             )
-
         checked_rows = rows_kept_for_label & ~missing_coords
+        if self.group is not None:
+            missing_group = self.df[self.group].isna() & checked_rows
+            if missing_group.any():
+                raise ValueError(
+                    f"Found {int(missing_group.sum())} rows with missing group "
+                    f"values in {self.group!r}."
+                )
         for attr, label, lower, upper in _COORDINATE_BOUNDS:
             column = getattr(self, attr)
             values = pd.to_numeric(self.df[column], errors="coerce")
@@ -248,15 +250,13 @@ class SpatialSplitter:
         df: Any,
         lon_col: str,
         lat_col: str,
-        region_path: str | Path,
-        region_col: str,
         *,
+        group: str | None = None,
         test_size: int | float = 0.2,
         random_state: int = 42,
         label_col: str | None = None,
         keep_grid_id: bool = False,
         drop_na_coords: bool = True,
-        region_simplify_tolerance: float | None = None,
         buffer_distance: float | None = None,
     ) -> tuple[Any, Any]:
         """Split a DataFrame into train/test sets by reusable spatial grids."""
@@ -264,8 +264,7 @@ class SpatialSplitter:
             df=df,
             lon_col=lon_col,
             lat_col=lat_col,
-            region_path=cast(Path, region_path),
-            region_col=region_col,
+            group=group,
             grid_size=self.grid_size,
             crs=self.crs,
             x_origin=self.x_origin,
@@ -275,15 +274,11 @@ class SpatialSplitter:
             label_col=label_col,
             keep_grid_id=keep_grid_id,
             drop_na_coords=drop_na_coords,
-            region_simplify_tolerance=region_simplify_tolerance,
             buffer_distance=buffer_distance,
         )
         data = _prepare_input_dataframe(config.df, config)
         data = _generate_grid(data, config)
-        grid_table = _build_grid_center_table(data, config)
-        grid_region = _assign_region_by_grid_centroid_duckdb(grid_table, config)
-        data = _merge_region_assignments(data, grid_region, config)
-        train_ids, test_ids = _split_by_region_group(data, config)
+        train_ids, test_ids = _split_by_group_pool(data, config)
         return _finalize_output(data, train_ids, test_ids, config)
 
     def group_folds(
@@ -720,75 +715,76 @@ def _merge_region_assignments(
     return result
 
 
-def _split_by_region_group(
+def _split_by_group_pool(
     data: Any,
     config: _SpatialSplitConfig,
 ) -> tuple[list[Any], list[Any]]:
-    """Split internal row IDs by spatial group independently inside each region."""
-    # Derive one region-level seed stream from the global random_state.
+    """Split internal row IDs by spatial grid inside global or column groups."""
     rng = np.random.default_rng(config.random_state)
     train_ids: list[Any] = []
     test_ids: list[Any] = []
 
-    # Split each assigned region independently by spatial groups.
-    for region_value, region_data in data.groupby(_ASSIGNED_REGION_COL, sort=True):
-        n_region_groups = int(region_data[_GROUP_COL].nunique())
+    if config.group is None:
+        pools = [(None, data)]
+    else:
+        pools = list(
+            data.groupby(config.group, sort=True, dropna=False, observed=True)
+        )
 
-        # Put single-grid regions entirely into test with a warning.
-        if n_region_groups == 1:
+    for pool_value, pool_data in pools:
+        n_pool_groups = int(pool_data[_GROUP_COL].nunique())
+
+        if n_pool_groups == 1:
             warnings.warn(
-                f"Region {region_value!r} has a single spatial group; "
-                "all rows for that region were assigned to test.",
+                f"Group {pool_value!r} has a single spatial group; "
+                "all rows for that group were assigned to test.",
                 UserWarning,
                 stacklevel=2,
             )
-            test_ids.extend(region_data[_INTERNAL_ID_COL].tolist())
+            test_ids.extend(pool_data[_INTERNAL_ID_COL].tolist())
             continue
 
-        # Validate region-level test_size before invoking GroupShuffleSplit.
-        _validate_region_group_test_size(
-            region_value=region_value,
-            n_region_groups=n_region_groups,
+        _validate_group_pool_test_size(
+            group_value=pool_value,
+            n_group_pool_groups=n_pool_groups,
             test_size=config.test_size,
         )
 
-        # Use one derived seed per region for deterministic region-local splits.
-        region_seed = int(rng.integers(0, 2**32 - 1))
+        pool_seed = int(rng.integers(0, 2**32 - 1))
         splitter = GroupShuffleSplit(
             n_splits=1,
             test_size=config.test_size,
-            random_state=region_seed,
+            random_state=pool_seed,
         )
         train_pos, test_pos = next(
-            splitter.split(region_data, groups=region_data[_GROUP_COL])
+            splitter.split(pool_data, groups=pool_data[_GROUP_COL])
         )
-        train_ids.extend(region_data.iloc[train_pos][_INTERNAL_ID_COL].tolist())
-        test_ids.extend(region_data.iloc[test_pos][_INTERNAL_ID_COL].tolist())
+        train_ids.extend(pool_data.iloc[train_pos][_INTERNAL_ID_COL].tolist())
+        test_ids.extend(pool_data.iloc[test_pos][_INTERNAL_ID_COL].tolist())
 
     return train_ids, test_ids
 
 
-def _validate_region_group_test_size(
+def _validate_group_pool_test_size(
     *,
-    region_value: Any,
-    n_region_groups: int,
+    group_value: Any,
+    n_group_pool_groups: int,
     test_size: int | float,
 ) -> None:
-    """Reject region-level split settings that would leave train or test empty."""
-    # Validate region-level split cardinality after config-level checks.
+    """Reject pool-level split settings that would leave train or test empty."""
     n_test_groups = (
         test_size
         if isinstance(test_size, int)
-        else int(math.ceil(n_region_groups * test_size))
+        else int(math.ceil(n_group_pool_groups * test_size))
     )
-    if n_test_groups >= n_region_groups:
+    if n_test_groups >= n_group_pool_groups:
         raise ValueError(
-            f"Region {region_value!r} has {n_region_groups} spatial groups; "
+            f"Group {group_value!r} has {n_group_pool_groups} spatial groups; "
             f"test_size={test_size} would leave no training groups."
         )
     if n_test_groups <= 0:
         raise ValueError(
-            f"Region {region_value!r} has {n_region_groups} spatial groups; "
+            f"Group {group_value!r} has {n_group_pool_groups} spatial groups; "
             f"test_size={test_size} would leave an empty split."
         )
 
