@@ -8,7 +8,7 @@ predictions and diagnostic plots.
 from __future__ import annotations
 
 import logging
-from collections.abc import Hashable, Sequence
+from collections.abc import Hashable
 from pathlib import Path
 from typing import Any, Self, cast
 
@@ -52,7 +52,7 @@ class _EvaluatorConfig(BaseModel):
         return self
 
 
-class _EvaluateSplitConfig(BaseModel):
+class _EvaluateConfig(BaseModel):
     model_config = ConfigDict(arbitrary_types_allowed=True, strict=True)
 
     split_name: str = Field(pattern=r"\S")
@@ -62,7 +62,6 @@ class _EvaluateSplitConfig(BaseModel):
     prediction_csv_path: Path
     pr_curve_path: Path
     confusion_matrix_path: Path
-    precision_at_k_values: tuple[int, ...]
 
     @field_validator("decision_threshold", mode="before")
     @classmethod
@@ -77,10 +76,6 @@ class _EvaluateSplitConfig(BaseModel):
             raise ValueError("data must not be empty.")
         if self.y_name not in self.data.columns:
             raise ValueError(f"data is missing label column: {self.y_name}")
-        if any(k <= 0 for k in self.precision_at_k_values):
-            raise ValueError("precision_at_k_values must contain positive integers.")
-        if len(set(self.precision_at_k_values)) != len(self.precision_at_k_values):
-            raise ValueError("precision_at_k_values must not contain duplicates.")
         return self
 
 
@@ -95,7 +90,6 @@ class _SplitEvaluationResult(BaseModel):
     recall: float = Field(ge=0, le=1)
     f1: float = Field(ge=0, le=1)
     pr_baseline: float = Field(ge=0, le=1)
-    precision_at_k: dict[int, float]
     prediction_csv_path: Path
     pr_curve_path: Path
     confusion_matrix_path: Path
@@ -135,7 +129,7 @@ class Evaluator:
         self.positive_class = config.positive_class
         self.background_label = config.background_label
 
-    def evaluate_split(
+    def evaluate(
         self,
         *,
         split_name: str,
@@ -145,7 +139,6 @@ class Evaluator:
         prediction_csv_path: Path,
         pr_curve_path: Path,
         confusion_matrix_path: Path,
-        precision_at_k_values: Sequence[int],
     ) -> _SplitEvaluationResult:
         """Evaluate one split and save prediction CSV, PR curve, and matrix.
 
@@ -159,19 +152,17 @@ class Evaluator:
             prediction_csv_path: Output path for per-sample predictions.
             pr_curve_path: Output path for the positive-class PR curve image.
             confusion_matrix_path: Output path for the confusion matrix image.
-            precision_at_k_values: Positive rank cutoffs for precision@k. Values
-                must be unique.
 
         Returns:
-            A private split-evaluation result with sample counts, metrics,
-            precision@k values, and output paths.
+            A private split-evaluation result with sample counts, metrics, and
+            output paths.
 
         Raises:
             pydantic.ValidationError: If input arguments fail validation.
             ValueError: If the predictor output lacks the positive-class
                 probability column.
         """
-        config = _EvaluateSplitConfig.model_validate(
+        config = _EvaluateConfig.model_validate(
             {
                 "split_name": split_name,
                 "data": data,
@@ -180,7 +171,6 @@ class Evaluator:
                 "prediction_csv_path": prediction_csv_path,
                 "pr_curve_path": pr_curve_path,
                 "confusion_matrix_path": confusion_matrix_path,
-                "precision_at_k_values": precision_at_k_values,
             }
         )
         probability_data = self._predict_proba(config.data)
@@ -231,11 +221,6 @@ class Evaluator:
         )
         recall = float(recall_score(y_true_binary, y_pred_binary, zero_division=0))
         f1 = float(f1_score(y_true_binary, y_pred_binary, zero_division=0))
-        precision_at_k = _precision_at_k(
-            y_true_binary=y_true_binary,
-            positive_scores=positive_scores,
-            precision_at_k_values=config.precision_at_k_values,
-        )
         report = classification_report_imbalanced(
             y_true_binary,
             y_pred_binary,
@@ -254,8 +239,6 @@ class Evaluator:
         logger.info(f"Precision: {precision:.6f}")
         logger.info(f"Recall: {recall:.6f}")
         logger.info(f"F1: {f1:.6f}")
-        for k, value in precision_at_k.items():
-            logger.info(f"precision@{k}: {value:.6f}")
         logger.info(f"\n{report}")
         logger.info(f"Saved predictions to {config.prediction_csv_path}")
         logger.info(f"Saved PR curve to {config.pr_curve_path}")
@@ -283,7 +266,6 @@ class Evaluator:
             recall=recall,
             f1=f1,
             pr_baseline=pr_baseline,
-            precision_at_k=precision_at_k,
             prediction_csv_path=config.prediction_csv_path,
             pr_curve_path=config.pr_curve_path,
             confusion_matrix_path=config.confusion_matrix_path,
@@ -383,17 +365,3 @@ class Evaluator:
         figure.tight_layout()
         figure.savefig(output_path, dpi=300, bbox_inches="tight")
         plt.close(figure)
-
-def _precision_at_k(
-    *,
-    y_true_binary: pd.Series,
-    positive_scores: pd.Series,
-    precision_at_k_values: Sequence[int],
-) -> dict[int, float]:
-    """Compute positive-label precision at each requested rank cutoff."""
-    ranked_truth = y_true_binary.loc[positive_scores.sort_values(ascending=False).index]
-    return {
-        k: float(ranked_truth.iloc[: min(k, len(ranked_truth))].sum())
-        / min(k, len(ranked_truth))
-        for k in precision_at_k_values
-    }

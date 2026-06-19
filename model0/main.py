@@ -73,8 +73,10 @@ def write_metrics_summary(
 ) -> None:
     """Write one wide summary row for a taxon's repeated spatial holdout runs."""
 
-    _SUMMARY_SPLITS = ("train", "val", "test_full")
     _SUMMARY_METRICS = ("f1", "precision", "recall", "average_precision")
+    summary_splits = tuple(
+        dict.fromkeys(str(metric_row["split"]) for metric_row in seed_metrics)
+    )
 
     successful_seeds = {int(metric_row["seed"]) for metric_row in seed_metrics}
     summary_row: dict[str, object] = {
@@ -85,7 +87,7 @@ def write_metrics_summary(
         if failed_seeds
         else None,
     }
-    for split in _SUMMARY_SPLITS:
+    for split in summary_splits:
         split_rows = [
             metric_row for metric_row in seed_metrics if metric_row["split"] == split
         ]
@@ -207,7 +209,13 @@ def pipeline() -> None:
                     **test_datasets,
                 }
                 for split_name, split_data in evaluation_datasets.items():
-                    result = evaluator.evaluate_split(
+                    if split_name not in {"train", "val"} and split_data.empty:
+                        logger.warning(
+                            f"Skipping empty evaluation split: {split_name}"
+                        )
+                        continue
+
+                    result = evaluator.evaluate(
                         split_name=split_name,
                         data=split_data,
                         y_name=Y_NAME,
@@ -215,7 +223,6 @@ def pipeline() -> None:
                         prediction_csv_path=results_dir / f"{split_name}_predictions.csv",
                         pr_curve_path=results_dir / f"{split_name}_pr_curve.jpg",
                         confusion_matrix_path=results_dir / f"{split_name}_confusion_matrix.jpg",
-                        precision_at_k_values=(1, 3, 5),
                     )
                     current_seed_metrics.append(
                         {

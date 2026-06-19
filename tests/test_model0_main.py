@@ -24,6 +24,7 @@ def _load_main_module(monkeypatch: pytest.MonkeyPatch) -> types.ModuleType:
     )
     val_data = pd.DataFrame({"feature": [2], "label": ["Target species"]})
     test_data = pd.DataFrame({"feature": [3], "label": ["background"]})
+    test_urban_data = pd.DataFrame({"feature": [4], "label": ["Target species"]})
     events: list[tuple[str, object]] = []
     load_calls: list[dict[str, Any]] = []
     clean_calls: list[dict[str, Any]] = []
@@ -58,6 +59,7 @@ def _load_main_module(monkeypatch: pytest.MonkeyPatch) -> types.ModuleType:
             "val": val_data,
             "test": {
                 "test_full": test_data,
+                "test_urban": test_urban_data,
             },
         }
 
@@ -68,16 +70,21 @@ def _load_main_module(monkeypatch: pytest.MonkeyPatch) -> types.ModuleType:
     class FakeEvaluator:
         def __init__(self, **kwargs: Any) -> None:
             self.init_kwargs = kwargs
-            self.evaluate_split_kwargs: list[dict[str, Any]] = []
+            self.evaluate_kwargs: list[dict[str, Any]] = []
             evaluator_instances.append(self)
             events.append(("evaluator_init", kwargs["predictor"]))
 
-        def evaluate_split(self, **kwargs: Any) -> object:
-            self.evaluate_split_kwargs.append(kwargs)
+        def evaluate(self, **kwargs: Any) -> object:
+            self.evaluate_kwargs.append(kwargs)
             seed = self.init_kwargs["predictor"].seed
             split_name = kwargs["split_name"]
-            events.append(("evaluate_split", (seed, split_name)))
-            split_offsets = {"train": 0.1, "val": 0.2, "test_full": 0.3}
+            events.append(("evaluate", (seed, split_name)))
+            split_offsets = {
+                "train": 0.1,
+                "val": 0.2,
+                "test_full": 0.3,
+                "test_urban": 0.4,
+            }
             return SimpleNamespace(
                 split_name=split_name,
                 sample_count=len(kwargs["data"]),
@@ -87,7 +94,6 @@ def _load_main_module(monkeypatch: pytest.MonkeyPatch) -> types.ModuleType:
                 recall=seed + split_offsets[split_name] + 0.02,
                 f1=seed + split_offsets[split_name] + 0.03,
                 pr_baseline=1.0,
-                precision_at_k={1: 1.0},
                 prediction_csv_path=kwargs["prediction_csv_path"],
                 pr_curve_path=kwargs["pr_curve_path"],
                 confusion_matrix_path=kwargs["confusion_matrix_path"],
@@ -152,7 +158,9 @@ def test_pipeline_trains_calibrates_threshold_evaluates_three_splits_and_cleans_
     results_dir = tmp_path / "results" / "Target_species" / "seed_42"
     train_data = cast(pd.DataFrame, dataframes["train"])
     val_data = cast(pd.DataFrame, dataframes["val"])
-    test_data = cast(pd.DataFrame, cast(dict[str, pd.DataFrame], dataframes["test"])["test_full"])
+    test_datasets = cast(dict[str, pd.DataFrame], dataframes["test"])
+    test_data = test_datasets["test_full"]
+    test_urban_data = test_datasets["test_urban"]
     load_calls = cast(list[dict[str, Any]], main_module._test_load_calls)
     assert len(load_calls) == 1
     assert len(run_calls) == 1
@@ -207,39 +215,55 @@ def test_pipeline_trains_calibrates_threshold_evaluates_three_splits_and_cleans_
         "verbose": False,
     }
 
-    split_calls = evaluator.evaluate_split_kwargs
+    split_calls = evaluator.evaluate_kwargs
     assert [call["split_name"] for call in split_calls] == [
         "train",
         "val",
         "test_full",
+        "test_urban",
     ]
     assert [call["data"] for call in split_calls] == [
         train_data,
         val_data,
         test_data,
+        test_urban_data,
     ]
     assert [call["prediction_csv_path"].resolve() for call in split_calls] == [
         results_dir / "train_predictions.csv",
         results_dir / "val_predictions.csv",
         results_dir / "test_full_predictions.csv",
+        results_dir / "test_urban_predictions.csv",
     ]
     assert [call["pr_curve_path"].resolve() for call in split_calls] == [
         results_dir / "train_pr_curve.jpg",
         results_dir / "val_pr_curve.jpg",
         results_dir / "test_full_pr_curve.jpg",
+        results_dir / "test_urban_pr_curve.jpg",
     ]
     assert [call["confusion_matrix_path"].resolve() for call in split_calls] == [
         results_dir / "train_confusion_matrix.jpg",
         results_dir / "val_confusion_matrix.jpg",
         results_dir / "test_full_confusion_matrix.jpg",
+        results_dir / "test_urban_confusion_matrix.jpg",
     ]
     assert all(call["decision_threshold"] == pytest.approx(0.462) for call in split_calls)
     assert all("threshold_result" not in call for call in split_calls)
-    assert all(call["precision_at_k_values"] == (1, 3, 5) for call in split_calls)
+    assert all(
+        set(call) == {
+            "split_name",
+            "data",
+            "y_name",
+            "decision_threshold",
+            "prediction_csv_path",
+            "pr_curve_path",
+            "confusion_matrix_path",
+        }
+        for call in split_calls
+    )
 
     assert ("calibrate_decision_threshold", 42) in events
     assert events[-2:] == [
-        ("evaluate_split", (42, "test_full")),
+        ("evaluate", (42, "test_urban")),
         ("save_space", 42),
     ]
 
@@ -268,7 +292,7 @@ def test_pipeline_runs_configured_random_states_and_writes_summary(
     summary = pd.read_csv(taxon_dir / "metrics_summary.csv")
     expected_metric_columns = [
         f"{split}_{metric}_{stat}"
-        for split in ("train", "val", "test_full")
+        for split in ("train", "val", "test_full", "test_urban")
         for metric in ("f1", "precision", "recall", "average_precision")
         for stat in ("mean", "std")
     ]
@@ -291,6 +315,116 @@ def test_pipeline_runs_configured_random_states_and_writes_summary(
     assert row["test_full_precision_mean"] == pytest.approx((1.31 + 100.31) / 2)
     assert row["test_full_recall_mean"] == pytest.approx((1.32 + 100.32) / 2)
     assert row["test_full_average_precision_mean"] == pytest.approx((1.3 + 100.3) / 2)
+    assert row["test_urban_f1_mean"] == pytest.approx((1.43 + 100.43) / 2)
+    assert row["test_urban_f1_std"] == pytest.approx(pd.Series([1.43, 100.43]).std())
+
+
+def test_pipeline_skips_empty_evaluation_splits(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.chdir(tmp_path)
+    main_module = _load_main_module(monkeypatch)
+    setattr(main_module, "load_target_taxon", lambda _level: ("Target species",))
+    dataframes = cast(dict[str, object], main_module._test_dataframes)
+    test_datasets = cast(dict[str, pd.DataFrame], dataframes["test"])
+    test_datasets["test_urban"] = test_datasets["test_urban"].iloc[0:0].copy()
+    setattr(main_module, "load_dataset", lambda **_kwargs: dataframes)
+
+    main_module.pipeline()
+
+    evaluator = cast(list[Any], main_module._test_evaluator_instances)[0]
+    assert [call["split_name"] for call in evaluator.evaluate_kwargs] == [
+        "train",
+        "val",
+        "test_full",
+    ]
+
+
+def test_pipeline_does_not_skip_empty_train_or_validation_splits(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.chdir(tmp_path)
+    main_module = _load_main_module(monkeypatch)
+    setattr(main_module, "load_target_taxon", lambda _level: ("Target species",))
+    dataframes = cast(dict[str, object], main_module._test_dataframes)
+    dataframes["val"] = cast(pd.DataFrame, dataframes["val"]).iloc[0:0].copy()
+    setattr(main_module, "load_dataset", lambda **_kwargs: dataframes)
+
+    class RejectEmptyEvaluator:
+        def __init__(self, **_kwargs: Any) -> None:
+            pass
+
+        def evaluate(self, **kwargs: Any) -> object:
+            if kwargs["data"].empty:
+                raise ValueError(f"empty split: {kwargs['split_name']}")
+            return SimpleNamespace(
+                f1=0.0,
+                precision=0.0,
+                recall=0.0,
+                average_precision=0.0,
+            )
+
+    setattr(main_module, "Evaluator", RejectEmptyEvaluator)
+
+    main_module.pipeline()
+
+    summary = pd.read_csv(tmp_path / "results" / "Target_species" / "metrics_summary.csv")
+    row = summary.iloc[0]
+    assert row["n_success"] == 0
+    assert row["n_failed"] == 1
+
+
+def test_write_metrics_summary_discovers_splits_in_metric_order(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.chdir(tmp_path)
+    main_module = _load_main_module(monkeypatch)
+    output_path = tmp_path / "metrics_summary.csv"
+
+    main_module.write_metrics_summary(
+        taxon="Target species",
+        seed_metrics=[
+            {
+                "seed": 1,
+                "split": "train",
+                "f1": 0.1,
+                "precision": 0.2,
+                "recall": 0.3,
+                "average_precision": 0.4,
+            },
+            {
+                "seed": 1,
+                "split": "external_test",
+                "f1": 0.5,
+                "precision": 0.6,
+                "recall": 0.7,
+                "average_precision": 0.8,
+            },
+        ],
+        failed_seeds=(),
+        output_path=output_path,
+    )
+
+    summary = pd.read_csv(output_path)
+    expected_metric_columns = [
+        f"{split}_{metric}_{stat}"
+        for split in ("train", "external_test")
+        for metric in ("f1", "precision", "recall", "average_precision")
+        for stat in ("mean", "std")
+    ]
+    assert summary.columns.tolist() == [
+        "taxon",
+        "n_success",
+        "n_failed",
+        "failed_seeds",
+        *expected_metric_columns,
+    ]
+    row = summary.iloc[0]
+    assert row["external_test_f1_mean"] == pytest.approx(0.5)
+    assert row["external_test_average_precision_mean"] == pytest.approx(0.8)
 
 
 def test_pipeline_cleans_once_and_reuses_dataframe_for_all_taxa_and_seeds(
@@ -408,8 +542,12 @@ def test_pipeline_writes_empty_summary_when_all_seeds_fail(
     assert row["n_success"] == 0
     assert row["n_failed"] == 2
     assert row["failed_seeds"] == "1,2"
-    assert pd.isna(row["test_full_f1_mean"])
-    assert pd.isna(row["test_full_f1_std"])
+    assert summary.columns.tolist() == [
+        "taxon",
+        "n_success",
+        "n_failed",
+        "failed_seeds",
+    ]
 
 
 def test_pipeline_continues_to_next_taxon_when_autogluon_training_fails(

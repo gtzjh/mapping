@@ -34,6 +34,7 @@ TargetLevel = Literal["species", "genus", "family"]
 
 class TestDatasets(TypedDict):
     test_full: pd.DataFrame
+    test_urban: pd.DataFrame
 
 
 class LoadedDataset(TypedDict):
@@ -48,6 +49,7 @@ FAMILY_COLUMN = "family"
 LABEL_COLUMN = "label"
 LATITUDE_COLUMN = "decimalLatitude"
 LONGITUDE_COLUMN = "decimalLongitude"
+URBAN_COLUMN = "URBAN"
 FEATURE_COLUMNS = tuple(f"A{i:02d}" for i in range(64))
 
 # 负样本统一标签
@@ -181,8 +183,9 @@ def load_dataset(
 
     Returns:
         包含训练集、验证集和测试集映射的字典。``train`` 为训练集；
-        ``val`` 为阈值校准用验证集；``test`` 为测试集字典，目前包含
-        ``test_full``，对应完整 held-out 测试集。训练集保留特征列、
+        ``val`` 为阈值校准用验证集；``test`` 为测试集字典，包含
+        ``test_full`` 完整 held-out 测试集和 ``test_urban`` 城市样点
+        held-out 测试集。训练集保留特征列、
         ``label`` 和可选分组列；验证集和测试集仅保留特征列与 ``label``。
     """
 
@@ -266,11 +269,20 @@ def load_dataset(
     logger.info("Test set:")
     log_description(dataset=test_df)
 
+    test_output_columns = [*FEATURE_COLUMNS, LABEL_COLUMN]
+    urban_mask = test_df[URBAN_COLUMN]
+    if urban_mask.isna().any():
+        raise ValueError(f"{URBAN_COLUMN!r} must not contain missing values.")
+    if not pd.api.types.is_bool_dtype(urban_mask):
+        raise ValueError(f"{URBAN_COLUMN!r} must be boolean.")
+    test_urban_df = test_df.loc[urban_mask, :]
+
     # 只保留 FEATURE_COLUMNS + LABEL_COLUMN
     return {
         "train": train_df.loc[:, train_output_columns],
         "val": val_df.loc[:, [*FEATURE_COLUMNS, LABEL_COLUMN]],
         "test": {
-            "test_full": test_df.loc[:, [*FEATURE_COLUMNS, LABEL_COLUMN]],
+            "test_full": test_df.loc[:, test_output_columns],
+            "test_urban": test_urban_df.loc[:, test_output_columns],
         },
     }

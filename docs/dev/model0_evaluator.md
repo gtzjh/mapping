@@ -10,7 +10,7 @@
 
 - 让 `run_autogluon()` 只负责训练并返回 predictor。
 - 由 `model0/main.py` 使用完整 validation set 通过 AutoGluon 校准 decision threshold。
-- 对 `train`、`val`、`test_full` 三个 split 应用同一个 decision threshold。
+- 对 `train`、`val` 和 `test` 映射中的所有 split 应用同一个 decision threshold。
 - 每个 split 输出逐样本 prediction CSV、正类 PR 曲线图和混淆矩阵图。
 - split 级指标写入日志；跨 seed 核心指标由 `model0/main.py` 汇总到
   `results/<taxon>/metrics_summary.csv`。
@@ -64,8 +64,8 @@
    `predictor.calibrate_decision_threshold(data=val_data, metric="f1", subsample_size=None, verbose=False)`，
    并将返回值转换为 `float`。显式设置 `subsample_size=None`，避免 AutoGluon 在阈值
    校准中对子样本执行内部随机抽样。
-6. 将该 seed 的同一个 `decision_threshold` 传给 `evaluate_split()` 评估
-   `train`、`val` 和 `test` 映射中的 `test_full` split。
+6. 将该 seed 的同一个 `decision_threshold` 传给 `evaluate()` 评估
+   `train`、`val` 和 `test` 映射中的所有 split。
 7. 将 evaluator 输出写入 `results/<taxon>/seed_<seed>/`。
 8. split 评估成功后调用 `predictor.save_space()`；清理失败会向外抛出，直接调用
    `main()` 时由入口层记录异常并继续执行保活脚本。
@@ -111,10 +111,10 @@ class Evaluator:
 - `positive_class`：正类标签，必须是 hashable。
 - `background_label`：背景类标签，默认 `"background"`，必须是 hashable。
 
-### 3.2 `evaluate_split()`
+### 3.2 `evaluate()`
 
 ```python
-def evaluate_split(
+def evaluate(
     self,
     *,
     split_name: str,
@@ -124,7 +124,6 @@ def evaluate_split(
     prediction_csv_path: Path,
     pr_curve_path: Path,
     confusion_matrix_path: Path,
-    precision_at_k_values: Sequence[int],
 ) -> _SplitEvaluationResult:
     ...
 ```
@@ -144,7 +143,6 @@ def evaluate_split(
 - `data` 必须包含标签列 `y_name`。
 - `decision_threshold` 必须是严格的 `float`，范围为 `[0.0, 1.0]`。
 - 三个输出路径必须是 `Path`。
-- `precision_at_k_values` 必须是正整数序列，且不能包含重复值。
 
 预测规则：
 
@@ -153,7 +151,7 @@ def evaluate_split(
 
 返回值：
 
-`evaluate_split()` 返回私有结果对象 `_SplitEvaluationResult`。主要字段：
+`evaluate()` 返回私有结果对象 `_SplitEvaluationResult`。主要字段：
 
 - `split_name`
 - `sample_count`
@@ -163,7 +161,6 @@ def evaluate_split(
 - `recall`
 - `f1`
 - `pr_baseline`
-- `precision_at_k`
 - `prediction_csv_path`
 - `pr_curve_path`
 - `confusion_matrix_path`
@@ -188,8 +185,9 @@ n_failed
 failed_seeds
 ```
 
-指标列覆盖 `train`、`val`、`test_full` 三个 split，以及 `f1`、`precision`、
-`recall`、`average_precision` 四个核心指标，列名为：
+指标列按成功评估记录中的首次出现顺序自动覆盖所有 split，例如默认的 `train`、`val`、
+`test_full`，以及后续新增的其他测试集。每个 split 汇总 `f1`、`precision`、`recall`、
+`average_precision` 四个核心指标，列名为：
 
 ```text
 <split>_<metric>_mean
@@ -198,7 +196,7 @@ failed_seeds
 
 标准差使用 pandas sample std 语义（`ddof=1`）；只有一个 seed 成功时，std 列保持为空
 /NaN，不强制写 0。若一个 taxon 的所有 seed 都失败，仍写一行 summary，成功数为 0，
-failed seed 写入 `failed_seeds`，指标为空。
+failed seed 写入 `failed_seeds`；由于没有成功评估记录，summary 只保留 metadata 列。
 
 ## 5. Prediction CSV 契约
 
@@ -256,7 +254,7 @@ PR 曲线规则：
 
 ## 7. 日志内容
 
-`evaluate_split()` 会写入 split 级日志，包括：
+`evaluate()` 会写入 split 级日志，包括：
 
 - split 名称。
 - 样本数和正样本数。
@@ -264,7 +262,6 @@ PR 曲线规则：
 - average precision。
 - precision、recall、f1。
 - PR baseline。
-- precision@k。
 - `classification_report_imbalanced` 输出。
 - prediction CSV、PR 图和 confusion matrix 图路径。
 
@@ -315,7 +312,7 @@ for seed in RANDOM_STATES:
     }
 
     for split_name, split_data in evaluation_datasets.items():
-        result = evaluator.evaluate_split(
+        result = evaluator.evaluate(
             split_name=split_name,
             data=split_data,
             y_name=Y_NAME,
@@ -323,7 +320,6 @@ for seed in RANDOM_STATES:
             prediction_csv_path=results_dir / f"{split_name}_predictions.csv",
             pr_curve_path=results_dir / f"{split_name}_pr_curve.jpg",
             confusion_matrix_path=results_dir / f"{split_name}_confusion_matrix.jpg",
-            precision_at_k_values=(1, 3, 5),
         )
 
     predictor.save_space()
@@ -340,7 +336,7 @@ for seed in RANDOM_STATES:
 `tests/test_model0_evaluator.py` 覆盖：
 
 - `Evaluator` 构造参数校验。
-- `evaluate_split()` 输入校验。
+- `evaluate()` 输入校验。
 - `decision_threshold` 必须是严格 `float` 且位于 `[0.0, 1.0]`。
 - prediction CSV 列和预测标签。
 - TP、FP、FN、TN 布尔列。
@@ -350,7 +346,6 @@ for seed in RANDOM_STATES:
 - PR 曲线阈值标记使用统一 decision threshold 下的实际 split prediction。
 - 返回结果中的路径、average precision，以及阈值后二分类 `precision`、`recall`、`f1`。
 - 日志中的不平衡分类报告和指标。
-- precision@k 的概率排序和 k 值截断。
 
 `tests/test_autogluon_models.py` 覆盖：
 
@@ -371,14 +366,13 @@ for seed in RANDOM_STATES:
 - 主流程把空间 split 常量传给 `load_dataset()`，并把 `_spatial_fold`/fold 数传给
   `run_autogluon()`。
 - 单个 `taxon + seed` 失败时，主流程记录异常、写入 failed seed，并继续后续 seed。
-- 主流程写入 wide format 的 `metrics_summary.csv`，包含 `f1`、`precision`、`recall`、
-  `average_precision` 的 mean/std。
+- 主流程写入 wide format 的 `metrics_summary.csv`，按成功评估记录的首次出现顺序自动发现
+  split，并包含 `f1`、`precision`、`recall`、`average_precision` 的 mean/std。
 - 所有 seed 失败时仍写入一行空指标 summary。
 - 主流程使用完整 validation set 调用 AutoGluon `calibrate_decision_threshold()`，并传入
   `metric="f1"`、`subsample_size=None` 和 `verbose=False`。
-- 主流程把校准结果转换为 `float`，并对三个 split 调用 `evaluate_split()`。
-- 三个 split 的输出路径命名。
-- 当前主流程传入 `precision_at_k_values == (1, 3, 5)`。
+- 主流程把校准结果转换为 `float`，并对默认 split 调用 `evaluate()`。
+- 默认 split 的输出路径命名。
 - `predictor.save_space()` 在单个 seed 全部评估成功之后调用。
 - `predictor.save_space()` 清理失败时，`pipeline()` 会向外抛出异常。
 - `main()` 捕获 `pipeline()` 异常后仍调用 `run.sh`。
@@ -388,11 +382,11 @@ for seed in RANDOM_STATES:
 相关验证应在项目 Conda 环境中运行：
 
 ```bash
-conda run -n mapping python -m pytest tests/test_model0_evaluator.py
-conda run -n mapping python -m pytest tests/test_autogluon_models.py tests/test_model0_main.py tests/test_data_loader.py
-conda run -n mapping python -m mypy model0/evaluator.py model0/models.py model0/main.py model0/data_loader.py
-conda run -n mapping python -m ruff check model0/evaluator.py model0/models.py model0/main.py model0/data_loader.py tests/test_model0_evaluator.py tests/test_autogluon_models.py tests/test_model0_main.py tests/test_data_loader.py
-conda run -n mapping python -m py_compile model0/evaluator.py model0/models.py model0/main.py model0/data_loader.py
+conda run -n mapping2 python -m pytest tests/test_model0_evaluator.py
+conda run -n mapping2 python -m pytest tests/test_autogluon_models.py tests/test_model0_main.py tests/test_data_loader.py
+conda run -n mapping2 python -m mypy model0/evaluator.py model0/models.py model0/main.py model0/data_loader.py
+conda run -n mapping2 python -m ruff check model0/evaluator.py model0/models.py model0/main.py model0/data_loader.py tests/test_model0_evaluator.py tests/test_autogluon_models.py tests/test_model0_main.py tests/test_data_loader.py
+conda run -n mapping2 python -m py_compile model0/evaluator.py model0/models.py model0/main.py model0/data_loader.py
 ```
 
 ## 11. 注意事项
@@ -417,5 +411,5 @@ conda run -n mapping python -m py_compile model0/evaluator.py model0/models.py m
 - prediction CSV 不包含坐标和 taxon metadata。
 - `imbalanced-learn` 是运行 evaluator 所需依赖；本模块直接导入
   `classification_report_imbalanced`。
-- `evaluate_split()` 返回的 `_SplitEvaluationResult` 是私有类型；外部代码可以读取结果，
+- `evaluate()` 返回的 `_SplitEvaluationResult` 是私有类型；外部代码可以读取结果，
   但不应把它当作长期稳定的公共类型。

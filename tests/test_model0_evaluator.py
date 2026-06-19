@@ -74,11 +74,11 @@ def test_evaluator_rejects_unhashable_positive_class() -> None:
         )
 
 
-def test_evaluate_split_rejects_empty_data() -> None:
+def test_evaluate_rejects_empty_data() -> None:
     evaluator = _evaluator(_probabilities([0.8]))
 
     with pytest.raises(ValidationError):
-        evaluator.evaluate_split(
+        evaluator.evaluate(
             split_name="Test",
             data=pd.DataFrame({"label": []}),
             y_name="label",
@@ -86,15 +86,14 @@ def test_evaluate_split_rejects_empty_data() -> None:
             prediction_csv_path=Path("predictions.csv"),
             pr_curve_path=Path("pr.jpg"),
             confusion_matrix_path=Path("matrix.jpg"),
-            precision_at_k_values=(1,),
         )
 
 
-def test_evaluate_split_rejects_missing_label_column() -> None:
+def test_evaluate_rejects_missing_label_column() -> None:
     evaluator = _evaluator(_probabilities([0.8]))
 
     with pytest.raises(ValidationError):
-        evaluator.evaluate_split(
+        evaluator.evaluate(
             split_name="Test",
             data=pd.DataFrame({"feature": [1]}),
             y_name="label",
@@ -102,15 +101,14 @@ def test_evaluate_split_rejects_missing_label_column() -> None:
             prediction_csv_path=Path("predictions.csv"),
             pr_curve_path=Path("pr.jpg"),
             confusion_matrix_path=Path("matrix.jpg"),
-            precision_at_k_values=(1,),
         )
 
 
-def test_evaluate_split_rejects_integer_decision_threshold() -> None:
+def test_evaluate_rejects_integer_decision_threshold() -> None:
     evaluator = _evaluator(_probabilities([0.8]))
 
     with pytest.raises(ValidationError):
-        evaluator.evaluate_split(
+        evaluator.evaluate(
             split_name="Test",
             data=_dataset(["target"]),
             y_name="label",
@@ -118,15 +116,14 @@ def test_evaluate_split_rejects_integer_decision_threshold() -> None:
             prediction_csv_path=Path("predictions.csv"),
             pr_curve_path=Path("pr.jpg"),
             confusion_matrix_path=Path("matrix.jpg"),
-            precision_at_k_values=(1,),
         )
 
 
-def test_evaluate_split_rejects_out_of_range_decision_threshold() -> None:
+def test_evaluate_rejects_out_of_range_decision_threshold() -> None:
     evaluator = _evaluator(_probabilities([0.8]))
 
     with pytest.raises(ValidationError):
-        evaluator.evaluate_split(
+        evaluator.evaluate(
             split_name="Test",
             data=_dataset(["target"]),
             y_name="label",
@@ -134,67 +131,15 @@ def test_evaluate_split_rejects_out_of_range_decision_threshold() -> None:
             prediction_csv_path=Path("predictions.csv"),
             pr_curve_path=Path("pr.jpg"),
             confusion_matrix_path=Path("matrix.jpg"),
-            precision_at_k_values=(1,),
         )
 
 
-def test_evaluate_split_rejects_non_positive_k() -> None:
-    data = _dataset(["target"])
-    evaluator = _evaluator(_probabilities([0.8]))
-
-    with pytest.raises(ValidationError):
-        evaluator.evaluate_split(
-            split_name="Test",
-            data=data,
-            y_name="label",
-            decision_threshold=0.5,
-            prediction_csv_path=Path("predictions.csv"),
-            pr_curve_path=Path("pr.jpg"),
-            confusion_matrix_path=Path("matrix.jpg"),
-            precision_at_k_values=(0, 1),
-        )
-
-
-def test_evaluate_split_rejects_duplicate_k_values() -> None:
-    data = _dataset(["target"])
-    evaluator = _evaluator(_probabilities([0.8]))
-
-    with pytest.raises(ValidationError):
-        evaluator.evaluate_split(
-            split_name="Test",
-            data=data,
-            y_name="label",
-            decision_threshold=0.5,
-            prediction_csv_path=Path("predictions.csv"),
-            pr_curve_path=Path("pr.jpg"),
-            confusion_matrix_path=Path("matrix.jpg"),
-            precision_at_k_values=(1, 1),
-        )
-
-
-def test_evaluate_split_rejects_non_iterable_k_values_with_validation_error() -> None:
-    data = _dataset(["target"])
-    evaluator = _evaluator(_probabilities([0.8]))
-
-    with pytest.raises(ValidationError):
-        evaluator.evaluate_split(
-            split_name="Test",
-            data=data,
-            y_name="label",
-            decision_threshold=0.5,
-            prediction_csv_path=Path("predictions.csv"),
-            pr_curve_path=Path("pr.jpg"),
-            confusion_matrix_path=Path("matrix.jpg"),
-            precision_at_k_values=cast(Any, 1),
-        )
-
-
-def test_evaluate_split_saves_prediction_csv(tmp_path: Path) -> None:
+def test_evaluate_saves_prediction_csv(tmp_path: Path) -> None:
     data = _dataset(["target", "background"])
     evaluator = _evaluator(_probabilities([0.8, 0.2]))
     prediction_csv_path = tmp_path / "nested" / "predictions.csv"
 
-    evaluator.evaluate_split(
+    evaluator.evaluate(
         split_name="Test",
         data=data,
         y_name="label",
@@ -202,7 +147,6 @@ def test_evaluate_split_saves_prediction_csv(tmp_path: Path) -> None:
         prediction_csv_path=prediction_csv_path,
         pr_curve_path=tmp_path / "pr.jpg",
         confusion_matrix_path=tmp_path / "matrix.jpg",
-        precision_at_k_values=(1,),
     )
 
     prediction_data = pd.read_csv(prediction_csv_path)
@@ -219,13 +163,13 @@ def test_evaluate_split_saves_prediction_csv(tmp_path: Path) -> None:
     ]
 
 
-def test_evaluate_split_uses_autogluon_decision_threshold_semantics(
+def test_evaluate_uses_autogluon_decision_threshold_semantics(
     tmp_path: Path,
 ) -> None:
     data = _dataset(["target", "background", "target"])
     evaluator = _evaluator(_probabilities([0.6, 0.5, 0.49]))
 
-    evaluator.evaluate_split(
+    evaluator.evaluate(
         split_name="Test",
         data=data,
         y_name="label",
@@ -233,7 +177,6 @@ def test_evaluate_split_uses_autogluon_decision_threshold_semantics(
         prediction_csv_path=tmp_path / "predictions.csv",
         pr_curve_path=tmp_path / "pr.jpg",
         confusion_matrix_path=tmp_path / "matrix.jpg",
-        precision_at_k_values=(1,),
     )
 
     prediction_data = pd.read_csv(tmp_path / "predictions.csv")
@@ -244,11 +187,11 @@ def test_evaluate_split_uses_autogluon_decision_threshold_semantics(
     ]
 
 
-def test_evaluate_split_marks_binary_outcomes(tmp_path: Path) -> None:
+def test_evaluate_marks_binary_outcomes(tmp_path: Path) -> None:
     data = _dataset(["target", "background", "target", "background"])
     evaluator = _evaluator(_probabilities([0.9, 0.8, 0.4, 0.1]))
 
-    evaluator.evaluate_split(
+    evaluator.evaluate(
         split_name="Test",
         data=data,
         y_name="label",
@@ -256,7 +199,6 @@ def test_evaluate_split_marks_binary_outcomes(tmp_path: Path) -> None:
         prediction_csv_path=tmp_path / "predictions.csv",
         pr_curve_path=tmp_path / "pr.jpg",
         confusion_matrix_path=tmp_path / "matrix.jpg",
-        precision_at_k_values=(1,),
     )
 
     prediction_data = pd.read_csv(tmp_path / "predictions.csv")
@@ -266,13 +208,13 @@ def test_evaluate_split_marks_binary_outcomes(tmp_path: Path) -> None:
     assert prediction_data["TN"].tolist() == [False, False, False, True]
 
 
-def test_evaluate_split_writes_positive_and_background_probabilities(
+def test_evaluate_writes_positive_and_background_probabilities(
     tmp_path: Path,
 ) -> None:
     data = _dataset(["target", "background"])
     evaluator = _evaluator(_probabilities([0.75, 0.25]))
 
-    evaluator.evaluate_split(
+    evaluator.evaluate(
         split_name="Test",
         data=data,
         y_name="label",
@@ -280,7 +222,6 @@ def test_evaluate_split_writes_positive_and_background_probabilities(
         prediction_csv_path=tmp_path / "predictions.csv",
         pr_curve_path=tmp_path / "pr.jpg",
         confusion_matrix_path=tmp_path / "matrix.jpg",
-        precision_at_k_values=(1,),
     )
 
     prediction_data = pd.read_csv(tmp_path / "predictions.csv")
@@ -288,13 +229,13 @@ def test_evaluate_split_writes_positive_and_background_probabilities(
     assert prediction_data["background_probability"].tolist() == [0.25, 0.75]
 
 
-def test_evaluate_split_allows_missing_background_probability_column(
+def test_evaluate_allows_missing_background_probability_column(
     tmp_path: Path,
 ) -> None:
     data = _dataset(["target", "background"])
     evaluator = _evaluator(_probabilities([0.75, 0.25], include_background=False))
 
-    evaluator.evaluate_split(
+    evaluator.evaluate(
         split_name="Test",
         data=data,
         y_name="label",
@@ -302,18 +243,17 @@ def test_evaluate_split_allows_missing_background_probability_column(
         prediction_csv_path=tmp_path / "predictions.csv",
         pr_curve_path=tmp_path / "pr.jpg",
         confusion_matrix_path=tmp_path / "matrix.jpg",
-        precision_at_k_values=(1,),
     )
 
     prediction_data = pd.read_csv(tmp_path / "predictions.csv")
     assert prediction_data["background_probability"].isna().all()
 
 
-def test_evaluate_split_saves_pr_curve_and_confusion_matrix(tmp_path: Path) -> None:
+def test_evaluate_saves_pr_curve_and_confusion_matrix(tmp_path: Path) -> None:
     data = _dataset(["target", "background"])
     evaluator = _evaluator(_probabilities([0.8, 0.2]))
 
-    evaluator.evaluate_split(
+    evaluator.evaluate(
         split_name="Test",
         data=data,
         y_name="label",
@@ -321,7 +261,6 @@ def test_evaluate_split_saves_pr_curve_and_confusion_matrix(tmp_path: Path) -> N
         prediction_csv_path=tmp_path / "predictions.csv",
         pr_curve_path=tmp_path / "nested" / "pr.jpg",
         confusion_matrix_path=tmp_path / "nested" / "matrix.jpg",
-        precision_at_k_values=(1,),
     )
 
     assert (tmp_path / "nested" / "pr.jpg").is_file()
@@ -351,7 +290,7 @@ def test_pr_curve_marker_uses_actual_selected_threshold_predictions(
 
     monkeypatch.setattr(plt, "subplots", capturing_subplots)
 
-    evaluator.evaluate_split(
+    evaluator.evaluate(
         split_name="Test",
         data=data,
         y_name="label",
@@ -359,17 +298,16 @@ def test_pr_curve_marker_uses_actual_selected_threshold_predictions(
         prediction_csv_path=tmp_path / "predictions.csv",
         pr_curve_path=tmp_path / "pr.jpg",
         confusion_matrix_path=tmp_path / "matrix.jpg",
-        precision_at_k_values=(1,),
     )
 
     assert scatter_coordinates == [([0.5], [1.0])]
 
 
-def test_evaluate_split_returns_result_paths_and_metrics(tmp_path: Path) -> None:
+def test_evaluate_returns_result_paths_and_metrics(tmp_path: Path) -> None:
     data = _dataset(["target", "background", "target"])
     evaluator = _evaluator(_probabilities([0.9, 0.8, 0.7]))
 
-    result = evaluator.evaluate_split(
+    result = evaluator.evaluate(
         split_name="Test",
         data=data,
         y_name="label",
@@ -377,7 +315,6 @@ def test_evaluate_split_returns_result_paths_and_metrics(tmp_path: Path) -> None
         prediction_csv_path=tmp_path / "predictions.csv",
         pr_curve_path=tmp_path / "pr.jpg",
         confusion_matrix_path=tmp_path / "matrix.jpg",
-        precision_at_k_values=(1, 3, 5),
     )
 
     assert result.split_name == "Test"
@@ -388,13 +325,12 @@ def test_evaluate_split_returns_result_paths_and_metrics(tmp_path: Path) -> None
     assert result.recall == pytest.approx(0.5)
     assert result.f1 == pytest.approx(0.5)
     assert result.pr_baseline == pytest.approx(2 / 3)
-    assert result.precision_at_k == {1: 1.0, 3: 2 / 3, 5: 2 / 3}
     assert result.prediction_csv_path == tmp_path / "predictions.csv"
     assert result.pr_curve_path == tmp_path / "pr.jpg"
     assert result.confusion_matrix_path == tmp_path / "matrix.jpg"
 
 
-def test_evaluate_split_logs_imbalanced_report_and_metrics(
+def test_evaluate_logs_imbalanced_report_and_metrics(
     tmp_path: Path,
     caplog: pytest.LogCaptureFixture,
 ) -> None:
@@ -402,7 +338,7 @@ def test_evaluate_split_logs_imbalanced_report_and_metrics(
     evaluator = _evaluator(_probabilities([0.9, 0.8, 0.7, 0.1]))
 
     with caplog.at_level("INFO", logger="model0.evaluator"):
-        evaluator.evaluate_split(
+        evaluator.evaluate(
             split_name="Test",
             data=data,
             y_name="label",
@@ -410,7 +346,6 @@ def test_evaluate_split_logs_imbalanced_report_and_metrics(
             prediction_csv_path=tmp_path / "predictions.csv",
             pr_curve_path=tmp_path / "pr.jpg",
             confusion_matrix_path=tmp_path / "matrix.jpg",
-            precision_at_k_values=(1, 3, 5, 10),
         )
 
     log_text = caplog.text
@@ -418,48 +353,4 @@ def test_evaluate_split_logs_imbalanced_report_and_metrics(
     assert "Decision threshold:" in log_text
     assert "Average precision:" in log_text
     assert "PR baseline:" in log_text
-    assert "precision@1:" in log_text
-    assert "precision@3:" in log_text
-    assert "precision@5:" in log_text
-    assert "precision@10:" in log_text
     assert "avg / total" in log_text
-
-
-def test_evaluate_split_precision_at_k_uses_probability_ranking(
-    tmp_path: Path,
-) -> None:
-    data = _dataset(["background", "target", "background", "target", "target"])
-    evaluator = _evaluator(_probabilities([0.95, 0.9, 0.85, 0.2, 0.1]))
-
-    result = evaluator.evaluate_split(
-        split_name="Test",
-        data=data,
-        y_name="label",
-        decision_threshold=0.5,
-        prediction_csv_path=tmp_path / "predictions.csv",
-        pr_curve_path=tmp_path / "pr.jpg",
-        confusion_matrix_path=tmp_path / "matrix.jpg",
-        precision_at_k_values=(1, 3, 5, 10),
-    )
-
-    assert result.precision_at_k == {1: 0.0, 3: 1 / 3, 5: 3 / 5, 10: 3 / 5}
-
-
-def test_evaluate_split_precision_at_k_clamps_k_to_sample_count(
-    tmp_path: Path,
-) -> None:
-    data = _dataset(["target", "background"])
-    evaluator = _evaluator(_probabilities([0.9, 0.8]))
-
-    result = evaluator.evaluate_split(
-        split_name="Test",
-        data=data,
-        y_name="label",
-        decision_threshold=0.5,
-        prediction_csv_path=tmp_path / "predictions.csv",
-        pr_curve_path=tmp_path / "pr.jpg",
-        confusion_matrix_path=tmp_path / "matrix.jpg",
-        precision_at_k_values=(10,),
-    )
-
-    assert result.precision_at_k == {10: 0.5}
