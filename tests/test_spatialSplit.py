@@ -303,6 +303,12 @@ def test_spatial_split_method_exposes_per_split_options() -> None:
     assert signature.parameters["buffer_distance"].default is None
 
 
+def test_split_rejects_removed_group_keyword(many_grid_df: pd.DataFrame) -> None:
+    """Reject removed caller-provided group pools at the split API boundary."""
+    with pytest.raises(TypeError, match="group"):
+        _split(many_grid_df, group="split_region")
+
+
 def test_assign_folds_method_exposes_fold_options() -> None:
     """Expose spatial fold assignment options without region path arguments."""
     signature = inspect.signature(SpatialSplitter.assign_folds)
@@ -441,67 +447,6 @@ def test_rejects_blank_label_col(
         _split(many_grid_df, label_col=label_col)
 
 
-@pytest.mark.parametrize("group", ["", "   "])
-def test_rejects_blank_group(
-    many_grid_df: pd.DataFrame,
-    group: str,
-) -> None:
-    """Raise a validation error when group is blank."""
-    with pytest.raises(ValidationError, match="group"):
-        _split(many_grid_df, group=group)
-
-
-def test_rejects_missing_group_column(many_grid_df: pd.DataFrame) -> None:
-    """Raise a validation error when group names a missing column."""
-    with pytest.raises(ValidationError, match="split_region"):
-        _split(many_grid_df, group="split_region")
-
-
-def test_rejects_missing_group_values(many_grid_df: pd.DataFrame) -> None:
-    """Raise a validation error when retained rows have missing group values."""
-    df = many_grid_df.assign(split_region="shared")
-    df.loc[df.index[0], "split_region"] = pd.NA
-
-    with pytest.raises(ValueError, match="missing group"):
-        _split(df, group="split_region")
-
-
-def test_missing_group_on_dropped_coordinate_row_is_ignored(
-    many_grid_df: pd.DataFrame,
-) -> None:
-    """Do not validate group values for rows dropped by coordinate filtering."""
-    df = many_grid_df.assign(split_region="shared")
-    df.loc[df.index[0], "lon"] = pd.NA
-    df.loc[df.index[0], "split_region"] = pd.NA
-
-    with pytest.warns(UserWarning, match="missing lon/lat"):
-        train_df, test_df = _split(df, group="split_region", drop_na_coords=True)
-
-    combined = _combined(train_df, test_df)
-    assert df.index[0] not in combined.index
-    assert not combined["split_region"].isna().any()
-
-
-def test_missing_group_on_dropped_label_row_is_ignored(
-    many_grid_df: pd.DataFrame,
-) -> None:
-    """Do not validate group values for rows dropped by label filtering."""
-    df = many_grid_df.assign(species="known", split_region="shared")
-    df.loc[df.index[0], "species"] = pd.NA
-    df.loc[df.index[0], "split_region"] = pd.NA
-
-    with pytest.warns(UserWarning, match="missing labels"):
-        train_df, test_df = _split(
-            df,
-            group="split_region",
-            label_col="species",
-        )
-
-    combined = _combined(train_df, test_df)
-    assert df.index[0] not in combined.index
-    assert not combined["split_region"].isna().any()
-
-
 def test_group_none_splits_all_grids_globally(many_grid_df: pd.DataFrame) -> None:
     """Use one global split pool when no group column is requested."""
     train_df, test_df = _split(many_grid_df, test_size=2)
@@ -511,41 +456,87 @@ def test_group_none_splits_all_grids_globally(many_grid_df: pd.DataFrame) -> Non
     _assert_core_split_invariants(train_df, test_df)
 
 
-def test_group_column_splits_each_group_independently(
-    many_grid_df: pd.DataFrame,
+def test_region_split_stratifies_each_region_when_possible(
+    two_region_path: Path,
 ) -> None:
-    """Use dataframe group values as split pools while grouping by grid."""
-    df = many_grid_df.assign(
-        split_region=["west" if lon < 10 else "east" for lon in many_grid_df["lon"]]
+    """Split each region independently when every region has enough grids."""
+    df = pd.DataFrame(
+        {
+            "lon": [0.2, 1.2, 2.2, 10.2, 11.2, 12.2],
+            "lat": [1.2] * 6,
+        }
     )
 
-    train_df, test_df = _split(df, group="split_region", test_size=2)
+    train_df, test_df = _split(
+        df,
+        region_path=two_region_path,
+        region_col="region",
+        test_size=1,
+    )
+    train_regions = train_df["lon"].map(lambda lon: "A" if lon < 10 else "B")
+    test_regions = test_df["lon"].map(lambda lon: "A" if lon < 10 else "B")
 
-    assert set(train_df["split_region"]) == {"west", "east"}
-    assert set(test_df["split_region"]) == {"west", "east"}
-    assert test_df.loc[test_df["split_region"] == "west", "lon"].nunique() == 2
-    assert test_df.loc[test_df["split_region"] == "east", "lon"].nunique() == 2
+    assert set(train_regions) == {"A", "B"}
+    assert set(test_regions) == {"A", "B"}
+    assert test_df.loc[test_regions == "A", "lon"].nunique() == 1
+    assert test_df.loc[test_regions == "B", "lon"].nunique() == 1
     _assert_core_split_invariants(train_df, test_df)
 
 
-def test_group_categorical_ignores_unused_categories_without_future_warning(
-    many_grid_df: pd.DataFrame,
-) -> None:
-    """Ignore unobserved categorical group levels when building split pools."""
-    df = many_grid_df.assign(
-        split_region=pd.Categorical(
-            ["west" if lon < 10 else "east" for lon in many_grid_df["lon"]],
-            categories=["west", "east", "unused"],
-        )
+def test_region_split_assigns_unsplittable_region_to_test(tmp_path: Path) -> None:
+    """Assign regions that cannot be split non-empty entirely to test."""
+    region_path = _write_regions(
+        tmp_path,
+        [
+            ("Tiny", _rectangle_polygon(0, 0, 5, 5)),
+            ("Wide", _rectangle_polygon(10, 0, 20, 5)),
+        ],
+    )
+    df = pd.DataFrame(
+        {
+            "lon": [0.2, 10.2, 11.2, 12.2],
+            "lat": [1.2, 1.2, 1.2, 1.2],
+        }
     )
 
-    with warnings.catch_warnings(record=True) as caught:
-        warnings.simplefilter("always")
-        train_df, test_df = _split(df, group="split_region", test_size=2)
+    with pytest.warns(UserWarning, match="single spatial grid"):
+        train_df, test_df = _split(
+            df,
+            region_path=region_path,
+            region_col="region",
+            test_size=1,
+        )
 
-    assert set(train_df["split_region"]) == {"west", "east"}
-    assert set(test_df["split_region"]) == {"west", "east"}
-    assert not any(issubclass(item.category, FutureWarning) for item in caught)
+    assert train_df["lon"].tolist()
+    assert test_df["lon"].tolist()
+    assert 0.2 not in set(train_df["lon"])
+    assert 0.2 in set(test_df["lon"])
+    _assert_core_split_invariants(train_df, test_df)
+
+
+def test_region_split_drops_unmatched_grids_with_warning(tmp_path: Path) -> None:
+    """Drop region-aware split rows whose grid-region overlap has no match."""
+    region_path = _write_regions(
+        tmp_path, [("Region_A", _rectangle_polygon(0, 0, 10, 10))]
+    )
+    df = pd.DataFrame(
+        {
+            "lon": [1.2, 2.2, 30.2],
+            "lat": [1.2, 1.2, 1.2],
+        },
+        index=["matched_a", "matched_b", "unmatched"],
+    )
+
+    with pytest.warns(UserWarning, match="unmatched"):
+        train_df, test_df = _split(
+            df,
+            region_path=region_path,
+            region_col="region",
+            test_size=1,
+        )
+
+    combined = _combined(train_df, test_df)
+    assert combined.index.tolist() == ["matched_a", "matched_b"]
     _assert_core_split_invariants(train_df, test_df)
 
 
@@ -555,18 +546,6 @@ def test_integer_test_size_cannot_consume_all_global_groups(
     """Reject a global integer test_size that would leave no training grids."""
     with pytest.raises(ValueError, match="test_size"):
         _split(many_grid_df, test_size=10)
-
-
-def test_integer_test_size_cannot_consume_all_column_groups(
-    many_grid_df: pd.DataFrame,
-) -> None:
-    """Reject per-group test_size settings that leave no training grids."""
-    df = many_grid_df.assign(
-        split_region=["west" if lon < 10 else "east" for lon in many_grid_df["lon"]]
-    )
-
-    with pytest.raises(ValueError, match="test_size"):
-        _split(df, group="split_region", test_size=5)
 
 
 def test_preserves_user_columns_named_like_old_bookkeeping(
@@ -988,7 +967,7 @@ def test_assign_folds_region_aware_warns_when_region_has_too_few_grids(
 def test_assign_folds_region_aware_drops_unmatched_grids_with_warning(
     tmp_path: Path,
 ) -> None:
-    """Drop region-aware fold rows whose grid centroid has no region match."""
+    """Drop region-aware fold rows whose grid-region overlap has no match."""
     region_path = _write_regions(
         tmp_path, [("Region_A", _rectangle_polygon(0, 0, 10, 10))]
     )
@@ -1228,8 +1207,8 @@ def test_lon_lat_max_values_are_clamped_to_last_valid_grid() -> None:
     assert set(combined.index) == {0, 1, 2}
 
 
-def test_lonlat_partial_last_bin_centers_stay_inside_bounds() -> None:
-    """Keep partial edge-bin centroids inside valid lon/lat bounds."""
+def test_lonlat_partial_last_bins_stay_inside_bounds() -> None:
+    """Keep partial edge-bin grid handling inside valid lon/lat bounds."""
     df = pd.DataFrame(
         {
             "lon": [172.1, 179.9],
@@ -1303,38 +1282,6 @@ def test_largest_area_ties_warn_and_choose_sorted_first(tmp_path: Path) -> None:
     with pytest.warns(UserWarning, match="largest-area"):
         grid_region = _assign_region_by_grid_area_duckdb(grid_table, config)
     assert grid_region.loc[0, "_spatialsplit_region"] == "Region_A"
-
-
-def test_each_multi_grid_group_has_train_and_test_groups(
-    many_grid_df: pd.DataFrame,
-) -> None:
-    """Ensure each multi-grid group contributes rows to both train and test."""
-    df = many_grid_df.assign(
-        split_region=["west" if lon < 10 else "east" for lon in many_grid_df["lon"]]
-    )
-
-    train_df, test_df = _split(df, group="split_region", test_size=0.4)
-
-    assert not train_df.loc[train_df["split_region"] == "west"].empty
-    assert not test_df.loc[test_df["split_region"] == "west"].empty
-    assert not train_df.loc[train_df["split_region"] == "east"].empty
-    assert not test_df.loc[test_df["split_region"] == "east"].empty
-    _assert_core_split_invariants(train_df, test_df)
-
-
-def test_integer_test_size_controls_test_group_count_per_dataframe_group(
-    many_grid_df: pd.DataFrame,
-) -> None:
-    """Use integer test_size as a per-dataframe-group test-grid count."""
-    df = many_grid_df.assign(
-        split_region=["west" if lon < 10 else "east" for lon in many_grid_df["lon"]]
-    )
-
-    train_df, test_df = _split(df, group="split_region", test_size=2)
-
-    assert test_df.loc[test_df["split_region"] == "west", "lon"].nunique() == 2
-    assert test_df.loc[test_df["split_region"] == "east", "lon"].nunique() == 2
-    _assert_core_split_invariants(train_df, test_df)
 
 
 def test_warns_when_test_contains_labels_absent_from_train(
@@ -1486,22 +1433,6 @@ def test_reused_splitter_keeps_grid_ids_stable() -> None:
     first_ids = pd.concat([train_df, test_df]).sort_index()["grid_id"]
     second_ids = pd.concat([subset_train, subset_test]).sort_index()["grid_id"]
     pd.testing.assert_series_equal(first_ids, second_ids)
-
-
-def test_single_grid_group_goes_to_test_with_warning() -> None:
-    """Assign single-grid groups entirely to test and emit a warning."""
-    df = pd.DataFrame(
-        {
-            "lon": [0.2, 10.2, 11.2, 12.2, 13.2, 14.2],
-            "lat": [1.2] * 6,
-            "split_region": ["single", "multi", "multi", "multi", "multi", "multi"],
-        }
-    )
-    with pytest.warns(UserWarning, match="single spatial group"):
-        train_df, test_df = _split(df, group="split_region", test_size=1)
-    assert 0.2 not in set(train_df["lon"])
-    assert set(test_df.loc[test_df["split_region"] == "single", "lon"]) == {0.2}
-    _assert_core_split_invariants(train_df, test_df)
 
 
 def test_output_fields_and_row_counts(

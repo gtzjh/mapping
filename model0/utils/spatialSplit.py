@@ -731,7 +731,7 @@ def _merge_region_assignments(
     grid_region_indexed = grid_region.set_index(_GROUP_COL)
     result = data.join(grid_region_indexed, on=_GROUP_COL)
 
-    # Warn and remove rows whose grid centroid did not match any region.
+    # Warn and remove rows whose grid-region overlap did not match any region.
     unmatched_mask = result[_ASSIGNED_REGION_COL].isna()
     if unmatched_mask.any():
         unmatched_groups = result.loc[unmatched_mask, _GROUP_COL].nunique()
@@ -754,31 +754,56 @@ def _split_by_group_pool(
     data: Any,
     config: _SpatialSplitConfig,
 ) -> tuple[list[Any], list[Any]]:
-    """Split internal row IDs by spatial grid in one global pool."""
+    """Split internal row IDs by spatial grid within global or region pools."""
     rng = np.random.default_rng(config.random_state)
     train_ids: list[Any] = []
     test_ids: list[Any] = []
 
-    pools = [(None, data)]
+    if config.region_path is None:
+        pools = [(None, data)]
+    else:
+        pools = list(data.groupby(_ASSIGNED_REGION_COL, sort=True))
 
     for pool_value, pool_data in pools:
         n_pool_groups = int(pool_data[_GROUP_COL].nunique())
+        is_region_pool = config.region_path is not None
 
         if n_pool_groups == 1:
+            if is_region_pool:
+                warning_message = (
+                    f"Region {pool_value!r} has a single spatial grid; "
+                    "all rows for that region were assigned to test."
+                )
+            else:
+                warning_message = (
+                    "The global split pool has a single spatial grid; "
+                    "all rows were assigned to test."
+                )
             warnings.warn(
-                f"Group {pool_value!r} has a single spatial group; "
-                "all rows for that group were assigned to test.",
+                warning_message,
                 UserWarning,
                 stacklevel=2,
             )
             test_ids.extend(pool_data[_INTERNAL_ID_COL].tolist())
             continue
 
-        _validate_group_pool_test_size(
-            group_value=pool_value,
-            n_group_pool_groups=n_pool_groups,
-            test_size=config.test_size,
-        )
+        if _pool_test_size_leaves_empty(n_pool_groups, config.test_size):
+            if is_region_pool:
+                warnings.warn(
+                    f"Region {pool_value!r} has {n_pool_groups} spatial grids; "
+                    f"test_size={config.test_size} would leave an empty split, "
+                    "so all rows for that region were assigned to test.",
+                    UserWarning,
+                    stacklevel=2,
+                )
+                test_ids.extend(pool_data[_INTERNAL_ID_COL].tolist())
+                continue
+
+            _validate_group_pool_test_size(
+                group_value=pool_value,
+                n_group_pool_groups=n_pool_groups,
+                test_size=config.test_size,
+            )
 
         pool_seed = int(rng.integers(0, 2**32 - 1))
         splitter = GroupShuffleSplit(
@@ -795,6 +820,19 @@ def _split_by_group_pool(
     return train_ids, test_ids
 
 
+def _pool_test_size_leaves_empty(
+    n_group_pool_groups: int,
+    test_size: int | float,
+) -> bool:
+    """Return whether a pool-level split would leave train or test empty."""
+    n_test_groups = (
+        test_size
+        if isinstance(test_size, int)
+        else int(math.ceil(n_group_pool_groups * test_size))
+    )
+    return n_test_groups >= n_group_pool_groups or n_test_groups <= 0
+
+
 def _validate_group_pool_test_size(
     *,
     group_value: Any,
@@ -807,15 +845,15 @@ def _validate_group_pool_test_size(
         if isinstance(test_size, int)
         else int(math.ceil(n_group_pool_groups * test_size))
     )
-    if n_test_groups >= n_group_pool_groups:
+    if _pool_test_size_leaves_empty(n_group_pool_groups, test_size):
+        if n_test_groups <= 0:
+            raise ValueError(
+                f"Group {group_value!r} has {n_group_pool_groups} spatial groups; "
+                f"test_size={test_size} would leave an empty split."
+            )
         raise ValueError(
             f"Group {group_value!r} has {n_group_pool_groups} spatial groups; "
             f"test_size={test_size} would leave no training groups."
-        )
-    if n_test_groups <= 0:
-        raise ValueError(
-            f"Group {group_value!r} has {n_group_pool_groups} spatial groups; "
-            f"test_size={test_size} would leave an empty split."
         )
 
 
