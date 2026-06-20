@@ -492,3 +492,66 @@ def test_data_clean_honors_explicit_random_state(
     )
 
     assert random_states == [99]
+
+
+def test_summarize_ecoregion_counts_counts_missing_values() -> None:
+    dataset = pd.DataFrame(
+        {
+            ECO_NAME_COLUMN: ["eco-b", "eco-a", "eco-b", None],
+            "value": [1, 2, 3, 4],
+        }
+    )
+
+    summary = data_clean.summarize_ecoregion_counts(dataset)
+
+    assert summary.to_dict("records") == [
+        {ECO_NAME_COLUMN: "eco-b", "n_records": 2},
+        {ECO_NAME_COLUMN: "eco-a", "n_records": 1},
+        {ECO_NAME_COLUMN: None, "n_records": 1},
+    ]
+
+
+def test_summarize_species_counts_by_ecoregion_counts_target_species() -> None:
+    dataset = pd.DataFrame(
+        {
+            ECO_NAME_COLUMN: [
+                "eco-b",
+                "eco-a",
+                "eco-b",
+                "eco-b",
+                "eco-a",
+                "eco-c",
+            ],
+            SPECIES_COLUMN: [
+                "Juniperus oxycedrus",
+                "Olea europaea",
+                "Juniperus oxycedrus",
+                "Other species",
+                "Parietaria judaica",
+                "Other species",
+            ],
+        }
+    )
+
+    summary = data_clean.summarize_species_counts_by_ecoregion(dataset)
+
+    assert summary.to_dict("records") == [
+        {
+            ECO_NAME_COLUMN: "eco-b",
+            "Juniperus oxycedrus": 2,
+            "Olea europaea": 0,
+            "Parietaria judaica": 0,
+        },
+        {
+            ECO_NAME_COLUMN: "eco-a",
+            "Juniperus oxycedrus": 0,
+            "Olea europaea": 1,
+            "Parietaria judaica": 1,
+        },
+        {
+            ECO_NAME_COLUMN: "eco-c",
+            "Juniperus oxycedrus": 0,
+            "Olea europaea": 0,
+            "Parietaria judaica": 0,
+        },
+    ]

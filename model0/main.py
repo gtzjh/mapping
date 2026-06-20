@@ -117,144 +117,173 @@ def pipeline() -> None:
         negative_sample_ratio=NEGATIVE_SAMPLE_RATIO,
     )
 
-    print(cleaned_dataset.info())
+    # 当前 cleaned_dataset 里面 BIOME_NAME 有哪些类别
+    biome_names = cleaned_dataset["BIOME_NAME"].dropna().unique().tolist()
+    print(biome_names)
 
-    for i in target_taxa:
-        logger.info(f"============================================ Start: {str(i)} ============================================")
-        taxon_results_dir = ROOT_DIR / str(i.replace(" ", "_"))
-        seed_metrics: list[dict[str, object]] = []
-        failed_seeds: list[int] = []
+    # 对不同的BIOME进行迭代
+    for bio in biome_names:
+        # 筛选
+        biome_dataset = cleaned_dataset.loc[cleaned_dataset["BIOME_NAME"] == bio].copy()
 
-        for seed in RANDOM_STATES:
-            results_dir = taxon_results_dir / f"seed_{seed}"
-            results_dir.mkdir(parents=True, exist_ok=True)
-            current_seed_metrics: list[dict[str, object]] = []
+        for i in target_taxa:
+            taxon_results_dir = ROOT_DIR / str(i.replace(" ", "_"))
+            seed_metrics: list[dict[str, object]] = []
+            failed_seeds: list[int] = []
 
-            try:
-                dataset_bundle = load_dataset(
-                    dataset=cleaned_dataset,
-                    target_level=TARGET_LEVEL,
-                    target_taxon=i,
-                    spatial_grid_size=SPATIAL_GRID_SIZE,
-                    spatial_crs=SPATIAL_CRS,
-                    spatial_buffer_distance=SPATIAL_BUFFER_DISTANCE,
-                    validation_size=VALIDATION_SIZE,
-                    train_fold_count=TRAIN_FOLD_COUNT,
-                    train_group_col=TRAIN_GROUP_COL,
-                    random_state=seed,
-                )
-                train_data = dataset_bundle["train"]
-                val_data = dataset_bundle["val"]
-                test_datasets = dataset_bundle["test"]
-                logger.info(
-                    "\n".join(
-                        (
-                            "Training config:",
-                            f"  Target:           {TARGET_LEVEL}: {i}",
-                            f"  Year:             {YEAR}",
-                            f"  Continent:        {CONTINENT}",
-                            f"  Boundary:         {BOUNDING_BOX}",
-                            f"  Spatial grid:     {SPATIAL_GRID_SIZE}m / EPSG:{SPATIAL_CRS}",
-                            f"  Split buffer:     {SPATIAL_BUFFER_DISTANCE}m",
-                            f"  Validation size:  {VALIDATION_SIZE}",
-                            f"  Train folds:      {TRAIN_FOLD_COUNT}",
-                            f"  Negative_ratio:   {NEGATIVE_SAMPLE_RATIO}",
-                            f"  Random_state:     {seed}",
-                            f"  AutoGluon:        problem_type: {PROBLEM_TYPE} / eval_metric: {EVAL_METRIC} / presets: {PRESETS}",
-                            f"  Time limit:       {TIME_LIMIT}s",
-                            f"  CPUs:             {NUM_CPUS}",
-                            f"  Threshold_metric: {THRESHOLD_OPTIMIZED_METRIC}",
-                        )
+            for seed in RANDOM_STATES:
+                results_dir = taxon_results_dir / f"seed_{seed}"
+                results_dir.mkdir(parents=True, exist_ok=True)
+                current_seed_metrics: list[dict[str, object]] = []
+
+                try:
+                    dataset_bundle = load_dataset(
+                        dataset=biome_dataset,
+                        target_level=TARGET_LEVEL,
+                        target_taxon=i,
+                        spatial_grid_size=SPATIAL_GRID_SIZE,
+                        spatial_crs=SPATIAL_CRS,
+                        spatial_buffer_distance=SPATIAL_BUFFER_DISTANCE,
+                        validation_size=VALIDATION_SIZE,
+                        train_fold_count=TRAIN_FOLD_COUNT,
+                        train_group_col=TRAIN_GROUP_COL,
+                        random_state=seed,
                     )
-                )
+                    train_data = dataset_bundle["train"]
+                    val_data = dataset_bundle["val"]
+                    test_datasets = dataset_bundle["test"]
 
-                # 使用训练集空间 fold 分组训练；验证集仅用于后续阈值校准。
-                predictor = run_autogluon(
-                    train_data=train_data,
-                    results_dir=results_dir,
-                    y_name=Y_NAME,
-                    group=TRAIN_GROUP_COL,
-                    positive_class=i,
-                    problem_type=PROBLEM_TYPE,
-                    eval_metric=EVAL_METRIC,
-                    presets=PRESETS,
-                    time_limit=TIME_LIMIT,
-                    num_cpus=NUM_CPUS,
-                    num_bag_folds=TRAIN_FOLD_COUNT,
-                    random_state=seed,
-                )
 
-                # 使用完整验证集通过 AutoGluon 筛选正类决策阈值
-                decision_threshold = float(
-                    predictor.calibrate_decision_threshold(
-                        data=val_data,
-                        metric=THRESHOLD_OPTIMIZED_METRIC,
-                        subsample_size=None,
-                        verbose=False,
-                    )
-                )
-                logger.info(
-                    f"Selected decision threshold: {THRESHOLD_OPTIMIZED_METRIC}: "
-                    f"{decision_threshold:.6f}"
-                )
-
-                # 使用筛选后的阈值评估
-                evaluator = Evaluator(
-                    predictor=predictor,
-                    positive_class=i,
-                )
-                evaluation_datasets = {
-                    "train": train_data,
-                    "val": val_data,
-                    **test_datasets,
-                }
-                for split_name, split_data in evaluation_datasets.items():
-                    if split_name not in {"train", "val"} and split_data.empty:
+                    # 先检查测试集有多少条正样本。如果少于50条就跳过
+                    test_positive_counts = {
+                        split_name: int((split_data[Y_NAME] == i).sum())
+                        for split_name, split_data in test_datasets.items()
+                    }
+                    low_positive_splits = {
+                        split_name: count
+                        for split_name, count in test_positive_counts.items()
+                        if count < 50
+                    }
+                    if low_positive_splits:
                         logger.warning(
-                            f"Skipping empty evaluation split: {split_name}"
+                            f"Skipping {TARGET_LEVEL}: {i}, biome {bio}, seed {seed}; "
+                            f"test positive counts below 50: {low_positive_splits}"
                         )
                         continue
 
-                    result = evaluator.evaluate(
-                        split_name=split_name,
-                        data=split_data,
+                    logger.info(
+                        "\n".join(
+                            (
+                                "Training config:",
+                                f"  Target:           {TARGET_LEVEL}: {i}",
+                                f"  Year:             {YEAR}",
+                                f"  Continent:        {CONTINENT}",
+                                f"  Boundary:         {BOUNDING_BOX}",
+                                f"  Spatial grid:     {SPATIAL_GRID_SIZE}m / EPSG:{SPATIAL_CRS}",
+                                f"  Split buffer:     {SPATIAL_BUFFER_DISTANCE}m",
+                                f"  Validation size:  {VALIDATION_SIZE}",
+                                f"  Train folds:      {TRAIN_FOLD_COUNT}",
+                                f"  Negative_ratio:   {NEGATIVE_SAMPLE_RATIO}",
+                                f"  Random_state:     {seed}",
+                                f"  AutoGluon:        problem_type: {PROBLEM_TYPE} / eval_metric: {EVAL_METRIC} / presets: {PRESETS}",
+                                f"  Time limit:       {TIME_LIMIT}s",
+                                f"  CPUs:             {NUM_CPUS}",
+                                f"  Threshold_metric: {THRESHOLD_OPTIMIZED_METRIC}",
+                            )
+                        )
+                    )
+
+                    '''
+                    # 使用训练集空间 fold 分组训练；验证集仅用于后续阈值校准。
+                    predictor = run_autogluon(
+                        train_data=train_data,
+                        results_dir=results_dir,
                         y_name=Y_NAME,
-                        decision_threshold=decision_threshold,
-                        prediction_csv_path=results_dir / f"{split_name}_predictions.csv",
-                        pr_curve_path=results_dir / f"{split_name}_pr_curve.jpg",
-                        confusion_matrix_path=results_dir / f"{split_name}_confusion_matrix.jpg",
-                    )
-                    current_seed_metrics.append(
-                        {
-                            "seed": seed,
-                            "split": split_name,
-                            "f1": result.f1,
-                            "precision": result.precision,
-                            "recall": result.recall,
-                            "average_precision": result.average_precision,
-                        }
+                        group=TRAIN_GROUP_COL,
+                        positive_class=i,
+                        problem_type=PROBLEM_TYPE,
+                        eval_metric=EVAL_METRIC,
+                        presets=PRESETS,
+                        time_limit=TIME_LIMIT,
+                        num_cpus=NUM_CPUS,
+                        num_bag_folds=TRAIN_FOLD_COUNT,
+                        random_state=seed,
                     )
 
-                seed_metrics.extend(current_seed_metrics)
-            except Exception as exc:
-                failed_seeds.append(seed)
-                logger.exception(
-                    f"Pipeline failed for {TARGET_LEVEL}: {i}, seed {seed}; "
-                    f"skipping to next seed. Error: {type(exc).__name__}: {exc}"
-                )
-                continue
+                    # 使用完整验证集通过 AutoGluon 筛选正类决策阈值
+                    decision_threshold = float(
+                        predictor.calibrate_decision_threshold(
+                            data=val_data,
+                            metric=THRESHOLD_OPTIMIZED_METRIC,
+                            subsample_size=None,
+                            verbose=False,
+                        )
+                    )
+                    logger.info(
+                        f"Selected decision threshold: {THRESHOLD_OPTIMIZED_METRIC}: "
+                        f"{decision_threshold:.6f}"
+                    )
 
-            # 清除多余的文件释放空间；清理失败向外抛出，由 main() 入口层记录。
-            predictor.save_space()
+                    # 使用筛选后的阈值评估
+                    evaluator = Evaluator(
+                        predictor=predictor,
+                        positive_class=i,
+                    )
+                    evaluation_datasets = {
+                        "train": train_data,
+                        "val": val_data,
+                        **test_datasets,
+                    }
+                    for split_name, split_data in evaluation_datasets.items():
+                        if split_name not in {"train", "val"} and split_data.empty:
+                            logger.warning(
+                                f"Skipping empty evaluation split: {split_name}"
+                            )
+                            continue
 
-        # 写入汇总结果
-        write_metrics_summary(
-            taxon=i,
-            seed_metrics=seed_metrics,
-            failed_seeds=failed_seeds,
-            output_path=taxon_results_dir / "metrics_summary.csv",
-        )
-        logger.info(f"============================================ Finished: {str(i)} ============================================\n\n")
+                        result = evaluator.evaluate(
+                            split_name=split_name,
+                            data=split_data,
+                            y_name=Y_NAME,
+                            decision_threshold=decision_threshold,
+                            prediction_csv_path=results_dir / f"{split_name}_predictions.csv",
+                            pr_curve_path=results_dir / f"{split_name}_pr_curve.jpg",
+                            confusion_matrix_path=results_dir / f"{split_name}_confusion_matrix.jpg",
+                        )
+                        current_seed_metrics.append(
+                            {
+                                "seed": seed,
+                                "split": split_name,
+                                "f1": result.f1,
+                                "precision": result.precision,
+                                "recall": result.recall,
+                                "average_precision": result.average_precision,
+                            }
+                        )
+
+                    seed_metrics.extend(current_seed_metrics)
+                    '''
+
+                except Exception as exc:
+                    failed_seeds.append(seed)
+                    logger.exception(
+                        f"Pipeline failed for {TARGET_LEVEL}: {i}, seed {seed}; "
+                        f"skipping to next seed. Error: {type(exc).__name__}: {exc}"
+                    )
+                    continue
+
+                # 清除多余的文件释放空间；清理失败向外抛出，由 main() 入口层记录。
+                # predictor.save_space()
+
+            '''
+            # 写入汇总结果
+            write_metrics_summary(
+                taxon=i,
+                seed_metrics=seed_metrics,
+                failed_seeds=failed_seeds,
+                output_path=taxon_results_dir / "metrics_summary.csv",
+            )
+            '''
 
 
 def main() -> None:

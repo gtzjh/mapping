@@ -333,7 +333,9 @@ class SpatialSplitter:
         grid_metadata = _build_fold_grid_metadata(data, config)
         grid_folds = _assign_spatial_fold_groups(grid_metadata, config)
         _warn_about_fold_class_coverage(grid_metadata, grid_folds, config)
-        return _expand_fold_assignments(data, grid_folds)
+        folds = _expand_fold_assignments(data, grid_folds)
+        _validate_fold_assignment_contract(folds)
+        return folds
 
 
 def _prepare_input_dataframe(
@@ -1126,6 +1128,20 @@ def _expand_fold_assignments(data: Any, grid_folds: dict[str, int]) -> Any:
     )
     folds.index.name = data.index.name
     return folds
+
+
+def _validate_fold_assignment_contract(fold_assignment: Any) -> None:
+    """Validate the public Series contract returned by assign_folds()."""
+    if not isinstance(fold_assignment, pd.Series):
+        raise TypeError("Spatial fold assignment must be a pandas Series.")
+    if fold_assignment.name is not None:
+        raise ValueError("Spatial fold assignment Series must be unnamed.")
+    if not fold_assignment.index.is_unique:
+        raise ValueError("Spatial fold assignment index must be unique.")
+    if fold_assignment.empty:
+        raise ValueError("Spatial fold assignment must not be empty.")
+    if fold_assignment.isna().any():
+        raise ValueError("Spatial fold assignment contains missing values.")
 
 
 def _filter_test_grid_edges(

@@ -350,6 +350,69 @@ def test_assign_folds_returns_lightweight_assignment_series() -> None:
     assert pd.api.types.is_integer_dtype(assignment)
 
 
+@pytest.mark.parametrize(
+    ("fold_assignment", "error_type", "match"),
+    [
+        (
+            pd.DataFrame({"fold": [0, 1]}, index=[0, 1]),
+            TypeError,
+            "pandas Series",
+        ),
+        (
+            pd.Series([0, 1], index=[0, 1], name="fold"),
+            ValueError,
+            "must be unnamed",
+        ),
+        (
+            pd.Series([0, 1], index=[0, 0]),
+            ValueError,
+            "unique",
+        ),
+        (
+            pd.Series([], dtype="int64"),
+            ValueError,
+            "empty",
+        ),
+        (
+            pd.Series([0, None], index=[0, 1]),
+            ValueError,
+            "missing values",
+        ),
+    ],
+)
+def test_assign_folds_validates_assignment_series_before_return(
+    fold_assignment: object,
+    error_type: type[Exception],
+    match: str,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Validate fold assignment shape and values at the assign_folds boundary."""
+    df = pd.DataFrame(
+        {
+            "lon": [0.2, 1.2],
+            "lat": [1.2, 1.2],
+            "label": ["a", "b"],
+        },
+        index=[0, 1],
+    )
+    splitter = SpatialSplitter(grid_size=1.0)
+
+    monkeypatch.setattr(
+        split_module,
+        "_expand_fold_assignments",
+        lambda data, grid_folds: fold_assignment,
+    )
+
+    with pytest.raises(error_type, match=match):
+        splitter.assign_folds(
+            df,
+            lon_col="lon",
+            lat_col="lat",
+            n_splits=2,
+            label_col="label",
+        )
+
+
 def test_assign_folds_keeps_each_grid_in_one_fold_and_balances_grid_counts() -> None:
     """Assign each grid atomically and balance fold grid counts."""
     df = pd.DataFrame(

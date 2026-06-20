@@ -31,11 +31,9 @@ if not logging.getLogger().handlers:
 
 TargetLevel = Literal["species", "genus", "family"]
 
-
 class TestDatasets(TypedDict):
     test_full: pd.DataFrame
     test_urban: pd.DataFrame
-
 
 class LoadedDataset(TypedDict):
     train: pd.DataFrame
@@ -77,13 +75,13 @@ TARGET_LEVEL_GENUS = GENUS_COLUMN      # 与 genus 列同名
 TARGET_LEVEL_FAMILY = FAMILY_COLUMN    # 与 family 列同名
 
 # 空间划分默认配置
-REGION_PATH = "sync/GISData/regions/ISO3166A2_4326.shp"  # 国家/地区边界文件路径
-REGION_COLUMN = "ISO_A2_EH"                              # 边界文件中的 ISO alpha-2 区域列
+REGION_PATH = "sync/GISData/Ecoregions2017.shp"  # 国家/地区边界文件路径
+REGION_COLUMN = "ECO_NAME"                              # 边界文件中的 ISO alpha-2 区域列
 DEFAULT_SPATIAL_GRID_SIZE = 10_000                       # 投影坐标网格边长，单位：米
 DEFAULT_SPATIAL_CRS = 3035                               # 空间划分使用的投影 CRS
-DEFAULT_SPATIAL_BUFFER_DISTANCE = 100                    # 测试/验证缓冲区距离，单位：米
+DEFAULT_SPATIAL_BUFFER_DISTANCE = 500                    # 测试/验证缓冲区距离，单位：米
 DEFAULT_TEST_SIZE = 0.2                                  # 初始测试集比例
-DEFAULT_VALIDATION_SIZE = 0.125                          # 初始训练侧验证集比例
+DEFAULT_VALIDATION_SIZE = 0.25                          # 初始训练侧验证集比例
 DEFAULT_TRAIN_FOLD_COUNT = 5                             # 训练集空间 fold 数量
 
 
@@ -241,21 +239,11 @@ def load_dataset(
             label_col=LABEL_COLUMN,
             random_state=random_state,
         )
-        if not isinstance(fold_assignment, pd.Series):
-            raise TypeError("Spatial fold assignment must be a pandas Series.")
-        if fold_assignment.name is not None:
-            raise ValueError("Spatial fold assignment Series must be unnamed.")
-        if not fold_assignment.index.is_unique:
-            raise ValueError("Spatial fold assignment index must be unique.")
-        if fold_assignment.empty:
-            raise ValueError("Spatial fold assignment must not be empty.")
         outside_index = fold_assignment.index.difference(train_df.index)
         if not outside_index.empty:
             raise ValueError(
                 "Spatial fold assignment index contains rows outside training data."
             )
-        if fold_assignment.isna().any():
-            raise ValueError("Spatial fold assignment contains missing values.")
         if fold_assignment.nunique() != train_fold_count:
             raise ValueError(
                 "Spatial fold assignment must contain exactly "

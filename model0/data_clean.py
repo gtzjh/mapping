@@ -54,6 +54,11 @@ TARGET_LEVEL_FAMILY = FAMILY_COLUMN
 
 # 负样本统一标签
 BACKGROUND_LABEL = "background"
+ECOREGION_SUMMARY_SPECIES = (
+    "Juniperus oxycedrus",
+    "Olea europaea",
+    "Parietaria judaica",
+)
 
 
 def _matches_year_suffix(parquet_file: Path, year: list[int] | tuple[int, ...]) -> bool:
@@ -358,3 +363,92 @@ def data_clean(
     )
 
     return sampled_dataset.drop(columns=[LABEL_COLUMN])
+
+
+'''
+def summarize_ecoregion_counts(
+    dataset: pd.DataFrame,
+    *,
+    ecoregion_col: str = ECO_NAME_COLUMN,
+) -> pd.DataFrame:
+    """统计每个生态区名称对应的记录数。"""
+
+    return (
+        dataset[ecoregion_col]
+        .value_counts(dropna=False)
+        .rename_axis(ecoregion_col)
+        .reset_index(name="n_records")
+    )
+
+
+def summarize_species_counts_by_ecoregion(
+    dataset: pd.DataFrame,
+    *,
+    species_names: tuple[str, ...] = ECOREGION_SUMMARY_SPECIES,
+    ecoregion_col: str = ECO_NAME_COLUMN,
+    species_col: str = SPECIES_COLUMN,
+) -> pd.DataFrame:
+    """统计每个生态区内指定物种的记录数。"""
+
+    ecoregion_counts = summarize_ecoregion_counts(
+        dataset,
+        ecoregion_col=ecoregion_col,
+    )
+    ecoregion_order = ecoregion_counts[ecoregion_col]
+
+    target_records = dataset.loc[
+        dataset[species_col].isin(species_names),
+        [ecoregion_col, species_col],
+    ]
+    species_counts = (
+        target_records.groupby([ecoregion_col, species_col], dropna=False)
+        .size()
+        .unstack(fill_value=0)
+    )
+
+    species_counts = species_counts.reindex(
+        index=ecoregion_order,
+        columns=species_names,
+        fill_value=0,
+    )
+    return species_counts.reset_index()
+
+
+if __name__ == "__main__":
+    from taxon_config import load_target_taxon
+
+    TARGET_LEVEL: TargetLevel = "species"                 # 目标分类级别："species" / "genus" / "family"
+
+    # For data_clean
+    DATASET_PATH = Path("sync/step7_after_GEE/")  # 训练数据目录，需包含 parquet 文件
+    YEAR = (2024,)                                # 年份筛选，None 表示不限制
+    CONTINENT = ("Europe",)                       # 大洲筛选，None 表示不限制
+    NEGATIVE_SAMPLE_RATIO = 3                     # 不同属负样本被下采样到正样本的多少倍
+    BOUNDING_BOX: dict[str, float | None] = {     # 经纬度边界框筛选，None 表示不限制该方向
+        "lon_min": -10.000,
+        "lon_max": 50.000,
+        "lat_min": 35.0000,
+        "lat_max": 70.000,
+    }
+
+    target_taxa = load_target_taxon(TARGET_LEVEL)
+
+    # 加载清洗后的数据
+    cleaned_dataset = data_clean(
+        dataset_path=DATASET_PATH,
+        year=YEAR,
+        continent=CONTINENT,
+        bounding_box=BOUNDING_BOX,
+        target_level=TARGET_LEVEL,
+        target_taxon=target_taxa,
+        negative_sample_ratio=NEGATIVE_SAMPLE_RATIO,
+    )
+
+    # 汇总统计每个 ECO_NAME 类别分别包含多少记录
+    ecoregion_counts = summarize_ecoregion_counts(cleaned_dataset)
+    print(ecoregion_counts.to_string(index=False))
+
+    # 汇总统计每个 ECO_NAME 类别中目标物种分别包含多少记录
+    species_ecoregion_counts = summarize_species_counts_by_ecoregion(cleaned_dataset)
+    print(species_ecoregion_counts.to_string(index=False))
+'''

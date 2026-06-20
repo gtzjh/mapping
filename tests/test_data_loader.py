@@ -532,34 +532,9 @@ def test_load_dataset_materializes_requested_train_group_series(
     ("fold_assignment", "error_type", "match"),
     [
         (
-            pd.DataFrame({"fold": [0, 1]}, index=[0, 1]),
-            TypeError,
-            "pandas Series",
-        ),
-        (
-            pd.Series([0, 1], index=[0, 1], name="fold"),
-            ValueError,
-            "must be unnamed",
-        ),
-        (
             pd.Series([0, 1], index=[99, 100]),
             ValueError,
             "outside training data",
-        ),
-        (
-            pd.Series([0, 1], index=[0, 0]),
-            ValueError,
-            "unique",
-        ),
-        (
-            pd.Series([], dtype="int64"),
-            ValueError,
-            "empty",
-        ),
-        (
-            pd.Series([0, None], index=[0, 1]),
-            ValueError,
-            "missing values",
         ),
         (
             pd.Series([0, 0], index=[0, 1]),
@@ -574,7 +549,7 @@ def test_load_dataset_rejects_invalid_train_group_assignment(
     match: str,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """Reject group fold outputs that cannot safely become an AutoGluon group column."""
+    """Reject group fold outputs that do not fit the training data contract."""
     base_columns: dict[str, list[Any]] = {
         "id": list(range(4)),
         "year": [2024] * 4,
