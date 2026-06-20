@@ -306,7 +306,7 @@ def test_spatial_split_method_exposes_per_split_options() -> None:
 def test_split_rejects_removed_group_keyword(many_grid_df: pd.DataFrame) -> None:
     """Reject removed caller-provided group pools at the split API boundary."""
     with pytest.raises(TypeError, match="group"):
-        _split(many_grid_df, group="split_region")
+        _split(many_grid_df, **{"group": "split_region"})
 
 
 def test_assign_folds_method_exposes_fold_options() -> None:

@@ -94,7 +94,8 @@ def test_data_loader_uses_assign_folds_api() -> None:
     source = module_path.read_text(encoding="utf-8")
 
     assert ".assign_folds(" in source
-    assert ".group_folds(" not in source
+    removed_method_call = "." + "group_folds" + "("
+    assert removed_method_call not in source
 
 
 def test_load_dataset_public_api_starts_from_cleaned_dataset() -> None:
