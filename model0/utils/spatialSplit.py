@@ -6,7 +6,7 @@ import math
 import warnings
 from collections.abc import Sequence
 from pathlib import Path
-from typing import Annotated, Any, Self, cast
+from typing import Annotated, Any, Self
 
 import duckdb
 import numpy as np
@@ -50,12 +50,21 @@ _COORDINATE_BOUNDS = (
 
 
 class _SpatialSplitterConfig(BaseModel):
-    """Validated reusable grid configuration for spatial splitting."""
+    """Validated reusable grid and optional region configuration."""
 
     model_config = ConfigDict(strict=True)
 
     grid_size: float = Field(gt=0, allow_inf_nan=False)
     crs: Annotated[int, Field(ge=1)] | None = None
+    region_path: FilePath | None = Field(default=None, strict=False)
+    region_col: str | None = Field(default=None, pattern=r"\S")
+
+    @model_validator(mode="after")
+    def _validate_region_contract(self) -> Self:
+        """Require region path and attribute name as a pair."""
+        if (self.region_path is None) != (self.region_col is None):
+            raise ValueError("region_path and region_col must be provided together.")
+        return self
 
 
 class _SpatialSplitConfig(BaseModel):
@@ -66,7 +75,6 @@ class _SpatialSplitConfig(BaseModel):
     df: InstanceOf[pd.DataFrame]
     lon_col: str = Field(pattern=r"\S")
     lat_col: str = Field(pattern=r"\S")
-    group: str | None = Field(default=None, pattern=r"\S")
     buffer_distance: float | None = Field(
         default=None,
         gt=0,
@@ -84,6 +92,8 @@ class _SpatialSplitConfig(BaseModel):
     label_col: str | None = Field(default=None, pattern=r"\S")
     keep_grid_id: bool = False
     drop_na_coords: bool = True
+    region_path: FilePath | None = Field(default=None, strict=False)
+    region_col: str | None = Field(default=None, pattern=r"\S")
     warn_singleton_groups: bool = True
 
     @model_validator(mode="after")
@@ -93,8 +103,6 @@ class _SpatialSplitConfig(BaseModel):
             raise ValueError("lon_col and lat_col must refer to different columns.")
 
         required_columns = [self.lon_col, self.lat_col]
-        if self.group is not None:
-            required_columns.append(self.group)
         if self.label_col is not None:
             required_columns.append(self.label_col)
         required = pd.Index(required_columns)
@@ -133,13 +141,6 @@ class _SpatialSplitConfig(BaseModel):
                 "coordinates."
             )
         checked_rows = rows_kept_for_label & ~missing_coords
-        if self.group is not None:
-            missing_group = self.df[self.group].isna() & checked_rows
-            if missing_group.any():
-                raise ValueError(
-                    f"Found {int(missing_group.sum())} rows with missing group "
-                    f"values in {self.group!r}."
-                )
         for attr, label, lower, upper in _COORDINATE_BOUNDS:
             column = getattr(self, attr)
             values = pd.to_numeric(self.df[column], errors="coerce")
@@ -171,11 +172,6 @@ class _SpatialFoldConfig(BaseModel):
     drop_na_coords: bool = True
     region_path: FilePath | None = Field(default=None, strict=False)
     region_col: str | None = Field(default=None, pattern=r"\S")
-    region_simplify_tolerance: float | None = Field(
-        default=None,
-        ge=0,
-        allow_inf_nan=False,
-    )
     grid_size: float = Field(gt=0, allow_inf_nan=False)
     crs: Annotated[int, Field(ge=1)] | None = None
     x_origin: float = Field(allow_inf_nan=False)
@@ -238,10 +234,23 @@ class _SpatialFoldConfig(BaseModel):
 class SpatialSplitter:
     """Split lon/lat samples by a reusable spatial grid definition."""
 
-    def __init__(self, grid_size: float, crs: int | None = None) -> None:
-        config = _SpatialSplitterConfig(grid_size=grid_size, crs=crs)
+    def __init__(
+        self,
+        grid_size: float,
+        crs: int | None = None,
+        region_path: str | Path | None = None,
+        region_col: str | None = None,
+    ) -> None:
+        config = _SpatialSplitterConfig(
+            grid_size=grid_size,
+            crs=crs,
+            region_path=region_path,
+            region_col=region_col,
+        )
         self.grid_size = config.grid_size
         self.crs = config.crs
+        self.region_path = config.region_path
+        self.region_col = config.region_col
         self.x_origin = _LON_ORIGIN if self.crs is None else 0.0
         self.y_origin = _LAT_ORIGIN if self.crs is None else 0.0
 
@@ -251,7 +260,6 @@ class SpatialSplitter:
         lon_col: str,
         lat_col: str,
         *,
-        group: str | None = None,
         test_size: int | float = 0.2,
         random_state: int = 42,
         label_col: str | None = None,
@@ -264,7 +272,6 @@ class SpatialSplitter:
             df=df,
             lon_col=lon_col,
             lat_col=lat_col,
-            group=group,
             grid_size=self.grid_size,
             crs=self.crs,
             x_origin=self.x_origin,
@@ -275,13 +282,15 @@ class SpatialSplitter:
             keep_grid_id=keep_grid_id,
             drop_na_coords=drop_na_coords,
             buffer_distance=buffer_distance,
+            region_path=self.region_path,
+            region_col=self.region_col,
         )
         data = _prepare_input_dataframe(config.df, config)
         data = _generate_grid(data, config)
         train_ids, test_ids = _split_by_group_pool(data, config)
         return _finalize_output(data, train_ids, test_ids, config)
 
-    def group_folds(
+    def assign_folds(
         self,
         df: Any,
         lon_col: str,
@@ -291,9 +300,6 @@ class SpatialSplitter:
         *,
         random_state: int = 42,
         drop_na_coords: bool = True,
-        region_path: str | Path | None = None,
-        region_col: str | None = None,
-        region_simplify_tolerance: float | None = None,
     ) -> Any:
         """Return row-indexed spatial fold assignments by reusable grids."""
         config = _SpatialFoldConfig(
@@ -304,9 +310,8 @@ class SpatialSplitter:
             label_col=label_col,
             random_state=random_state,
             drop_na_coords=drop_na_coords,
-            region_path=cast(Path | None, region_path),
-            region_col=region_col,
-            region_simplify_tolerance=region_simplify_tolerance,
+            region_path=self.region_path,
+            region_col=self.region_col,
             grid_size=self.grid_size,
             crs=self.crs,
             x_origin=self.x_origin,
@@ -602,8 +607,6 @@ def _assign_region_by_grid_centroid_duckdb(
         con.register("grid_centers", grid_table)
         region_geometry = _region_geometry_expression(geom_col, config)
         sql_params: list[Any] = [source_crs, target_crs]
-        if config.region_simplify_tolerance is not None:
-            sql_params.append(config.region_simplify_tolerance)
         sql_params.append(path)
         sql = f"""
             WITH
@@ -674,10 +677,7 @@ def _assign_region_by_grid_centroid_duckdb(
 
 def _region_geometry_expression(geom_col: str, config: Any) -> str:
     """Return the DuckDB expression used for comparable region geometries."""
-    transformed = f"ST_Transform({_quote_ident(geom_col)}, ?, ?, true)"
-    if config.region_simplify_tolerance is None:
-        return transformed
-    return f"ST_SimplifyPreserveTopology({transformed}, ?)"
+    return f"ST_Transform({_quote_ident(geom_col)}, ?, ?, true)"
 
 
 def _quote_ident(name: str) -> str:
@@ -719,17 +719,12 @@ def _split_by_group_pool(
     data: Any,
     config: _SpatialSplitConfig,
 ) -> tuple[list[Any], list[Any]]:
-    """Split internal row IDs by spatial grid inside global or column groups."""
+    """Split internal row IDs by spatial grid in one global pool."""
     rng = np.random.default_rng(config.random_state)
     train_ids: list[Any] = []
     test_ids: list[Any] = []
 
-    if config.group is None:
-        pools = [(None, data)]
-    else:
-        pools = list(
-            data.groupby(config.group, sort=True, dropna=False, observed=True)
-        )
+    pools = [(None, data)]
 
     for pool_value, pool_data in pools:
         n_pool_groups = int(pool_data[_GROUP_COL].nunique())
