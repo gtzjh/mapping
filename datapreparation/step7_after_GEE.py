@@ -3,13 +3,13 @@
   将 GEE 特征与 step5_format 样点按 id 连接，并补充 continent、URBAN 字段，
   最终按 year 输出 Step7 parquet。
 流程：
-  1. 读取 sync/GEE/*.parquet，按全列质量过滤、LAND/EVI 筛选规则生成每年需要的 GEE 特征。
+  1. 读取 sync/step6/results/*.parquet，按全列质量过滤、LAND/EVI 筛选规则生成每年需要的 GEE 特征。
   2. 读取 sync/step5_format/*.parquet 与 sync/ISO_3166-1_alpha-2.csv，按 YEAR_LIST 指定年份生成包含 datasetKey 的窄表。
   3. 每年只用 id、decimalLongitude、decimalLatitude 做 URBAN 空间标注。
   4. 按 id 连接 GBIF、GEE 特征和 URBAN 标注结果，直接写出 sync/step7_after_GEE/global_<year>.parquet。
   5. 仅处理 YEAR_LIST 指定年份；若某年 GBIF 为空或 GEE 匹配后为空，则记录 WARNING 并跳过。
 输入目录与命名：
-  1. sync/GEE/*.parquet
+  1. sync/step6/results/*.parquet
   2. sync/step5_format/*.parquet
   3. sync/ISO_3166-1_alpha-2.csv
   4. sync/GISData/UrbanBoundary/GUB_Global_2020.shp
@@ -33,7 +33,7 @@ import duckdb
 # 项目根目录；用于拼接默认输入输出路径。
 PROJECT_ROOT = (Path(__file__).resolve().parent.parent)
 # GEE parquet 输入目录；默认读取目录内所有匹配文件。
-GEE_INPUT_DIR = (PROJECT_ROOT / "sync" / "GEE")
+GEE_INPUT_DIR = (PROJECT_ROOT / "sync" / "step6" / "results")
 # step5_format parquet 输入目录。
 GBIF_INPUT_DIR = PROJECT_ROOT / "sync" / "step5_format"
 # ISO 国家码到大洲的映射表；需包含 Code、Continent 列，Code 中的 "NA" 表示 Namibia。

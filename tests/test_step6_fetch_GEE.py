@@ -8,6 +8,16 @@ import pytest
 from datapreparation import step6_fetch_GEE as step6
 
 
+def test_step6_default_paths_use_sync_step_layout() -> None:
+    assert step6.INPUT_DIR == step6.PROJECT_ROOT / "sync" / "step5_format"
+    assert step6.LOG_PATH == step6.PROJECT_ROOT / "sync" / "step6" / "step6.log"
+    assert (
+        step6.PROGRESS_PATH
+        == step6.PROJECT_ROOT / "sync" / "step6" / "step6_progress.csv"
+    )
+    assert step6.DRIVE_FOLDER == "gee_step6"
+
+
 def test_load_parquet_points_from_directory_reads_matching_three_columns_sorted(
     tmp_path: Path,
 ) -> None:

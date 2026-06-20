@@ -1,7 +1,7 @@
 import json
 from pathlib import Path
 
-import datapreparation.step9_tag_ecoregion3 as step9_module
+import datapreparation.step9_tag_ecoregion as step9_module
 import pandas as pd
 import pyarrow as pa
 import pyarrow.parquet as pq
@@ -9,8 +9,8 @@ import pytest
 from shapely.geometry import Point
 
 
-MODULE_NAME = "datapreparation.step9_tag_ecoregion3"
-MODULE_PATH = Path(__file__).resolve().parents[1] / "datapreparation" / "step9_tag_ecoregion3.py"
+MODULE_NAME = "datapreparation.step9_tag_ecoregion"
+MODULE_PATH = Path(__file__).resolve().parents[1] / "datapreparation" / "step9_tag_ecoregion.py"
 
 
 @pytest.fixture

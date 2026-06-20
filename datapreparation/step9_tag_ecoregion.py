@@ -8,13 +8,11 @@
   4. 过滤缺失或越界坐标，再用 Shapely within 判断点是否位于生态区内。
   5. 有命中的生态区写入临时 <safe_ECO_NAME>.parquet，空结果不保留文件。
   6. 临时文件全部完成后，用 pandas 汇总去重并关联 BIOME_NAME、REALM。
-参考文档：
-  docs/superpowers/specs/2026-06-18-step9-ecoregion3-global-summary-design.md。
 输入目录与命名：
   sync/step5_format/global_<year>.parquet，年份由 TARGET_YEARS 指定。
 输出目录与命名：
-  临时文件 sync/step9_tag_ecoregion3/.tmp/<year>/<safe_ECO_NAME>.parquet；
-  最终文件 sync/step9_tag_ecoregion3/global_<year>.parquet。
+  临时文件 sync/step9_tag_ecoregion/.tmp/<year>/<safe_ECO_NAME>.parquet；
+  最终文件 sync/step9_tag_ecoregion/global_<year>.parquet。
 可配置参数：
   输入/输出路径、生态区文件路径、TARGET_YEARS、年度输入和最终输出文件名模板。
 重要说明：
@@ -45,7 +43,7 @@ PROJECT_ROOT = Path(__file__).resolve().parent.parent
 # Directory containing yearly GBIF parquet files named by INPUT_FILE_TEMPLATE.
 INPUT_DIR = PROJECT_ROOT / "sync" / "step5_format"
 # Directory where per-year ecoregion parquet folders are recreated.
-OUTPUT_DIR = PROJECT_ROOT / "sync" / "step9_tag_ecoregion3"
+OUTPUT_DIR = PROJECT_ROOT / "sync" / "step9_tag_ecoregion"
 # Directory root where temporary per-ecoregion parquet files are kept by year.
 TEMP_OUTPUT_DIR = OUTPUT_DIR / ".tmp"
 # Source Ecoregions2017 file; must contain ECO_NAME geometries.

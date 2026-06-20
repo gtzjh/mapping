@@ -1,5 +1,63 @@
 # Step6 GEEcrawler 设计说明
 
+# 2026.6.20 15:10 改动
+
+本次改动整理 Step6 本地输入、日志和下游结果目录，让 `sync/step6/` 成为 Step6 在本地
+pipeline 中的统一工作区。Google Drive 导出目录保持 `gee_step6` 不变，仍由
+`GEEcrawler` 提交 CSV task；本地 parquet 结果目录只表示 Drive 导出经过外部同步或转换后
+供 Step7 使用的结果区。
+
+## 目的
+
+- Step6 点位输入从旧的 `data/GBIF_format/*.parquet` 改为
+  `sync/step5_format/*.parquet`，与当前 Step5 输出位置一致。
+- Step6 本地日志和断点进度从 `sync/.logs/step6.log`、
+  `sync/.logs/step6_progress.csv` 迁移到 `sync/step6/step6.log`、
+  `sync/step6/step6_progress.csv`。
+- 现有 `sync/GEE/*.parquet` 迁移到 `sync/step6/results/*.parquet`，并让 Step7 从新目录
+  读取 GEE 特征。
+- 不修改 Google Drive 中的 `DRIVE_FOLDER = "gee_step6"`，避免影响已有 GEE 导出任务和
+  Drive 端人工操作习惯。
+
+## API 与路径契约变化
+
+- `datapreparation/step6_fetch_GEE.py` 的项目级常量需要更新：
+  - `INPUT_DIR = PROJECT_ROOT / "sync" / "step5_format"`
+  - `LOG_PATH = PROJECT_ROOT / "sync" / "step6" / "step6.log"`
+  - `PROGRESS_PATH = PROJECT_ROOT / "sync" / "step6" / "step6_progress.csv"`
+  - `DRIVE_FOLDER` 保持 `"gee_step6"`。
+- `datapreparation.gee.GEEcrawler` 的公共构造器和 `run()` API 不变；通用包仍不读取本地
+  parquet，也不直接写本地 GEE 结果 parquet。
+- `datapreparation/step7_after_GEE.py` 的 `GEE_INPUT_DIR` 需要改为
+  `PROJECT_ROOT / "sync" / "step6" / "results"`。
+- 现有本地数据需要按新路径移动：
+  - `sync/GEE/` -> `sync/step6/results/`
+  - `sync/.logs/step6.log` -> `sync/step6/step6.log`
+  - `sync/.logs/step6_progress.csv` -> `sync/step6/step6_progress.csv`
+  - 迁移后若 `sync/.logs/` 为空，可删除空目录；若仍有其他文件则保留。
+
+## 测试与验证
+
+- 需要更新或补充 Step6 入口测试，确认默认输入路径、日志路径和 progress 路径指向新的
+  `sync` 结构。
+- 需要更新 Step7 相关测试或断言，确认 GEE parquet 输入目录使用 `sync/step6/results`。
+- 相关验证至少运行：
+  - `conda run -n mapping2 python -m pytest tests/test_step6_fetch_GEE.py tests/test_step6_config_schema.py tests/test_step7_after_GEE.py`
+  - `conda run -n mapping2 python -m ruff check datapreparation/step6_fetch_GEE.py datapreparation/step7_after_GEE.py`
+- 本次路径整理不要求长时间真实 GEE execution；只有用户另行确认时才运行
+  `conda run -n mapping2 python datapreparation/step6_fetch_GEE.py`。
+
+## 与旧设计的差异
+
+- 旧设计把 Step6 项目入口输入描述为 `data/GBIF_format/*.parquet`，但当前数据已经迁移到
+  `sync/step5_format/*.parquet`；新设计以 Step5 的同步输出作为 Step6 输入。
+- 旧的本地 Step6 日志和 progress 放在 `data/.logs/` 或历史实际使用的 `sync/.logs/`；
+  新设计将 Step6 专属运行文件收敛到 `sync/step6/`。
+- 旧的下游 GEE parquet 结果目录为 `sync/GEE/`；新设计改为 `sync/step6/results/`，让
+  Step6 相关本地结果不再散落在 `sync` 根目录。
+- Drive 导出目录和 `GEEcrawler` 公共 API 不变，因此本次改动主要是项目层默认路径、
+  Step7 输入路径、文档和现有本地文件布局的调整。
+
 ## 1. 目标
 
 Step6 使用 Google Earth Engine 对点位进行环境变量采样。通用爬取逻辑集中在
@@ -39,7 +97,7 @@ Step6 使用 Google Earth Engine 对点位进行环境变量采样。通用爬�
 `datapreparation.gee` 不负责：
 
 - 读取 parquet、CSV、数据库或其他本地输入文件。
-- 发现 `data/GBIF_format` 目录。
+- 发现 `sync/step5_format` 目录。
 - 选择 Earth Engine 数据集。
 - 定义 source registry。
 - 推断或校验 `ee.Image` band schema。
@@ -50,7 +108,7 @@ Step6 使用 Google Earth Engine 对点位进行环境变量采样。通用爬�
 `step6_fetch_GEE.py` 是项目入口脚本，负责：
 
 - 维护用户可改模块级常量。
-- 从 `data/GBIF_format` 目录读取 parquet 点位输入。
+- 从 `sync/step5_format` 目录读取 parquet 点位输入。
 - 只读取用户指定的 3 个点位列。
 - 将 `id` 列设为 `input_df` 的命名 index。
 - 将项目级年份参数绑定到 `build_step6_image()`。
@@ -118,8 +176,8 @@ class GEEcrawler:
         sample_scale: int = 10,
         max_pixels_per_region: int | None = None,
         drive_folder: str = "gee_step6",
-        progress_log_path: Path | str = Path("data/.logs/step6_progress.csv"),
-        log_path: Path | str = Path("data/.logs/step6.log"),
+        progress_log_path: Path | str = Path("sync/step6/step6_progress.csv"),
+        log_path: Path | str = Path("sync/step6/step6.log"),
         gee_proxy: str | None = None,
     ) -> None:
         ...
@@ -580,7 +638,7 @@ operation 查询可能因为网络、服务端或认证边界出现临时错误�
 ```python
 from functools import partial
 
-INPUT_DIR = PROJECT_ROOT / "data" / "GBIF_format"
+INPUT_DIR = PROJECT_ROOT / "sync" / "step5_format"
 PARQUET_FILE_PATTERN = "*.parquet"
 INDEX_COLUMN = "id"
 LATITUDE_COLUMN = "decimalLatitude"
@@ -598,8 +656,8 @@ DRIVE_FOLDER = "gee_step6"
 GEE_PROJECT = "mygee-459107"
 GEE_PROXY = "http://localhost:7890"
 
-LOG_PATH = PROJECT_ROOT / "data" / ".logs" / "step6.log"
-PROGRESS_PATH = PROJECT_ROOT / "data" / ".logs" / "step6_progress.csv"
+LOG_PATH = PROJECT_ROOT / "sync" / "step6" / "step6.log"
+PROGRESS_PATH = PROJECT_ROOT / "sync" / "step6" / "step6_progress.csv"
 ```
 
 `main()` 的结构：
@@ -684,7 +742,9 @@ conda run -n mapping python -m pytest tests/test_step6_config_schema.py tests/te
 - `from datapreparation.gee import GEEcrawler` 可用。
 - `GEEcrawler` 构造器接收 `input_df`，不接收 `input_path` 或 `parquet_file_pattern`。
 - `datapreparation.gee` 不读取 parquet 文件或目录。
-- `step6_fetch_GEE.py` 的私有 helper 负责读取 `data/GBIF_format/*.parquet`。
+- `step6_fetch_GEE.py` 的私有 helper 负责读取 `sync/step5_format/*.parquet`。
+- `sync/step6/results/*.parquet` 是外部同步或转换后的本地 GEE 结果目录，供 Step7
+  读取；它不是 `GEEcrawler` 直接写出的 parquet 目录。
 - `GEEcrawler` 只把命名 index ID 字段和用户指定的 2 个清洗后坐标字段传给 GEE。
 - 传给 GEE 的 3 个点位字段保留 `input_df.index.name` 和用户原始坐标列名。
 - Drive CSV 导出不传 `selectors`。

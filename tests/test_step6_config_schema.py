@@ -110,6 +110,19 @@ def test_run_config_validates_external_image_builder(
         _build_config(tmp_path, image_builder="not-callable")
 
 
+def test_geecrawler_default_log_paths_use_sync_step_layout() -> None:
+    crawler = GEEcrawler(
+        image_builder=dummy_image_builder,
+        input_df=_input_df(),
+        gee_project="mapping-ee-project",
+    )
+
+    config = crawler._build_run_config(max_concurrent_tasks=1, tile_scale=4)
+
+    assert config.progress_log_path == Path("sync/step6/step6_progress.csv")
+    assert config.log_path == Path("sync/step6/step6.log")
+
+
 def test_partition_version_uses_partition_settings_only(
     tmp_path: Path,
 ) -> None:

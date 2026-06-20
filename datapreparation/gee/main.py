@@ -70,9 +70,9 @@ class GEEcrawler:
         drive_folder: Google Drive folder for exported tables. Defaults to
             ``"gee_step6"``.
         progress_log_path: Path to the resumable progress CSV. Defaults to
-            ``data/.logs/step6_progress.csv``.
+            ``sync/step6/step6_progress.csv``.
         log_path: Path to the scheduler log file. Defaults to
-            ``data/.logs/step6.log``.
+            ``sync/step6/step6.log``.
         gee_proxy: Optional HTTP(S) proxy used before Earth Engine
             initialization. Defaults to ``None``.
 
@@ -97,8 +97,8 @@ class GEEcrawler:
         sample_scale: int = 10,
         max_pixels_per_region: int | None = None,
         drive_folder: str = "gee_step6",
-        progress_log_path: Path | str = Path("data/.logs/step6_progress.csv"),
-        log_path: Path | str = Path("data/.logs/step6.log"),
+        progress_log_path: Path | str = Path("sync/step6/step6_progress.csv"),
+        log_path: Path | str = Path("sync/step6/step6.log"),
         gee_proxy: str | None = None,
     ) -> None:
         columns = ColumnConfig(
