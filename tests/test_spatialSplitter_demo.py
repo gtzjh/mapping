@@ -38,6 +38,8 @@ def main() -> None:
     splitter = SpatialSplitter(
         grid_size=GRID_SIZE_METERS,
         crs=GRID_CRS_WKID,
+        region_path=REGION_PATH,
+        region_col=REGION_COLUMN,
     )
     train_df, test_df = splitter.split(
         points,
@@ -49,18 +51,16 @@ def main() -> None:
         buffer_distance=BUFFER_DISTANCE_METERS,
     )
 
-    fold_assignment = splitter.group_folds(
+    fold_assignment = splitter.assign_folds(
         train_df,
         lon_col=LONGITUDE_COLUMN,
         lat_col=LATITUDE_COLUMN,
         n_splits=TRAIN_FOLD_COUNT,
         label_col=LABEL_COLUMN,
         random_state=RANDOM_STATE,
-        region_path=REGION_PATH,
-        region_col=REGION_COLUMN,
     )
 
-    train_df = train_df.assign(spatial_fold=fold_assignment)
+    train_df = train_df.loc[fold_assignment.index].assign(spatial_fold=fold_assignment)
     train_df = train_df.assign(
         split=train_df["spatial_fold"].map(lambda fold: f"fold_{fold}")
     ).drop(columns=["spatial_fold"])

@@ -89,6 +89,14 @@ def test_data_loader_imports_spatial_splitter_directly_from_utils() -> None:
     assert wrapper_functions == []
 
 
+def test_data_loader_uses_assign_folds_api() -> None:
+    module_path = MODEL0_DIR / "data_loader.py"
+    source = module_path.read_text(encoding="utf-8")
+
+    assert ".assign_folds(" in source
+    assert ".group_folds(" not in source
+
+
 def test_load_dataset_public_api_starts_from_cleaned_dataset() -> None:
     signature = inspect.signature(data_loader.load_dataset)
     docstring = inspect.getdoc(data_loader.load_dataset) or ""
