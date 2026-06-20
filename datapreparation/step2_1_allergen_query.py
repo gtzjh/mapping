@@ -1,6 +1,24 @@
-"""从 www.allergen.org 网站爬取每一种植物的致敏蛋白的数据
-
-需要使用隧道代理才不容易出错
+"""
+用途：
+  从 www.allergen.org 查询候选植物物种的致敏蛋白记录。
+流程：
+  1. 读取 sync/step1_3_combine_species/candidate_species.parquet 中的 species 列。
+  2. 跳过进度文件中已经完成的物种。
+  3. 并行请求 Allergen.org 搜索页和详情页，解析致敏蛋白字段。
+  4. 增量写入 allergen_data.csv，并在成功处理物种后记录进度。
+  5. 运行结束后按 allergen_name 去重。
+参考文档：
+  Allergen.org search.php 与 viewallergen.php 页面结构。
+输入目录与命名：
+  sync/step1_3_combine_species/candidate_species.parquet。
+输出目录与命名：
+  sync/step2_1_allergen_query/allergen_data.csv；
+  sync/step2_1_allergen_query/step2_1_allergen_query_progress.csv；
+  日志写入 sync/.logs/step2_1_allergen_query.log。
+需配置参数：
+  MAX_WORKERS、USE_PROXY、CANDIDATE_SPECIES_PATH、ALLERGEN_OUTPUT_PATH。
+重要说明：
+  使用隧道代理更稳定；进度文件用于断点续传。
 """
 
 import logging
@@ -26,12 +44,14 @@ from utils.Proxy import get_proxies
 PROJECT_ROOT = Path(__file__).resolve().parent.parent
 DATA_DIR = PROJECT_ROOT / "sync"
 LOG_DIR = PROJECT_ROOT / "sync" / ".logs"
-CANDIDATE_SPECIES_PATH = DATA_DIR / "candidate_species.parquet"
+OUTPUT_DIR = DATA_DIR / "step2_1_allergen_query"
+CANDIDATE_SPECIES_PATH = DATA_DIR / "step1_3_combine_species" / "candidate_species.parquet"
+ALLERGEN_OUTPUT_PATH = OUTPUT_DIR / "allergen_data.csv"
 
 MAX_WORKERS = 350  # 最大并行线程数量
 UA = UserAgent()   # 随机User-Agent
 USE_PROXY = True   # 是否使用代理
-PROGRESS_FILE = LOG_DIR / "step2_1_allergen_query_progress.csv"
+PROGRESS_FILE = OUTPUT_DIR / "step2_1_allergen_query_progress.csv"
 
 # 存储数据的dict
 DATA_DICT = dict({
@@ -52,6 +72,7 @@ DATA_DICT = dict({
 # =================================================================================================
 # 创建logger
 LOG_DIR.mkdir(parents=True, exist_ok=True)
+OUTPUT_DIR.mkdir(parents=True, exist_ok=True)
 logger = logging.getLogger(__name__)
 logger.setLevel(logging.INFO)
 
@@ -290,7 +311,7 @@ def record_species_progress(species_name: str, progress_file: str, lock: threadi
 
 if __name__ == "__main__":
     # CSV输出文件路径
-    output_file = DATA_DIR / "allergen_data.csv"
+    output_file = ALLERGEN_OUTPUT_PATH
     logger.info(f"Output file: {output_file}")
 
     # 定义CSV文件的header

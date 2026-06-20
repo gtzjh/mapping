@@ -92,7 +92,7 @@ def write_ecoregion_file(
 def test_join_ecoregion_columns_scans_global_files_and_ignores_tmp(
     tmp_path: Path,
 ) -> None:
-    ecoregion_dir = tmp_path / "step9_tagged_ecoregion"
+    ecoregion_dir = tmp_path / "step9_tag_ecoregion3"
     write_ecoregion_file(
         ecoregion_dir / "global_2024.parquet",
         [
@@ -128,7 +128,7 @@ def test_join_ecoregion_columns_scans_global_files_and_ignores_tmp(
 def test_join_ecoregion_columns_keeps_first_duplicate_id_by_sorted_file(
     tmp_path: Path,
 ) -> None:
-    ecoregion_dir = tmp_path / "step9_tagged_ecoregion"
+    ecoregion_dir = tmp_path / "step9_tag_ecoregion3"
     write_ecoregion_file(
         ecoregion_dir / "global_2023.parquet",
         [
@@ -164,7 +164,7 @@ def test_join_ecoregion_columns_keeps_first_duplicate_id_by_sorted_file(
 def test_join_ecoregion_columns_filters_parquet_files_by_year(
     tmp_path: Path,
 ) -> None:
-    ecoregion_dir = tmp_path / "step9_tagged_ecoregion"
+    ecoregion_dir = tmp_path / "step9_tag_ecoregion3"
     write_ecoregion_file(
         ecoregion_dir / "global_2023.parquet",
         [{"id": "target"}],
@@ -192,6 +192,19 @@ def test_join_ecoregion_columns_filters_parquet_files_by_year(
     assert joined[ECO_NAME_COLUMN].tolist() == ["eco-2024"]
     assert joined[BIOME_NAME_COLUMN].tolist() == ["biome-2024"]
     assert joined[REALM_COLUMN].tolist() == ["realm-2024"]
+
+
+def test_join_ecoregion_columns_reports_missing_ecoregion_dir_with_year(
+    tmp_path: Path,
+) -> None:
+    sampled = pd.DataFrame({"value": [1]}, index=pd.Index(["target"], name="id"))
+
+    with pytest.raises(FileNotFoundError, match="No global_\\*.parquet files found"):
+        data_clean.join_ecoregion_columns(
+            sampled,
+            ecoregion_dir=tmp_path / "missing_step9_tag_ecoregion3",
+            year=(2024,),
+        )
 
 
 def test_read_parquet_files_filters_year_during_read(tmp_path: Path) -> None:
@@ -261,7 +274,7 @@ def test_data_clean_filters_year_continent_and_bounding_box(
 ) -> None:
     dataset_path = tmp_path / "dataset.parquet"
     raw_dataset.reset_index().to_parquet(dataset_path)
-    ecoregion_dir = tmp_path / "step9_tagged_ecoregion"
+    ecoregion_dir = tmp_path / "step9_tag_ecoregion3"
     write_ecoregion_file(
         ecoregion_dir / "global_2024.parquet",
         [
@@ -305,7 +318,7 @@ def test_data_clean_downsamples_using_all_target_taxa_as_positive_pool(
 ) -> None:
     dataset_path = tmp_path / "dataset.parquet"
     raw_dataset.reset_index().to_parquet(dataset_path)
-    ecoregion_dir = tmp_path / "step9_tagged_ecoregion"
+    ecoregion_dir = tmp_path / "step9_tag_ecoregion3"
     write_ecoregion_file(
         ecoregion_dir / "global_2024.parquet",
         [
@@ -441,7 +454,7 @@ def test_data_clean_honors_explicit_random_state(
 ) -> None:
     dataset_path = tmp_path / "dataset.parquet"
     raw_dataset.reset_index().to_parquet(dataset_path)
-    ecoregion_dir = tmp_path / "step9_tagged_ecoregion"
+    ecoregion_dir = tmp_path / "step9_tag_ecoregion3"
     write_ecoregion_file(
         ecoregion_dir / "global_2024.parquet",
         [

@@ -1,4 +1,23 @@
-"""Phase 1: standardize pollination taxa and output genus-level CSV."""
+"""
+用途：
+  标准化 Pollination.xlsx 中的科/属名称，并将科级记录扩展到属级。
+流程：
+  1. 读取 sync/Pollination.xlsx 的 Family、Genus 工作表。
+  2. 调用 GBIF species/match 标准化输入名称。
+  3. 对 FAMILY 结果调用 childrenAll 扩展为 GENUS。
+  4. 按 gbif_key 去重后写出标准化属级 CSV。
+参考文档：
+  GBIF Species API: /species/match、/species/{key}/childrenAll。
+输入目录与命名：
+  sync/Pollination.xlsx。
+输出目录与命名：
+  sync/step1_1_standardize_taxon/expand_standardized_taxon.csv；
+  日志写入 sync/.logs/step1_1_standardize_taxon.log。
+需配置参数：
+  BASE_URL、INPUT_FILE、STANDARDIZED_OUTPUT。
+重要说明：
+  本步骤仅生成标准化和科到属扩展结果，供 step1_2_expand_species.py 读取。
+"""
 
 import csv
 import logging
@@ -16,13 +35,15 @@ from tenacity import RetryError, retry, stop_after_attempt, wait_fixed
 PROJECT_ROOT = Path(__file__).resolve().parent.parent
 INPUT_FILE = PROJECT_ROOT / "sync" / "Pollination.xlsx"
 LOG_DIR = PROJECT_ROOT / "sync" / ".logs"
-STANDARDIZED_OUTPUT = PROJECT_ROOT / "sync" /".cache" / "expand_standardized_taxon.csv"
+OUTPUT_DIR = PROJECT_ROOT / "sync" / "step1_1_standardize_taxon"
+STANDARDIZED_OUTPUT = OUTPUT_DIR / "expand_standardized_taxon.csv"
 LOG_FILE = LOG_DIR / "step1_1_standardize_taxon.log"
 BASE_URL = "https://api.gbif.org/v1"
 
 
 """Configure file and console logging for step1a."""
 LOG_DIR.mkdir(exist_ok=True)
+OUTPUT_DIR.mkdir(parents=True, exist_ok=True)
 logging.basicConfig(
     level=logging.INFO,
     format="%(asctime)s - %(levelname)s - %(message)s",

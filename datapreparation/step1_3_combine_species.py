@@ -1,13 +1,24 @@
-"""Merge WCVP and Pollination species lists and output candidate species.
-
-Workflow:
-1. Read WCVP data: `sync/wcvp/selected_species_from_wcvp_and_GIFT.csv`
-2. Read Pollination data: `sync/.cache/expand_species.parquet`
-3. Filter WCVP: keep only gbif_status == ACCEPTED and non-null speciesKey
-4. Filter Pollination: keep only non-null speciesKey
-5. Concat with Pollination first (priority)
-6. Drop duplicates by speciesKey, keeping first occurrence (Pollination)
-7. Output to: sync/candidate_species.parquet
+"""
+用途：
+  合并 WCVP/GIFT 与 Pollination 扩展物种清单，生成候选物种表。
+流程：
+  1. 读取 sync/wcvp/selected_species_from_wcvp_and_GIFT.csv。
+  2. 读取 sync/step1_2_expand_species/expand_species.parquet。
+  3. WCVP 仅保留 gbif_status == ACCEPTED 且 speciesKey 非空的记录。
+  4. Pollination 仅保留 speciesKey 非空的记录。
+  5. Pollination 优先拼接，按 speciesKey 去重后写出候选表。
+参考文档：
+  WCVP/GIFT 预处理输出字段；GBIF speciesKey 字段约定。
+输入目录与命名：
+  sync/wcvp/selected_species_from_wcvp_and_GIFT.csv；
+  sync/step1_2_expand_species/expand_species.parquet。
+输出目录与命名：
+  sync/step1_3_combine_species/candidate_species.parquet；
+  日志写入 sync/.logs/step1_3_combine_species.log。
+需配置参数：
+  WCVP_INPUT、POLL_INPUT、OUTPUT、OUTPUT_COLUMNS。
+重要说明：
+  读取 WCVP CSV 时 keep_default_na=False，避免把合法字符串代码误当缺失。
 """
 
 import logging
@@ -21,13 +32,15 @@ import pandas as pd
 PROJECT_ROOT = Path(__file__).resolve().parent.parent
 LOG_DIR = PROJECT_ROOT / "sync" / ".logs"
 WCVP_INPUT = PROJECT_ROOT / "sync" / "wcvp" / "selected_species_from_wcvp_and_GIFT.csv"
-POLL_INPUT = PROJECT_ROOT / "sync" / ".cache" / "expand_species.parquet"
-OUTPUT = PROJECT_ROOT / "sync" / "candidate_species.parquet"
+POLL_INPUT = PROJECT_ROOT / "sync" / "step1_2_expand_species" / "expand_species.parquet"
+OUTPUT_DIR = PROJECT_ROOT / "sync" / "step1_3_combine_species"
+OUTPUT = OUTPUT_DIR / "candidate_species.parquet"
 LOG_FILE = LOG_DIR / "step1_3_combine_species.log"
 OUTPUT_COLUMNS = ["family", "genus", "species", "speciesKey"]
 
 
 LOG_DIR.mkdir(exist_ok=True)
+OUTPUT_DIR.mkdir(parents=True, exist_ok=True)
 logging.basicConfig(
     level=logging.INFO,
     format="%(asctime)s - %(levelname)s - %(message)s",

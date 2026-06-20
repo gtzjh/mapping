@@ -22,7 +22,7 @@ RANDOM_STATES = (42,)                 # repeated spatial holdout 使用的随机
 TARGET_LEVEL: Literal["species", "genus", "family"] = "species"  # 目标分类级别："species" / "genus" / "family"
 
 # For data_clean
-DATASET_PATH = Path("sync/GBIF_after_GEE/")  # 训练数据目录，需包含 parquet 文件
+DATASET_PATH = Path("sync/step7_after_GEE/")  # 训练数据目录，需包含 parquet 文件
 YEAR = (2024,)                               # 年份筛选，None 表示不限制
 CONTINENT = ("Europe",)                      # 大洲筛选，None 表示不限制
 NEGATIVE_SAMPLE_RATIO = 3                   # 不同属负样本被下采样到正样本的多少倍

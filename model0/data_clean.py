@@ -35,7 +35,7 @@ LATITUDE_COLUMN = "decimalLatitude"
 LONGITUDE_COLUMN = "decimalLongitude"
 URBAN_COLUMN = "URBAN"
 FEATURE_COLUMNS = tuple(f"A{i:02d}" for i in range(64))
-ECOREGION_DIR = Path("sync/step9_tagged_ecoregion")
+ECOREGION_DIR = Path("sync/step9_tag_ecoregion3")
 ECOREGION_FILE_PATTERN = "global_*.parquet"
 ECO_NAME_COLUMN = "ECO_NAME"
 BIOME_NAME_COLUMN = "BIOME_NAME"
@@ -235,13 +235,20 @@ def join_ecoregion_columns(
         ecoregion_dir = ECOREGION_DIR
 
     ecoregion_path = Path(ecoregion_dir)
-    if year is None:
+    if not ecoregion_path.is_dir():
+        ecoregion_files: list[Path] = []
+    elif year is None:
         ecoregion_files = sorted(ecoregion_path.glob(ECOREGION_FILE_PATTERN))
     else:
-        ecoregion_files = _select_parquet_input_by_year(
+        selected_ecoregion_files = _select_parquet_input_by_year(
             ecoregion_path,
             year,
             parquet_file_pattern=ECOREGION_FILE_PATTERN,
+        )
+        ecoregion_files = (
+            [selected_ecoregion_files]
+            if isinstance(selected_ecoregion_files, Path)
+            else selected_ecoregion_files
         )
     if not ecoregion_files:
         raise FileNotFoundError(

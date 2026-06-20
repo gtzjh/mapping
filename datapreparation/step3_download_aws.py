@@ -18,7 +18,7 @@
     - 国家代码表：sync/ISO_3166-1_alpha-2.csv
 
 输出目录与命名：
-    - 输出目录：sync/GBIF_download/
+    - 输出目录：sync/step3_download_aws/
     - 输出文件：{continent}_{year}.parquet
     - 临时文件：.{continent}_{year}.tmp.parquet
     - 日志文件：sync/.logs/step3_download_aws.log
@@ -92,7 +92,7 @@ GEO_ISSUES = [
 # 一般情况下不需要用户配置（高级/内部参数）
 PROJECT_ROOT = Path(__file__).resolve().parent.parent    # 项目根目录，默认取本脚本上级目录的上级目录
 DATA_DIR = PROJECT_ROOT / "sync"                         # 项目数据目录
-OUTPUT_DIR = DATA_DIR / "GBIF_download"                  # 下载结果输出目录
+OUTPUT_DIR = DATA_DIR / "step3_download_aws"             # 下载结果输出目录
 ISO_COUNTRY_CSV = DATA_DIR / "ISO_3166-1_alpha-2.csv"    # ISO 3166-1 alpha-2 国家代码表路径
 LOG_DIR = DATA_DIR / ".logs"                             # 日志目录
 LOG_FILE = LOG_DIR / "step3_download_aws.log"            # 本模块运行日志文件路径

@@ -1,6 +1,6 @@
 """
 用途：
-  按 Ecoregions2017 的 ECO_NAME 分组，为 GBIF_format 年度点位数据标注生态区名称。
+  按 Ecoregions2017 的 ECO_NAME 分组，为 step5_format 年度点位数据标注生态区名称。
 流程：
   1. 每个年份重建 .tmp/<year> 临时目录，并只读取 id、decimalLongitude、decimalLatitude 三列。
   2. 使用 GeoPandas 读取生态区数据，并按 ECO_NAME 合并原始几何。
@@ -11,10 +11,10 @@
 参考文档：
   docs/superpowers/specs/2026-06-18-step9-ecoregion3-global-summary-design.md。
 输入目录与命名：
-  sync/GBIF_format/global_<year>.parquet，年份由 TARGET_YEARS 指定。
+  sync/step5_format/global_<year>.parquet，年份由 TARGET_YEARS 指定。
 输出目录与命名：
-  临时文件 sync/step9_tagged_ecoregion/.tmp/<year>/<safe_ECO_NAME>.parquet；
-  最终文件 sync/step9_tagged_ecoregion/global_<year>.parquet。
+  临时文件 sync/step9_tag_ecoregion3/.tmp/<year>/<safe_ECO_NAME>.parquet；
+  最终文件 sync/step9_tag_ecoregion3/global_<year>.parquet。
 可配置参数：
   输入/输出路径、生态区文件路径、TARGET_YEARS、年度输入和最终输出文件名模板。
 重要说明：
@@ -43,9 +43,9 @@ from shapely.geometry.base import BaseGeometry
 # Project root used to resolve default sync/ input and output paths.
 PROJECT_ROOT = Path(__file__).resolve().parent.parent
 # Directory containing yearly GBIF parquet files named by INPUT_FILE_TEMPLATE.
-INPUT_DIR = PROJECT_ROOT / "sync" / "GBIF_format"
+INPUT_DIR = PROJECT_ROOT / "sync" / "step5_format"
 # Directory where per-year ecoregion parquet folders are recreated.
-OUTPUT_DIR = PROJECT_ROOT / "sync" / "step9_tagged_ecoregion"
+OUTPUT_DIR = PROJECT_ROOT / "sync" / "step9_tag_ecoregion3"
 # Directory root where temporary per-ecoregion parquet files are kept by year.
 TEMP_OUTPUT_DIR = OUTPUT_DIR / ".tmp"
 # Source Ecoregions2017 file; must contain ECO_NAME geometries.

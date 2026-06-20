@@ -1,20 +1,20 @@
 """
 用途：
-  将 GEE 特征与 GBIF_format 样点按 id 连接，并补充 continent、URBAN 字段，
+  将 GEE 特征与 step5_format 样点按 id 连接，并补充 continent、URBAN 字段，
   最终按 year 输出 Step7 parquet。
 流程：
   1. 读取 sync/GEE/*.parquet，按全列质量过滤、LAND/EVI 筛选规则生成每年需要的 GEE 特征。
-  2. 读取 sync/GBIF_format/*.parquet 与 sync/ISO_3166-1_alpha-2.csv，按 YEAR_LIST 指定年份生成包含 datasetKey 的窄表。
+  2. 读取 sync/step5_format/*.parquet 与 sync/ISO_3166-1_alpha-2.csv，按 YEAR_LIST 指定年份生成包含 datasetKey 的窄表。
   3. 每年只用 id、decimalLongitude、decimalLatitude 做 URBAN 空间标注。
-  4. 按 id 连接 GBIF、GEE 特征和 URBAN 标注结果，直接写出 sync/GBIF_after_GEE/global_<year>.parquet。
+  4. 按 id 连接 GBIF、GEE 特征和 URBAN 标注结果，直接写出 sync/step7_after_GEE/global_<year>.parquet。
   5. 仅处理 YEAR_LIST 指定年份；若某年 GBIF 为空或 GEE 匹配后为空，则记录 WARNING 并跳过。
 输入目录与命名：
   1. sync/GEE/*.parquet
-  2. sync/GBIF_format/*.parquet
+  2. sync/step5_format/*.parquet
   3. sync/ISO_3166-1_alpha-2.csv
   4. sync/GISData/UrbanBoundary/GUB_Global_2020.shp
 输出目录与命名：
-  1. sync/GBIF_after_GEE/global_<year>.parquet
+  1. sync/step7_after_GEE/global_<year>.parquet
 重要说明：
   1. id 是全局唯一样点标识，空间标注阶段直接按 id 回连，不额外生成临时行号。
   2. 城市标注保留所有样点，未命中的样点 URBAN 为 FALSE。
@@ -34,12 +34,12 @@ import duckdb
 PROJECT_ROOT = (Path(__file__).resolve().parent.parent)
 # GEE parquet 输入目录；默认读取目录内所有匹配文件。
 GEE_INPUT_DIR = (PROJECT_ROOT / "sync" / "GEE")
-# GBIF_format parquet 输入目录。
-GBIF_INPUT_DIR = PROJECT_ROOT / "sync" / "GBIF_format"
+# step5_format parquet 输入目录。
+GBIF_INPUT_DIR = PROJECT_ROOT / "sync" / "step5_format"
 # ISO 国家码到大洲的映射表；需包含 Code、Continent 列，Code 中的 "NA" 表示 Namibia。
 COUNTRY_CONTINENT_CSV = (PROJECT_ROOT / "sync" / "ISO_3166-1_alpha-2.csv")
 # 最终按年份输出的目录。
-OUTPUT_DIR = PROJECT_ROOT / "sync" / "GBIF_after_GEE"
+OUTPUT_DIR = PROJECT_ROOT / "sync" / "step7_after_GEE"
 # 城市建成区边界 shapefile；WGS84；ST_Read 后需包含 geom 列，用于空间判断 URBAN 字段。
 URBAN_BOUNDARY_SHP = (PROJECT_ROOT / "sync" / "GISData" / "UrbanBoundary" / "GUB_Global_2020.shp")
 
@@ -60,7 +60,7 @@ DUCKDB_PRESERVE_INSERTION_ORDER = False  # DuckDB 是否保留插入顺序；关
 #   decimalLatitude、decimalLongitude 用于 URBAN 空间判断。
 #   year 用于 YEAR_LIST 筛选，id 用于连接 GEE 数据。
 #   datasetKey 保留为 GBIF 数据集标识，并输出到最终结果。
-GBIF_SELECTED_COLUMNS = (  # GBIF_format 输入应包含这些列；脚本只读取并输出这些列，保持此顺序。
+GBIF_SELECTED_COLUMNS = (  # step5_format 输入应包含这些列；脚本只读取并输出这些列，保持此顺序。
     "countryCode",
     "decimalLatitude",
     "decimalLongitude",
@@ -78,7 +78,7 @@ GBIF_SELECTED_COLUMNS = (  # GBIF_format 输入应包含这些列；脚本只读
 # 输入输出字段契约
 ID_COLUMN = "id"  # 稳定样点标识列名。
 YEAR_COLUMN = "year"  # 年份列名；最终按 GBIF 数据中的此列拆分输出。
-DATASET_KEY_COLUMN = "datasetKey"  # GBIF 数据集标识列名；从 GBIF_format 保留到最终输出。
+DATASET_KEY_COLUMN = "datasetKey"  # GBIF 数据集标识列名；从 step5_format 保留到最终输出。
 COUNTRY_CODE_COLUMN = "countryCode"  # GBIF 国家码列名。
 DECIMAL_LATITUDE_COLUMN = "decimalLatitude"  # GBIF 纬度列名。
 DECIMAL_LONGITUDE_COLUMN = "decimalLongitude"  # GBIF 经度列名。
@@ -516,7 +516,7 @@ def main() -> None:
     # 读取并连接 GBIF 输入。
     gbif_file_count = len(list(GBIF_INPUT_DIR.glob(PARQUET_FILE_PATTERN)))
     gbif_input_glob = str(GBIF_INPUT_DIR / PARQUET_FILE_PATTERN)
-    logger.info(f"GBIF_format parquet 文件数量: {gbif_file_count:,}")
+    logger.info(f"step5_format parquet 文件数量: {gbif_file_count:,}")
 
     # 读取城市建成区边界并做空间判断，为数据添加 URBAN 字段。
     create_urban_boundaries_table(con, URBAN_BOUNDARY_SHP)

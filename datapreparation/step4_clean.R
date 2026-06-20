@@ -1,6 +1,6 @@
 # =================================================================================================
 # 清洗流程：
-#   0. 候选物种过滤：仅保留 candidate_species.parquet 中的目标物种记录
+#   0. 候选物种过滤：仅保留 step1_3_combine_species/candidate_species.parquet 中的目标物种记录
 #   1. 数据预处理：剔除缺失经纬度、无效坐标，以及坐标不确定性 > 10m 的记录；随后执行 cc_val
 #   2. 独立坐标检查：依次串行执行 cc_aohi、cc_dupl、cc_equ、cc_gbif、cc_inst、cc_zero、cc_cen
 #   3. 数据集异常检查：分别执行 cd_ddmm 与 cd_round（periodicity）检测
@@ -9,10 +9,10 @@
 #   https://cran.r-project.org/web/packages/CoordinateCleaner/refman/CoordinateCleaner.html
 #
 # 输入数据：
-#   sync/GBIF_download/[continent]_[year].parquet
-#   sync/candidate_species.parquet（候选物种列表）
+#   sync/step3_download_aws/[continent]_[year].parquet
+#   sync/step1_3_combine_species/candidate_species.parquet（候选物种列表）
 # 
-# 输出数据：sync/GBIF_clean/global_[year].parquet
+# 输出数据：sync/step4_clean/global_[year].parquet
 #   命名规则：每个年份输出一个全年全球坐标与数据集清洗结果文件
 #   例如：2020 年六个大洲输入 → global_2020.parquet
 # 
@@ -42,9 +42,9 @@ library(logger)
 
 # =================================================================================================
 # 输入目录
-INPUT_DIR <- "sync/GBIF_download"  # 输入目录
-OUTPUT_DIR <- "sync/GBIF_clean"  # 输出目录
-CANDIDATE_SPECIES_FILE <- "sync/candidate_species.parquet"  # 候选物种文件
+INPUT_DIR <- "sync/step3_download_aws"  # 输入目录
+OUTPUT_DIR <- "sync/step4_clean"  # 输出目录
+CANDIDATE_SPECIES_FILE <- "sync/step1_3_combine_species/candidate_species.parquet"  # 候选物种文件
 
 # 输入输出命名参数
 EXPECTED_CONTINENTS <- c("africa", "asia", "europe", "north_america", "oceania", "south_america")
@@ -1243,7 +1243,7 @@ run_dataset_check <- function(
 }
 
 # =================================================================================================
-# 主流程：按年份聚合处理 GBIF_download 目录下的全球 parquet 数据
+# 主流程：按年份聚合处理 step3_download_aws 目录下的全球 parquet 数据
 # =================================================================================================
 #
 # 整个流程分为以下步骤：
