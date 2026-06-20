@@ -289,12 +289,26 @@ def test_load_dataset_returns_train_validation_and_merged_test_splits(
     final_train_df = initial_train_df.loc[[0, 1]].copy()
     final_val_df = initial_train_df.loc[[3, 2]].copy()
     split_calls: list[dict[str, object]] = []
-    group_folds_calls: list[dict[str, object]] = []
+    assign_folds_calls: list[dict[str, object]] = []
     splitter_init_calls: list[dict[str, object]] = []
 
     class FakeSpatialSplitter:
-        def __init__(self, *, grid_size: float, crs: int) -> None:
-            splitter_init_calls.append({"grid_size": grid_size, "crs": crs})
+        def __init__(
+            self,
+            *,
+            grid_size: float,
+            crs: int,
+            region_path: str,
+            region_col: str,
+        ) -> None:
+            splitter_init_calls.append(
+                {
+                    "grid_size": grid_size,
+                    "crs": crs,
+                    "region_path": region_path,
+                    "region_col": region_col,
+                }
+            )
 
         def split(
             self,
@@ -302,7 +316,6 @@ def test_load_dataset_returns_train_validation_and_merged_test_splits(
             lon_col: str,
             lat_col: str,
             *,
-            group: str | None = None,
             test_size: float,
             random_state: int,
             label_col: str,
@@ -313,7 +326,6 @@ def test_load_dataset_returns_train_validation_and_merged_test_splits(
                     "index": df.index.tolist(),
                     "lon_col": lon_col,
                     "lat_col": lat_col,
-                    "group": group,
                     "test_size": test_size,
                     "random_state": random_state,
                     "label_col": label_col,
@@ -327,7 +339,7 @@ def test_load_dataset_returns_train_validation_and_merged_test_splits(
             assert df.index.tolist() == [0, 1, 2, 3]
             return final_train_df, final_val_df
 
-        def group_folds(
+        def assign_folds(
             self,
             df: pd.DataFrame,
             lon_col: str,
@@ -336,10 +348,8 @@ def test_load_dataset_returns_train_validation_and_merged_test_splits(
             label_col: str,
             *,
             random_state: int,
-            region_path: str,
-            region_col: str,
         ) -> pd.Series:
-            group_folds_calls.append(
+            assign_folds_calls.append(
                 {
                     "index": df.index.tolist(),
                     "lon_col": lon_col,
@@ -347,8 +357,6 @@ def test_load_dataset_returns_train_validation_and_merged_test_splits(
                     "n_splits": n_splits,
                     "label_col": label_col,
                     "random_state": random_state,
-                    "region_path": region_path,
-                    "region_col": region_col,
                 }
             )
             return pd.Series([0, 1], index=df.index)
@@ -373,13 +381,19 @@ def test_load_dataset_returns_train_validation_and_merged_test_splits(
     expected_eval_output_columns = [*FEATURE_COLUMNS, LABEL_COLUMN]
     expected_train_output_columns = [*FEATURE_COLUMNS, LABEL_COLUMN]
 
-    assert splitter_init_calls == [{"grid_size": 10_000, "crs": 3035}]
+    assert splitter_init_calls == [
+        {
+            "grid_size": 10_000,
+            "crs": 3035,
+            "region_path": data_loader.REGION_PATH,
+            "region_col": data_loader.REGION_COLUMN,
+        }
+    ]
     assert split_calls == [
         {
             "index": [0, 1, 2, 3, 5, 6, 7],
             "lon_col": "decimalLongitude",
             "lat_col": "decimalLatitude",
-            "group": None,
             "test_size": 0.2,
             "random_state": 123,
             "label_col": LABEL_COLUMN,
@@ -389,7 +403,6 @@ def test_load_dataset_returns_train_validation_and_merged_test_splits(
             "index": [0, 1, 2, 3],
             "lon_col": "decimalLongitude",
             "lat_col": "decimalLatitude",
-            "group": None,
             "test_size": 0.125,
             "random_state": 123,
             "label_col": LABEL_COLUMN,
@@ -398,7 +411,7 @@ def test_load_dataset_returns_train_validation_and_merged_test_splits(
     ]
     assert set(dataset_bundle) == {"train", "val", "test"}
     assert set(dataset_bundle["test"]) == {"test_full", "test_urban"}
-    assert group_folds_calls == []
+    assert assign_folds_calls == []
     assert train_data.index.tolist() == [0, 1]
     assert val_data.index.tolist() == [3, 2]
     assert test_full.index.tolist() == [5, 6, 7]
@@ -432,13 +445,20 @@ def test_load_dataset_materializes_requested_train_group_series(
         "species",
         ("Target species",),
     )
-    final_train_df = labeled_source_df.loc[[0, 1]].copy()
-    final_val_df = labeled_source_df.loc[[2]].copy()
+    final_train_df = labeled_source_df.loc[[0, 1, 2]].copy()
+    final_val_df = labeled_source_df.loc[[]].copy()
     final_test_df = labeled_source_df.loc[[3]].copy()
-    group_folds_calls: list[dict[str, object]] = []
+    assign_folds_calls: list[dict[str, object]] = []
 
     class FakeSpatialSplitter:
-        def __init__(self, *, grid_size: float, crs: int) -> None:
+        def __init__(
+            self,
+            *,
+            grid_size: float,
+            crs: int,
+            region_path: str,
+            region_col: str,
+        ) -> None:
             pass
 
         def split(
@@ -447,17 +467,16 @@ def test_load_dataset_materializes_requested_train_group_series(
             lon_col: str,
             lat_col: str,
             *,
-            group: str | None = None,
             test_size: float,
             random_state: int,
             label_col: str,
             buffer_distance: float,
         ) -> tuple[pd.DataFrame, pd.DataFrame]:
             if len(df) == 4:
-                return labeled_source_df.loc[[0, 1, 2]].copy(), final_test_df
+                return final_train_df, final_test_df
             return final_train_df, final_val_df
 
-        def group_folds(
+        def assign_folds(
             self,
             df: pd.DataFrame,
             lon_col: str,
@@ -466,17 +485,15 @@ def test_load_dataset_materializes_requested_train_group_series(
             label_col: str,
             *,
             random_state: int,
-            region_path: str,
-            region_col: str,
         ) -> pd.Series:
-            group_folds_calls.append(
+            assign_folds_calls.append(
                 {
                     "index": df.index.tolist(),
                     "n_splits": n_splits,
                     "random_state": random_state,
                 }
             )
-            return pd.Series([0.0, 1.0], index=df.index)
+            return pd.Series([0.0, 1.0], index=pd.Index([0, 2], name=df.index.name))
 
     monkeypatch.setattr(
         data_loader,
@@ -496,13 +513,14 @@ def test_load_dataset_materializes_requested_train_group_series(
     val_data = dataset_bundle["val"]
     test_data = dataset_bundle["test"]["test_full"]
 
-    assert group_folds_calls == [
+    assert assign_folds_calls == [
         {
-            "index": [0, 1],
+            "index": [0, 1, 2],
             "n_splits": 2,
             "random_state": 123,
         }
     ]
+    assert train_data.index.tolist() == [0, 2]
     assert list(train_data.columns) == [*FEATURE_COLUMNS, LABEL_COLUMN, TRAIN_GROUP_COL]
     assert train_data[TRAIN_GROUP_COL].tolist() == [0, 1]
     assert str(train_data[TRAIN_GROUP_COL].dtype) == "int64"
@@ -524,9 +542,19 @@ def test_load_dataset_materializes_requested_train_group_series(
             "must be unnamed",
         ),
         (
-            pd.Series([0, 1], index=[1, 0]),
+            pd.Series([0, 1], index=[99, 100]),
             ValueError,
-            "index must match",
+            "outside training data",
+        ),
+        (
+            pd.Series([0, 1], index=[0, 0]),
+            ValueError,
+            "unique",
+        ),
+        (
+            pd.Series([], dtype="int64"),
+            ValueError,
+            "empty",
         ),
         (
             pd.Series([0, None], index=[0, 1]),
@@ -576,7 +604,14 @@ def test_load_dataset_rejects_invalid_train_group_assignment(
     final_test_df = labeled_source_df.loc[[3]].copy()
 
     class FakeSpatialSplitter:
-        def __init__(self, *, grid_size: float, crs: int) -> None:
+        def __init__(
+            self,
+            *,
+            grid_size: float,
+            crs: int,
+            region_path: str,
+            region_col: str,
+        ) -> None:
             pass
 
         def split(
@@ -585,7 +620,6 @@ def test_load_dataset_rejects_invalid_train_group_assignment(
             lon_col: str,
             lat_col: str,
             *,
-            group: str | None = None,
             test_size: float,
             random_state: int,
             label_col: str,
@@ -595,7 +629,7 @@ def test_load_dataset_rejects_invalid_train_group_assignment(
                 return labeled_source_df.loc[[0, 1, 2]].copy(), final_test_df
             return final_train_df, final_val_df
 
-        def group_folds(
+        def assign_folds(
             self,
             df: pd.DataFrame,
             lon_col: str,
@@ -604,8 +638,6 @@ def test_load_dataset_rejects_invalid_train_group_assignment(
             label_col: str,
             *,
             random_state: int,
-            region_path: str,
-            region_col: str,
         ) -> object:
             return fold_assignment
 
@@ -659,7 +691,14 @@ def test_load_dataset_rejects_existing_train_group_column(
     final_test_df = labeled_source_df.loc[[3]].copy()
 
     class FakeSpatialSplitter:
-        def __init__(self, *, grid_size: float, crs: int) -> None:
+        def __init__(
+            self,
+            *,
+            grid_size: float,
+            crs: int,
+            region_path: str,
+            region_col: str,
+        ) -> None:
             pass
 
         def split(
@@ -668,7 +707,6 @@ def test_load_dataset_rejects_existing_train_group_column(
             lon_col: str,
             lat_col: str,
             *,
-            group: str | None = None,
             test_size: float,
             random_state: int,
             label_col: str,
@@ -678,8 +716,8 @@ def test_load_dataset_rejects_existing_train_group_column(
                 return labeled_source_df.loc[[0, 1, 2]].copy(), final_test_df
             return final_train_df, final_val_df
 
-        def group_folds(self, *args: object, **kwargs: object) -> pd.Series:
-            raise AssertionError("group_folds should not run after a column collision")
+        def assign_folds(self, *args: object, **kwargs: object) -> pd.Series:
+            raise AssertionError("assign_folds should not run after a column collision")
 
     monkeypatch.setattr(
         data_loader,
@@ -736,7 +774,14 @@ def test_load_dataset_rejects_invalid_urban_column(
     )
 
     class FakeSpatialSplitter:
-        def __init__(self, *, grid_size: float, crs: int) -> None:
+        def __init__(
+            self,
+            *,
+            grid_size: float,
+            crs: int,
+            region_path: str,
+            region_col: str,
+        ) -> None:
             pass
 
         def split(
@@ -745,7 +790,6 @@ def test_load_dataset_rejects_invalid_urban_column(
             lon_col: str,
             lat_col: str,
             *,
-            group: str | None = None,
             test_size: float,
             random_state: int,
             label_col: str,
@@ -761,8 +805,8 @@ def test_load_dataset_rejects_invalid_urban_column(
                 labeled_source_df.loc[[2]].copy(),
             )
 
-        def group_folds(self, *args: object, **kwargs: object) -> pd.Series:
-            raise AssertionError("group_folds should not run")
+        def assign_folds(self, *args: object, **kwargs: object) -> pd.Series:
+            raise AssertionError("assign_folds should not run")
 
     monkeypatch.setattr(
         data_loader,

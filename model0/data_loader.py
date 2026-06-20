@@ -197,7 +197,12 @@ def load_dataset(
     )
 
     # 构建空间网格
-    splitter = SpatialSplitter(grid_size=spatial_grid_size, crs=spatial_crs)
+    splitter = SpatialSplitter(
+        grid_size=spatial_grid_size,
+        crs=spatial_crs,
+        region_path=REGION_PATH,
+        region_col=REGION_COLUMN,
+    )
 
     # 划分空间上隔离的初始训练和测试集。
     initial_train_df, test_df = splitter.split(
@@ -228,22 +233,27 @@ def load_dataset(
                 f"Training data already contains group column {train_group_col!r}."
             )
 
-        fold_assignment = splitter.group_folds(
+        fold_assignment = splitter.assign_folds(
             train_df,
             lon_col=LONGITUDE_COLUMN,
             lat_col=LATITUDE_COLUMN,
             n_splits=train_fold_count,
             label_col=LABEL_COLUMN,
             random_state=random_state,
-            region_path=REGION_PATH,
-            region_col=REGION_COLUMN,
         )
         if not isinstance(fold_assignment, pd.Series):
             raise TypeError("Spatial fold assignment must be a pandas Series.")
         if fold_assignment.name is not None:
             raise ValueError("Spatial fold assignment Series must be unnamed.")
-        if not fold_assignment.index.equals(train_df.index):
-            raise ValueError("Spatial fold assignment index must match training data.")
+        if not fold_assignment.index.is_unique:
+            raise ValueError("Spatial fold assignment index must be unique.")
+        if fold_assignment.empty:
+            raise ValueError("Spatial fold assignment must not be empty.")
+        outside_index = fold_assignment.index.difference(train_df.index)
+        if not outside_index.empty:
+            raise ValueError(
+                "Spatial fold assignment index contains rows outside training data."
+            )
         if fold_assignment.isna().any():
             raise ValueError("Spatial fold assignment contains missing values.")
         if fold_assignment.nunique() != train_fold_count:
@@ -252,6 +262,7 @@ def load_dataset(
                 f"{train_fold_count} unique folds."
             )
 
+        train_df = train_df.loc[fold_assignment.index].copy()
         train_df.loc[:, train_group_col] = fold_assignment.astype("int64")
         train_output_columns.append(train_group_col)
 
