@@ -803,9 +803,19 @@ def _assign_region_by_grid_area_duckdb(
     return grid_region[[_GROUP_COL, _ASSIGNED_REGION_COL]]
 ```
 
-- [ ] **Step 8: Remove simplify geometry helper**
+- [ ] **Step 8: Remove obsolete centroid helpers**
 
-Delete `_region_geometry_expression()` entirely. It is no longer used after Step 6 and `region_simplify_tolerance` is intentionally removed.
+Delete these functions entirely:
+
+```python
+_build_grid_center_table
+_compute_clipped_lonlat_grid_center
+_region_geometry_expression
+```
+
+`_build_grid_center_table()` and `_compute_clipped_lonlat_grid_center()` are replaced by `_build_grid_polygon_table()`. `_region_geometry_expression()` is no longer used after Step 7 and `region_simplify_tolerance` is intentionally removed.
+
+Keep `_CENTER_X_COL` and `_CENTER_Y_COL` in `_INTERNAL_RESERVED_COLUMNS` for this migration so existing reserved-name collision tests and backwards-protection for formerly internal columns remain stable. They can be removed in a separate cleanup only if tests and compatibility policy are updated intentionally.
 
 - [ ] **Step 9: Add a shared region assignment helper**
 
@@ -1065,12 +1075,17 @@ def _split_by_group_pool(
         n_pool_groups = int(pool_data[_GROUP_COL].nunique())
 
         if n_pool_groups == 1:
-            warnings.warn(
-                f"Region {pool_value!r} has a single spatial grid; "
-                "all rows for that region were assigned to test.",
-                UserWarning,
-                stacklevel=2,
-            )
+            if config.region_path is None:
+                message = (
+                    "The global split pool has a single spatial grid; all rows "
+                    "were assigned to test."
+                )
+            else:
+                message = (
+                    f"Region {pool_value!r} has a single spatial grid; all rows "
+                    "for that region were assigned to test."
+                )
+            warnings.warn(message, UserWarning, stacklevel=2)
             test_ids.extend(pool_data[_INTERNAL_ID_COL].tolist())
             continue
 
@@ -1127,7 +1142,25 @@ def _pool_test_size_leaves_empty(
 
 Then simplify `_validate_group_pool_test_size()` to call it or leave its existing message logic intact. If simplifying, keep both current error messages for pure global splits.
 
-- [ ] **Step 7: Run split tests and confirm GREEN**
+- [ ] **Step 7: Rename the lon/lat edge-bin test away from center wording**
+
+In `tests/test_spatialSplit.py`, rename:
+
+```python
+def test_lonlat_partial_last_bin_centers_stay_inside_bounds() -> None:
+    """Keep partial edge-bin centroids inside valid lon/lat bounds."""
+```
+
+to:
+
+```python
+def test_lonlat_partial_last_bins_stay_inside_bounds() -> None:
+    """Keep partial edge-bin grid handling inside valid lon/lat bounds."""
+```
+
+No assertion changes are needed.
+
+- [ ] **Step 8: Run split tests and confirm GREEN**
 
 Run:
 
@@ -1144,7 +1177,7 @@ conda run -n mapping2 pytest \
 
 Expected: all selected tests pass.
 
-- [ ] **Step 8: Commit Task 4**
+- [ ] **Step 9: Commit Task 4**
 
 Run:
 
@@ -1282,7 +1315,7 @@ assignment = _assign_folds(df, grid_size=10_000, crs=3035, n_splits=2)
 Run:
 
 ```bash
-rg -n "def group_folds|\\.group_folds\\(|region_simplify_tolerance:|_assign_region_by_grid_centroid|_build_grid_center_table" model0/utils/spatialSplit.py tests/test_spatialSplit.py
+rg -n "def group_folds|\\.group_folds\\(|region_simplify_tolerance:|_assign_region_by_grid_centroid|_build_grid_center_table|_compute_clipped_lonlat_grid_center" model0/utils/spatialSplit.py tests/test_spatialSplit.py
 ```
 
 Expected: no matches.
@@ -1696,7 +1729,7 @@ git commit -m "test: update spatial splitter API consumers"
 Run:
 
 ```bash
-rg -n "def group_folds|\\.group_folds\\(|region_simplify_tolerance:|_assign_region_by_grid_centroid|_build_grid_center_table|split\\([^\\n]*group=" model0 tests
+rg -n "def group_folds|\\.group_folds\\(|region_simplify_tolerance:|_assign_region_by_grid_centroid|_build_grid_center_table|_compute_clipped_lonlat_grid_center|split\\([^\\n]*group=" model0 tests
 ```
 
 Expected: no matches. Negative assertions such as `assert not hasattr(..., "group_folds")` are allowed because this search only targets old definitions, calls, config fields, and helper names.
