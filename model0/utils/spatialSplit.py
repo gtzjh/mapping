@@ -886,7 +886,7 @@ def _finalize_output(
         train_df[_PUBLIC_GRID_ID_COL] = train_df[_GROUP_COL]
         test_df[_PUBLIC_GRID_ID_COL] = test_df[_GROUP_COL]
 
-    # Drop internal bookkeeping, intermediate grid/centroid, and split columns.
+    # Drop internal bookkeeping, intermediate grid geometry, and split columns.
     drop_columns = list(_INTERNAL_RESERVED_COLUMNS)
     train_df = train_df.drop(columns=drop_columns, errors="ignore")
     test_df = test_df.drop(columns=drop_columns, errors="ignore")

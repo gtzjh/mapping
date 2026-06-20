@@ -893,22 +893,37 @@ def test_assign_folds_warns_when_class_cannot_cover_every_fold() -> None:
     assert set(assignment) == {0, 1, 2}
 
 
-def test_assign_folds_rejects_partial_region_arguments(
+def test_assign_folds_uses_constructor_region_arguments(
     two_region_path: Path,
 ) -> None:
-    """Require region_path and region_col to be provided together."""
+    """Do not expose region_path or region_col on assign_folds itself."""
+    signature = inspect.signature(SpatialSplitter.assign_folds)
+    assert "region_path" not in signature.parameters
+    assert "region_col" not in signature.parameters
+    assert "region_simplify_tolerance" not in signature.parameters
+
+    splitter = SpatialSplitter(
+        grid_size=1.0,
+        region_path=two_region_path,
+        region_col="region",
+    )
     df = pd.DataFrame(
         {
-            "lon": [0.2, 1.2, 2.2, 3.2],
+            "lon": [0.2, 1.2, 10.2, 11.2],
             "lat": [1.2, 1.2, 1.2, 1.2],
             "label": ["a", "b", "a", "b"],
         }
     )
 
-    with pytest.raises(ValidationError, match="provided together"):
-        _assign_folds(df, n_splits=2, region_path=two_region_path)
-    with pytest.raises(ValidationError, match="provided together"):
-        _assign_folds(df, n_splits=2, region_col="region")
+    assignment = splitter.assign_folds(
+        df,
+        lon_col="lon",
+        lat_col="lat",
+        n_splits=2,
+        label_col="label",
+    )
+
+    assert set(assignment) == {0, 1}
 
 
 def test_assign_folds_region_aware_balances_each_region_across_global_folds(
