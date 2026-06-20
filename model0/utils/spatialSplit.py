@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import json
 import math
 import warnings
 from collections.abc import Sequence
@@ -487,6 +488,15 @@ def _target_crs_name(config: Any) -> str:
     return "EPSG:4326" if config.crs is None else f"EPSG:{config.crs}"
 
 
+def _geojson_has_top_level_crs(path: Path) -> bool:
+    """Return whether a GeoJSON object declares a top-level CRS member."""
+    try:
+        parsed = json.loads(path.read_text(encoding="utf-8"))
+    except json.JSONDecodeError:
+        return False
+    return isinstance(parsed, dict) and "crs" in parsed
+
+
 def _compute_grid_bin(
     values: Any,
     *,
@@ -601,11 +611,7 @@ def _assign_region_by_grid_area_duckdb(
             ".json",
         )
         if not has_geojson_crs:
-            geojson_crs_row = con.execute(
-                r"""SELECT regexp_matches(content, '"crs"\s*:') FROM read_text(?)""",
-                [path],
-            ).fetchone()
-            has_geojson_crs = bool(geojson_crs_row is not None and geojson_crs_row[0])
+            has_geojson_crs = _geojson_has_top_level_crs(config.region_path)
         if not has_geojson_crs:
             raise ValueError("Region file must define an explicit CRS.")
 

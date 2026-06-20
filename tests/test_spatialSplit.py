@@ -1007,6 +1007,44 @@ def test_assign_folds_region_aware_drops_unmatched_grids_with_warning(
     assert set(assignment) == {0, 1}
 
 
+def test_assign_folds_rejects_geojson_with_only_feature_property_crs(
+    tmp_path: Path,
+) -> None:
+    """Require GeoJSON CRS metadata on the top-level object, not properties."""
+    region_geojson = {
+        "type": "FeatureCollection",
+        "features": [
+            {
+                "type": "Feature",
+                "properties": {"region": "Region_A", "crs": "EPSG:4326"},
+                "geometry": _rectangle_polygon(0, 0, 10, 10),
+            },
+            {
+                "type": "Feature",
+                "properties": {"region": "Region_B", "crs": "EPSG:4326"},
+                "geometry": _rectangle_polygon(10, 0, 20, 10),
+            },
+        ],
+    }
+    region_path = tmp_path / "regions.geojson"
+    region_path.write_text(json.dumps(region_geojson), encoding="utf-8")
+    df = pd.DataFrame(
+        {
+            "lon": [0.2, 1.2, 10.2, 11.2],
+            "lat": [1.2, 1.2, 1.2, 1.2],
+            "label": ["a", "b", "a", "b"],
+        }
+    )
+
+    with pytest.raises(ValueError, match="explicit CRS"):
+        _assign_folds(
+            df,
+            n_splits=2,
+            region_path=region_path,
+            region_col="region",
+        )
+
+
 @pytest.mark.parametrize(
     ("column", "value", "expected_message"),
     [
