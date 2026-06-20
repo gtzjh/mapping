@@ -28,6 +28,10 @@ _PUBLIC_GRID_ID_COL = "grid_id"
 _ASSIGNED_REGION_COL = "_spatialsplit_region"
 _CENTER_X_COL = "_spatialsplit_center_x"
 _CENTER_Y_COL = "_spatialsplit_center_y"
+_GRID_MIN_X_COL = "_spatialsplit_grid_min_x"
+_GRID_MIN_Y_COL = "_spatialsplit_grid_min_y"
+_GRID_MAX_X_COL = "_spatialsplit_grid_max_x"
+_GRID_MAX_Y_COL = "_spatialsplit_grid_max_y"
 _PROJECTED_ORDER_COL = "_spatialsplit_projection_order"
 _INTERNAL_RESERVED_COLUMNS = frozenset(
     {
@@ -40,6 +44,10 @@ _INTERNAL_RESERVED_COLUMNS = frozenset(
         _ASSIGNED_REGION_COL,
         _CENTER_X_COL,
         _CENTER_Y_COL,
+        _GRID_MIN_X_COL,
+        _GRID_MIN_Y_COL,
+        _GRID_MAX_X_COL,
+        _GRID_MAX_Y_COL,
         _PROJECTED_ORDER_COL,
     }
 )
@@ -287,6 +295,7 @@ class SpatialSplitter:
         )
         data = _prepare_input_dataframe(config.df, config)
         data = _generate_grid(data, config)
+        data = _add_region_assignments_if_configured(data, config)
         train_ids, test_ids = _split_by_group_pool(data, config)
         return _finalize_output(data, train_ids, test_ids, config)
 
@@ -319,13 +328,7 @@ class SpatialSplitter:
         )
         data = _prepare_input_dataframe(config.df, config)
         data = _generate_grid(data, config)
-        if config.region_path is not None:
-            grid_table = _build_grid_center_table(data, config)
-            grid_region = _assign_region_by_grid_centroid_duckdb(
-                grid_table,
-                config,
-            )
-            data = _merge_region_assignments(data, grid_region, config)
+        data = _add_region_assignments_if_configured(data, config)
         grid_metadata = _build_fold_grid_metadata(data, config)
         grid_folds = _assign_spatial_fold_groups(grid_metadata, config)
         _warn_about_fold_class_coverage(grid_metadata, grid_folds, config)
@@ -494,64 +497,67 @@ def _compute_grid_bin(
     return np.floor((values - origin) / grid_size).astype(int)
 
 
-def _build_grid_center_table(
+def _build_grid_polygon_table(
     data: Any,
     config: Any,
 ) -> Any:
-    """Return one grid centroid row per unique spatial group."""
+    """Return one grid polygon bounds row per unique spatial group."""
     # Deduplicate by group and internal x/y bins.
     grid_table = data[[_GROUP_COL, _X_BIN_COL, _Y_BIN_COL]].drop_duplicates()
     grid_table = grid_table.copy()
 
+    grid_table[_GRID_MIN_X_COL] = config.x_origin + (
+        grid_table[_X_BIN_COL] * config.grid_size
+    )
+    grid_table[_GRID_MIN_Y_COL] = config.y_origin + (
+        grid_table[_Y_BIN_COL] * config.grid_size
+    )
+    grid_table[_GRID_MAX_X_COL] = config.x_origin + (
+        (grid_table[_X_BIN_COL] + 1) * config.grid_size
+    )
+    grid_table[_GRID_MAX_Y_COL] = config.y_origin + (
+        (grid_table[_Y_BIN_COL] + 1) * config.grid_size
+    )
+
     if config.crs is None:
-        grid_table[_CENTER_X_COL] = _compute_clipped_lonlat_grid_center(
-            grid_table[_X_BIN_COL],
-            origin=config.x_origin,
-            grid_size=config.grid_size,
-            lower_bound=-180,
-            upper_bound=180,
+        grid_table[_GRID_MIN_X_COL] = grid_table[_GRID_MIN_X_COL].clip(
+            lower=-180,
+            upper=180,
         )
-        grid_table[_CENTER_Y_COL] = _compute_clipped_lonlat_grid_center(
-            grid_table[_Y_BIN_COL],
-            origin=config.y_origin,
-            grid_size=config.grid_size,
-            lower_bound=-90,
-            upper_bound=90,
+        grid_table[_GRID_MAX_X_COL] = grid_table[_GRID_MAX_X_COL].clip(
+            lower=-180,
+            upper=180,
         )
-    else:
-        # Projected grids are unbounded in splitter coordinates.
-        grid_table[_CENTER_X_COL] = (
-            config.x_origin + (grid_table[_X_BIN_COL] + 0.5) * config.grid_size
+        grid_table[_GRID_MIN_Y_COL] = grid_table[_GRID_MIN_Y_COL].clip(
+            lower=-90,
+            upper=90,
         )
-        grid_table[_CENTER_Y_COL] = (
-            config.y_origin + (grid_table[_Y_BIN_COL] + 0.5) * config.grid_size
+        grid_table[_GRID_MAX_Y_COL] = grid_table[_GRID_MAX_Y_COL].clip(
+            lower=-90,
+            upper=90,
         )
-    return grid_table[[_GROUP_COL, _CENTER_X_COL, _CENTER_Y_COL]]
+    return grid_table[
+        [
+            _GROUP_COL,
+            _GRID_MIN_X_COL,
+            _GRID_MIN_Y_COL,
+            _GRID_MAX_X_COL,
+            _GRID_MAX_Y_COL,
+        ]
+    ]
 
 
-def _compute_clipped_lonlat_grid_center(
-    bins: Any,
-    *,
-    origin: float,
-    grid_size: float,
-    lower_bound: float,
-    upper_bound: float,
-) -> Any:
-    """Compute lon/lat grid centers clipped to valid geographic bounds."""
-    lower = np.maximum(origin + bins * grid_size, lower_bound)
-    upper = np.minimum(origin + (bins + 1) * grid_size, upper_bound)
-    return (lower + upper) / 2
-
-
-def _assign_region_by_grid_centroid_duckdb(
+def _assign_region_by_grid_area_duckdb(
     grid_table: Any,
     config: Any,
 ) -> Any:
-    """Read regions with DuckDB and assign each grid centroid to a region."""
+    """Read regions with DuckDB and assign each grid to its largest overlap."""
     # Pre-quote dynamic identifiers for SQL safety and compatibility.
     q_group = _quote_ident(_GROUP_COL)
-    q_center_x = _quote_ident(_CENTER_X_COL)
-    q_center_y = _quote_ident(_CENTER_Y_COL)
+    q_min_x = _quote_ident(_GRID_MIN_X_COL)
+    q_min_y = _quote_ident(_GRID_MIN_Y_COL)
+    q_max_x = _quote_ident(_GRID_MAX_X_COL)
+    q_max_y = _quote_ident(_GRID_MAX_Y_COL)
     q_region = _quote_ident(config.region_col)
     path = str(config.region_path)
     target_crs = _target_crs_name(config)
@@ -603,9 +609,8 @@ def _assign_region_by_grid_centroid_duckdb(
         if not has_geojson_crs:
             raise ValueError("Region file must define an explicit CRS.")
 
-        # Register grid centroids and compute one assigned region per grid.
-        con.register("grid_centers", grid_table)
-        region_geometry = _region_geometry_expression(geom_col, config)
+        # Register grid polygons and compute one assigned region per grid.
+        con.register("grid_polygons", grid_table)
         sql_params: list[Any] = [source_crs, target_crs]
         sql_params.append(path)
         sql = f"""
@@ -613,61 +618,86 @@ def _assign_region_by_grid_centroid_duckdb(
             grids AS (
                 SELECT
                     {q_group} AS spatial_group_value,
-                    ST_Point({q_center_x}, {q_center_y}) AS grid_point
-                FROM grid_centers
+                    ST_MakeEnvelope(
+                        {q_min_x},
+                        {q_min_y},
+                        {q_max_x},
+                        {q_max_y}
+                    ) AS grid_geom
+                FROM grid_polygons
             ),
             regions AS (
                 SELECT
                     {q_region} AS region_value,
-                    {region_geometry} AS region_geom
+                    ST_Transform(
+                        {_quote_ident(geom_col)},
+                        ?,
+                        ?,
+                        true
+                    ) AS region_geom
                 FROM ST_Read(?)
                 WHERE {q_region} IS NOT NULL
             ),
-            matches AS (
+            grid_region_overlaps AS (
                 SELECT
                     g.spatial_group_value,
-                    r.region_value
+                    r.region_value,
+                    ST_Area(ST_Intersection(g.grid_geom, r.region_geom))
+                        AS overlap_area
                 FROM grids g
                 JOIN regions r
-                    ON ST_Intersects(r.region_geom, g.grid_point)
+                    ON ST_Intersects(g.grid_geom, r.region_geom)
+            ),
+            positive_overlaps AS (
+                SELECT
+                    spatial_group_value,
+                    region_value,
+                    overlap_area
+                FROM grid_region_overlaps
+                WHERE overlap_area > 0
             ),
             ranked AS (
                 SELECT
                     spatial_group_value,
                     region_value,
+                    overlap_area,
                     ROW_NUMBER() OVER (
                         PARTITION BY spatial_group_value
-                        ORDER BY region_value ASC
+                        ORDER BY overlap_area DESC, region_value ASC
                     ) AS rn,
                     COUNT(*) OVER (
+                        PARTITION BY spatial_group_value, overlap_area
+                    ) AS n_area_ties,
+                    MAX(overlap_area) OVER (
                         PARTITION BY spatial_group_value
-                    ) AS n_matches
-                FROM matches
+                    ) AS max_overlap_area
+                FROM positive_overlaps
             )
             SELECT
                 spatial_group_value AS {q_group},
                 region_value AS {_quote_ident(_ASSIGNED_REGION_COL)},
-                n_matches
+                n_area_ties
             FROM ranked
             WHERE rn = 1
+                AND overlap_area = max_overlap_area
         """
         grid_region = con.execute(sql, sql_params).fetchdf()
     finally:
         # Always close the connection, including validation/query failures.
         con.close()
 
-    # Return an empty frame with stable columns when no centroids matched.
+    # Return an empty frame with stable columns when no grid polygons matched.
     if grid_region.empty:
         return pd.DataFrame(columns=[_GROUP_COL, _ASSIGNED_REGION_COL])
 
-    # Warn when multiple polygons match one centroid and deterministic tie-break is used.
-    multiple_matches = grid_region["n_matches"] > 1
-    if multiple_matches.any():
-        sample_groups = grid_region.loc[multiple_matches, _GROUP_COL].head(5).tolist()
+    # Warn when multiple regions tie for largest area and sorted tie-break is used.
+    largest_area_ties = grid_region["n_area_ties"] > 1
+    if largest_area_ties.any():
+        sample_groups = grid_region.loc[largest_area_ties, _GROUP_COL].head(5).tolist()
         warnings.warn(
-            "Found multiple region matches for "
-            f"{int(multiple_matches.sum())} grid centroids; selected the first "
-            f"region after sorting by {config.region_col}. "
+            "Found largest-area region ties for "
+            f"{int(largest_area_ties.sum())} spatial grids; selected the first "
+            f"region after sorting by {config.region_col!r}. "
             f"Sample groups: {sample_groups}.",
             UserWarning,
             stacklevel=2,
@@ -675,9 +705,14 @@ def _assign_region_by_grid_centroid_duckdb(
     return grid_region[[_GROUP_COL, _ASSIGNED_REGION_COL]]
 
 
-def _region_geometry_expression(geom_col: str, config: Any) -> str:
-    """Return the DuckDB expression used for comparable region geometries."""
-    return f"ST_Transform({_quote_ident(geom_col)}, ?, ?, true)"
+def _add_region_assignments_if_configured(data: Any, config: Any) -> Any:
+    """Attach configured region assignments to generated spatial grids."""
+    if config.region_path is None:
+        return data
+
+    grid_table = _build_grid_polygon_table(data, config)
+    grid_region = _assign_region_by_grid_area_duckdb(grid_table, config)
+    return _merge_region_assignments(data, grid_region, config)
 
 
 def _quote_ident(name: str) -> str:

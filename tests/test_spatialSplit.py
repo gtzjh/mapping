@@ -16,7 +16,8 @@ import model0.utils.spatialSplit as split_module
 from model0.utils.spatialSplit import (
     SpatialSplitter,
     _add_projected_grid_coordinates_duckdb,
-    _assign_region_by_grid_centroid_duckdb,
+    _assign_region_by_grid_area_duckdb,
+    _build_grid_polygon_table,
 )
 
 
@@ -613,6 +614,10 @@ def test_rejects_user_grid_id_column_when_grid_id_output_enabled(
         "_spatialsplit_region",
         "_spatialsplit_center_x",
         "_spatialsplit_center_y",
+        "_spatialsplit_grid_min_x",
+        "_spatialsplit_grid_min_y",
+        "_spatialsplit_grid_max_x",
+        "_spatialsplit_grid_max_y",
     ],
 )
 def test_rejects_input_columns_that_use_internal_reserved_names(
@@ -1254,48 +1259,49 @@ def test_rejects_empty_final_train_or_test() -> None:
         )
 
 
-def test_assigns_grid_centers_to_expected_regions(
-    many_grid_df: pd.DataFrame,
-    two_region_path: Path,
-) -> None:
-    """Assign each grid centroid to the expected region polygon."""
-    grid_table = pd.DataFrame(
-        {
-            "_spatialsplit_group": ["180_91", "190_91"],
-            "_spatialsplit_center_x": [0.5, 10.5],
-            "_spatialsplit_center_y": [1.5, 1.5],
-        }
-    )
-    grid_region = _assign_region_by_grid_centroid_duckdb(
-        grid_table,
-        _fold_config(many_grid_df, two_region_path),
-    ).set_index("_spatialsplit_group")
-    assert grid_region.loc["180_91", "_spatialsplit_region"] == "Region_A"
-    assert grid_region.loc["190_91", "_spatialsplit_region"] == "Region_B"
-
-
-def test_multiple_region_matches_warn_and_choose_sorted_first(tmp_path: Path) -> None:
-    """Warn on multiple matches and pick the alphabetically first region label."""
+def test_assigns_grid_to_largest_overlap_region(tmp_path: Path) -> None:
+    """Assign each grid to the region with the largest polygon overlap."""
     region_path = _write_regions(
         tmp_path,
         [
-            ("Region_B", _rectangle_polygon(0, 0, 10, 10)),
-            ("Region_A", _rectangle_polygon(0, 0, 10, 10)),
+            ("Region_A", _rectangle_polygon(0.45, 0.45, 0.55, 0.55)),
+            ("Region_B", _rectangle_polygon(0, 0, 1, 1)),
         ],
     )
-    df = pd.DataFrame({"lon": [1.2, 2.2], "lat": [1.2, 1.2]})
-    grid_table = pd.DataFrame(
-        {
-            "_spatialsplit_group": ["181_91"],
-            "_spatialsplit_center_x": [1.5],
-            "_spatialsplit_center_y": [1.5],
-        }
+    df = pd.DataFrame({"lon": [0.2], "lat": [0.2]})
+    config = _fold_config(df, region_path)
+    data = split_module._generate_grid(
+        split_module._prepare_input_dataframe(config.df, config),
+        config,
     )
-    with pytest.warns(UserWarning, match="multiple"):
-        grid_region = _assign_region_by_grid_centroid_duckdb(
-            grid_table,
-            _fold_config(df, region_path),
-        )
+    grid_table = _build_grid_polygon_table(data, config)
+
+    grid_region = _assign_region_by_grid_area_duckdb(
+        grid_table,
+        config,
+    ).set_index("_spatialsplit_group")
+    assert grid_region.loc["180_90", "_spatialsplit_region"] == "Region_B"
+
+
+def test_largest_area_ties_warn_and_choose_sorted_first(tmp_path: Path) -> None:
+    """Warn on largest-area ties and pick the alphabetically first region label."""
+    region_path = _write_regions(
+        tmp_path,
+        [
+            ("Region_B", _rectangle_polygon(0, 0, 1, 1)),
+            ("Region_A", _rectangle_polygon(0, 0, 1, 1)),
+        ],
+    )
+    df = pd.DataFrame({"lon": [0.2], "lat": [0.2]})
+    config = _fold_config(df, region_path)
+    data = split_module._generate_grid(
+        split_module._prepare_input_dataframe(config.df, config),
+        config,
+    )
+    grid_table = _build_grid_polygon_table(data, config)
+
+    with pytest.warns(UserWarning, match="largest-area"):
+        grid_region = _assign_region_by_grid_area_duckdb(grid_table, config)
     assert grid_region.loc[0, "_spatialsplit_region"] == "Region_A"
 
 
