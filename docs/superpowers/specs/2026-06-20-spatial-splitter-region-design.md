@@ -49,6 +49,8 @@ That same splitter is used for:
 
 This is an intentional behavior change. Model0 train/test/validation splits should no longer be pure global grid splits; they should be region-stratified whenever the loader's configured region file is available. Tests and expectations should be updated to reflect this.
 
+`assign_folds()` may drop training rows whose grids cannot be assigned to a region. The loader should accept that as an intentional filtering step: after fold assignment, it should keep only `train_df.loc[fold_assignment.index]` before adding the training group column and before logging training-set counts.
+
 ## Grid And Region Assignment
 
 The splitter still generates fixed grid IDs from lon/lat or projected coordinates. When a region layer is configured, the module additionally builds one grid polygon per unique grid ID.
@@ -109,6 +111,8 @@ With region configuration:
 - if a region has fewer grids than `n_splits`, a warning is emitted and only some folds receive that region;
 - unmatched region grids are dropped, so the returned Series contains only rows whose grids remain after region assignment.
 
+In `model0/data_loader.py`, the returned fold assignment no longer has to cover every row in the pre-fold `train_df`. Loader validation should require that the fold assignment index is a unique, non-empty subset of `train_df.index`, contains no missing fold values, and contains exactly `train_fold_count` unique folds. The loader should then filter `train_df` to that assignment index before writing the group column. If the assignment index contains rows outside `train_df.index`, validation should raise an error.
+
 ## Removed Behavior
 
 The implementation should remove:
@@ -138,6 +142,7 @@ Update focused tests for:
 - unmatched region grids being dropped with warnings;
 - data loader usage changing from `group_folds()` to `assign_folds()`;
 - data loader initializing a region-aware splitter and therefore making train/test/validation splits region-stratified;
+- data loader accepting a fold-assignment index subset and filtering `train_df` before adding the group column;
 - `tests/test_data_loader_api.py` coverage for the changed public call surface;
 - migration or removal of existing `split(group=...)` group-pool tests.
 
