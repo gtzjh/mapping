@@ -1046,6 +1046,57 @@ def test_assign_folds_rejects_geojson_with_only_feature_property_crs(
 
 
 @pytest.mark.parametrize(
+    "crs",
+    [
+        None,
+        "EPSG:4326",
+        {},
+        {"type": "name"},
+        {"type": "name", "properties": {}},
+        {"type": "name", "properties": {"name": "   "}},
+    ],
+)
+def test_assign_folds_rejects_malformed_top_level_geojson_crs(
+    tmp_path: Path,
+    crs: object,
+) -> None:
+    """Require top-level GeoJSON CRS metadata to be a named CRS object."""
+    region_geojson = {
+        "type": "FeatureCollection",
+        "crs": crs,
+        "features": [
+            {
+                "type": "Feature",
+                "properties": {"region": "Region_A"},
+                "geometry": _rectangle_polygon(0, 0, 10, 10),
+            },
+            {
+                "type": "Feature",
+                "properties": {"region": "Region_B"},
+                "geometry": _rectangle_polygon(10, 0, 20, 10),
+            },
+        ],
+    }
+    region_path = tmp_path / "regions.geojson"
+    region_path.write_text(json.dumps(region_geojson), encoding="utf-8")
+    df = pd.DataFrame(
+        {
+            "lon": [0.2, 1.2, 10.2, 11.2],
+            "lat": [1.2, 1.2, 1.2, 1.2],
+            "label": ["a", "b", "a", "b"],
+        }
+    )
+
+    with pytest.raises(ValueError, match="explicit CRS"):
+        _assign_folds(
+            df,
+            n_splits=2,
+            region_path=region_path,
+            region_col="region",
+        )
+
+
+@pytest.mark.parametrize(
     ("column", "value", "expected_message"),
     [
         ("lon", 181, "longitude"),

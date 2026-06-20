@@ -489,12 +489,24 @@ def _target_crs_name(config: Any) -> str:
 
 
 def _geojson_has_top_level_crs(path: Path) -> bool:
-    """Return whether a GeoJSON object declares a top-level CRS member."""
+    """Return whether a GeoJSON object declares valid top-level CRS metadata."""
     try:
         parsed = json.loads(path.read_text(encoding="utf-8"))
     except json.JSONDecodeError:
         return False
-    return isinstance(parsed, dict) and "crs" in parsed
+    if not isinstance(parsed, dict):
+        return False
+
+    crs = parsed.get("crs")
+    if not isinstance(crs, dict) or crs.get("type") != "name":
+        return False
+
+    properties = crs.get("properties")
+    if not isinstance(properties, dict):
+        return False
+
+    name = properties.get("name")
+    return isinstance(name, str) and bool(name.strip())
 
 
 def _compute_grid_bin(
