@@ -14,7 +14,7 @@
 输出目录与命名：
   sync/step2_1_allergen_query/allergen_data.csv；
   sync/step2_1_allergen_query/step2_1_allergen_query_progress.csv；
-  日志写入 sync/.logs/step2_1_allergen_query.log。
+  日志写入 sync/step2_1_allergen_query/step2_1_allergen_query.log。
 需配置参数：
   MAX_WORKERS、USE_PROXY、CANDIDATE_SPECIES_PATH、ALLERGEN_OUTPUT_PATH。
 重要说明：
@@ -43,8 +43,8 @@ from utils.Proxy import get_proxies
 # 全局变量
 PROJECT_ROOT = Path(__file__).resolve().parent.parent
 DATA_DIR = PROJECT_ROOT / "sync"
-LOG_DIR = PROJECT_ROOT / "sync" / ".logs"
 OUTPUT_DIR = DATA_DIR / "step2_1_allergen_query"
+LOG_DIR = OUTPUT_DIR
 CANDIDATE_SPECIES_PATH = DATA_DIR / "step1_3_combine_species" / "candidate_species.parquet"
 ALLERGEN_OUTPUT_PATH = OUTPUT_DIR / "allergen_data.csv"
 

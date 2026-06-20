@@ -12,7 +12,7 @@
   sync/step1_1_standardize_taxon/expand_standardized_taxon.csv。
 输出目录与命名：
   sync/step1_2_expand_species/expand_species.parquet；
-  日志写入 sync/.logs/step1_2_expand_species.log。
+  日志写入 sync/step1_2_expand_species/step1_2_expand_species.log。
 需配置参数：
   SEARCH_LIMIT、MAX_OFFSET、DEFAULT_MAX_WORKERS、BASE_URL。
 重要说明：
@@ -34,9 +34,9 @@ from tenacity import RetryError, retry, stop_after_attempt, wait_fixed
 
 
 PROJECT_ROOT = Path(__file__).resolve().parent.parent
-LOG_DIR = PROJECT_ROOT / "sync" / ".logs"
 INPUT_DIR = PROJECT_ROOT / "sync" / "step1_1_standardize_taxon"
 OUTPUT_DIR = PROJECT_ROOT / "sync" / "step1_2_expand_species"
+LOG_DIR = OUTPUT_DIR
 STANDARDIZED_INPUT = INPUT_DIR / "expand_standardized_taxon.csv"
 EXPANDED_OUTPUT = OUTPUT_DIR / "expand_species.parquet"
 LOG_FILE = LOG_DIR / "step1_2_expand_species.log"

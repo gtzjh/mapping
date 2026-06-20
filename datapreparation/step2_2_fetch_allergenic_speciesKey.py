@@ -23,7 +23,7 @@
 输出：
 - `sync/step2_2_fetch_allergenic_speciesKey/allergen_data_explicit.csv`
 - `sync/step2_2_fetch_allergenic_speciesKey/allergen_data_speciesKey.csv`
-- `sync/.logs/step2_2_fetch_allergenic_speciesKey.log`
+- `sync/step2_2_fetch_allergenic_speciesKey/step2_2_fetch_allergenic_speciesKey.log`
 
 需配置参数：
 - `GPT_BASE_URL`、`GPT_MODEL`、`GPT_API_KEY`
@@ -46,8 +46,8 @@ from openai import OpenAI
 
 PROJECT_ROOT = Path(__file__).resolve().parent.parent
 DATA_DIR = PROJECT_ROOT / "sync"
-LOG_DIR = PROJECT_ROOT / "sync" / ".logs"
 OUTPUT_DIR = DATA_DIR / "step2_2_fetch_allergenic_speciesKey"
+LOG_DIR = OUTPUT_DIR
 ALLERGEN_DATA_PATH = DATA_DIR / "step2_1_allergen_query" / "allergen_data.csv"
 SPECIES_CATALOG_PATH = DATA_DIR / "step1_3_combine_species" / "candidate_species.parquet"
 EXPLICIT_OUTPUT_PATH = OUTPUT_DIR / "allergen_data_explicit.csv"

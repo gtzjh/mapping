@@ -12,7 +12,7 @@
   sync/Pollination.xlsx。
 输出目录与命名：
   sync/step1_1_standardize_taxon/expand_standardized_taxon.csv；
-  日志写入 sync/.logs/step1_1_standardize_taxon.log。
+  日志写入 sync/step1_1_standardize_taxon/step1_1_standardize_taxon.log。
 需配置参数：
   BASE_URL、INPUT_FILE、STANDARDIZED_OUTPUT。
 重要说明：
@@ -34,8 +34,8 @@ from tenacity import RetryError, retry, stop_after_attempt, wait_fixed
 
 PROJECT_ROOT = Path(__file__).resolve().parent.parent
 INPUT_FILE = PROJECT_ROOT / "sync" / "Pollination.xlsx"
-LOG_DIR = PROJECT_ROOT / "sync" / ".logs"
 OUTPUT_DIR = PROJECT_ROOT / "sync" / "step1_1_standardize_taxon"
+LOG_DIR = OUTPUT_DIR
 STANDARDIZED_OUTPUT = OUTPUT_DIR / "expand_standardized_taxon.csv"
 LOG_FILE = LOG_DIR / "step1_1_standardize_taxon.log"
 BASE_URL = "https://api.gbif.org/v1"

@@ -14,7 +14,7 @@
   sync/step1_2_expand_species/expand_species.parquet。
 输出目录与命名：
   sync/step1_3_combine_species/candidate_species.parquet；
-  日志写入 sync/.logs/step1_3_combine_species.log。
+  日志写入 sync/step1_3_combine_species/step1_3_combine_species.log。
 需配置参数：
   WCVP_INPUT、POLL_INPUT、OUTPUT、OUTPUT_COLUMNS。
 重要说明：
@@ -30,10 +30,10 @@ import pandas as pd
 
 
 PROJECT_ROOT = Path(__file__).resolve().parent.parent
-LOG_DIR = PROJECT_ROOT / "sync" / ".logs"
 WCVP_INPUT = PROJECT_ROOT / "sync" / "wcvp" / "selected_species_from_wcvp_and_GIFT.csv"
 POLL_INPUT = PROJECT_ROOT / "sync" / "step1_2_expand_species" / "expand_species.parquet"
 OUTPUT_DIR = PROJECT_ROOT / "sync" / "step1_3_combine_species"
+LOG_DIR = OUTPUT_DIR
 OUTPUT = OUTPUT_DIR / "candidate_species.parquet"
 LOG_FILE = LOG_DIR / "step1_3_combine_species.log"
 OUTPUT_COLUMNS = ["family", "genus", "species", "speciesKey"]

@@ -21,7 +21,7 @@
     - 输出目录：sync/step3_download_aws/
     - 输出文件：{continent}_{year}.parquet
     - 临时文件：.{continent}_{year}.tmp.parquet
-    - 日志文件：sync/.logs/step3_download_aws.log
+    - 日志文件：sync/step3_download_aws/step3_download_aws.log
 
 注意：
     - 任务按“年份 + 大洲”顺序逐个执行，DuckDB 内部可并行扫描。
@@ -94,7 +94,7 @@ PROJECT_ROOT = Path(__file__).resolve().parent.parent    # 项目根目录，默
 DATA_DIR = PROJECT_ROOT / "sync"                         # 项目数据目录
 OUTPUT_DIR = DATA_DIR / "step3_download_aws"             # 下载结果输出目录
 ISO_COUNTRY_CSV = DATA_DIR / "ISO_3166-1_alpha-2.csv"    # ISO 3166-1 alpha-2 国家代码表路径
-LOG_DIR = DATA_DIR / ".logs"                             # 日志目录
+LOG_DIR = OUTPUT_DIR                                     # 日志目录
 LOG_FILE = LOG_DIR / "step3_download_aws.log"            # 本模块运行日志文件路径
 TEMP_OUTPUT_SUFFIX = ".tmp.parquet"                      # 最终替换前的临时 parquet 后缀
 REGION = "ap-southeast-2"                                # GBIF 开放数据 S3 区域

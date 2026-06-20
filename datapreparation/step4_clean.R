@@ -22,7 +22,7 @@
 #   MAX_DELETION_RATIO：各步骤删除比例超过该阈值时记录 warning
 # 
 # 日志输出：
-#   sync/.logs/step4_clean.log
+#   sync/step4_clean/step4_clean.log
 # 
 # 注意：
 # - MAX_UNCERTAINTY 固定为 10m，不再修改
@@ -65,7 +65,7 @@ MAX_YEAR <- 2025L  # 最大处理年份（含），必须为四位整数且不�
 # =================================================================================================
 # 日志文件路径
 # =================================================================================================
-LOG_FILE <- "sync/.logs/step4_clean.log"
+LOG_FILE <- "sync/step4_clean/step4_clean.log"
 dir.create(dirname(LOG_FILE), showWarnings = FALSE, recursive = TRUE)
 log_appender(appender_tee(LOG_FILE))
 
