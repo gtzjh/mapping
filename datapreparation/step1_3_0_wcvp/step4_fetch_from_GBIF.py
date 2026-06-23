@@ -1,21 +1,27 @@
 # 用途：
-#   通过 GBIF 物种名查询验证 WCVP/GIFT 合并清单，生成最终候选物种 CSV。
+#   直接合并 WCVP 与 GIFT 已分类生活型数据，并通过 GBIF 查询生成最终候选物种 CSV。
 # 流程：
-#   读取 sync/step1_3_0_wcvp/WCVP_combined.csv；读取已有输出以支持断点续传；
+#   读取两份已分类 CSV 并校验列；合并后按 family/genus/taxon_name 去重；
+#   在内存中生成 row_hash；读取已有输出以支持断点续传；
 #   并发查询 GBIF accepted speciesKey；逐行追加明确应答结果。
 # 参考文档：
 #   datapreparation/step1_3_0_wcvp/README.md；
 #   datapreparation/step1_3_0_wcvp/README_WCVP.xlsx。
 # 输入目录与命名：
-#   sync/step1_3_0_wcvp/WCVP_combined.csv。
+#   sync/step1_3_0_wcvp/classified_lifeform_from_wcvp.csv；
+#   sync/step1_3_0_wcvp/classified_lifeform_from_GIFT.csv；
+#   已有 sync/step1_3_0_wcvp/selected_species_from_wcvp_and_GIFT.csv 可选。
 # 输出目录与命名：
 #   sync/step1_3_0_wcvp/selected_species_from_wcvp_and_GIFT.csv。
 # 需配置参数：
-#   CACHE_PATH、OUTPUT_PATH、MAX_WORKERS、_GBIF_RETRY_KWARGS。
+#   CLASSIFIED_INPUT_PATH、GIFT_CLASSIFIED_INPUT_PATH、OUTPUT_PATH、
+#   MAX_WORKERS、_GBIF_RETRY_KWARGS。
 # 重要说明：
+#   不再写出 WCVP_combined.csv；row_hash 仍基于业务字段生成，供断点续传识别已处理记录；
 #   gbif_status 为 None 的网络失败记录不写入，后续运行会继续重试。
 
 from pathlib import Path
+import hashlib
 import logging
 import threading
 from concurrent.futures import ThreadPoolExecutor, as_completed
@@ -28,7 +34,8 @@ from tenacity import before_sleep_log, retry, stop_after_attempt, wait_exponenti
 
 PROJECT_ROOT = Path(__file__).resolve().parents[2]
 DATA_DIR = PROJECT_ROOT / "sync" / "step1_3_0_wcvp"
-CACHE_PATH = DATA_DIR / "WCVP_combined.csv"
+CLASSIFIED_INPUT_PATH = DATA_DIR / "classified_lifeform_from_wcvp.csv"
+GIFT_CLASSIFIED_INPUT_PATH = DATA_DIR / "classified_lifeform_from_GIFT.csv"
 OUTPUT_PATH = DATA_DIR / "selected_species_from_wcvp_and_GIFT.csv"
 CSV_LOCK = threading.Lock()
 
@@ -42,6 +49,113 @@ logging.basicConfig(
 
 LOGGER = logging.getLogger(__name__)
 MAX_WORKERS = 100
+
+
+def _load_and_validate_csv(
+    path: Path,
+    required_columns: set[str],
+    select_columns: list[str],
+    rename_map: dict[str, str],
+) -> pd.DataFrame:
+    """读取 CSV，校验必要列，选取子集并重命名。"""
+    df = pd.read_csv(path, encoding="utf-8")
+    missing_columns = required_columns - set(df.columns)
+    if missing_columns:
+        raise KeyError(f"缺少必要列: {sorted(missing_columns)}，文件: {path}")
+    return df.loc[:, select_columns].copy().rename(columns=rename_map)
+
+
+def load_wcvp_classified_part(path: Path) -> pd.DataFrame:
+    """读取 step1 输出。"""
+    return _load_and_validate_csv(
+        path,
+        required_columns={"family", "genus", "taxon_name", "lifeform_description"},
+        select_columns=["family", "genus", "taxon_name", "lifeform_description"],
+        rename_map={"lifeform_description": "WCVP_TRAIT"},
+    )
+
+
+def load_gift_classified_part(path: Path) -> pd.DataFrame:
+    """读取 step2 输出。"""
+    return _load_and_validate_csv(
+        path,
+        required_columns={
+            "family",
+            "genus",
+            "taxon_name",
+            "lifeform_description",
+            "lifeform_category",
+        },
+        select_columns=[
+            "family",
+            "genus",
+            "taxon_name",
+            "lifeform_description",
+            "lifeform_category",
+        ],
+        rename_map={
+            "lifeform_description": "WCVP_TRAIT",
+            "lifeform_category": "GIFT_TRAIT",
+        },
+    )
+
+
+def build_final_target_list(
+    wcvp_df: pd.DataFrame, gift_df: pd.DataFrame
+) -> pd.DataFrame:
+    """合并两部分并按物种唯一键去重。"""
+    merged_df = pd.concat([wcvp_df, gift_df], ignore_index=True)
+    merged_df.dropna(subset=["family", "genus", "taxon_name"], inplace=True)
+
+    merged_df["family"] = merged_df["family"].astype(str).str.strip()
+    merged_df["genus"] = merged_df["genus"].astype(str).str.strip()
+    merged_df["taxon_name"] = merged_df["taxon_name"].astype(str).str.strip()
+
+    final_df = merged_df.drop_duplicates(
+        subset=["family", "genus", "taxon_name"], keep="first"
+    ).copy()
+    final_df.sort_values(by=["family", "genus", "taxon_name"], inplace=True)
+    return final_df
+
+
+def _generate_hash(row: pd.Series, columns: list[str]) -> str:
+    """基于行内全部业务字段生成短哈希编码。"""
+    payload = "|".join(
+        f"{col}={'' if pd.isna(row.get(col)) else str(row.get(col))}"
+        for col in columns
+    )
+    return hashlib.blake2b(payload.encode("utf-8"), digest_size=8).hexdigest()
+
+
+def build_hash_index(df: pd.DataFrame) -> pd.DataFrame:
+    """为数据生成 row_hash 列，并将其设置为索引。"""
+    indexed_df = df.copy()
+    source_columns = list(indexed_df.columns)
+    indexed_df["row_hash"] = indexed_df.apply(
+        lambda row: _generate_hash(row, source_columns), axis=1
+    )
+    indexed_df.set_index("row_hash", inplace=True, drop=True)
+    return indexed_df
+
+
+def build_gbif_target_df(wcvp_path: Path, gift_path: Path) -> pd.DataFrame:
+    """读取两份已分类输入，并生成带 row_hash 索引的 GBIF 查询目标。"""
+    if not wcvp_path.exists():
+        raise FileNotFoundError(f"未找到输入文件: {wcvp_path}")
+    if not gift_path.exists():
+        raise FileNotFoundError(f"未找到输入文件: {gift_path}")
+
+    wcvp_classified_part = load_wcvp_classified_part(wcvp_path)
+    gift_classified_part = load_gift_classified_part(gift_path)
+    final_species_df = build_final_target_list(
+        wcvp_classified_part, gift_classified_part
+    )
+    final_species_df = build_hash_index(final_species_df)
+
+    LOGGER.info("wcvp_classified_part rows: %s", len(wcvp_classified_part))
+    LOGGER.info("gift_classified_part rows: %s", len(gift_classified_part))
+    LOGGER.info("final_species_df rows: %s", len(final_species_df))
+    return final_species_df
 
 
 _GBIF_RETRY_KWARGS: dict[str, Any] = dict(
@@ -196,10 +310,7 @@ def append_result_row(row_dict: dict) -> None:
 
 def main() -> None:
     """并发查询 GBIF，逐行追加结果到输出 CSV（支持断点续传）。"""
-    if not CACHE_PATH.exists():
-        raise FileNotFoundError(f"未找到输入缓存文件: {CACHE_PATH}")
-
-    df = pd.read_csv(CACHE_PATH, index_col="row_hash")
+    df = build_gbif_target_df(CLASSIFIED_INPUT_PATH, GIFT_CLASSIFIED_INPUT_PATH)
 
     completed = load_completed_hashes(OUTPUT_PATH)
     pending_df = df.loc[~df.index.isin(completed)]
