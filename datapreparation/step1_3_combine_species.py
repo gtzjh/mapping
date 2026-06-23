@@ -2,7 +2,7 @@
 用途：
   合并 WCVP/GIFT 与 Pollination 扩展物种清单，生成候选物种表。
 流程：
-  1. 读取 sync/wcvp/selected_species_from_wcvp_and_GIFT.csv。
+  1. 读取 sync/step1_3_0_wcvp/selected_species_from_wcvp_and_GIFT.csv。
   2. 读取 sync/step1_2_expand_species/expand_species.parquet。
   3. WCVP 仅保留 gbif_status == ACCEPTED 且 speciesKey 非空的记录。
   4. Pollination 仅保留 speciesKey 非空的记录。
@@ -10,7 +10,7 @@
 参考文档：
   WCVP/GIFT 预处理输出字段；GBIF speciesKey 字段约定。
 输入目录与命名：
-  sync/wcvp/selected_species_from_wcvp_and_GIFT.csv；
+  sync/step1_3_0_wcvp/selected_species_from_wcvp_and_GIFT.csv；
   sync/step1_2_expand_species/expand_species.parquet。
 输出目录与命名：
   sync/step1_3_combine_species/candidate_species.parquet；
@@ -30,7 +30,7 @@ import pandas as pd
 
 
 PROJECT_ROOT = Path(__file__).resolve().parent.parent
-WCVP_INPUT = PROJECT_ROOT / "sync" / "wcvp" / "selected_species_from_wcvp_and_GIFT.csv"
+WCVP_INPUT = PROJECT_ROOT / "sync" / "step1_3_0_wcvp" / "selected_species_from_wcvp_and_GIFT.csv"
 POLL_INPUT = PROJECT_ROOT / "sync" / "step1_2_expand_species" / "expand_species.parquet"
 OUTPUT_DIR = PROJECT_ROOT / "sync" / "step1_3_combine_species"
 LOG_DIR = OUTPUT_DIR
