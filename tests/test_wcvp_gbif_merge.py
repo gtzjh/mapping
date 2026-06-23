@@ -14,7 +14,7 @@ pygbif_module = types.ModuleType("pygbif")
 pygbif_module.species = types.SimpleNamespace()
 sys.modules.setdefault("pygbif", pygbif_module)
 
-from datapreparation.step1_3_0_wcvp import step4_fetch_from_GBIF as gbif_step
+from datapreparation.step1_3_0_wcvp import step4_fetch_from_GBIF as gbif_step  # noqa: E402
 
 
 BUSINESS_COLUMNS = ["family", "genus", "taxon_name", "WCVP_TRAIT", "GIFT_TRAIT"]
