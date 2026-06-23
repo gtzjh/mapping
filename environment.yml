@@ -25,5 +25,8 @@ dependencies:
   - pyyaml
   - imbalanced-learn
   - setuptools=80.10
+  - pip
+  - pip:
+      - pygbif==0.6.6
 
   # 另外用pip安装了autogluon

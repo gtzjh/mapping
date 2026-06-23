@@ -34,9 +34,19 @@ from tenacity import before_sleep_log, retry, stop_after_attempt, wait_exponenti
 
 PROJECT_ROOT = Path(__file__).resolve().parents[2]
 DATA_DIR = PROJECT_ROOT / "sync" / "step1_3_0_wcvp"
+
+# WCVP 已分类生活型输入 CSV 路径。
 CLASSIFIED_INPUT_PATH = DATA_DIR / "classified_lifeform_from_wcvp.csv"
+
+# GIFT 补充分类生活型输入 CSV 路径。
 GIFT_CLASSIFIED_INPUT_PATH = DATA_DIR / "classified_lifeform_from_GIFT.csv"
+
+# GBIF 验证后的最终输出 CSV 路径，已有文件用于断点续传。
 OUTPUT_PATH = DATA_DIR / "selected_species_from_wcvp_and_GIFT.csv"
+
+# GBIF 并发查询线程数，默认 100。
+MAX_WORKERS = 100
+
 CSV_LOCK = threading.Lock()
 
 logging.basicConfig(
@@ -48,7 +58,18 @@ logging.basicConfig(
 )
 
 LOGGER = logging.getLogger(__name__)
-MAX_WORKERS = 100
+
+# GBIF API 重试策略，默认最多 6 次，指数退避 2-10 秒。
+_GBIF_RETRY_KWARGS: dict[str, Any] = dict(
+    stop=stop_after_attempt(6),
+    wait=wait_exponential(
+        multiplier=2,
+        min=2,
+        max=10,
+    ),
+    before_sleep=before_sleep_log(LOGGER, logging.WARNING),
+    reraise=True,
+)
 
 
 def _load_and_validate_csv(
@@ -156,18 +177,6 @@ def build_gbif_target_df(wcvp_path: Path, gift_path: Path) -> pd.DataFrame:
     LOGGER.info("gift_classified_part rows: %s", len(gift_classified_part))
     LOGGER.info("final_species_df rows: %s", len(final_species_df))
     return final_species_df
-
-
-_GBIF_RETRY_KWARGS: dict[str, Any] = dict(
-    stop=stop_after_attempt(6),
-    wait=wait_exponential(
-        multiplier=2,
-        min=2,
-        max=10,
-    ),
-    before_sleep=before_sleep_log(LOGGER, logging.WARNING),
-    reraise=True,
-)
 
 
 @retry(**_GBIF_RETRY_KWARGS)
