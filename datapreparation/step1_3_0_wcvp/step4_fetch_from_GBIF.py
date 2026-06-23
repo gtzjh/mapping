@@ -187,8 +187,8 @@ def load_completed_hashes(output_path: Path) -> set[str]:
 
 def append_result_row(row_dict: dict) -> None:
     """在线程锁保护下追加一行结果到输出 CSV。"""
-    write_header = not OUTPUT_PATH.exists() or OUTPUT_PATH.stat().st_size == 0
     with CSV_LOCK:
+        write_header = not OUTPUT_PATH.exists() or OUTPUT_PATH.stat().st_size == 0
         pd.DataFrame([row_dict]).to_csv(
             OUTPUT_PATH, mode="a", header=write_header, index=False
         )
@@ -200,7 +200,7 @@ def main() -> None:
         raise FileNotFoundError(f"未找到输入缓存文件: {CACHE_PATH}")
 
     df = pd.read_csv(CACHE_PATH, index_col="row_hash")
-    
+
     completed = load_completed_hashes(OUTPUT_PATH)
     pending_df = df.loc[~df.index.isin(completed)]
 

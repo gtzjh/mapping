@@ -1,7 +1,7 @@
 # WCVP（世界维管植物名录）数据库使用说明
 
-**适用对象**：初级植物学助理研究员、植物分类学与生物地理学数据分析人员  
-**数据来源**：英国皇家植物园（Kew Gardens）  
+**适用对象**：初级植物学助理研究员、植物分类学与生物地理学数据分析人员
+**数据来源**：英国皇家植物园（Kew Gardens）
 **当前版本**：Version 15（提取日期：2026 年 1 月 6 日）
 
 ## 第一部分：数据集基本概述
@@ -54,7 +54,7 @@ wcvp_names = pd.read_csv(
 
 ```r
 wcvp_dist <- read.table(
-  "wcvp_distribution.csv",
+  "sync/step1_3_0_wcvp/wcvp_distribution.csv",
   sep = "|",
   header = TRUE,
   quote = "",

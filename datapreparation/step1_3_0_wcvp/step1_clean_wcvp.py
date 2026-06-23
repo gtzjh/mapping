@@ -29,7 +29,7 @@ WCVP_NAMES_PATH = DATA_DIR / "wcvp_names.csv"
 WCVP_OUTPUT_DIR = DATA_DIR
 
 VALID_TAXON_STATUSES: tuple[str, str] = (
-    "Accepted", 
+    "Accepted",
     # "Synonym", "Provisionally Accepted", "Artificial Hybrid", "Local Biotype"
 )
 TARGET_LIFEFORM_KEYWORDS: tuple[str, ...] = (
@@ -135,12 +135,12 @@ if __name__ == "__main__":
     classified_lifeform_output_path = output_dir / "classified_lifeform_from_wcvp.csv"
     classified_lifeform_df = classified_lifeform_df.drop(columns=["is_target_lifeform"], errors="ignore")
     classified_lifeform_df.to_csv(classified_lifeform_output_path, index=False)
-    
+
     # 未能确定生活型的物种
     unclassified_lifeform_output_path = output_dir / "unclassified_lifeform_from_wcvp.csv"
     unclassified_lifeform_df = unclassified_lifeform_df.drop(columns=["is_target_lifeform"], errors="ignore")
     unclassified_lifeform_df.to_csv(unclassified_lifeform_output_path, index=False)
-    
+
     print(f"unclassified_lifeform_df rows: {len(unclassified_lifeform_df)}")
     print(f"saved classified_lifeform_df to: {classified_lifeform_output_path}")
     print(f"saved unclassified_lifeform_df to: {unclassified_lifeform_output_path}")

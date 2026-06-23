@@ -23,6 +23,13 @@
 library(GIFT)
 library(tidyverse)
 
+# 设置脚本参数
+TRAIT_IDS <- "1.2.1"
+INPUT_PATH <- "sync/step1_3_0_wcvp/unclassified_lifeform_from_wcvp.csv"
+TRAIT_META_PATH <- "sync/step1_3_0_wcvp/trait_meta.csv"
+SPECIES_TRAITS_PATH <- "sync/step1_3_0_wcvp/species_traits.csv"
+OUTPUT_PATH <- "sync/step1_3_0_wcvp/classified_lifeform_from_GIFT.csv"
+
 # 配置GIFT网络连接，禁用代理以直连
 configure_gift_network <- function() {
   # 清除所有代理环境变量
@@ -173,13 +180,6 @@ load_growth_form_traits <- function(species_traits_path, matched_species, trait_
 
 # 配置GIFT网络连接
 configure_gift_network()
-
-# 设置脚本参数
-TRAIT_IDS <- "1.2.1"
-INPUT_PATH <- "sync/step1_3_0_wcvp/unclassified_lifeform_from_wcvp.csv"
-TRAIT_META_PATH <- "sync/step1_3_0_wcvp/trait_meta.csv"
-SPECIES_TRAITS_PATH <- "sync/step1_3_0_wcvp/species_traits.csv"
-OUTPUT_PATH <- "sync/step1_3_0_wcvp/classified_lifeform_from_GIFT.csv"
 
 # 创建输出目录
 dir.create(dirname(OUTPUT_PATH), recursive = TRUE, showWarnings = FALSE)
