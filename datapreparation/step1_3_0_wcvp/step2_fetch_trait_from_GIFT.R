@@ -110,11 +110,24 @@ collapse_trait_values <- function(values) {
   if (length(vals) == 0) NA_character_ else str_c(vals, collapse = "; ")
 }
 
+# 读取或下载trait元数据，并筛选目标trait
+load_trait_meta <- function(trait_meta_path, trait_ids) {
+  if (!file.exists(trait_meta_path)) {
+    GIFT_traits_meta() |> write_csv(trait_meta_path, na = "")
+  }
+
+  read_csv(trait_meta_path, show_col_types = FALSE) |>
+    filter(Lvl3 %in% trait_ids) |>
+    select(trait_ID = Lvl3, trait_name = Trait2)
+}
+
 # 从本地缓存或GIFT数据库获取Growth_form_1性状数据
-load_growth_form_traits <- function(species_traits_path, matched_species, trait_ids) {
+load_growth_form_traits <- function(species_traits_path, matched_species, trait_ids, trait_meta) {
   if (file.exists(species_traits_path)) {
     cached_traits <- read_csv(species_traits_path, show_col_types = FALSE)
-    if (all(c("species_name", "Growth_form_1") %in% names(cached_traits))) {
+    required_columns <- c("species_name", "Growth_form_1")
+    missing_columns <- setdiff(required_columns, names(cached_traits))
+    if (length(missing_columns) == 0) {
       return(
         cached_traits |>
           transmute(
@@ -125,6 +138,11 @@ load_growth_form_traits <- function(species_traits_path, matched_species, trait_
           distinct()
       )
     }
+    message(
+      "species_traits cache missing required columns: ",
+      str_c(missing_columns, collapse = ", "),
+      "; falling back to online GIFT_traits()."
+    )
   }
 
   GIFT_traits(trait_IDs = trait_ids) |>
@@ -141,13 +159,14 @@ load_growth_form_traits <- function(species_traits_path, matched_species, trait_
     ) |>
     # 去重并仅保留关键列
     distinct(work_ID, trait_ID, trait_value) |>
+    left_join(trait_meta, by = "trait_ID") |>
     left_join(
       distinct(matched_species, species_name, work_ID),
       by = "work_ID"
     ) |>
     transmute(
       species_name,
-      trait_name = "Growth_form_1",
+      trait_name,
       trait_value
     )
 }
@@ -164,6 +183,9 @@ OUTPUT_PATH <- "sync/step1_3_0_wcvp/classified_lifeform_from_GIFT.csv"
 
 # 创建输出目录
 dir.create(dirname(OUTPUT_PATH), recursive = TRUE, showWarnings = FALSE)
+
+# 读取并过滤trait元数据
+trait_meta <- load_trait_meta(TRAIT_META_PATH, TRAIT_IDS)
 
 # 读取并清洗WCVP未知物种列表
 wcvp_species <- prepare_wcvp_species(INPUT_PATH)
@@ -214,8 +236,8 @@ matched_species <- matched_exact |>
   # 每个物种仅保留一条记录
   distinct(species_name, .keep_all = TRUE)
 
-# 从GIFT获取Growth_form_1性状数据
-trait_values <- load_growth_form_traits(SPECIES_TRAITS_PATH, matched_species, TRAIT_IDS)
+# 从本地缓存或GIFT获取Growth_form_1性状数据
+trait_values <- load_growth_form_traits(SPECIES_TRAITS_PATH, matched_species, TRAIT_IDS, trait_meta)
 
 # 按物种聚合性状数据
 traits_by_species <- matched_species |>
