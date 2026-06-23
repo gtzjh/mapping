@@ -18,7 +18,8 @@
 # 需配置参数：
 #   TRAIT_IDS、INPUT_PATH、TRAIT_META_PATH、SPECIES_TRAITS_PATH、OUTPUT_PATH。
 # 重要说明：
-#   Rscript 从仓库根目录运行；GIFT_species 与缓存缺失时的 GIFT_traits 需要网络连接。
+#   species_traits.csv 只有覆盖全部 matched_species 时才作为本地缓存使用；
+#   Rscript 从仓库根目录运行；GIFT_species 与缓存缺失或覆盖不全时的 GIFT_traits 需要网络连接。
 
 library(GIFT)
 library(tidyverse)
@@ -135,21 +136,38 @@ load_growth_form_traits <- function(species_traits_path, matched_species, trait_
     required_columns <- c("species_name", "Growth_form_1")
     missing_columns <- setdiff(required_columns, names(cached_traits))
     if (length(missing_columns) == 0) {
-      return(
-        cached_traits |>
-          transmute(
-            species_name,
-            trait_name = "Growth_form_1",
-            trait_value = Growth_form_1
-          ) |>
-          distinct()
+      matched_species_names <- sort(unique(matched_species$species_name))
+      cached_species_names <- sort(unique(cached_traits$species_name))
+      uncovered_species_names <- setdiff(matched_species_names, cached_species_names)
+
+      if (length(uncovered_species_names) == 0) {
+        return(
+          cached_traits |>
+            transmute(
+              species_name,
+              trait_name = "Growth_form_1",
+              trait_value = Growth_form_1
+            ) |>
+            distinct()
+        )
+      }
+
+      message(
+        "species_traits cache coverage incomplete: cached species count = ",
+        length(cached_species_names),
+        ", matched species count = ",
+        length(matched_species_names),
+        ", missing count = ",
+        length(uncovered_species_names),
+        "; falling back to online GIFT_traits()."
+      )
+    } else {
+      message(
+        "species_traits cache missing required columns: ",
+        str_c(missing_columns, collapse = ", "),
+        "; falling back to online GIFT_traits()."
       )
     }
-    message(
-      "species_traits cache missing required columns: ",
-      str_c(missing_columns, collapse = ", "),
-      "; falling back to online GIFT_traits()."
-    )
   }
 
   GIFT_traits(trait_IDs = trait_ids) |>
