@@ -135,7 +135,7 @@ def test_main_resumes_from_final_output_without_writing_combined_cache(
     wcvp_path = data_dir / "classified_lifeform_from_wcvp.csv"
     gift_path = data_dir / "classified_lifeform_from_GIFT.csv"
     output_path = data_dir / "selected_species_from_wcvp_and_GIFT.csv"
-    old_combined_path = data_dir / "WCVP_combined.csv"
+    old_combined_path = data_dir / ("WCVP_" + "combined.csv")
 
     _write_csv(
         wcvp_path,

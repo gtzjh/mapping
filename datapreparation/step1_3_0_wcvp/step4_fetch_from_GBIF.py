@@ -17,7 +17,7 @@
 #   CLASSIFIED_INPUT_PATH、GIFT_CLASSIFIED_INPUT_PATH、OUTPUT_PATH、
 #   MAX_WORKERS、_GBIF_RETRY_KWARGS。
 # 重要说明：
-#   不再写出 WCVP_combined.csv；row_hash 仍基于业务字段生成，供断点续传识别已处理记录；
+#   不再写出合并中间缓存；row_hash 仍基于业务字段生成，供断点续传识别已处理记录；
 #   gbif_status 为 None 的网络失败记录不写入，后续运行会继续重试。
 
 from pathlib import Path
