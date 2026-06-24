@@ -122,14 +122,9 @@ def normalize_lifeform_value(value: object) -> str | None:
 
 def derive_lifeform(row: pd.Series) -> str | None:
     """Derive standardized lifeform, preferring GIFT over WCVP."""
-    gift_raw = row.get("GIFT_TRAIT")
-    gift_lifeform = normalize_lifeform_value(gift_raw)
+    gift_lifeform = normalize_lifeform_value(row.get("GIFT_TRAIT"))
     if gift_lifeform is not None:
         return gift_lifeform
-
-    gift_has_value = gift_raw is not None and not pd.isna(gift_raw) and str(gift_raw).strip() != ""
-    if gift_has_value:
-        return normalize_lifeform_value(row.get("WCVP_TRAIT"))
 
     return normalize_lifeform_value(row.get("WCVP_TRAIT"))
 
