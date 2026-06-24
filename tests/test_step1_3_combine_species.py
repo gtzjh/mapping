@@ -48,6 +48,12 @@ def test_derive_lifeform_prefers_gift_trait_over_wcvp_trait() -> None:
     assert combine_step.derive_lifeform(row) == "herb"
 
 
+def test_derive_lifeform_falls_back_to_wcvp_when_gift_is_unmappable() -> None:
+    row = pd.Series({"WCVP_TRAIT": "Shrub", "GIFT_TRAIT": "liana"})
+
+    assert combine_step.derive_lifeform(row) == "shrub"
+
+
 def test_load_wcvp_data_filters_and_adds_lifeform(tmp_path: Path) -> None:
     wcvp_path = tmp_path / "selected_species_from_wcvp_and_GIFT.csv"
     _write_wcvp_csv(
