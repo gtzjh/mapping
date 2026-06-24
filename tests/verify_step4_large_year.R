@@ -8,8 +8,8 @@ quote_string <- function(value) {
 }
 
 get_existing_file <- function(env_var) {
-  value <- Sys.getenv(env_var, unset = NA_character_)
-  if (is.na(value) || value == "" || !file.exists(value)) {
+  value <- Sys.getenv(env_var, unset = "")
+  if (value == "" || !file.exists(value)) {
     stop(sprintf("%s does not exist: %s", env_var, value), call. = FALSE)
   }
   normalizePath(value, mustWork = TRUE)
@@ -77,7 +77,7 @@ fail_if_nonzero(
   SELECT count(*) AS n
   FROM (
     SELECT id FROM new_output
-    EXCEPT
+    EXCEPT ALL
     SELECT id FROM reference_output
   )
   ",
@@ -90,7 +90,7 @@ fail_if_nonzero(
   SELECT count(*) AS n
   FROM (
     SELECT id FROM reference_output
-    EXCEPT
+    EXCEPT ALL
     SELECT id FROM new_output
   )
   ",
@@ -103,7 +103,7 @@ fail_if_nonzero(
   SELECT count(*) AS n
   FROM (
     SELECT * FROM new_output
-    EXCEPT
+    EXCEPT ALL
     SELECT * FROM reference_output
   )
   ",
@@ -116,7 +116,7 @@ fail_if_nonzero(
   SELECT count(*) AS n
   FROM (
     SELECT * FROM reference_output
-    EXCEPT
+    EXCEPT ALL
     SELECT * FROM new_output
   )
   ",
