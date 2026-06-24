@@ -1,0 +1,131 @@
+with_env <- function(values, code) {
+  names <- names(values)
+  old_values <- Sys.getenv(names, unset = NA_character_)
+
+  on.exit({
+    for (i in seq_along(names)) {
+      if (is.na(old_values[[i]])) {
+        Sys.unsetenv(names[[i]])
+      } else {
+        do.call(Sys.setenv, structure(list(old_values[[i]]), names = names[[i]]))
+      }
+    }
+  }, add = TRUE)
+
+  for (name in names) {
+    value <- values[[name]]
+    if (is.na(value)) {
+      Sys.unsetenv(name)
+    } else {
+      do.call(Sys.setenv, structure(list(as.character(value)), names = name))
+    }
+  }
+
+  force(code)
+}
+
+assert_identical <- function(actual, expected, label) {
+  if (!identical(actual, expected)) {
+    stop(sprintf("%s mismatch: expected %s, got %s", label, expected, actual))
+  }
+}
+
+source("datapreparation/step4/config.R")
+source("datapreparation/step4/logging.R")
+
+defaults <- list(
+  input_dir = "sync/step3_download_aws",
+  output_dir = "sync/step4_clean",
+  candidate_species_file = "sync/step1_3_combine_species/candidate_species.parquet",
+  region_shapefile = "sync/GISData/regions/ISO3166A2_4326.shp",
+  log_file = "sync/step4_clean/step4_clean.log",
+  min_year = 2016L,
+  max_year = 2025L,
+  expected_continents = c("africa", "asia", "europe", "north_america", "oceania", "south_america"),
+  input_file_regex = "^(.+)_([0-9]{4})\\.parquet$",
+  output_file_prefix = "global",
+  max_deletion_ratio = 0.5,
+  max_uncertainty = 10,
+  lon = "decimalLongitude",
+  lat = "decimalLatitude",
+  species_col = "species",
+  dataset_col = "datasetKey",
+  uncertainty_col = "coordinateUncertaintyInMeters",
+  year_col = "year",
+  dataset_check_min_records = 10,
+  dataset_check_min_unique_coords = 4,
+  aohi_taxa = c("Aves", "Insecta", "Mammalia", "Plantae"),
+  aohi_buffer = 10000,
+  centroids_buffer = 1000,
+  centroids_test = "both",
+  gbif_buffer = 1000,
+  institutions_buffer = 100,
+  institutions_geod = FALSE,
+  institutions_verify_mltpl = 10,
+  zero_buffer = 0.5
+)
+
+config <- with_env(
+  c(STEP4_MIN_YEAR = NA_character_, STEP4_MAX_YEAR = NA_character_),
+  build_step4_config(defaults)
+)
+
+tmp_dir <- tempfile("step4-output-check-")
+dir.create(tmp_dir)
+on.exit(unlink(tmp_dir, recursive = TRUE), add = TRUE)
+
+old_schema_path <- file.path(tmp_dir, "old-schema.parquet")
+old_schema_data <- data.frame(
+  specieskey = 123L,
+  countryCode = "US",
+  decimalLatitude = 42.1,
+  decimalLongitude = -71.2,
+  coordinateUncertaintyInMeters = NA_real_,
+  datasetKey = "dataset-a",
+  phylum = "Tracheophyta",
+  class = "Magnoliopsida",
+  order = "Rosales",
+  family = "Rosaceae",
+  genus = "Rosa",
+  species = "Rosa test",
+  scientificName = "Rosa test",
+  year = 2020L,
+  month = 6L,
+  day = 12L
+)
+arrow::write_parquet(old_schema_data, old_schema_path)
+
+old_status <- check_output_file(old_schema_path, expected_schema = config$data_schema)
+assert_identical(old_status, "reprocess", "old schema status")
+if (file.exists(old_schema_path)) {
+  stop("check_output_file() should remove old-schema parquet files")
+}
+
+final_schema_path <- file.path(tmp_dir, "final-schema.parquet")
+final_schema_data <- data.frame(
+  specieskey = 123L,
+  countryCode = "NA",
+  decimalLatitude = 42.1,
+  decimalLongitude = -71.2,
+  coordinateUncertaintyInMeters = NA_real_,
+  datasetKey = "dataset-a",
+  phylum = "Tracheophyta",
+  class = "Magnoliopsida",
+  order = "Rosales",
+  family = "Rosaceae",
+  genus = "Rosa",
+  species = "Rosa test",
+  scientificName = "Rosa test",
+  year = 2020L,
+  id = "stable-id"
+)
+arrow::write_parquet(final_schema_data, final_schema_path)
+
+final_status <- check_output_file(final_schema_path, expected_schema = config$data_schema)
+assert_identical(final_status, "skip", "final schema status")
+if (!file.exists(final_schema_path)) {
+  stop("check_output_file() should keep final-schema parquet files")
+}
+
+roundtrip <- arrow::read_parquet(final_schema_path)
+assert_identical(roundtrip$countryCode[[1]], "NA", "countryCode")

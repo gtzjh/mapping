@@ -1,17 +1,18 @@
-load_step4_definitions <- function(path) {
+load_step4_definitions <- function() {
   Sys.setenv(TZ = "UTC")
 
-  lines <- readLines(path, warn = FALSE)
-  main_start <- grep('^log_info\\("Start GBIF cleaning"\\)', lines)[1]
-  if (is.na(main_start)) {
-    stop(sprintf("Could not find main workflow start in %s", path))
-  }
-
   suppressPackageStartupMessages(
-    suppressWarnings(
-      eval(parse(text = lines[seq_len(main_start - 1)]), envir = .GlobalEnv)
-    )
+    suppressWarnings({
+      library(CoordinateCleaner)
+      library(dplyr)
+      library(tibble)
+      library(glue)
+    })
   )
+
+  source("datapreparation/step4/config.R")
+  source("datapreparation/step4/logging.R")
+  source("datapreparation/step4/dataset_checks.R")
 }
 
 make_constant_axis_dataset <- function() {
@@ -36,8 +37,8 @@ make_normal_dataset <- function() {
   )
 }
 
-assert_cd_round_by_dataset_uses_stable_summary_schema <- function(path) {
-  load_step4_definitions(path)
+assert_cd_round_by_dataset_uses_stable_summary_schema <- function() {
+  load_step4_definitions()
 
   input <- rbind(make_normal_dataset(), make_constant_axis_dataset())
   output <- tryCatch(
@@ -50,27 +51,26 @@ assert_cd_round_by_dataset_uses_stable_summary_schema <- function(path) {
       )
     ),
     error = function(err) {
-      stop(sprintf("%s run_cd_round_by_dataset errored: %s", path, conditionMessage(err)))
+      stop(sprintf("run_cd_round_by_dataset errored: %s", conditionMessage(err)))
     }
   )
 
   expected_names <- c("dataset", "summary")
   if (!identical(names(output), expected_names)) {
     stop(sprintf(
-      "%s cd_round summaries should expose only %s; got %s",
-      path,
+      "cd_round summaries should expose only %s; got %s",
       paste(expected_names, collapse = ", "),
       paste(names(output), collapse = ", ")
     ))
   }
 
   if (!identical(sort(output$dataset), c("constant_latitude_dataset", "normal_dataset"))) {
-    stop(sprintf("%s cd_round summaries should include both datasetKey groups", path))
+    stop("cd_round summaries should include both datasetKey groups")
   }
 }
 
-assert_dataset_check_preserves_cd_round_error_group <- function(path) {
-  load_step4_definitions(path)
+assert_dataset_check_preserves_cd_round_error_group <- function() {
+  load_step4_definitions()
 
   input <- make_constant_axis_dataset()
   output <- tryCatch(
@@ -86,24 +86,18 @@ assert_dataset_check_preserves_cd_round_error_group <- function(path) {
       )
     ),
     error = function(err) {
-      stop(sprintf("%s run_dataset_check errored: %s", path, conditionMessage(err)))
+      stop(sprintf("run_dataset_check errored: %s", conditionMessage(err)))
     }
   )
 
   if (nrow(output) != nrow(input)) {
     stop(sprintf(
-      "%s should preserve undetermined cd_round groups; expected %d rows, got %d",
-      path,
+      "run_dataset_check should preserve undetermined cd_round groups; expected %d rows, got %d",
       nrow(input),
       nrow(output)
     ))
   }
 }
 
-paths <- c(
-  "datapreparation/step4_clean.R",
-  "datapreparation_v2/step4_clean_v2.R"
-)
-
-invisible(lapply(paths, assert_cd_round_by_dataset_uses_stable_summary_schema))
-invisible(lapply(paths, assert_dataset_check_preserves_cd_round_error_group))
+assert_cd_round_by_dataset_uses_stable_summary_schema()
+assert_dataset_check_preserves_cd_round_error_group()
