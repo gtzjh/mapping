@@ -1,6 +1,6 @@
 """
 用途：
-  按 Ecoregions2017 的 ECO_NAME 分组，为 step5_format 年度点位数据标注生态区名称。
+  按 Ecoregions2017 的 ECO_NAME 分组，为 Step4 最终清洗年度点位数据标注生态区名称。
 流程：
   1. 每个年份重建 .tmp/<year> 临时目录，并只读取 id、decimalLongitude、decimalLatitude 三列。
   2. 使用 GeoPandas 读取生态区数据，并按 ECO_NAME 合并原始几何。
@@ -9,7 +9,7 @@
   5. 有命中的生态区写入临时 <safe_ECO_NAME>.parquet，空结果不保留文件。
   6. 临时文件全部完成后，用 pandas 汇总去重并关联 BIOME_NAME、REALM。
 输入目录与命名：
-  sync/step5_format/global_<year>.parquet，年份由 TARGET_YEARS 指定。
+  sync/step4_clean/global_<year>.parquet，年份由 TARGET_YEARS 指定。
 输出目录与命名：
   临时文件 sync/step9_tag_ecoregion/.tmp/<year>/<safe_ECO_NAME>.parquet；
   最终文件 sync/step9_tag_ecoregion/global_<year>.parquet。
@@ -41,7 +41,7 @@ from shapely.geometry.base import BaseGeometry
 # Project root used to resolve default sync/ input and output paths.
 PROJECT_ROOT = Path(__file__).resolve().parent.parent
 # Directory containing yearly GBIF parquet files named by INPUT_FILE_TEMPLATE.
-INPUT_DIR = PROJECT_ROOT / "sync" / "step5_format"
+INPUT_DIR = PROJECT_ROOT / "sync" / "step4_clean"
 # Directory where per-year ecoregion parquet folders are recreated.
 OUTPUT_DIR = PROJECT_ROOT / "sync" / "step9_tag_ecoregion"
 # Directory root where temporary per-ecoregion parquet files are kept by year.

@@ -3,14 +3,14 @@
 流程：
   1. main() 先配置 Step6 日志并记录 program_start。
   2. 读取本文件顶部模块级常量中的项目固定配置和公开运行参数。
-  3. main() 通过私有 helper 从 sync/step5_format 读取 3 个点位列。
+  3. main() 通过私有 helper 从 Step4 最终清洗输出 sync/step4_clean 读取 3 个点位列。
   4. main() 把 id 列设为 DataFrame index，再绑定 IMAGE_YEAR 并实例化 GEEcrawler。
   5. main() 调用 crawler.run(MAX_CONCURRENT_TASKS, TILE_SCALE)。
 参考文档：
   1. docs/dev/datapreparation_step6.md
   2. datapreparation.gee.GEEcrawler 公共契约
 输入目录与命名：
-  1. sync/step5_format/*.parquet
+  1. sync/step4_clean/*.parquet
 输出目录与命名：
   1. sync/step6/step6.log
   2. sync/step6/step6_progress.csv
@@ -56,7 +56,7 @@ from datapreparation.step6_gee_sources import build_step6_image  # noqa: E402
 
 
 # 用户可改配置：输入路径和字段契约。
-INPUT_DIR = PROJECT_ROOT / "sync" / "step5_format"
+INPUT_DIR = PROJECT_ROOT / "sync" / "step4_clean"
 PARQUET_FILE_PATTERN = "*.parquet"
 INDEX_COLUMN = "id"
 LATITUDE_COLUMN = "decimalLatitude"

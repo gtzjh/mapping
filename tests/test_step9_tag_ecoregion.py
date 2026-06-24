@@ -18,6 +18,10 @@ def step9():
     return step9_module
 
 
+def test_step9_default_input_uses_step4_clean(step9) -> None:
+    assert step9.INPUT_DIR == step9.PROJECT_ROOT / "sync" / "step4_clean"
+
+
 def _write_points_parquet(path: Path, rows: list[dict[str, object]]) -> None:
     path.parent.mkdir(parents=True, exist_ok=True)
     columns = {
