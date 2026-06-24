@@ -1,5 +1,41 @@
 # Step6 GEEcrawler 设计说明
 
+# 2026.6.24 19:05 改动
+
+## 目的
+
+本次改动配合 Step4/Step5 合并：Step5 的格式化、国家/地区边界过滤和稳定 `id` 生成将改写为
+R 模块，并作为 Step4 的最后阶段运行。最终点位 parquet 不再输出到 `sync/step5_format`，而是直接
+输出到 `sync/step4_clean/global_<year>.parquet`。因此 Step6 的项目入口需要从新的 Step4 最终输出
+读取点位。
+
+## API 与路径契约变化
+
+- `datapreparation/step6_fetch_GEE.py` 的 `INPUT_DIR` 需要从
+  `PROJECT_ROOT / "sync" / "step5_format"` 改为
+  `PROJECT_ROOT / "sync" / "step4_clean"`。
+- Step6 仍只读取 `id`、`decimalLatitude`、`decimalLongitude` 三列，并继续把 `id` 设为
+  `DataFrame` 的命名 index。
+- `datapreparation.gee.GEEcrawler` 的 public API 不变；通用 GEE 包仍不读取本地 parquet，也不关心
+  Step4/Step5 的目录命名。
+- `LOG_PATH`、`PROGRESS_PATH`、`DRIVE_FOLDER`、GEE source 构建和 Drive 导出契约不变。
+
+## 测试变化
+
+- 更新 Step6 入口测试，断言默认输入目录为 `sync/step4_clean`。
+- 保留 parquet helper 的三列读取、空目录报错和 index 设置相关测试语义。
+- 相关验证至少运行：
+  - `conda run -n mapping2 pytest tests/test_step6_fetch_GEE.py -q`
+  - `conda run -n mapping2 python -m ruff check datapreparation/step6_fetch_GEE.py`
+- 本次路径变更不要求运行长时间真实 GEE execution；真实执行前应确认 Step4 新输出已经生成，并按
+  输入点位变化情况清理或更换旧 Step6 progress。
+
+## 与旧设计的差异
+
+旧设计把 Step6 项目入口输入固定为 `sync/step5_format/*.parquet`，因为当时 Step5 是独立格式化步骤。
+新设计中 Step5 被合并到 Step4，`sync/step4_clean/*.parquet` 成为已经完成清洗、空间边界过滤、schema
+固定和 `id` 生成的最终点位输入。Step6 的内部采样、调度、progress 和 GEE 导出逻辑不因此改变。
+
 # 2026.6.20 15:10 改动
 
 本次改动整理 Step6 本地输入、日志和下游结果目录，让 `sync/step6/` 成为 Step6 在本地
@@ -97,7 +133,7 @@ Step6 使用 Google Earth Engine 对点位进行环境变量采样。通用爬�
 `datapreparation.gee` 不负责：
 
 - 读取 parquet、CSV、数据库或其他本地输入文件。
-- 发现 `sync/step5_format` 目录。
+- 发现 `sync/step4_clean` 目录。
 - 选择 Earth Engine 数据集。
 - 定义 source registry。
 - 推断或校验 `ee.Image` band schema。
@@ -108,7 +144,7 @@ Step6 使用 Google Earth Engine 对点位进行环境变量采样。通用爬�
 `step6_fetch_GEE.py` 是项目入口脚本，负责：
 
 - 维护用户可改模块级常量。
-- 从 `sync/step5_format` 目录读取 parquet 点位输入。
+- 从 `sync/step4_clean` 目录读取 parquet 点位输入。
 - 只读取用户指定的 3 个点位列。
 - 将 `id` 列设为 `input_df` 的命名 index。
 - 将项目级年份参数绑定到 `build_step6_image()`。
@@ -638,7 +674,7 @@ operation 查询可能因为网络、服务端或认证边界出现临时错误�
 ```python
 from functools import partial
 
-INPUT_DIR = PROJECT_ROOT / "sync" / "step5_format"
+INPUT_DIR = PROJECT_ROOT / "sync" / "step4_clean"
 PARQUET_FILE_PATTERN = "*.parquet"
 INDEX_COLUMN = "id"
 LATITUDE_COLUMN = "decimalLatitude"
@@ -742,7 +778,7 @@ conda run -n mapping python -m pytest tests/test_step6_config_schema.py tests/te
 - `from datapreparation.gee import GEEcrawler` 可用。
 - `GEEcrawler` 构造器接收 `input_df`，不接收 `input_path` 或 `parquet_file_pattern`。
 - `datapreparation.gee` 不读取 parquet 文件或目录。
-- `step6_fetch_GEE.py` 的私有 helper 负责读取 `sync/step5_format/*.parquet`。
+- `step6_fetch_GEE.py` 的私有 helper 负责读取 `sync/step4_clean/*.parquet`。
 - `sync/step6/results/*.parquet` 是外部同步或转换后的本地 GEE 结果目录，供 Step7
   读取；它不是 `GEEcrawler` 直接写出的 parquet 目录。
 - `GEEcrawler` 只把命名 index ID 字段和用户指定的 2 个清洗后坐标字段传给 GEE。
