@@ -101,6 +101,32 @@ if (file.exists(old_schema_path)) {
   stop("check_output_file() should remove old-schema parquet files")
 }
 
+wrong_type_path <- file.path(tmp_dir, "wrong-type.parquet")
+wrong_type_data <- data.frame(
+  specieskey = 123.5,
+  countryCode = "NA",
+  decimalLatitude = 42.1,
+  decimalLongitude = -71.2,
+  coordinateUncertaintyInMeters = NA_real_,
+  datasetKey = "dataset-a",
+  phylum = "Tracheophyta",
+  class = "Magnoliopsida",
+  order = "Rosales",
+  family = "Rosaceae",
+  genus = "Rosa",
+  species = "Rosa test",
+  scientificName = "Rosa test",
+  year = "2020",
+  id = "stable-id"
+)
+arrow::write_parquet(wrong_type_data, wrong_type_path)
+
+wrong_type_status <- check_output_file(wrong_type_path, expected_schema = config$data_schema)
+assert_identical(wrong_type_status, "reprocess", "wrong type schema status")
+if (file.exists(wrong_type_path)) {
+  stop("check_output_file() should remove wrong-type parquet files")
+}
+
 final_schema_path <- file.path(tmp_dir, "final-schema.parquet")
 final_schema_data <- data.frame(
   specieskey = 123L,

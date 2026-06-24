@@ -20,7 +20,7 @@
 #   log_file 为日志文件路径；expected_schema 为期望输出列名和类型。
 #
 # 重要说明
-#   "NA" 可能是 Namibia 国家代码；schema 检查只检查列结构，不把字符串 "NA" 当缺失值。
+#   "NA" 可能是 Namibia 国家代码；schema 检查列名和宽泛类型，不把字符串 "NA" 当缺失值。
 # =============================================================================
 
 
@@ -88,6 +88,67 @@ schema_names_match <- function(data, expected_schema) {
 }
 
 
+remove_stale_output <- function(path) {
+  if (!file.exists(path)) {
+    return(invisible(TRUE))
+  }
+
+  removed <- file.remove(path)
+  if (!isTRUE(removed) && file.exists(path)) {
+    stop(glue::glue("Failed to remove stale output file: {path}"))
+  }
+
+  invisible(TRUE)
+}
+
+
+is_integerish_numeric <- function(value) {
+  value <- value[!is.na(value)]
+  if (length(value) == 0) {
+    return(TRUE)
+  }
+
+  all(is.finite(value) & value == floor(value))
+}
+
+
+schema_type_matches <- function(value, expected_type) {
+  expected_type <- toupper(as.character(expected_type))
+
+  if (expected_type %in% c("TINYINT", "SMALLINT", "INTEGER", "INT", "BIGINT")) {
+    if (is.integer(value) || inherits(value, "integer64")) {
+      return(TRUE)
+    }
+    return(is.numeric(value) && is_integerish_numeric(value))
+  }
+
+  if (expected_type %in% c("DOUBLE", "FLOAT", "REAL", "NUMERIC", "DECIMAL")) {
+    return(is.numeric(value))
+  }
+
+  if (expected_type %in% c("STRING", "VARCHAR", "TEXT", "CHAR", "CHARACTER")) {
+    return(is.character(value))
+  }
+
+  TRUE
+}
+
+
+schema_types_match <- function(data, expected_schema) {
+  if (is.null(expected_schema)) {
+    return(TRUE)
+  }
+
+  for (column_name in names(expected_schema)) {
+    if (!schema_type_matches(data[[column_name]], expected_schema[[column_name]])) {
+      return(FALSE)
+    }
+  }
+
+  TRUE
+}
+
+
 check_output_file <- function(path, expected_schema = NULL) {
   if (!file.exists(path)) {
     return("not_found")
@@ -98,7 +159,13 @@ check_output_file <- function(path, expected_schema = NULL) {
       data <- arrow::read_parquet(path)
       if (!schema_names_match(data, expected_schema)) {
         log_warn("Output file schema mismatch; reprocess: {path}")
-        file.remove(path)
+        remove_stale_output(path)
+        return("reprocess")
+      }
+
+      if (!schema_types_match(data, expected_schema)) {
+        log_warn("Output file schema type mismatch; reprocess: {path}")
+        remove_stale_output(path)
         return("reprocess")
       }
 
@@ -111,7 +178,7 @@ check_output_file <- function(path, expected_schema = NULL) {
     },
     error = function(e) {
       log_warn("Output file read failed (corrupt): {path}. Error: {e$message}")
-      file.remove(path)
+      remove_stale_output(path)
       return("reprocess")
     }
   )
