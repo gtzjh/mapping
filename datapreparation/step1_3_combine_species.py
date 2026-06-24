@@ -165,6 +165,7 @@ def load_wcvp_data(wcvp_path: Path) -> pd.DataFrame:
     return wcvp_df
 
 
+'''
 def load_pollination_data(poll_path: Path) -> pd.DataFrame:
     """Load and filter Pollination data."""
     logging.info("Loading Pollination data from: %s", poll_path)
@@ -193,6 +194,7 @@ def merge_and_deduplicate(wcvp_df: pd.DataFrame, poll_df: pd.DataFrame) -> pd.Da
     logging.info("Removed %s duplicate rows by speciesKey (Pollination prioritized)", duplicates_removed)
 
     return combined
+'''
 
 
 def main() -> None:
