@@ -4,7 +4,7 @@
 #
 # 核心流程
 #   1. 可选配置 logger 输出到日志文件。
-#   2. 检查已有 parquet 是否可读且符合预期 schema。
+#   2. 通过 parquet 元数据检查已有文件是否可读且符合预期 schema。
 #   3. 记录清洗步骤行数变化，并通过临时文件安全写出 parquet。
 #
 # 参考文档
@@ -122,13 +122,13 @@ arrow_type_matches <- function(arrow_type, expected_type) {
 }
 
 
-schema_types_match <- function(arrow_table, expected_schema) {
+schema_types_match <- function(arrow_schema, expected_schema) {
   if (is.null(expected_schema)) {
     return(TRUE)
   }
 
   for (column_name in names(expected_schema)) {
-    arrow_type <- arrow_table$schema$GetFieldByName(column_name)$type$ToString()
+    arrow_type <- arrow_schema$GetFieldByName(column_name)$type$ToString()
     if (!arrow_type_matches(arrow_type, expected_schema[[column_name]])) {
       return(FALSE)
     }
@@ -145,20 +145,22 @@ check_output_file <- function(path, expected_schema = NULL) {
 
   tryCatch(
     {
-      arrow_table <- arrow::read_parquet(path, as_data_frame = FALSE)
-      if (!schema_names_match(names(arrow_table), expected_schema)) {
+      parquet_reader <- arrow::ParquetFileReader$create(path)
+      parquet_schema <- parquet_reader$GetSchema()
+
+      if (!schema_names_match(names(parquet_schema), expected_schema)) {
         log_warn("Output file schema mismatch; reprocess: {path}")
         remove_stale_output(path)
         return("reprocess")
       }
 
-      if (!schema_types_match(arrow_table, expected_schema)) {
+      if (!schema_types_match(parquet_schema, expected_schema)) {
         log_warn("Output file schema type mismatch; reprocess: {path}")
         remove_stale_output(path)
         return("reprocess")
       }
 
-      if (arrow_table$num_rows == 0) {
+      if (parquet_reader$num_rows == 0) {
         log_info("Valid empty output; skip: {path}")
         return("skip")
       }

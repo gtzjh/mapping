@@ -34,6 +34,11 @@ source("datapreparation/step4/config.R")
 source("datapreparation/step4/logging.R")
 source("datapreparation/step4/inputs.R")
 
+check_output_body <- paste(deparse(body(check_output_file)), collapse = "\n")
+if (grepl("read_parquet", check_output_body, fixed = TRUE)) {
+  stop("check_output_file() must inspect parquet metadata/lazily without read_parquet()")
+}
+
 defaults <- list(
   input_dir = "sync/step3_download_aws",
   output_dir = "sync/step4_clean",
