@@ -26,7 +26,15 @@
 # =============================================================================
 
 
-STEP4_FORMAT_TEXT_TYPES <- c("STRING", "VARCHAR", "TEXT", "CHAR", "CHARACTER")
+STEP4_FORMAT_SUPPORTED_DUCKDB_TYPES <- c(
+  INTEGER = "INTEGER",
+  SMALLINT = "SMALLINT",
+  DOUBLE = "DOUBLE",
+  STRING = "VARCHAR",
+  VARCHAR = "VARCHAR"
+)
+
+STEP4_FORMAT_TEXT_TYPES <- c("VARCHAR")
 
 
 quote_duckdb_identifier <- function(identifier) {
@@ -52,10 +60,17 @@ qualified_duckdb_identifier <- function(table_alias, identifier) {
 
 normalize_duckdb_type <- function(duckdb_type) {
   normalized_type <- toupper(trimws(as.character(duckdb_type)))
-  if (identical(normalized_type, "")) {
-    stop("DuckDB type cannot be empty.")
+  if (
+    length(normalized_type) != 1L ||
+      is.na(normalized_type) ||
+      !(normalized_type %in% names(STEP4_FORMAT_SUPPORTED_DUCKDB_TYPES))
+  ) {
+    stop(sprintf(
+      "Unsupported or invalid DuckDB type in config$data_schema: %s",
+      paste(duckdb_type, collapse = ", ")
+    ))
   }
-  normalized_type
+  STEP4_FORMAT_SUPPORTED_DUCKDB_TYPES[[normalized_type]]
 }
 
 
@@ -387,12 +402,35 @@ count_step4_parquet_rows <- function(con, parquet_file) {
 
 
 rename_step4_file_atomically <- function(tmp_path, output_file) {
+  backup_file <- NA_character_
+
   if (file.exists(output_file)) {
-    unlink(output_file)
+    backup_file <- tempfile(
+      pattern = paste0(basename(output_file), "_backup_"),
+      tmpdir = dirname(output_file)
+    )
+    if (!file.rename(output_file, backup_file)) {
+      stop(sprintf("Failed to move existing output to backup path: %s", backup_file))
+    }
   }
 
   if (!file.rename(tmp_path, output_file)) {
+    if (!is.na(backup_file) && file.exists(backup_file)) {
+      if (!file.rename(backup_file, output_file)) {
+        stop(sprintf(
+          "Failed to rename temporary output to final path: %s; also failed to restore backup: %s",
+          output_file,
+          backup_file
+        ))
+      }
+    }
     stop(sprintf("Failed to rename temporary output to final path: %s", output_file))
+  }
+
+  if (!is.na(backup_file) && file.exists(backup_file)) {
+    if (unlink(backup_file) != 0L) {
+      stop(sprintf("Failed to remove backup output after successful replace: %s", backup_file))
+    }
   }
 
   invisible(TRUE)

@@ -17,6 +17,24 @@ assert_identical <- function(actual, expected, label) {
 }
 
 
+assert_error_matches <- function(expr, pattern, label) {
+  error <- tryCatch(
+    {
+      force(expr)
+      NULL
+    },
+    error = function(err) err
+  )
+
+  assert_true(inherits(error, "error"), paste(label, "errors"))
+  assert_true(
+    grepl(pattern, conditionMessage(error), ignore.case = TRUE),
+    paste(label, "message matches", pattern)
+  )
+  invisible(error)
+}
+
+
 write_region_geojson <- function(path, include_region_code = TRUE) {
   code_property <- if (include_region_code) '"ISO_A2_EH": "%s"' else '"NAME": "%s"'
 
@@ -93,6 +111,46 @@ write_region_geojson(region_file)
 
 config <- build_step4_config(defaults)
 config$region_shapefile <- region_file
+
+bad_config <- config
+bad_config$data_schema[["year"]] <- "VARCHAR); DROP TABLE x; --"
+assert_error_matches(
+  build_step4_cast_expressions(bad_config),
+  "unsupported|invalid DuckDB type",
+  "bad DuckDB schema type"
+)
+
+existing_output <- file.path(tmp_dir, "existing-output.parquet")
+replacement_tmp <- file.path(tmp_dir, "replacement-output.tmp.parquet")
+writeLines("old-good-output", existing_output)
+writeLines("new-temp-output", replacement_tmp)
+
+rename_calls <- list()
+file.rename <- function(from, to) {
+  rename_calls[[length(rename_calls) + 1L]] <<- c(from = from, to = to)
+  if (identical(from, existing_output)) {
+    return(base::file.rename(from, to))
+  }
+  if (identical(from, replacement_tmp) && identical(to, existing_output)) {
+    return(FALSE)
+  }
+  base::file.rename(from, to)
+}
+
+replace_error <- tryCatch(
+  rename_step4_file_atomically(replacement_tmp, existing_output),
+  error = function(err) err
+)
+rm(file.rename)
+
+assert_true(inherits(replace_error, "error"), "failed final rename errors")
+assert_true(
+  grepl("Failed to rename temporary output to final path", conditionMessage(replace_error), fixed = TRUE),
+  "failed final rename error names final path"
+)
+assert_identical(readLines(existing_output), "old-good-output", "existing output restored after failed replace")
+assert_true(file.exists(replacement_tmp), "temporary replacement remains for cleanup after failed replace")
+assert_true(length(rename_calls) >= 3L, "safe replace attempts backup, final rename, and restore")
 
 df <- data.frame(
   specieskey = c(1L, 2L, 3L, 4L),
