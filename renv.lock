@@ -1476,6 +1476,11 @@
       "Maintainer": "Hadley Wickham <hadley@posit.co>",
       "Repository": "CRAN"
     },
+    "duckdb": {
+      "Package": "duckdb",
+      "Version": "1.5.4",
+      "Source": "Repository"
+    },
     "e1071": {
       "Package": "e1071",
       "Version": "1.7-17",
