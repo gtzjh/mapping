@@ -1,14 +1,14 @@
 # =============================================================================
 # 用途
-#   集中构建 Step4 清洗流程配置，并为后续 Step5 合并逻辑提供共享字段约定。
+#   集中构建 Step4 清洗流程配置，并保留旧 Step5 格式化语义的共享字段约定。
 #
 # 核心流程
-#   1. 定义 Step4/Step5 共用的输出 schema 与固定列名参数。
+#   1. 定义 Step4 输出 schema 与旧 Step5 语义沿用的固定列名参数。
 #   2. 从 defaults 接收生产默认值，并用 STEP4_* 环境变量覆盖路径和年份。
 #   3. 校验年份上下限为四位整数，且 MIN_YEAR 不大于 MAX_YEAR。
 #
 # 参考文档
-#   datapreparation/step4_clean.R；datapreparation/step5_format.py。
+#   datapreparation/step4_clean.R；旧 Step5 格式化设计语义。
 #
 # 输入
 #   defaults 列表提供 Step4 默认路径、年份和 CoordinateCleaner 参数。
@@ -25,7 +25,7 @@
 # =============================================================================
 
 
-# Step4/Step5 输出列与 DuckDB SQL 类型；顺序需与旧 step5 schema 保持一致。
+# Step4 输出列与 DuckDB SQL 类型；顺序需与旧 Step5 格式化 schema 语义保持一致。
 STEP4_DATA_SCHEMA <- c(
   specieskey = "INTEGER",
   countryCode = "STRING",
@@ -44,7 +44,7 @@ STEP4_DATA_SCHEMA <- c(
   id = "STRING"
 )
 
-# 固定 Step5 字段约定；后续模块通过 build_step4_config() 读取。
+# 固定旧 Step5 格式化字段约定；后续模块通过 build_step4_config() 读取。
 STEP4_ID_COLUMN <- "id"
 STEP4_ID_HASH_FUNCTION <- "md5"
 STEP4_COUNTRY_CODE_COLUMN <- "countryCode"

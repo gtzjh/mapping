@@ -3,7 +3,7 @@
 #   提供 Step4 清洗模块共用的日志、输出文件检查和安全写出函数。
 #
 # 核心流程
-#   1. 可选配置 logger 输出到日志文件。
+#   1. 配置日志文件；logger 可用时使用 tee，否则使用模块内文件追加兜底。
 #   2. 通过 parquet 元数据检查已有文件是否可读且符合预期 schema。
 #   3. 记录清洗步骤行数变化，并通过临时文件安全写出 parquet。
 #
@@ -17,14 +17,18 @@
 #   check_output_file() 返回 not_found、skip 或 reprocess；write_parquet_safely() 写出 parquet。
 #
 # 可配置参数
-#   log_file 为日志文件路径；expected_schema 为期望输出列名和类型。
+#   log_file 为日志文件路径，会在 logger 不可用时由 fallback 追加写入。
 #
 # 重要说明
 #   "NA" 可能是 Namibia 国家代码；schema 检查列名和宽泛类型，不把字符串 "NA" 当缺失值。
 # =============================================================================
 
 
+STEP4_FALLBACK_LOG_FILE <- NULL
+
+
 configure_step4_logging <- function(log_file) {
+  STEP4_FALLBACK_LOG_FILE <<- log_file
   dir.create(dirname(log_file), showWarnings = FALSE, recursive = TRUE)
 
   if (requireNamespace("logger", quietly = TRUE)) {
@@ -46,7 +50,14 @@ log_step4_message <- function(level, message) {
   }
 
   prefix <- if (identical(level, "warn")) "WARN" else "INFO"
-  base::message(sprintf("[%s] %s", prefix, message))
+  log_line <- sprintf("[%s] %s", prefix, message)
+  base::message(log_line)
+
+  if (!is.null(STEP4_FALLBACK_LOG_FILE)) {
+    dir.create(dirname(STEP4_FALLBACK_LOG_FILE), showWarnings = FALSE, recursive = TRUE)
+    write(log_line, file = STEP4_FALLBACK_LOG_FILE, append = TRUE)
+  }
+
   invisible(TRUE)
 }
 

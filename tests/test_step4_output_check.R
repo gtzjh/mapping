@@ -34,6 +34,45 @@ source("datapreparation/step4/config.R")
 source("datapreparation/step4/logging.R")
 source("datapreparation/step4/inputs.R")
 
+tmp_log_dir <- tempfile("step4-log-check-")
+tmp_log_file <- file.path(tmp_log_dir, "step4.log")
+old_require_namespace <- if (exists("requireNamespace", envir = .GlobalEnv, inherits = FALSE)) {
+  get("requireNamespace", envir = .GlobalEnv, inherits = FALSE)
+} else {
+  NULL
+}
+assign(
+  "requireNamespace",
+  function(package, ..., quietly = FALSE) {
+    if (identical(package, "logger")) {
+      return(FALSE)
+    }
+    base::requireNamespace(package, ..., quietly = quietly)
+  },
+  envir = .GlobalEnv
+)
+on.exit({
+  if (is.null(old_require_namespace)) {
+    rm("requireNamespace", envir = .GlobalEnv)
+  } else {
+    assign("requireNamespace", old_require_namespace, envir = .GlobalEnv)
+  }
+}, add = TRUE)
+
+configure_step4_logging(tmp_log_file)
+log_info("fallback info message")
+log_warn("fallback warn message")
+if (!file.exists(tmp_log_file)) {
+  stop("configure_step4_logging() should create a fallback log file when logger is unavailable")
+}
+tmp_log_text <- paste(readLines(tmp_log_file, warn = FALSE), collapse = "\n")
+if (!grepl("fallback info message", tmp_log_text, fixed = TRUE)) {
+  stop("fallback log file should contain info messages")
+}
+if (!grepl("fallback warn message", tmp_log_text, fixed = TRUE)) {
+  stop("fallback log file should contain warn messages")
+}
+
 check_output_body <- paste(deparse(body(check_output_file)), collapse = "\n")
 if (grepl("read_parquet", check_output_body, fixed = TRUE)) {
   stop("check_output_file() must inspect parquet metadata/lazily without read_parquet()")
