@@ -4,7 +4,7 @@
 #
 # 核心流程
 #   1. 读取候选物种 speciesKey。
-#   2. 从 continent_year.parquet 文件名解析大洲和年份，并校验完整性。
+#   2. 从 continent_year.parquet 文件名解析大洲和年份，并校验请求年份完整性。
 #   3. 按年份组织输入文件，读取全年数据并校验关键列。
 #
 # 参考文档
@@ -80,6 +80,21 @@ filter_file_info_by_year <- function(file_info, min_year, max_year) {
 }
 
 
+validate_requested_years_complete <- function(file_info, min_year, max_year) {
+  requested_years <- seq.int(min_year, max_year)
+  present_years <- sort(unique(file_info$year))
+  missing_years <- setdiff(requested_years, present_years)
+
+  if (length(missing_years) > 0) {
+    stop(glue::glue(
+      "Missing requested yearly global inputs detected: {paste(missing_years, collapse = ', ')}"
+    ))
+  }
+
+  invisible(TRUE)
+}
+
+
 parse_input_file_info <- function(
   parquet_files,
   expected_continents,
@@ -118,6 +133,7 @@ parse_input_file_info <- function(
     min_year = min_year,
     max_year = max_year
   )
+  validate_requested_years_complete(file_info, min_year, max_year)
 
   unexpected_continents <- setdiff(sort(unique(file_info$continent)), expected_continents)
   if (length(unexpected_continents) > 0) {
@@ -231,7 +247,8 @@ column_has_nonempty_values <- function(x) {
 validate_module_input_columns <- function(
   df,
   required_cols,
-  context = "module input"
+  context = "module input",
+  allow_empty = FALSE
 ) {
   missing_cols <- setdiff(required_cols, names(df))
   if (length(missing_cols) > 0) {
@@ -239,8 +256,17 @@ validate_module_input_columns <- function(
       "{context} columns must include: {paste(missing_cols, collapse = ', ')}"
     ))
   }
-  if (!is.data.frame(df) || nrow(df) < 1) {
+  if (!is.data.frame(df)) {
+    stop(glue::glue("{context} must be a data frame."))
+  }
+  if (!allow_empty && nrow(df) < 1) {
     stop(glue::glue("{context} must be a data frame with at least one row."))
+  }
+  if (allow_empty && nrow(df) == 0) {
+    log_info(
+      "[{context}] Required columns OK for empty input: {paste(required_cols, collapse = ', ')}"
+    )
+    return(invisible(TRUE))
   }
 
   empty_cols <- required_cols[

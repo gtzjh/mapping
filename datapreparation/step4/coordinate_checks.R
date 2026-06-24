@@ -19,7 +19,7 @@
 #   lon、lat、species_col、taxa、buffer、geod、verify_mltpl、test 等。
 #
 # 重要说明
-#   不执行 cc_sea 或 cc_coun；这些检查保留给后续 Step5 区域过滤。
+#   不执行 cc_sea 或 cc_coun；区域边界过滤由 format.R/合并后的 Step4 执行。
 # =============================================================================
 
 

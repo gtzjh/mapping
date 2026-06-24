@@ -32,6 +32,7 @@ assert_identical <- function(actual, expected, label) {
 
 source("datapreparation/step4/config.R")
 source("datapreparation/step4/logging.R")
+source("datapreparation/step4/inputs.R")
 
 defaults <- list(
   input_dir = "sync/step3_download_aws",
@@ -69,6 +70,43 @@ config <- with_env(
   c(STEP4_MIN_YEAR = NA_character_, STEP4_MAX_YEAR = NA_character_),
   build_step4_config(defaults)
 )
+
+empty_cleaned <- data.frame(
+  specieskey = integer(),
+  countryCode = character(),
+  decimalLatitude = numeric(),
+  decimalLongitude = numeric(),
+  coordinateUncertaintyInMeters = numeric(),
+  datasetKey = character(),
+  phylum = character(),
+  class = character(),
+  order = character(),
+  family = character(),
+  genus = character(),
+  species = character(),
+  scientificName = character(),
+  year = integer(),
+  id = character()
+)
+
+validate_module_input_columns(
+  df = empty_cleaned[, setdiff(names(config$data_schema), config$id_column)],
+  required_cols = setdiff(names(config$data_schema), config$id_column),
+  context = "empty cleaned format input",
+  allow_empty = TRUE
+)
+
+empty_error <- tryCatch(
+  validate_module_input_columns(
+    df = empty_cleaned[, setdiff(names(config$data_schema), config$id_column)],
+    required_cols = setdiff(names(config$data_schema), config$id_column),
+    context = "empty raw input"
+  ),
+  error = function(err) err
+)
+if (!inherits(empty_error, "error")) {
+  stop("validate_module_input_columns() should reject empty data by default")
+}
 
 tmp_dir <- tempfile("step4-output-check-")
 dir.create(tmp_dir)

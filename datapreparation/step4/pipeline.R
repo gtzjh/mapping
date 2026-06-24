@@ -14,7 +14,8 @@
 #
 # 输入
 #   sync/step3_download_aws/[continent]_[year].parquet；
-#   sync/step1_3_combine_species/candidate_species.parquet。
+#   sync/step1_3_combine_species/candidate_species.parquet；
+#   sync/GISData/regions/ISO3166A2_4326.shp。
 #
 # 输出
 #   sync/step4_clean/global_[year].parquet，列名和顺序等于 config$data_schema。
@@ -120,7 +121,8 @@ process_step4_year <- function(year, year_files, candidate_species_keys, config)
   validate_module_input_columns(
     df = cleaned,
     required_cols = setdiff(names(config$data_schema), config$id_column),
-    context = glue::glue("{year} cleaned Step4 format input")
+    context = glue::glue("{year} cleaned Step4 format input"),
+    allow_empty = TRUE
   )
 
   format_cleaned_year_data(cleaned, out_path, config)

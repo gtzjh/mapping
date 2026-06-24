@@ -79,12 +79,12 @@ if (!exists("log_warn", mode = "function")) {
 }
 
 
-schema_names_match <- function(data, expected_schema) {
+schema_names_match <- function(column_names, expected_schema) {
   if (is.null(expected_schema)) {
     return(TRUE)
   }
 
-  identical(names(data), names(expected_schema))
+  identical(column_names, names(expected_schema))
 }
 
 
@@ -102,45 +102,34 @@ remove_stale_output <- function(path) {
 }
 
 
-is_integerish_numeric <- function(value) {
-  value <- value[!is.na(value)]
-  if (length(value) == 0) {
-    return(TRUE)
-  }
-
-  all(is.finite(value) & value == floor(value))
-}
-
-
-schema_type_matches <- function(value, expected_type) {
+arrow_type_matches <- function(arrow_type, expected_type) {
+  arrow_type <- tolower(as.character(arrow_type))
   expected_type <- toupper(as.character(expected_type))
 
   if (expected_type %in% c("TINYINT", "SMALLINT", "INTEGER", "INT", "BIGINT")) {
-    if (is.integer(value) || inherits(value, "integer64")) {
-      return(TRUE)
-    }
-    return(is.numeric(value) && is_integerish_numeric(value))
+    return(arrow_type %in% c("int8", "int16", "int32", "int64", "uint8", "uint16", "uint32", "uint64"))
   }
 
   if (expected_type %in% c("DOUBLE", "FLOAT", "REAL", "NUMERIC", "DECIMAL")) {
-    return(is.numeric(value))
+    return(arrow_type %in% c("double", "float", "halffloat") || startsWith(arrow_type, "decimal"))
   }
 
   if (expected_type %in% c("STRING", "VARCHAR", "TEXT", "CHAR", "CHARACTER")) {
-    return(is.character(value))
+    return(arrow_type %in% c("string", "large_string"))
   }
 
   TRUE
 }
 
 
-schema_types_match <- function(data, expected_schema) {
+schema_types_match <- function(arrow_table, expected_schema) {
   if (is.null(expected_schema)) {
     return(TRUE)
   }
 
   for (column_name in names(expected_schema)) {
-    if (!schema_type_matches(data[[column_name]], expected_schema[[column_name]])) {
+    arrow_type <- arrow_table$schema$GetFieldByName(column_name)$type$ToString()
+    if (!arrow_type_matches(arrow_type, expected_schema[[column_name]])) {
       return(FALSE)
     }
   }
@@ -156,20 +145,20 @@ check_output_file <- function(path, expected_schema = NULL) {
 
   tryCatch(
     {
-      data <- arrow::read_parquet(path)
-      if (!schema_names_match(data, expected_schema)) {
+      arrow_table <- arrow::read_parquet(path, as_data_frame = FALSE)
+      if (!schema_names_match(names(arrow_table), expected_schema)) {
         log_warn("Output file schema mismatch; reprocess: {path}")
         remove_stale_output(path)
         return("reprocess")
       }
 
-      if (!schema_types_match(data, expected_schema)) {
+      if (!schema_types_match(arrow_table, expected_schema)) {
         log_warn("Output file schema type mismatch; reprocess: {path}")
         remove_stale_output(path)
         return("reprocess")
       }
 
-      if (nrow(data) == 0) {
+      if (arrow_table$num_rows == 0) {
         log_info("Valid empty output; skip: {path}")
         return("skip")
       }

@@ -3,6 +3,7 @@ required_env_vars <- c(
   "STEP4_OUTPUT_DIR",
   "STEP4_CANDIDATE_SPECIES_FILE",
   "STEP4_REGION_SHAPEFILE",
+  "STEP4_LOG_FILE",
   "STEP4_MIN_YEAR",
   "STEP4_MAX_YEAR"
 )
@@ -74,7 +75,57 @@ assert_true <- function(value, label) {
   }
 }
 
+assert_error_matches <- function(expr, pattern, label) {
+  error <- tryCatch(
+    {
+      force(expr)
+      NULL
+    },
+    error = function(err) err
+  )
+
+  assert_true(inherits(error, "error"), paste(label, "errors"))
+  assert_true(
+    grepl(pattern, conditionMessage(error), fixed = TRUE),
+    paste(label, "message contains", pattern)
+  )
+  invisible(error)
+}
+
 config <- build_step4_config(test_defaults)
+assert_true(
+  normalizePath(config$log_file, mustWork = FALSE) == normalizePath(Sys.getenv("STEP4_LOG_FILE"), mustWork = FALSE),
+  "config log_file equals STEP4_LOG_FILE override"
+)
+assert_true(
+  startsWith(
+    normalizePath(config$log_file, mustWork = FALSE),
+    normalizePath(config$output_dir, mustWork = FALSE)
+  ),
+  "config log_file is inside STEP4_OUTPUT_DIR"
+)
+
+synthetic_missing_year_files <- file.path(
+  "synthetic-input",
+  paste0(
+    rep(config$expected_continents, times = 2),
+    "_",
+    rep(c(2016L, 2018L), each = length(config$expected_continents)),
+    ".parquet"
+  )
+)
+assert_error_matches(
+  build_year_file_groups(
+    parquet_files = synthetic_missing_year_files,
+    expected_continents = config$expected_continents,
+    min_year = 2016L,
+    max_year = 2018L,
+    input_file_regex = config$input_file_regex
+  ),
+  "Missing requested yearly global inputs detected: 2017",
+  "missing requested year"
+)
+
 output_paths <- main(config)
 
 expected_years <- seq.int(config$min_year, config$max_year)
