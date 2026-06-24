@@ -66,6 +66,7 @@ LIFEFORM_KEYWORDS = {
         "bamboo",
         "annual",
         "biennial",
+        "perennial",
         "geophyte",
         "helophyte",
         "hydrophyte",
