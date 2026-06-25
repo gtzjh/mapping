@@ -463,7 +463,7 @@ format_cleaned_year_data <- function(df, output_file, config) {
 
   format_input_view <- "step4_format_input"
   duckdb::duckdb_register_arrow(con, format_input_view, arrow::as_arrow_table(df))
-  on.exit(duckdb::duckdb_unregister_arrow(con, format_input_view), add = TRUE)
+  on.exit(duckdb::duckdb_unregister_arrow(con, format_input_view), add = TRUE, after = FALSE)
 
   validate_step4_region_columns(
     con = con,
