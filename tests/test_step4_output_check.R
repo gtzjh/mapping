@@ -30,9 +30,7 @@ assert_identical <- function(actual, expected, label) {
   }
 }
 
-source("datapreparation/step4/config.R")
-source("datapreparation/step4/logging.R")
-source("datapreparation/step4/inputs.R")
+source("datapreparation/step4_clean.R")
 
 tmp_log_dir <- tempfile("step4-log-check-")
 tmp_log_file <- file.path(tmp_log_dir, "step4.log")
@@ -60,8 +58,8 @@ on.exit({
 }, add = TRUE)
 
 configure_step4_logging(tmp_log_file)
-log_info("fallback info message")
-log_warn("fallback warn message")
+log_step4_message("info", "fallback info message")
+log_step4_message("warn", "fallback warn message")
 if (!file.exists(tmp_log_file)) {
   stop("configure_step4_logging() should create a fallback log file when logger is unavailable")
 }

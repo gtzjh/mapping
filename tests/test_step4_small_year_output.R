@@ -28,14 +28,7 @@ suppressPackageStartupMessages({
   library(duckdb)
 })
 
-source("datapreparation/step4/config.R")
-source("datapreparation/step4/logging.R")
-source("datapreparation/step4/inputs.R")
-source("datapreparation/step4/preprocess.R")
-source("datapreparation/step4/coordinate_checks.R")
-source("datapreparation/step4/dataset_checks.R")
-source("datapreparation/step4/format.R")
-source("datapreparation/step4/pipeline.R")
+source("datapreparation/step4_clean.R")
 
 test_defaults <- list(
   input_dir = "sync/step3_download_aws",

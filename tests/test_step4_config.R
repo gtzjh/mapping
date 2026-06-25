@@ -35,7 +35,7 @@ assert_identical <- function(actual, expected, label) {
   }
 }
 
-source("datapreparation/step4/config.R")
+source("datapreparation/step4_clean.R")
 
 defaults <- list(
   input_dir = "sync/step3_download_aws",

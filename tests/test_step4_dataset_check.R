@@ -10,9 +10,7 @@ load_step4_definitions <- function() {
     })
   )
 
-  source("datapreparation/step4/config.R")
-  source("datapreparation/step4/logging.R")
-  source("datapreparation/step4/dataset_checks.R")
+  source("datapreparation/step4_clean.R")
 }
 
 make_constant_axis_dataset <- function() {
