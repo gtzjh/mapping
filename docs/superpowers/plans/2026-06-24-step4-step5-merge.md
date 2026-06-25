@@ -4,7 +4,7 @@
 
 **Goal:** Merge the R Step4 cleaner and Python Step5 formatter into one modular R Step4 pipeline that writes final formatted yearly parquet files to `sync/step4_clean`.
 
-**Architecture:** Keep `datapreparation/step4_clean.R` as the only public entry point, but move processing into focused R modules under `datapreparation/step4/`. Rewrite former Step5 formatting in R using `duckdb` + `DBI` with DuckDB spatial SQL. Update Step6, Step7, and Step9 to read `sync/step4_clean` instead of `sync/step5_format`.
+**Architecture:** Keep `datapreparation/step4_clean.R` as the only public entry point, but move processing into focused R modules under `datapreparation/step4/`. Rewrite former Step5 formatting in R using `duckdb` + `DBI` with DuckDB spatial SQL, preserving the old Step5 SQL semantics for schema casts, boundary filtering, and `id` generation. Update Step6, Step7, and Step9 to read `sync/step4_clean` instead of `sync/step5_format`, and make output skipping schema-aware so old intermediate Step4 parquet files are reprocessed instead of silently reused.
 
 **Tech Stack:** R, `renv`, `arrow`, `CoordinateCleaner`, `tidyverse`, `logger`, `checkmate`, `DBI`, R `duckdb`, DuckDB spatial, Python pytest/ruff through `conda run -n mapping2`.
 
@@ -14,8 +14,8 @@
 
 Create:
 
-- `datapreparation/step4/config.R`: Build validated config from `step4_clean.R` defaults plus `STEP4_*` environment overrides.
-- `datapreparation/step4/logging.R`: Logger setup, row-count logging, existing-output checks, safe parquet writes.
+- `datapreparation/step4/config.R`: Build validated config from `step4_clean.R` defaults plus `STEP4_*` environment overrides. This module exposes functions/constants only; other modules receive `config` explicitly and must not depend on file-local variables from siblings.
+- `datapreparation/step4/logging.R`: Logger setup, row-count logging, schema-aware existing-output checks, safe parquet writes.
 - `datapreparation/step4/inputs.R`: Candidate species loading, Step3 input parsing, year grouping, year data loading.
 - `datapreparation/step4/preprocess.R`: Candidate filtering, basic field filtering, coordinate uncertainty filtering, `cc_val`.
 - `datapreparation/step4/coordinate_checks.R`: `cc_aohi`, `cc_dupl`, `cc_equ`, `cc_gbif`, `cc_inst`, `cc_zero`, `cc_cen`.
@@ -23,6 +23,7 @@ Create:
 - `datapreparation/step4/format.R`: R/DuckDB implementation of former `step5_format.py`.
 - `datapreparation/step4/pipeline.R`: Main yearly orchestration.
 - `tests/test_step4_config.R`: R config override tests.
+- `tests/test_step4_output_check.R`: R tests for schema-aware output skipping.
 - `tests/test_step4_format.R`: R DuckDB spatial formatting tests.
 - `tests/test_step4_small_year_output.R`: optional integration smoke script for the smallest complete production year.
 - `tests/verify_step4_large_year.R`: explicit large-year comparison script.
@@ -44,6 +45,17 @@ Delete:
 - `datapreparation/step5_format.py`
 
 Do not touch existing uncommitted Step1 renames/deletions in the main worktree.
+
+## Review-Driven Corrections
+
+This plan incorporates the external review attached on 2026-06-24. These items are execution requirements, not optional notes:
+
+- Finish Task 0 before writing implementation code. R `duckdb` and the DuckDB spatial extension must be loadable, or implementation stops with the concrete dependency failure.
+- Use schema-aware output skipping. A readable `sync/step4_clean/global_<year>.parquet` is skipped only when its columns exactly match the final Step5-style schema. Existing old intermediate Step4 files, including files with `month`/`day` and no `id`, are deleted/reprocessed.
+- Avoid the `AGENTS.md` collaboration conflict by passing `config` through function arguments. `datapreparation/step4/*.R` modules may be sourced by the entry script, but must not rely on file-local variables from sibling modules.
+- Preserve former `step5_format.py` semantics by porting the same DuckDB query shape: ordered `DATA_SCHEMA` casts, `row_number() OVER () - 1`, `ST_Read`, `ST_Intersects`, country-code equality, `json_object(...)`, `md5(CAST(... AS VARCHAR))`, and the same `substr` UUID-style text `id`.
+- Update currently brittle tests explicitly: migrate `tests/test_step4_dataset_check.R` away from monolith parsing, update `tests/test_step6_fetch_GEE.py` path assertions, and add Step7/Step9 default-path assertions where missing.
+- Treat 2025 as the large-sample year because it is largest by existing formatted output size, not because every Step3 input file is largest.
 
 ---
 
@@ -360,8 +372,8 @@ build_step4_config <- function(defaults) {
     id_hash_function = "md5",
     country_code_column = "countryCode",
     region_country_code_field = "ISO_A2_EH",
-    row_id_column = "_step4_region_filter_row_id",
-    row_hash_column = "_step4_row_hash",
+    row_id_column = "_step5_region_filter_row_id",
+    row_hash_column = "_step5_row_hash",
     duckdb_spatial_extension = "spatial"
   )
 }
@@ -393,6 +405,7 @@ Expected: commit contains only the config module and config test.
 ### Task 2: Move Existing Step4 Cleaning Logic Into Modules
 
 **Files:**
+- Create: `tests/test_step4_output_check.R`
 - Create: `datapreparation/step4/logging.R`
 - Create: `datapreparation/step4/inputs.R`
 - Create: `datapreparation/step4/preprocess.R`
@@ -400,7 +413,121 @@ Expected: commit contains only the config module and config test.
 - Create: `datapreparation/step4/dataset_checks.R`
 - Modify: `tests/test_step4_dataset_check.R`
 
-- [ ] **Step 1: Update dataset-check test to load modules**
+- [ ] **Step 1: Write the failing schema-aware output-check test**
+
+Create `tests/test_step4_output_check.R`:
+
+```r
+Sys.setenv(TZ = "UTC")
+
+suppressPackageStartupMessages({
+  library(arrow)
+  library(tibble)
+})
+
+source("datapreparation/step4/config.R")
+source("datapreparation/step4/logging.R")
+
+make_defaults <- function(output_dir) {
+  list(
+    input_dir = "sync/step3_download_aws",
+    output_dir = output_dir,
+    candidate_species_file = "sync/step1_3_combine_species/candidate_species.parquet",
+    region_shapefile = "sync/GISData/regions/ISO3166A2_4326.shp",
+    log_file = file.path(output_dir, "step4_clean.log"),
+    expected_continents = c("africa", "asia", "europe", "north_america", "oceania", "south_america"),
+    input_file_regex = "^(.+)_([0-9]{4})\\.parquet$",
+    output_file_prefix = "global",
+    max_deletion_ratio = 0.5,
+    max_uncertainty = 10,
+    min_year = 2020L,
+    max_year = 2020L,
+    lon = "decimalLongitude",
+    lat = "decimalLatitude",
+    species_col = "species",
+    dataset_col = "datasetKey",
+    uncertainty_col = "coordinateUncertaintyInMeters",
+    year_col = "year",
+    dataset_check_min_records = 10,
+    dataset_check_min_unique_coords = 4,
+    aohi_taxa = c("Aves", "Insecta", "Mammalia", "Plantae"),
+    aohi_buffer = 10000,
+    centroids_buffer = 1000,
+    centroids_test = "both",
+    gbif_buffer = 1000,
+    institutions_buffer = 100,
+    institutions_geod = FALSE,
+    institutions_verify_mltpl = 10,
+    zero_buffer = 0.5
+  )
+}
+
+make_final_output <- function() {
+  tibble::tibble(
+    specieskey = 1L,
+    countryCode = "NA",
+    decimalLatitude = -22,
+    decimalLongitude = 17,
+    coordinateUncertaintyInMeters = NA_real_,
+    datasetKey = "dataset-a",
+    phylum = "Tracheophyta",
+    class = "Magnoliopsida",
+    order = "Testales",
+    family = "Testaceae",
+    genus = "GenusA",
+    species = "GenusA species",
+    scientificName = "GenusA species",
+    year = 2020L,
+    id = "01234567-89ab-cdef-0123-456789abcdef"
+  )
+}
+
+tmp_dir <- tempfile("step4-output-check-")
+dir.create(tmp_dir)
+config <- build_step4_config(make_defaults(tmp_dir))
+
+old_schema_file <- file.path(tmp_dir, "old-schema.parquet")
+arrow::write_parquet(
+  tibble::tibble(
+    specieskey = 1L,
+    countryCode = "NA",
+    decimalLatitude = -22,
+    decimalLongitude = 17,
+    coordinateUncertaintyInMeters = NA_real_,
+    datasetKey = "dataset-a",
+    phylum = "Tracheophyta",
+    class = "Magnoliopsida",
+    order = "Testales",
+    family = "Testaceae",
+    genus = "GenusA",
+    species = "GenusA species",
+    scientificName = "GenusA species",
+    year = 2020L,
+    month = 1L,
+    day = 1L
+  ),
+  old_schema_file
+)
+stopifnot(identical(check_output_file(old_schema_file, config$data_schema), "reprocess"))
+stopifnot(!file.exists(old_schema_file))
+
+valid_file <- file.path(tmp_dir, "valid.parquet")
+arrow::write_parquet(make_final_output(), valid_file)
+stopifnot(identical(check_output_file(valid_file, config$data_schema), "skip"))
+stopifnot(file.exists(valid_file))
+```
+
+- [ ] **Step 2: Run output-check test to verify it fails**
+
+Run:
+
+```bash
+Rscript tests/test_step4_output_check.R
+```
+
+Expected: FAIL because `datapreparation/step4/logging.R` does not exist.
+
+- [ ] **Step 3: Update dataset-check test to load modules**
 
 Replace the `load_step4_definitions()` helper in `tests/test_step4_dataset_check.R` with:
 
@@ -429,9 +556,9 @@ assert_cd_round_by_dataset_uses_stable_summary_schema()
 assert_dataset_check_preserves_cd_round_error_group()
 ```
 
-Change both assertion function signatures to take no `path` parameter and remove `path` from their failure messages.
+Change both assertion function signatures to take no `path` parameter and remove `path` from their failure messages. This removes the current broken `datapreparation_v2/step4_clean_v2.R` reference and stops parsing `step4_clean.R` by looking for `Start GBIF cleaning`.
 
-- [ ] **Step 2: Run dataset-check test to verify it fails**
+- [ ] **Step 4: Run dataset-check test to verify it fails**
 
 Run:
 
@@ -439,11 +566,11 @@ Run:
 Rscript tests/test_step4_dataset_check.R
 ```
 
-Expected: FAIL because `logging.R` and `dataset_checks.R` do not exist.
+Expected: FAIL because `datapreparation/step4/dataset_checks.R` does not exist.
 
-- [ ] **Step 3: Create `logging.R`**
+- [ ] **Step 5: Create `logging.R` with schema-aware skipping**
 
-Move these functions from the original `step4_clean.R` into `datapreparation/step4/logging.R` without behavior changes:
+Move these functions from the original `step4_clean.R` into `datapreparation/step4/logging.R`, replacing `check_output_file()` with a schema-aware version:
 
 - `check_output_file`
 - `log_filter_step`
@@ -459,8 +586,44 @@ Add this top Chinese comment block:
 # 输入：输出路径、处理前后行数和待写数据框。
 # 输出：日志文件与最终 parquet 文件。
 # 参数：config$log_file、config$max_deletion_ratio。
-# 注意：已有可读输出按当前用户要求直接跳过，不额外校验新旧 schema。
+# 注意：只有列名完全等于最终 schema 的已有 parquet 才跳过；旧 Step4 中间 schema 会被删除重跑。
 # =================================================================================================
+```
+
+`check_output_file()` must use this signature and behavior:
+
+```r
+check_output_file <- function(path, expected_schema) {
+  if (!file.exists(path)) {
+    return("not_found")
+  }
+
+  tryCatch(
+    {
+      data <- arrow::read_parquet(path)
+      expected_columns <- names(expected_schema)
+      actual_columns <- names(data)
+      if (!identical(actual_columns, expected_columns)) {
+        logger::log_warn(
+          "Existing output has stale schema and will be reprocessed: {path}. Columns: {paste(actual_columns, collapse = ', ')}"
+        )
+        file.remove(path)
+        return("reprocess")
+      }
+      if (nrow(data) == 0) {
+        logger::log_info("Valid empty final output; skip: {path}")
+        return("skip")
+      }
+      logger::log_info("Valid final output; skip: {path}")
+      return("skip")
+    },
+    error = function(e) {
+      logger::log_warn("Output file read failed (corrupt): {path}. Error: {e$message}")
+      file.remove(path)
+      return("reprocess")
+    }
+  )
+}
 ```
 
 Also add:
@@ -472,7 +635,7 @@ configure_step4_logging <- function(log_file) {
 }
 ```
 
-- [ ] **Step 4: Create `inputs.R`**
+- [ ] **Step 6: Create `inputs.R`**
 
 Move these functions from the original `step4_clean.R` into `datapreparation/step4/inputs.R`, replacing global constants with `config` arguments where needed:
 
@@ -499,7 +662,7 @@ Add this top Chinese comment block:
 # =================================================================================================
 ```
 
-- [ ] **Step 5: Create `preprocess.R`**
+- [ ] **Step 7: Create `preprocess.R`**
 
 Move these functions from the original `step4_clean.R` into `datapreparation/step4/preprocess.R` without behavior changes:
 
@@ -520,7 +683,7 @@ Add this top Chinese comment block:
 # =================================================================================================
 ```
 
-- [ ] **Step 6: Create `coordinate_checks.R`**
+- [ ] **Step 8: Create `coordinate_checks.R`**
 
 Move these functions from the original `step4_clean.R` into `datapreparation/step4/coordinate_checks.R`, replacing default values that used global constants with explicit parameters passed from `pipeline.R`:
 
@@ -548,7 +711,7 @@ Add this top Chinese comment block:
 # =================================================================================================
 ```
 
-- [ ] **Step 7: Create `dataset_checks.R`**
+- [ ] **Step 9: Create `dataset_checks.R`**
 
 Move these functions from the original `step4_clean.R` into `datapreparation/step4/dataset_checks.R` without behavior changes:
 
@@ -575,26 +738,27 @@ Add this top Chinese comment block:
 # =================================================================================================
 ```
 
-- [ ] **Step 8: Run dataset-check test to verify it passes**
+- [ ] **Step 10: Run output-check and dataset-check tests to verify they pass**
 
 Run:
 
 ```bash
+Rscript tests/test_step4_output_check.R
 Rscript tests/test_step4_dataset_check.R
 ```
 
 Expected: PASS with exit code 0.
 
-- [ ] **Step 9: Commit extracted cleaning modules**
+- [ ] **Step 11: Commit extracted cleaning modules**
 
 Run:
 
 ```bash
-git add datapreparation/step4/logging.R datapreparation/step4/inputs.R datapreparation/step4/preprocess.R datapreparation/step4/coordinate_checks.R datapreparation/step4/dataset_checks.R tests/test_step4_dataset_check.R
+git add datapreparation/step4/logging.R datapreparation/step4/inputs.R datapreparation/step4/preprocess.R datapreparation/step4/coordinate_checks.R datapreparation/step4/dataset_checks.R tests/test_step4_output_check.R tests/test_step4_dataset_check.R
 git commit -m "refactor: split step4 cleaning modules"
 ```
 
-Expected: commit contains the extracted Step4 cleaning modules and updated R test.
+Expected: commit contains the extracted Step4 cleaning modules and updated R tests.
 
 ---
 
@@ -1110,14 +1274,14 @@ Create `datapreparation/step4/pipeline.R`:
 # 输入：sync/step3_download_aws/[continent]_[year].parquet。
 # 输出：sync/step4_clean/global_<year>.parquet。
 # 参数：config 中的输入输出目录、年份区间、字段名、清洗阈值和格式化参数。
-# 注意：已有可读输出会被跳过；正式重跑前应删除旧 global_<year>.parquet。
+# 注意：只有最终 schema 的已有输出会被跳过；旧 Step4 中间 schema 会自动重跑。
 # =================================================================================================
 
 process_step4_year <- function(year, year_files, candidate_species_keys, config) {
   base_name <- glue::glue("{config$output_file_prefix}_{year}")
   out_path <- file.path(config$output_dir, paste0(base_name, ".parquet"))
 
-  check_status <- check_output_file(out_path)
+  check_status <- check_output_file(out_path, config$data_schema)
   if (check_status == "skip") {
     return(out_path)
   }
@@ -1284,7 +1448,7 @@ Rewrite `datapreparation/step4_clean.R` so it has the required Chinese comment b
 # 用户配置：
 #   修改下方 DEFAULTS；测试可用 STEP4_* 环境变量覆盖路径和年份。
 # 重要说明：
-#   "NA" 是 Namibia 国家代码，不是缺失值；已有可读输出会被跳过。
+#   "NA" 是 Namibia 国家代码，不是缺失值；旧 Step4 中间 schema 输出会自动重跑。
 # =================================================================================================
 
 library(CoordinateCleaner)
@@ -1347,6 +1511,7 @@ Run:
 
 ```bash
 Rscript tests/test_step4_config.R
+Rscript tests/test_step4_output_check.R
 Rscript tests/test_step4_dataset_check.R
 Rscript tests/test_step4_format.R
 ```
@@ -1615,7 +1780,7 @@ Expected: commit contains only the large-year verification script.
 
 - [ ] **Step 4: Run large 2025 execution when approved**
 
-This command is intentionally explicit because it may be slow:
+Use 2025 because it is the largest year by existing `sync/step5_format/global_<year>.parquet` output size. This command is intentionally explicit because it may be slow:
 
 ```bash
 rm -rf sync/step4_clean_2025_large
@@ -1677,6 +1842,7 @@ Run:
 
 ```bash
 Rscript tests/test_step4_config.R
+Rscript tests/test_step4_output_check.R
 Rscript tests/test_step4_dataset_check.R
 Rscript tests/test_step4_format.R
 ```
@@ -1750,6 +1916,7 @@ Spec coverage:
 - Modules under `datapreparation/step4/`: Tasks 1 through 4.
 - R rewrite of Step5 using DuckDB spatial: Task 3.
 - Final output to `sync/step4_clean`: Tasks 3 and 4.
+- Schema-aware skip for old intermediate Step4 outputs: Task 2 and Task 4.
 - Downstream migration to `sync/step4_clean`: Task 5.
 - Delete `step5_format.py`: Task 7.
 - Environment variable overrides: Task 1.
