@@ -27,17 +27,23 @@
 # =============================================================================
 
 
-library(CoordinateCleaner)
-library(arrow)
-library(dplyr)
-library(tibble)
-library(stringr)
-library(purrr)
-library(glue)
-library(logger)
-library(checkmate)
-library(DBI)
-library(duckdb)
+suppressPackageStartupMessages({
+  library(CoordinateCleaner)
+  library(arrow)
+  library(dplyr)
+  library(tibble)
+  library(stringr)
+  library(purrr)
+  library(glue)
+  if (requireNamespace("logger", quietly = TRUE)) {
+    library(logger)
+  }
+  if (requireNamespace("checkmate", quietly = TRUE)) {
+    library(checkmate)
+  }
+  library(DBI)
+  library(duckdb)
+})
 
 
 DEFAULTS <- list(
