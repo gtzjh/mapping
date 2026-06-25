@@ -4,7 +4,7 @@
 #
 # 核心流程
 #   1. 校验输入 data.frame、配置 schema 和区域文件字段。
-#   2. 将输入写入临时 parquet 后交给 DuckDB，按 schema 转型并建立临时 row_id。
+#   2. 将输入内存注册为 DuckDB arrow 视图后查询，按 schema 转型并建立临时 row_id。
 #   3. 使用 ST_Read 区域文件做国家代码一致的空间过滤，去重 polygon 命中。
 #   4. 对过滤后的转型列按 schema 顺序生成 md5 文本 id，并安全写出 parquet。
 #
@@ -12,7 +12,8 @@
 #   datapreparation/step4/config.R；旧 Step5 格式化设计语义。
 #
 # 输入
-#   format_cleaned_year_data() 接收内存数据框；region_shapefile 指向含 ISO_A2_EH 的空间文件。
+#   format_cleaned_year_data() 接收内存数据框（不写中间 parquet）；
+#   region_shapefile 指向含 ISO_A2_EH 的空间文件。
 #
 # 输出
 #   DuckDB COPY 写出的 parquet，列名和顺序等于 config$data_schema。
@@ -261,7 +262,7 @@ build_step4_text_id_expression <- function(row_hash_expression, id_column, id_ty
 }
 
 
-build_step4_format_query <- function(input_file, config) {
+build_step4_format_query <- function(view_name, config) {
   input_columns <- setdiff(names(config$data_schema), config$id_column)
   formatted_alias <- "formatted"
   filtered_alias <- "filtered"
@@ -308,7 +309,7 @@ build_step4_format_query <- function(input_file, config) {
             SELECT
                 %s,
                 row_number() OVER () - 1 AS %s
-            FROM read_parquet(%s)
+            FROM %s
         ),
         region_matches AS (
             SELECT DISTINCT formatted.%s
@@ -350,7 +351,7 @@ build_step4_format_query <- function(input_file, config) {
     ",
     cast_sql,
     quoted_row_id,
-    quote_duckdb_string_literal(input_file),
+    quote_duckdb_identifier(view_name),
     quoted_row_id,
     quote_duckdb_string_literal(config$region_shapefile),
     quoted_lon,
@@ -445,11 +446,6 @@ format_cleaned_year_data <- function(df, output_file, config) {
   output_dir <- dirname(output_file)
   dir.create(output_dir, showWarnings = FALSE, recursive = TRUE)
 
-  input_file <- tempfile(
-    pattern = "step4-format-input-",
-    tmpdir = output_dir,
-    fileext = ".parquet"
-  )
   tmp_output_file <- tempfile(
     pattern = paste0(basename(output_file), "-"),
     tmpdir = output_dir,
@@ -457,18 +453,17 @@ format_cleaned_year_data <- function(df, output_file, config) {
   )
 
   on.exit({
-    if (file.exists(input_file)) {
-      unlink(input_file)
-    }
     if (file.exists(tmp_output_file)) {
       unlink(tmp_output_file)
     }
   }, add = TRUE)
 
-  arrow::write_parquet(df, input_file)
-
   con <- create_step4_format_connection(config$duckdb_spatial_extension)
   on.exit(DBI::dbDisconnect(con, shutdown = TRUE), add = TRUE)
+
+  format_input_view <- "step4_format_input"
+  duckdb::duckdb_register_arrow(con, format_input_view, arrow::as_arrow_table(df))
+  on.exit(duckdb::duckdb_unregister_arrow(con, format_input_view), add = TRUE)
 
   validate_step4_region_columns(
     con = con,
@@ -477,7 +472,7 @@ format_cleaned_year_data <- function(df, output_file, config) {
   )
 
   input_rows <- nrow(df)
-  query_sql <- build_step4_format_query(input_file, config)
+  query_sql <- build_step4_format_query(format_input_view, config)
   copy_step4_query_to_parquet(con, query_sql, tmp_output_file)
   output_rows <- count_step4_parquet_rows(con, tmp_output_file)
 

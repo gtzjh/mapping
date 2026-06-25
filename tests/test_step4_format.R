@@ -67,7 +67,7 @@ write_region_geojson <- function(path, include_region_code = TRUE) {
 }
 
 
-source("datapreparation/step4/config.R")
+source("datapreparation/step4_clean.R")
 source("datapreparation/step4/format.R")
 
 defaults <- list(
@@ -165,6 +165,7 @@ df <- data.frame(
   family = c("Asteraceae", "Asteraceae", "Asteraceae", "Rosaceae"),
   genus = c("Welwitschia", "Mismatch", "Outside", "Rosa"),
   species = c("Welwitschia mirabilis", "Mismatch test", "Outside test", "Rosa test"),
+  lifeform = c("tree", "herb", "shrub", "tree"),
   scientificName = c("Welwitschia mirabilis", "Mismatch test", "Outside test", "Rosa test"),
   year = c(2020L, 2020L, 2020L, 2021L),
   month = c(1L, 2L, 3L, 4L)
