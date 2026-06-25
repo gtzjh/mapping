@@ -452,7 +452,9 @@ main <- function(config) {
 }
 
 
-if (sys.nframe() == 0L) {
+# 命令行 Rscript 运行（顶层框架）或交互式会话 source() 时执行整条流水线；
+# 非交互式 source()（如 Rscript 批处理测试）仅加载函数定义，不触发 main()。
+if (sys.nframe() == 0L || interactive()) {
   config <- build_step4_config(DEFAULTS)
   main(config)
 }
