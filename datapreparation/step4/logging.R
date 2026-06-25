@@ -8,7 +8,7 @@
 #   3. 记录清洗步骤行数变化，并通过临时文件安全写出 parquet。
 #
 # 参考文档
-#   datapreparation/step4_clean.R；datapreparation/step4/config.R。
+#   datapreparation/step4_clean.R。
 #
 # 输入
 #   既有输出文件路径；build_step4_config() 返回的 data_schema。

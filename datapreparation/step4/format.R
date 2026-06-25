@@ -9,7 +9,7 @@
 #   4. 对过滤后的转型列按 schema 顺序生成 md5 文本 id，并安全写出 parquet。
 #
 # 参考文档
-#   datapreparation/step4/config.R；旧 Step5 格式化设计语义。
+#   datapreparation/step4_clean.R；旧 Step5 格式化设计语义。
 #
 # 输入
 #   format_cleaned_year_data() 接收内存数据框（不写中间 parquet）；

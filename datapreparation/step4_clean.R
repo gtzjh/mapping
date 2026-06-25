@@ -389,11 +389,12 @@ process_step4_year <- function(year, year_files, candidate_species_keys, lifefor
     warn_threshold = config$max_deletion_ratio
   )
 
-  cleaned <- dplyr::left_join(
-    cleaned,
-    lifeform_lookup,
-    by = c("specieskey" = "speciesKey")
-  )
+  cleaned <- cleaned |>
+    dplyr::mutate(specieskey = as.integer(specieskey)) |>
+    dplyr::left_join(
+      lifeform_lookup,
+      by = c("specieskey" = "speciesKey")
+    )
 
   validate_module_input_columns(
     df = cleaned,
