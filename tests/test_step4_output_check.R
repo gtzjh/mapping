@@ -126,6 +126,7 @@ empty_cleaned <- data.frame(
   family = character(),
   genus = character(),
   species = character(),
+  lifeform = character(),
   scientificName = character(),
   year = integer(),
   id = character()
@@ -195,6 +196,7 @@ wrong_type_data <- data.frame(
   family = "Rosaceae",
   genus = "Rosa",
   species = "Rosa test",
+  lifeform = "tree",
   scientificName = "Rosa test",
   year = "2020",
   id = "stable-id"
@@ -221,6 +223,7 @@ final_schema_data <- data.frame(
   family = "Rosaceae",
   genus = "Rosa",
   species = "Rosa test",
+  lifeform = "tree",
   scientificName = "Rosa test",
   year = 2020L,
   id = "stable-id"
