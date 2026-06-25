@@ -136,6 +136,18 @@ for (year in expected_years) {
     !any(is.na(output_data[[config$id_column]])),
     sprintf("id has no missing values for %s", year)
   )
+  assert_true(
+    "lifeform" %in% names(output_data),
+    sprintf("output has lifeform column for %s", year)
+  )
+  assert_true(
+    !any(is.na(output_data$lifeform)),
+    sprintf("lifeform has no missing values for %s", year)
+  )
+  assert_true(
+    all(output_data$lifeform %in% c("herb", "shrub", "tree")),
+    sprintf("lifeform values are valid for %s", year)
+  )
 }
 
 assert_true(

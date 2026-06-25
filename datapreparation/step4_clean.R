@@ -5,7 +5,8 @@
 # 核心流程
 #   1. 从 sync/step3_download_aws 读取各大洲年度 parquet，并按候选 speciesKey 过滤。
 #   2. 执行坐标预处理、CoordinateCleaner 坐标检查和 dataset-level 异常检查。
-#   3. 使用区域边界完成国家/地区一致性过滤，生成稳定 id 和最终 schema。
+#   3. 通过 speciesKey 众数折叠拼接 lifeform（herb/shrub/tree）列。
+#   4. 使用区域边界完成国家/地区一致性过滤，生成稳定 id 和最终 schema。
 #
 # 参考文档
 #   datapreparation/step4/logging.R；datapreparation/step4/inputs.R；
@@ -13,7 +14,7 @@
 #
 # 输入
 #   sync/step3_download_aws/[continent]_[year].parquet；
-#   sync/step1_3_combine_species/candidate_species.parquet；
+#   sync/step1_3_combine_species/candidate_species.parquet（含 speciesKey + lifeform）；
 #   sync/GISData/regions/ISO3166A2_4326.shp。
 #
 # 输出
@@ -24,6 +25,7 @@
 #
 # 重要说明
 #   "NA" 是 Namibia 国家代码，不能当作缺失值；已有旧 Step4 中间 schema 输出会自动重跑。
+#   lifeform 同一 speciesKey 出现多值时取众数，同频则按字母序取第一个。
 # =============================================================================
 
 
@@ -100,6 +102,7 @@ STEP4_DATA_SCHEMA <- c(
   family = "STRING",
   genus = "STRING",
   species = "STRING",
+  lifeform = "STRING",
   scientificName = "STRING",
   year = "SMALLINT",
   id = "STRING"
@@ -226,6 +229,28 @@ build_step4_config <- function(defaults) {
 }
 
 
+load_candidate_lifeform_lookup <- function(candidate_file) {
+  log_info("Load candidate lifeform lookup: {candidate_file}")
+  raw <- arrow::read_parquet(
+    candidate_file,
+    col_select = c("speciesKey", "lifeform")
+  ) |>
+    dplyr::filter(!is.na(.data$speciesKey), !is.na(.data$lifeform)) |>
+    dplyr::mutate(speciesKey = as.integer(.data$speciesKey))
+
+  lookup <- raw |>
+    dplyr::count(.data$speciesKey, .data$lifeform, name = "n") |>
+    dplyr::arrange(.data$speciesKey, dplyr::desc(.data$n), .data$lifeform) |>
+    dplyr::group_by(.data$speciesKey) |>
+    dplyr::slice(1L) |>
+    dplyr::ungroup() |>
+    dplyr::select(.data$speciesKey, .data$lifeform)
+
+  log_info("Loaded lifeform for {nrow(lookup)} species keys")
+  lookup
+}
+
+
 filter_by_species_key <- function(df, candidate_keys) {
   species_col <- if ("specieskey" %in% names(df)) "specieskey" else "speciesKey"
   if (!species_col %in% names(df)) {
@@ -288,7 +313,7 @@ validate_step4_year_input <- function(df, year, config) {
   }
 
   species_key_col <- if ("specieskey" %in% names(df)) "specieskey" else "speciesKey"
-  schema_input_cols <- setdiff(names(config$data_schema), c(config$id_column, "specieskey"))
+  schema_input_cols <- setdiff(names(config$data_schema), c(config$id_column, "specieskey", "lifeform"))
   required_cols <- unique(c(
     species_key_col,
     schema_input_cols,
@@ -316,7 +341,7 @@ normalize_step4_species_key_column <- function(df) {
 }
 
 
-process_step4_year <- function(year, year_files, candidate_species_keys, config) {
+process_step4_year <- function(year, year_files, candidate_species_keys, lifeform_lookup, config) {
   year <- as.integer(year)
   out_path <- build_step4_output_path(year, config)
 
@@ -364,6 +389,12 @@ process_step4_year <- function(year, year_files, candidate_species_keys, config)
     warn_threshold = config$max_deletion_ratio
   )
 
+  cleaned <- dplyr::left_join(
+    cleaned,
+    lifeform_lookup,
+    by = c("specieskey" = "speciesKey")
+  )
+
   validate_module_input_columns(
     df = cleaned,
     required_cols = setdiff(names(config$data_schema), config$id_column),
@@ -400,6 +431,7 @@ main <- function(config) {
     input_file_regex = config$input_file_regex
   )
   candidate_species_keys <- load_candidate_species_keys(config$candidate_species_file)
+  lifeform_lookup <- load_candidate_lifeform_lookup(config$candidate_species_file)
 
   output_paths <- mapply(
     FUN = process_step4_year,
@@ -407,6 +439,7 @@ main <- function(config) {
     year_files = year_groups,
     MoreArgs = list(
       candidate_species_keys = candidate_species_keys,
+      lifeform_lookup = lifeform_lookup,
       config = config
     ),
     SIMPLIFY = TRUE,
