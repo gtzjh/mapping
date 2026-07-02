@@ -49,6 +49,14 @@ def test_load_target_species_by_lifeform_reads_grouped_species_in_order(
     }
 
 
+def test_load_target_species_by_lifeform_reads_default_grouped_config() -> None:
+    result = taxon_config.load_target_species_by_lifeform()
+
+    assert result["tree"][:2] == ("Juniperus oxycedrus", "Olea europaea")
+    assert result["shrub"] == ()
+    assert result["herb"][:1] == ("Parietaria judaica",)
+
+
 def test_load_target_taxon_reads_flat_family_and_genus_lists(tmp_path: Path) -> None:
     config_path = _write_yaml(
         tmp_path / "target_taxon.yaml",

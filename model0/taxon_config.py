@@ -59,6 +59,9 @@ def load_target_species_by_lifeform(
     for lifeform, species in value.items():
         if not isinstance(lifeform, str):
             raise ValueError(f"Lifeform keys in {config_path} must be strings.")
+        if species is None:
+            species_by_lifeform[lifeform] = ()
+            continue
         if not isinstance(species, list) or not all(
             isinstance(item, str) for item in species
         ):
