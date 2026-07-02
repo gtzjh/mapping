@@ -23,6 +23,7 @@ from data_clean import (  # noqa: E402
     GENUS_COLUMN,
     LABEL_COLUMN,
     LATITUDE_COLUMN,
+    LIFEFORM_COLUMN,
     LONGITUDE_COLUMN,
     REALM_COLUMN,
     SPECIES_COLUMN,
@@ -82,6 +83,14 @@ def raw_dataset() -> pd.DataFrame:
 
 
 def write_ecoregion_file(
+    path: Path,
+    rows: list[dict[str, object]],
+) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    pd.DataFrame(rows).to_parquet(path, index=False)
+
+
+def write_candidate_species_file(
     path: Path,
     rows: list[dict[str, object]],
 ) -> None:
@@ -204,6 +213,99 @@ def test_join_ecoregion_columns_reports_missing_ecoregion_dir_with_year(
             sampled,
             ecoregion_dir=tmp_path / "missing_step9_tag_ecoregion",
             year=(2024,),
+        )
+
+
+def test_join_lifeform_columns_adds_lifeform_and_filters_unmatched_species(
+    tmp_path: Path,
+) -> None:
+    candidate_path = tmp_path / "candidate_species.parquet"
+    write_candidate_species_file(
+        candidate_path,
+        [
+            {SPECIES_COLUMN: "Target species", LIFEFORM_COLUMN: "tree"},
+            {SPECIES_COLUMN: "Other species", LIFEFORM_COLUMN: "shrub"},
+        ],
+    )
+    sampled = pd.DataFrame(
+        {
+            SPECIES_COLUMN: [
+                "Target species",
+                "Missing species",
+                "Other species",
+            ],
+            "value": [10, 20, 30],
+        },
+        index=pd.Index([1, 2, 3], name="id"),
+    )
+
+    joined = data_clean.join_lifeform_columns(
+        sampled,
+        candidate_species_path=candidate_path,
+    )
+
+    assert joined.index.tolist() == [1, 3]
+    assert joined[SPECIES_COLUMN].tolist() == ["Target species", "Other species"]
+    assert joined[LIFEFORM_COLUMN].tolist() == ["tree", "shrub"]
+    assert joined["value"].tolist() == [10, 30]
+
+
+def test_join_lifeform_columns_keeps_first_duplicate_species(
+    tmp_path: Path,
+) -> None:
+    candidate_path = tmp_path / "candidate_species.parquet"
+    write_candidate_species_file(
+        candidate_path,
+        [
+            {SPECIES_COLUMN: "Shared species", LIFEFORM_COLUMN: "tree"},
+            {SPECIES_COLUMN: "Shared species", LIFEFORM_COLUMN: "herb"},
+        ],
+    )
+    sampled = pd.DataFrame(
+        {SPECIES_COLUMN: ["Shared species"]},
+        index=pd.Index([1], name="id"),
+    )
+
+    joined = data_clean.join_lifeform_columns(
+        sampled,
+        candidate_species_path=candidate_path,
+    )
+
+    assert joined[LIFEFORM_COLUMN].tolist() == ["tree"]
+
+
+def test_join_lifeform_columns_reports_missing_candidate_file(
+    tmp_path: Path,
+) -> None:
+    sampled = pd.DataFrame(
+        {SPECIES_COLUMN: ["Target species"]},
+        index=pd.Index([1], name="id"),
+    )
+
+    with pytest.raises(FileNotFoundError, match="candidate_species.parquet"):
+        data_clean.join_lifeform_columns(
+            sampled,
+            candidate_species_path=tmp_path / "candidate_species.parquet",
+        )
+
+
+def test_join_lifeform_columns_reports_missing_required_columns(
+    tmp_path: Path,
+) -> None:
+    candidate_path = tmp_path / "candidate_species.parquet"
+    write_candidate_species_file(
+        candidate_path,
+        [{SPECIES_COLUMN: "Target species"}],
+    )
+    sampled = pd.DataFrame(
+        {SPECIES_COLUMN: ["Target species"]},
+        index=pd.Index([1], name="id"),
+    )
+
+    with pytest.raises(ValueError, match=LIFEFORM_COLUMN):
+        data_clean.join_lifeform_columns(
+            sampled,
+            candidate_species_path=candidate_path,
         )
 
 
