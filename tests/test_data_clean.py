@@ -389,7 +389,16 @@ def test_data_clean_filters_year_continent_and_bounding_box(
             for row_id in (0, 1, 2)
         ],
     )
+    candidate_path = tmp_path / "candidate_species.parquet"
+    write_candidate_species_file(
+        candidate_path,
+        [
+            {SPECIES_COLUMN: "Target species 1", LIFEFORM_COLUMN: "tree"},
+            {SPECIES_COLUMN: "Other species 1", LIFEFORM_COLUMN: "shrub"},
+        ],
+    )
     monkeypatch.setattr(data_clean, "ECOREGION_DIR", ecoregion_dir)
+    monkeypatch.setattr(data_clean, "CANDIDATE_SPECIES_PATH", candidate_path)
 
     cleaned = data_clean.data_clean(
         dataset_path,
@@ -406,11 +415,12 @@ def test_data_clean_filters_year_continent_and_bounding_box(
         negative_sample_ratio=10,
     )
 
-    assert cleaned.index.tolist() == [0, 1, 2]
+    assert cleaned.index.tolist() == [0, 1]
     assert LABEL_COLUMN not in cleaned.columns
-    assert cleaned[ECO_NAME_COLUMN].tolist() == ["eco-0", "eco-1", "eco-2"]
-    assert cleaned[BIOME_NAME_COLUMN].tolist() == ["biome-0", "biome-1", "biome-2"]
-    assert cleaned[REALM_COLUMN].tolist() == ["realm-0", "realm-1", "realm-2"]
+    assert cleaned[ECO_NAME_COLUMN].tolist() == ["eco-0", "eco-1"]
+    assert cleaned[BIOME_NAME_COLUMN].tolist() == ["biome-0", "biome-1"]
+    assert cleaned[REALM_COLUMN].tolist() == ["realm-0", "realm-1"]
+    assert cleaned[LIFEFORM_COLUMN].tolist() == ["tree", "shrub"]
 
 
 def test_data_clean_downsamples_using_all_target_taxa_as_positive_pool(
@@ -431,6 +441,15 @@ def test_data_clean_downsamples_using_all_target_taxa_as_positive_pool(
                 REALM_COLUMN: f"realm-{row_id}",
             }
             for row_id in (0, 1, 2)
+        ],
+    )
+    candidate_path = tmp_path / "candidate_species.parquet"
+    write_candidate_species_file(
+        candidate_path,
+        [
+            {SPECIES_COLUMN: "Target species 1", LIFEFORM_COLUMN: "tree"},
+            {SPECIES_COLUMN: "Other species 1", LIFEFORM_COLUMN: "shrub"},
+            {SPECIES_COLUMN: "Target species 2", LIFEFORM_COLUMN: "herb"},
         ],
     )
     sampler_calls: list[dict[str, object]] = []
@@ -457,6 +476,7 @@ def test_data_clean_downsamples_using_all_target_taxa_as_positive_pool(
 
     monkeypatch.setattr(data_clean, "Sampler", SpySampler)
     monkeypatch.setattr(data_clean, "ECOREGION_DIR", ecoregion_dir)
+    monkeypatch.setattr(data_clean, "CANDIDATE_SPECIES_PATH", candidate_path)
 
     cleaned = data_clean.data_clean(
         dataset_path,
@@ -479,6 +499,7 @@ def test_data_clean_downsamples_using_all_target_taxa_as_positive_pool(
     ]
     assert cleaned.index.tolist() == [0, 1, 2]
     assert LABEL_COLUMN not in cleaned.columns
+    assert cleaned[LIFEFORM_COLUMN].tolist() == ["tree", "shrub", "herb"]
 
 
 def test_sparse_by_stratified_target_preserves_same_genus_negatives_and_samples_others(
@@ -569,6 +590,15 @@ def test_data_clean_honors_explicit_random_state(
             for row_id in (0, 1, 2)
         ],
     )
+    candidate_path = tmp_path / "candidate_species.parquet"
+    write_candidate_species_file(
+        candidate_path,
+        [
+            {SPECIES_COLUMN: "Target species 1", LIFEFORM_COLUMN: "tree"},
+            {SPECIES_COLUMN: "Other species 1", LIFEFORM_COLUMN: "shrub"},
+            {SPECIES_COLUMN: "Target species 2", LIFEFORM_COLUMN: "herb"},
+        ],
+    )
     random_states: list[int] = []
 
     class SpySampler:
@@ -585,6 +615,7 @@ def test_data_clean_honors_explicit_random_state(
 
     monkeypatch.setattr(data_clean, "Sampler", SpySampler)
     monkeypatch.setattr(data_clean, "ECOREGION_DIR", ecoregion_dir)
+    monkeypatch.setattr(data_clean, "CANDIDATE_SPECIES_PATH", candidate_path)
 
     data_clean.data_clean(
         dataset_path,

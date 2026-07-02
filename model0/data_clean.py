@@ -416,6 +416,10 @@ def data_clean(
         ecoregion_dir=ECOREGION_DIR,
         year=year,
     )
+    sampled_dataset = join_lifeform_columns(
+        sampled_dataset,
+        candidate_species_path=CANDIDATE_SPECIES_PATH,
+    )
 
     return sampled_dataset.drop(columns=[LABEL_COLUMN])
 
