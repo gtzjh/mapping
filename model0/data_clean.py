@@ -441,8 +441,6 @@ def data_clean(
 
     return sampled_dataset.drop(columns=[LABEL_COLUMN])
 
-
-'''
 def summarize_ecoregion_counts(
     dataset: pd.DataFrame,
     *,
@@ -491,6 +489,7 @@ def summarize_species_counts_by_ecoregion(
     return species_counts.reset_index()
 
 
+'''
 if __name__ == "__main__":
     from taxon_config import load_target_taxon
 
