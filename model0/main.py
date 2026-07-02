@@ -8,8 +8,8 @@ import pandas as pd
 
 from data_clean import data_clean
 from data_loader import load_dataset
-from evaluator import Evaluator
-from models import run_autogluon
+from evaluator import Evaluator  # noqa: F401
+from models import run_autogluon  # noqa: F401
 from taxon_config import load_target_species_by_lifeform, load_target_taxon
 
 
@@ -133,13 +133,13 @@ def pipeline() -> None:
                 taxon_results_dir = ROOT_DIR / str(i.replace(" ", "_"))
             else:
                 taxon_results_dir = ROOT_DIR / str(lifeform) / str(i.replace(" ", "_"))
-            seed_metrics: list[dict[str, object]] = []
+            seed_metrics: list[dict[str, object]] = []  # noqa: F841
             failed_seeds: list[int] = []
 
             for seed in RANDOM_STATES:
                 results_dir = taxon_results_dir / f"seed_{seed}"
                 results_dir.mkdir(parents=True, exist_ok=True)
-                current_seed_metrics: list[dict[str, object]] = []
+                current_seed_metrics: list[dict[str, object]] = []  # noqa: F841
 
                 try:
                     dataset_bundle = load_dataset(
@@ -154,8 +154,8 @@ def pipeline() -> None:
                         train_group_col=TRAIN_GROUP_COL,
                         random_state=seed,
                     )
-                    train_data = dataset_bundle["train"]
-                    val_data = dataset_bundle["val"]
+                    train_data = dataset_bundle["train"]  # noqa: F841
+                    val_data = dataset_bundle["val"]  # noqa: F841
                     test_datasets = dataset_bundle["test"]
 
                     # 先检查测试集有多少条正样本。如果少于50条就跳过
@@ -166,7 +166,7 @@ def pipeline() -> None:
                     low_positive_splits = {
                         split_name: count
                         for split_name, count in test_positive_counts.items()
-                        if not test_datasets[split_name].empty and count < 50
+                        if count < 50
                     }
                     if low_positive_splits:
                         logger.warning(
@@ -198,6 +198,7 @@ def pipeline() -> None:
                         )
                     )
 
+                    '''
                     # 使用训练集空间 fold 分组训练；验证集仅用于后续阈值校准。
                     predictor = run_autogluon(
                         train_data=train_data,
@@ -266,6 +267,7 @@ def pipeline() -> None:
                         )
 
                     seed_metrics.extend(current_seed_metrics)
+                    '''
 
                 except Exception as exc:
                     failed_seeds.append(seed)
@@ -276,8 +278,9 @@ def pipeline() -> None:
                     continue
 
                 # 清除多余的文件释放空间；清理失败向外抛出，由 main() 入口层记录。
-                predictor.save_space()
+                # predictor.save_space()
 
+            '''
             # 写入汇总结果
             write_metrics_summary(
                 taxon=i,
@@ -285,6 +288,7 @@ def pipeline() -> None:
                 failed_seeds=failed_seeds,
                 output_path=taxon_results_dir / "metrics_summary.csv",
             )
+            '''
 
 
 def main() -> None:
