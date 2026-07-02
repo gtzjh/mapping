@@ -502,6 +502,82 @@ def test_data_clean_downsamples_using_all_target_taxa_as_positive_pool(
     assert cleaned[LIFEFORM_COLUMN].tolist() == ["tree", "shrub", "herb"]
 
 
+def test_data_clean_filters_lifeform_before_negative_sampling(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    dataset_path = tmp_path / "dataset.parquet"
+    raw_dataset = pd.DataFrame(
+        {
+            "id": [1, 2, 3, 4],
+            YEAR_COLUMN: [2024, 2024, 2024, 2024],
+            CONTINENT_COLUMN: ["Europe", "Europe", "Europe", "Europe"],
+            URBAN_COLUMN: [False, False, False, False],
+            LATITUDE_COLUMN: [45.0, 46.0, 47.0, 48.0],
+            LONGITUDE_COLUMN: [10.0, 11.0, 12.0, 13.0],
+            FAMILY_COLUMN: [
+                "Target family",
+                "Other family",
+                "Other family",
+                "Other family",
+            ],
+            GENUS_COLUMN: [
+                "Target genus",
+                "Other genus",
+                "Other genus",
+                "Other genus",
+            ],
+            SPECIES_COLUMN: [
+                "Target tree",
+                "Other tree",
+                "Other herb",
+                "Unlisted species",
+            ],
+            **{
+                feature_column: [0.0, 0.0, 0.0, 0.0]
+                for feature_column in FEATURE_COLUMNS
+            },
+        }
+    )
+    raw_dataset.to_parquet(dataset_path, index=False)
+
+    ecoregion_dir = tmp_path / "step9_tag_ecoregion"
+    write_ecoregion_file(
+        ecoregion_dir / "global_2024.parquet",
+        [
+            {
+                "id": str(row_id),
+                ECO_NAME_COLUMN: f"eco-{row_id}",
+                BIOME_NAME_COLUMN: f"biome-{row_id}",
+                REALM_COLUMN: f"realm-{row_id}",
+            }
+            for row_id in (1, 2, 3, 4)
+        ],
+    )
+    candidate_path = tmp_path / "candidate_species.parquet"
+    write_candidate_species_file(
+        candidate_path,
+        [
+            {SPECIES_COLUMN: "Target tree", LIFEFORM_COLUMN: "tree"},
+            {SPECIES_COLUMN: "Other tree", LIFEFORM_COLUMN: "tree"},
+            {SPECIES_COLUMN: "Other herb", LIFEFORM_COLUMN: "herb"},
+        ],
+    )
+    monkeypatch.setattr(data_clean, "ECOREGION_DIR", ecoregion_dir)
+    monkeypatch.setattr(data_clean, "CANDIDATE_SPECIES_PATH", candidate_path)
+
+    cleaned = data_clean.data_clean(
+        dataset_path,
+        target_level="species",
+        target_taxon=("Target tree",),
+        negative_sample_ratio=10,
+        lifeform="tree",
+    )
+
+    assert cleaned[SPECIES_COLUMN].tolist() == ["Target tree", "Other tree"]
+    assert cleaned[LIFEFORM_COLUMN].tolist() == ["tree", "tree"]
+
+
 def test_sparse_by_stratified_target_preserves_same_genus_negatives_and_samples_others(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:

@@ -1,10 +1,11 @@
 """model0 全局数据清理、负样本下采样与生态区拼接。
 
 本模块负责在单个目标分类器的数据划分前完成全局预处理：读取 parquet、
-按年份/大洲/经纬度筛选、基于 YAML 目标池创建临时标签，并按完整目标池
-统一下采样负样本。下采样后按 ``id`` 从 Step9 年度生态区汇总文件拼接
-``ECO_NAME``、``BIOME_NAME``、``REALM``。返回数据不包含临时 ``label`` 列，
-后续每个 taxon 的训练标签由 ``data_loader`` 单独生成。
+按年份/大洲/经纬度筛选、可选按候选物种生活型限制训练池、基于 YAML
+目标池创建临时标签，并按完整目标池统一下采样负样本。下采样后按 ``id``
+从 Step9 年度生态区汇总文件拼接 ``ECO_NAME``、``BIOME_NAME``、``REALM``。
+返回数据不包含临时 ``label`` 列，后续每个 taxon 的训练标签由
+``data_loader`` 单独生成。
 """
 
 from __future__ import annotations
@@ -22,6 +23,7 @@ from utils import Sampler
 
 TargetLevel = Literal["species", "genus", "family"]
 YearFilter = list[int] | tuple[int, ...] | None
+LifeformFilter = str | None
 
 # 输入列
 INDEX_COLUMN = "id"
@@ -372,6 +374,12 @@ def join_lifeform_columns(
     )
 
 
+def filter_lifeform(dataset: pd.DataFrame, lifeform: str) -> pd.DataFrame:
+    """Keep records matching the requested candidate species lifeform."""
+
+    return dataset.loc[dataset[LIFEFORM_COLUMN] == lifeform].copy()
+
+
 def data_clean(
     dataset_path: Path | str,
     year: list[int] | tuple[int, ...] | None = None,
@@ -383,11 +391,13 @@ def data_clean(
     negative_sample_ratio: int = 10,
     negative_stratified_col: str = SPECIES_COLUMN,
     random_state: int = 0,
+    lifeform: LifeformFilter = None,
 ) -> pd.DataFrame:
     """读取、清理并拼接生态区信息，返回无 ``label`` 列的下采样数据。
 
     ``random_state`` 仅在显式传入时控制全局负样本下采样；默认值为 0，
     因此 ``main.pipeline()`` 使用默认值即可保持固定、可复现的清理结果。
+    ``lifeform`` 显式传入时会在创建标签和负样本下采样前限制候选物种池。
     """
 
     dataset = read_parquet_files(dataset_path, year=year)
@@ -397,6 +407,13 @@ def data_clean(
         continent=continent,
         bounding_box=bounding_box,
     )
+    if lifeform is not None:
+        dataset = join_lifeform_columns(
+            dataset,
+            candidate_species_path=CANDIDATE_SPECIES_PATH,
+        )
+        dataset = filter_lifeform(dataset, lifeform)
+
     dataset = create_y_label(
         dataset,
         target_level,
@@ -416,10 +433,11 @@ def data_clean(
         ecoregion_dir=ECOREGION_DIR,
         year=year,
     )
-    sampled_dataset = join_lifeform_columns(
-        sampled_dataset,
-        candidate_species_path=CANDIDATE_SPECIES_PATH,
-    )
+    if lifeform is None:
+        sampled_dataset = join_lifeform_columns(
+            sampled_dataset,
+            candidate_species_path=CANDIDATE_SPECIES_PATH,
+        )
 
     return sampled_dataset.drop(columns=[LABEL_COLUMN])
 
