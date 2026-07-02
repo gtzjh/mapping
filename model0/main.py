@@ -10,7 +10,7 @@ from data_clean import data_clean
 from data_loader import load_dataset
 from evaluator import Evaluator
 from models import run_autogluon
-from taxon_config import load_target_taxon
+from taxon_config import load_target_species_by_lifeform, load_target_taxon
 
 
 # 本轮训练的结果目录
@@ -102,32 +102,37 @@ def write_metrics_summary(
     pd.DataFrame([summary_row]).to_csv(output_path, index=False)
 
 
+def iter_target_groups() -> tuple[tuple[str | None, tuple[str, ...]], ...]:
+    """Return target taxa grouped by lifeform for species, or one flat group otherwise."""
+
+    if TARGET_LEVEL == "species":
+        return tuple(load_target_species_by_lifeform().items())
+    return ((None, load_target_taxon(TARGET_LEVEL)),)
+
+
 def pipeline() -> None:
-    # 加载要处理的物种
-    target_taxa = load_target_taxon(TARGET_LEVEL)
+    # 加载要处理的分类群，并按 lifeform 共享清洗后的数据。
+    for lifeform, target_taxa in iter_target_groups():
+        if not target_taxa:
+            logger.info(f"Skipping empty target group: lifeform={lifeform}")
+            continue
 
-    # 加载清洗后的数据
-    cleaned_dataset = data_clean(
-        dataset_path=DATASET_PATH,
-        year=YEAR,
-        continent=CONTINENT,
-        bounding_box=BOUNDING_BOX,
-        target_level=TARGET_LEVEL,
-        target_taxon=target_taxa,
-        negative_sample_ratio=NEGATIVE_SAMPLE_RATIO,
-    )
-
-    # 当前 cleaned_dataset 里面 BIOME_NAME 有哪些类别
-    biome_names = cleaned_dataset["BIOME_NAME"].dropna().unique().tolist()
-    print(biome_names)
-
-    # 对不同的BIOME进行迭代
-    for bio in biome_names:
-        # 筛选
-        biome_dataset = cleaned_dataset.loc[cleaned_dataset["BIOME_NAME"] == bio].copy()
+        cleaned_dataset = data_clean(
+            dataset_path=DATASET_PATH,
+            year=YEAR,
+            continent=CONTINENT,
+            bounding_box=BOUNDING_BOX,
+            target_level=TARGET_LEVEL,
+            target_taxon=target_taxa,
+            lifeform=lifeform,
+            negative_sample_ratio=NEGATIVE_SAMPLE_RATIO,
+        )
 
         for i in target_taxa:
-            taxon_results_dir = ROOT_DIR / str(i.replace(" ", "_"))
+            if lifeform is None:
+                taxon_results_dir = ROOT_DIR / str(i.replace(" ", "_"))
+            else:
+                taxon_results_dir = ROOT_DIR / str(lifeform) / str(i.replace(" ", "_"))
             seed_metrics: list[dict[str, object]] = []
             failed_seeds: list[int] = []
 
@@ -138,7 +143,7 @@ def pipeline() -> None:
 
                 try:
                     dataset_bundle = load_dataset(
-                        dataset=biome_dataset,
+                        dataset=cleaned_dataset,
                         target_level=TARGET_LEVEL,
                         target_taxon=i,
                         spatial_grid_size=SPATIAL_GRID_SIZE,
@@ -153,7 +158,6 @@ def pipeline() -> None:
                     val_data = dataset_bundle["val"]
                     test_datasets = dataset_bundle["test"]
 
-
                     # 先检查测试集有多少条正样本。如果少于50条就跳过
                     test_positive_counts = {
                         split_name: int((split_data[Y_NAME] == i).sum())
@@ -162,11 +166,11 @@ def pipeline() -> None:
                     low_positive_splits = {
                         split_name: count
                         for split_name, count in test_positive_counts.items()
-                        if count < 50
+                        if not test_datasets[split_name].empty and count < 50
                     }
                     if low_positive_splits:
                         logger.warning(
-                            f"Skipping {TARGET_LEVEL}: {i}, biome {bio}, seed {seed}; "
+                            f"Skipping {TARGET_LEVEL}: {i}, lifeform {lifeform}, seed {seed}; "
                             f"test positive counts below 50: {low_positive_splits}"
                         )
                         continue
@@ -176,6 +180,7 @@ def pipeline() -> None:
                             (
                                 "Training config:",
                                 f"  Target:           {TARGET_LEVEL}: {i}",
+                                f"  Lifeform:         {lifeform}",
                                 f"  Year:             {YEAR}",
                                 f"  Continent:        {CONTINENT}",
                                 f"  Boundary:         {BOUNDING_BOX}",
@@ -193,7 +198,6 @@ def pipeline() -> None:
                         )
                     )
 
-                    '''
                     # 使用训练集空间 fold 分组训练；验证集仅用于后续阈值校准。
                     predictor = run_autogluon(
                         train_data=train_data,
@@ -262,7 +266,6 @@ def pipeline() -> None:
                         )
 
                     seed_metrics.extend(current_seed_metrics)
-                    '''
 
                 except Exception as exc:
                     failed_seeds.append(seed)
@@ -273,9 +276,8 @@ def pipeline() -> None:
                     continue
 
                 # 清除多余的文件释放空间；清理失败向外抛出，由 main() 入口层记录。
-                # predictor.save_space()
+                predictor.save_space()
 
-            '''
             # 写入汇总结果
             write_metrics_summary(
                 taxon=i,
@@ -283,7 +285,6 @@ def pipeline() -> None:
                 failed_seeds=failed_seeds,
                 output_path=taxon_results_dir / "metrics_summary.csv",
             )
-            '''
 
 
 def main() -> None:
