@@ -565,6 +565,31 @@ def test_data_clean_filters_lifeform_before_negative_sampling(
     )
     monkeypatch.setattr(data_clean, "ECOREGION_DIR", ecoregion_dir)
     monkeypatch.setattr(data_clean, "CANDIDATE_SPECIES_PATH", candidate_path)
+    sampler_calls: list[dict[str, object]] = []
+
+    class SpySampler:
+        def __init__(self, dataset: pd.DataFrame, random_state: int = 0) -> None:
+            self.dataset = dataset
+            self.random_state = random_state
+
+        def stratified_subsample(
+            self,
+            target_num: int,
+            stratified_col: str,
+        ) -> pd.DataFrame:
+            sampler_calls.append(
+                {
+                    "candidate_index": self.dataset.index.tolist(),
+                    "candidate_species": self.dataset[SPECIES_COLUMN].tolist(),
+                    "candidate_lifeform": self.dataset[LIFEFORM_COLUMN].tolist(),
+                    "random_state": self.random_state,
+                    "target_num": target_num,
+                    "stratified_col": stratified_col,
+                }
+            )
+            return self.dataset.copy()
+
+    monkeypatch.setattr(data_clean, "Sampler", SpySampler)
 
     cleaned = data_clean.data_clean(
         dataset_path,
@@ -574,6 +599,16 @@ def test_data_clean_filters_lifeform_before_negative_sampling(
         lifeform="tree",
     )
 
+    assert sampler_calls == [
+        {
+            "candidate_index": [2],
+            "candidate_species": ["Other tree"],
+            "candidate_lifeform": ["tree"],
+            "random_state": 0,
+            "target_num": 10,
+            "stratified_col": SPECIES_COLUMN,
+        }
+    ]
     assert cleaned[SPECIES_COLUMN].tolist() == ["Target tree", "Other tree"]
     assert cleaned[LIFEFORM_COLUMN].tolist() == ["tree", "tree"]
 
