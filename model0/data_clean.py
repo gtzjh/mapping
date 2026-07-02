@@ -45,6 +45,14 @@ ECOREGION_COLUMNS = (
     BIOME_NAME_COLUMN,
     REALM_COLUMN,
 )
+CANDIDATE_SPECIES_PATH = Path(
+    "sync/step1_3_combine_species/candidate_species.parquet"
+)
+LIFEFORM_COLUMN = "lifeform"
+CANDIDATE_SPECIES_COLUMNS = (
+    SPECIES_COLUMN,
+    LIFEFORM_COLUMN,
+)
 PARQUET_FILE_PATTERN = "*.parquet"
 
 # 目标分类级别
@@ -315,6 +323,53 @@ def join_ecoregion_columns(
         sort=False,
     )
     return joined.drop(columns=[join_key])
+
+
+def join_lifeform_columns(
+    sampled_dataset: pd.DataFrame,
+    *,
+    candidate_species_path: Path | str | None = None,
+) -> pd.DataFrame:
+    """Join candidate species lifeform by ``species`` and keep matched rows."""
+
+    if candidate_species_path is None:
+        candidate_species_path = CANDIDATE_SPECIES_PATH
+
+    candidate_path = Path(candidate_species_path)
+    if not candidate_path.exists():
+        raise FileNotFoundError(f"Candidate species parquet not found: {candidate_path}")
+
+    candidate_dataset = ds.dataset(candidate_path, format="parquet")
+    missing_columns = sorted(
+        set(CANDIDATE_SPECIES_COLUMNS).difference(candidate_dataset.schema.names)
+    )
+    if missing_columns:
+        raise ValueError(
+            "Candidate species parquet missing required columns: "
+            f"{missing_columns}"
+        )
+
+    if sampled_dataset.empty:
+        return sampled_dataset.assign(
+            **{LIFEFORM_COLUMN: pd.Series(dtype="string")}
+        )
+
+    lifeform_lookup = candidate_dataset.to_table(
+        columns=list(CANDIDATE_SPECIES_COLUMNS),
+    ).to_pandas()
+    lifeform_lookup = lifeform_lookup.drop_duplicates(
+        subset=[SPECIES_COLUMN],
+        keep="first",
+    )
+    lifeform_lookup = lifeform_lookup.set_index(SPECIES_COLUMN)
+
+    return sampled_dataset.merge(
+        lifeform_lookup[[LIFEFORM_COLUMN]],
+        how="inner",
+        left_on=SPECIES_COLUMN,
+        right_index=True,
+        sort=False,
+    )
 
 
 def data_clean(
