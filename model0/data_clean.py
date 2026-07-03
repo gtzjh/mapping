@@ -13,6 +13,7 @@ parquet 数据、按年份文件和记录字段/大洲/经纬度筛选，并可�
 
 from __future__ import annotations
 
+import logging
 from pathlib import Path
 from typing import Literal
 
@@ -24,9 +25,15 @@ import pyarrow.dataset as ds
 from utils import Sampler
 
 
+logger = logging.getLogger(__name__)
+if not logging.getLogger().handlers:
+    logging.basicConfig(
+        level=logging.INFO,
+        format="%(asctime)s %(levelname)s %(message)s",
+        handlers=[logging.StreamHandler()],
+    )
+
 TargetLevel = Literal["species", "genus", "family"]
-YearFilter = list[int] | tuple[int, ...] | None
-LifeformFilter = str | None
 
 # 输入列
 INDEX_COLUMN = "id"
@@ -65,13 +72,12 @@ TARGET_LEVEL_SPECIES = SPECIES_COLUMN
 TARGET_LEVEL_GENUS = GENUS_COLUMN
 TARGET_LEVEL_FAMILY = FAMILY_COLUMN
 
-# 负样本统一标签
-BACKGROUND_LABEL = "background"
-ECOREGION_SUMMARY_SPECIES = (
-    "Juniperus oxycedrus",
-    "Olea europaea",
-    "Parietaria judaica",
-)
+
+BACKGROUND_LABEL = "background"  # 负样本统一标签
+RECORD_THRESHOLD = 3             # 保留物种的最低记录数量
+NEGATIVE_SAMPLE_RATIO = 5        # 下采样比例
+RANDOM_STATE = 0                 # 默认随机种子，用来控制下采样
+
 
 
 def _matches_year_suffix(parquet_file: Path, year: list[int] | tuple[int, ...]) -> bool:
@@ -98,7 +104,7 @@ def _select_parquet_input_by_year(
     )
 
 
-def read_parquet_files(dataset_path: Path | str, year: YearFilter = None) -> pd.DataFrame:
+def read_parquet_files(dataset_path: Path | str, year: list[int] | tuple[int, ...] | None = None) -> pd.DataFrame:
     """从 parquet 文件或目录读取 model0 清理阶段需要的字段。"""
 
     required_input_columns = (
@@ -245,7 +251,7 @@ def join_ecoregion_columns(
     sampled_dataset: pd.DataFrame,
     *,
     ecoregion_dir: Path | str | None = None,
-    year: YearFilter = None,
+    year: list[int] | tuple[int, ...] | None = None,
 ) -> pd.DataFrame:
     """Join Step9 ecoregion metadata by ``id`` and keep matched sampled rows."""
 
@@ -383,6 +389,58 @@ def filter_lifeform(dataset: pd.DataFrame, lifeform: str) -> pd.DataFrame:
     return dataset.loc[dataset[LIFEFORM_COLUMN] == lifeform].copy()
 
 
+def drop_sparse_taxa(
+    dataset: pd.DataFrame,
+    *,
+    target_level: TargetLevel,
+    record_threshold: int,
+) -> pd.DataFrame:
+    """Drop taxa whose record count is less than or equal to the threshold."""
+
+    level_col = {
+        TARGET_LEVEL_SPECIES: SPECIES_COLUMN,
+        TARGET_LEVEL_GENUS: GENUS_COLUMN,
+        TARGET_LEVEL_FAMILY: FAMILY_COLUMN,
+    }[target_level]
+
+    if dataset.empty:
+        logger.info(
+            "drop_sparse_taxa dropped 0 %s taxa "
+            "(0.00%% of 0 total %s taxa) and 0 records "
+            "(0.00%% of 0 total records).",
+            target_level,
+            target_level,
+        )
+        return dataset.copy()
+
+    taxon_counts = dataset[level_col].value_counts(dropna=False)
+    kept_taxa = taxon_counts.loc[taxon_counts > record_threshold].index
+    filtered = dataset.loc[dataset[level_col].isin(kept_taxa)].copy().sort_index()
+
+    total_taxa = len(taxon_counts)
+    dropped_taxa = total_taxa - len(kept_taxa)
+    total_records = len(dataset)
+    dropped_records = total_records - len(filtered)
+    dropped_taxa_ratio = dropped_taxa / total_taxa * 100 if total_taxa else 0.0
+    dropped_record_ratio = (
+        dropped_records / total_records * 100 if total_records else 0.0
+    )
+    logger.info(
+        "drop_sparse_taxa dropped %s %s taxa "
+        "(%.2f%% of %s total %s taxa) and %s records "
+        "(%.2f%% of %s total records).",
+        dropped_taxa,
+        target_level,
+        dropped_taxa_ratio,
+        total_taxa,
+        target_level,
+        dropped_records,
+        dropped_record_ratio,
+        total_records,
+    )
+    return filtered
+
+
 def data_clean(
     dataset_path: Path | str,
     year: list[int] | tuple[int, ...] | None = None,
@@ -391,17 +449,35 @@ def data_clean(
     *,
     target_level: TargetLevel,
     target_taxon: str | list[str] | tuple[str, ...],
-    negative_sample_ratio: int = 10,
+    negative_sample_ratio: int = NEGATIVE_SAMPLE_RATIO,
     negative_stratified_col: str = SPECIES_COLUMN,
     exclude_target_genus: bool = False,
-    random_state: int = 0,
-    lifeform: LifeformFilter = None,
+    random_state: int = RANDOM_STATE,
+    lifeform: str | None = None,
+    record_threshold: int = RECORD_THRESHOLD,
 ) -> pd.DataFrame:
-    """读取、清理并拼接生态区信息，返回无 ``label`` 列的下采样数据。
+    """读取、清理并拼接生态区信息。
 
-    ``random_state`` 仅在显式传入时控制全局负样本下采样；默认值为 0，
-    因此 ``main.pipeline()`` 使用默认值即可保持固定、可复现的清理结果。
-    ``lifeform`` 显式传入时会在创建标签和负样本下采样前限制候选物种池。
+    Args:
+        dataset_path: Step7 parquet 文件或目录路径。
+        year: 需要读取的年份列表；为 ``None`` 时读取全部年份。
+        continent: 需要保留的大洲名称；为 ``None`` 时不按大洲筛选。
+        bounding_box: 经纬度筛选边界，键为 ``lon_min``、``lon_max``、
+            ``lat_min`` 和 ``lat_max``；值为 ``None`` 的边界不生效。
+        target_level: 用于创建临时标签和稀疏 taxon 过滤的分类级别。
+        target_taxon: 需要标记为目标样本的 taxon 名称。
+        negative_sample_ratio: 背景负样本下采样到目标记录数的倍数，默认值为5。
+        negative_stratified_col: 负样本分层下采样使用的列名。
+        exclude_target_genus: 是否保留目标属内背景记录并仅下采样其他背景记录。
+        random_state: 全局负样本下采样随机种子；默认值 0 可保持清理结果可复现。
+        lifeform: 候选物种生活型筛选条件；显式传入时会在创建标签和负样本
+            下采样前限制候选物种池。
+        record_threshold: 稀疏 taxon 记录数阈值；会在创建标签和下采样前
+            删除当前 ``target_level`` 下记录数小于等于该阈值的 taxon，
+            默认值 3 会删除单记录 taxon。
+
+    Returns:
+        无临时 ``label`` 列的下采样数据。
     """
 
     dataset = read_parquet_files(dataset_path, year=year)
@@ -418,6 +494,11 @@ def data_clean(
         )
         dataset = filter_lifeform(dataset, lifeform)
 
+    dataset = drop_sparse_taxa(
+        dataset,
+        target_level=target_level,
+        record_threshold=record_threshold,
+    )
     dataset = create_y_label(
         dataset,
         target_level,
@@ -445,91 +526,3 @@ def data_clean(
         )
 
     return sampled_dataset.drop(columns=[LABEL_COLUMN])
-
-def summarize_ecoregion_counts(
-    dataset: pd.DataFrame,
-    *,
-    ecoregion_col: str = ECO_NAME_COLUMN,
-) -> pd.DataFrame:
-    """统计每个生态区名称对应的记录数。"""
-
-    return (
-        dataset[ecoregion_col]
-        .value_counts(dropna=False)
-        .rename_axis(ecoregion_col)
-        .reset_index(name="n_records")
-    )
-
-
-def summarize_species_counts_by_ecoregion(
-    dataset: pd.DataFrame,
-    *,
-    species_names: tuple[str, ...] = ECOREGION_SUMMARY_SPECIES,
-    ecoregion_col: str = ECO_NAME_COLUMN,
-    species_col: str = SPECIES_COLUMN,
-) -> pd.DataFrame:
-    """统计每个生态区内指定物种的记录数。"""
-
-    ecoregion_counts = summarize_ecoregion_counts(
-        dataset,
-        ecoregion_col=ecoregion_col,
-    )
-    ecoregion_order = ecoregion_counts[ecoregion_col]
-
-    target_records = dataset.loc[
-        dataset[species_col].isin(species_names),
-        [ecoregion_col, species_col],
-    ]
-    species_counts = (
-        target_records.groupby([ecoregion_col, species_col], dropna=False)
-        .size()
-        .unstack(fill_value=0)
-    )
-
-    species_counts = species_counts.reindex(
-        index=ecoregion_order,
-        columns=species_names,
-        fill_value=0,
-    )
-    return species_counts.reset_index()
-
-
-'''
-if __name__ == "__main__":
-    from taxon_config import load_target_taxon
-
-    TARGET_LEVEL: TargetLevel = "species"                 # 目标分类级别："species" / "genus" / "family"
-
-    # For data_clean
-    DATASET_PATH = Path("sync/step7_after_GEE/")  # 训练数据目录，需包含 parquet 文件
-    YEAR = (2024,)                                # 年份筛选，None 表示不限制
-    CONTINENT = ("Europe",)                       # 大洲筛选，None 表示不限制
-    NEGATIVE_SAMPLE_RATIO = 3                     # 不同属负样本被下采样到正样本的多少倍
-    BOUNDING_BOX: dict[str, float | None] = {     # 经纬度边界框筛选，None 表示不限制该方向
-        "lon_min": -10.000,
-        "lon_max": 50.000,
-        "lat_min": 35.0000,
-        "lat_max": 70.000,
-    }
-
-    target_taxa = load_target_taxon(TARGET_LEVEL)
-
-    # 加载清洗后的数据
-    cleaned_dataset = data_clean(
-        dataset_path=DATASET_PATH,
-        year=YEAR,
-        continent=CONTINENT,
-        bounding_box=BOUNDING_BOX,
-        target_level=TARGET_LEVEL,
-        target_taxon=target_taxa,
-        negative_sample_ratio=NEGATIVE_SAMPLE_RATIO,
-    )
-
-    # 汇总统计每个 ECO_NAME 类别分别包含多少记录
-    ecoregion_counts = summarize_ecoregion_counts(cleaned_dataset)
-    print(ecoregion_counts.to_string(index=False))
-
-    # 汇总统计每个 ECO_NAME 类别中目标物种分别包含多少记录
-    species_ecoregion_counts = summarize_species_counts_by_ecoregion(cleaned_dataset)
-    print(species_ecoregion_counts.to_string(index=False))
-'''

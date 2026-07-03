@@ -115,6 +115,11 @@ def _load_main_module(monkeypatch: pytest.MonkeyPatch) -> types.ModuleType:
         "load_target_taxon",
         lambda _level: ("Target species", "Second species"),
     )
+    setattr(
+        taxon_config_module,
+        "load_target_species_by_lifeform",
+        lambda: {"tree": ("Target species", "Second species")},
+    )
     monkeypatch.setitem(sys.modules, "data_clean", data_clean_module)
     monkeypatch.setitem(sys.modules, "data_loader", data_loader_module)
     monkeypatch.setitem(sys.modules, "evaluator", evaluator_module)
@@ -145,7 +150,11 @@ def test_pipeline_trains_calibrates_threshold_evaluates_three_splits_and_cleans_
 ) -> None:
     monkeypatch.chdir(tmp_path)
     main_module = _load_main_module(monkeypatch)
-    setattr(main_module, "load_target_taxon", lambda _level: ("Target species",))
+    setattr(
+        main_module,
+        "load_target_species_by_lifeform",
+        lambda: {"tree": ("Target species",)},
+    )
     main_module.RANDOM_STATES = (42,)
     dataframes = cast(dict[str, Any], main_module._test_dataframes)
     run_calls = cast(list[dict[str, Any]], main_module._test_run_calls)
@@ -155,7 +164,7 @@ def test_pipeline_trains_calibrates_threshold_evaluates_three_splits_and_cleans_
 
     clean_calls = cast(list[dict[str, Any]], main_module._test_clean_calls)
     cleaned_dataset = cast(pd.DataFrame, main_module._test_cleaned_dataset)
-    results_dir = tmp_path / "results" / "Target_species" / "seed_42"
+    results_dir = tmp_path / "results" / "tree" / "Target_species" / "seed_42"
     train_data = cast(pd.DataFrame, dataframes["train"])
     val_data = cast(pd.DataFrame, dataframes["val"])
     test_datasets = cast(dict[str, pd.DataFrame], dataframes["test"])
@@ -174,7 +183,10 @@ def test_pipeline_trains_calibrates_threshold_evaluates_three_splits_and_cleans_
             "bounding_box": main_module.BOUNDING_BOX,
             "target_level": main_module.TARGET_LEVEL,
             "target_taxon": ("Target species",),
+            "lifeform": "tree",
             "negative_sample_ratio": main_module.NEGATIVE_SAMPLE_RATIO,
+            "exclude_target_genus": main_module.EXCLUDE_TARGET_GENUS,
+            "record_threshold": main_module.RECORD_THRESHOLD,
         }
     ]
     assert load_kwargs["dataset"] is cleaned_dataset
@@ -274,14 +286,18 @@ def test_pipeline_runs_configured_random_states_and_writes_summary(
 ) -> None:
     monkeypatch.chdir(tmp_path)
     main_module = _load_main_module(monkeypatch)
-    setattr(main_module, "load_target_taxon", lambda _level: ("Target species",))
+    setattr(
+        main_module,
+        "load_target_species_by_lifeform",
+        lambda: {"tree": ("Target species",)},
+    )
     main_module.RANDOM_STATES = (1, 100)
 
     main_module.pipeline()
 
     load_calls = cast(list[dict[str, Any]], main_module._test_load_calls)
     run_calls = cast(list[dict[str, Any]], main_module._test_run_calls)
-    taxon_dir = tmp_path / "results" / "Target_species"
+    taxon_dir = tmp_path / "results" / "tree" / "Target_species"
     assert [call["random_state"] for call in load_calls] == [1, 100]
     assert [call["random_state"] for call in run_calls] == [1, 100]
     assert [call["results_dir"].resolve() for call in run_calls] == [
@@ -325,7 +341,11 @@ def test_pipeline_skips_empty_evaluation_splits(
 ) -> None:
     monkeypatch.chdir(tmp_path)
     main_module = _load_main_module(monkeypatch)
-    setattr(main_module, "load_target_taxon", lambda _level: ("Target species",))
+    setattr(
+        main_module,
+        "load_target_species_by_lifeform",
+        lambda: {"tree": ("Target species",)},
+    )
     dataframes = cast(dict[str, object], main_module._test_dataframes)
     test_datasets = cast(dict[str, pd.DataFrame], dataframes["test"])
     test_datasets["test_urban"] = test_datasets["test_urban"].iloc[0:0].copy()
@@ -347,7 +367,11 @@ def test_pipeline_does_not_skip_empty_train_or_validation_splits(
 ) -> None:
     monkeypatch.chdir(tmp_path)
     main_module = _load_main_module(monkeypatch)
-    setattr(main_module, "load_target_taxon", lambda _level: ("Target species",))
+    setattr(
+        main_module,
+        "load_target_species_by_lifeform",
+        lambda: {"tree": ("Target species",)},
+    )
     dataframes = cast(dict[str, object], main_module._test_dataframes)
     dataframes["val"] = cast(pd.DataFrame, dataframes["val"]).iloc[0:0].copy()
     setattr(main_module, "load_dataset", lambda **_kwargs: dataframes)
@@ -370,7 +394,9 @@ def test_pipeline_does_not_skip_empty_train_or_validation_splits(
 
     main_module.pipeline()
 
-    summary = pd.read_csv(tmp_path / "results" / "Target_species" / "metrics_summary.csv")
+    summary = pd.read_csv(
+        tmp_path / "results" / "tree" / "Target_species" / "metrics_summary.csv"
+    )
     row = summary.iloc[0]
     assert row["n_success"] == 0
     assert row["n_failed"] == 1
@@ -443,6 +469,7 @@ def test_pipeline_cleans_once_and_reuses_dataframe_for_all_taxa_and_seeds(
 
     assert len(clean_calls) == 1
     assert "random_state" not in clean_calls[0]
+    assert clean_calls[0]["lifeform"] == "tree"
     assert clean_calls[0]["target_taxon"] == ("Target species", "Second species")
     assert [call["target_taxon"] for call in load_calls] == [
         "Target species",
@@ -460,7 +487,11 @@ def test_pipeline_records_failed_seed_and_continues(
 ) -> None:
     monkeypatch.chdir(tmp_path)
     main_module = _load_main_module(monkeypatch)
-    setattr(main_module, "load_target_taxon", lambda _level: ("Target species",))
+    setattr(
+        main_module,
+        "load_target_species_by_lifeform",
+        lambda: {"tree": ("Target species",)},
+    )
     main_module.RANDOM_STATES = (1, 2)
     original_run_autogluon = main_module.run_autogluon
 
@@ -480,7 +511,9 @@ def test_pipeline_records_failed_seed_and_continues(
     finally:
         main_module.logger.removeHandler(log_handler)
 
-    summary = pd.read_csv(tmp_path / "results" / "Target_species" / "metrics_summary.csv")
+    summary = pd.read_csv(
+        tmp_path / "results" / "tree" / "Target_species" / "metrics_summary.csv"
+    )
     row = summary.iloc[0]
     assert row["n_success"] == 1
     assert row["n_failed"] == 1
@@ -498,7 +531,11 @@ def test_pipeline_propagates_cleanup_failure(
 ) -> None:
     monkeypatch.chdir(tmp_path)
     main_module = _load_main_module(monkeypatch)
-    setattr(main_module, "load_target_taxon", lambda _level: ("Target species",))
+    setattr(
+        main_module,
+        "load_target_species_by_lifeform",
+        lambda: {"tree": ("Target species",)},
+    )
     main_module.RANDOM_STATES = (42,)
     original_run_autogluon = main_module.run_autogluon
 
@@ -517,7 +554,7 @@ def test_pipeline_propagates_cleanup_failure(
         main_module.pipeline()
 
     assert not (
-        tmp_path / "results" / "Target_species" / "metrics_summary.csv"
+        tmp_path / "results" / "tree" / "Target_species" / "metrics_summary.csv"
     ).exists()
 
 
@@ -527,7 +564,11 @@ def test_pipeline_writes_empty_summary_when_all_seeds_fail(
 ) -> None:
     monkeypatch.chdir(tmp_path)
     main_module = _load_main_module(monkeypatch)
-    setattr(main_module, "load_target_taxon", lambda _level: ("Target species",))
+    setattr(
+        main_module,
+        "load_target_species_by_lifeform",
+        lambda: {"tree": ("Target species",)},
+    )
     main_module.RANDOM_STATES = (1, 2)
 
     def fake_run_autogluon(**_kwargs: Any) -> object:
@@ -537,7 +578,9 @@ def test_pipeline_writes_empty_summary_when_all_seeds_fail(
 
     main_module.pipeline()
 
-    summary = pd.read_csv(tmp_path / "results" / "Target_species" / "metrics_summary.csv")
+    summary = pd.read_csv(
+        tmp_path / "results" / "tree" / "Target_species" / "metrics_summary.csv"
+    )
     row = summary.iloc[0]
     assert row["n_success"] == 0
     assert row["n_failed"] == 2
@@ -569,8 +612,8 @@ def test_pipeline_continues_to_next_taxon_when_autogluon_training_fails(
 
     setattr(
         main_module,
-        "load_target_taxon",
-        lambda _level: ("Failing species", "Recovered species"),
+        "load_target_species_by_lifeform",
+        lambda: {"tree": ("Failing species", "Recovered species")},
     )
     setattr(main_module, "run_autogluon", fake_run_autogluon)
 

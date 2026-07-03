@@ -27,6 +27,7 @@ YEAR = (2024,)                               # 年份筛选，None 表示不限�
 CONTINENT = ("Europe",)                      # 大洲筛选，None 表示不限制
 NEGATIVE_SAMPLE_RATIO = 3                   # 不同属负样本被下采样到正样本的多少倍
 EXCLUDE_TARGET_GENUS = False                # 是否保留目标物种同属的全部背景记录
+RECORD_THRESHOLD = 3                         # 删除记录数小于等于该值的稀疏 taxon
 BOUNDING_BOX: dict[str, float | None] = {    # 经纬度边界框筛选，None 表示不限制该方向
     "lon_min": -10.000,
     "lon_max": 50.000,
@@ -128,6 +129,22 @@ def pipeline() -> None:
             lifeform=lifeform,
             negative_sample_ratio=NEGATIVE_SAMPLE_RATIO,
             exclude_target_genus=EXCLUDE_TARGET_GENUS,
+            record_threshold=RECORD_THRESHOLD,
+        )
+        logger.info(
+            "\n".join(
+                (
+                    "Cleaning config:",
+                    f"  Target level:      {TARGET_LEVEL}",
+                    f"  Target taxa:       {target_taxa}",
+                    f"  Lifeform:          {lifeform}",
+                    f"  Year:              {YEAR}",
+                    f"  Continent:         {CONTINENT}",
+                    f"  Boundary:          {BOUNDING_BOX}",
+                    f"  Negative_ratio:    {NEGATIVE_SAMPLE_RATIO}",
+                    f"  Record_threshold:  {RECORD_THRESHOLD}",
+                )
+            )
         )
 
         for i in target_taxa:
@@ -163,18 +180,14 @@ def pipeline() -> None:
                     logger.info(
                         "\n".join(
                             (
-                                "Training config:",
+                                "Load config:",
                                 f"  Target:           {TARGET_LEVEL}: {i}",
-                                f"  Lifeform:         {lifeform}",
-                                f"  Year:             {YEAR}",
-                                f"  Continent:        {CONTINENT}",
-                                f"  Boundary:         {BOUNDING_BOX}",
                                 f"  Spatial grid:     {SPATIAL_GRID_SIZE}m / EPSG:{SPATIAL_CRS}",
                                 f"  Split buffer:     {SPATIAL_BUFFER_DISTANCE}m",
                                 f"  Validation size:  {VALIDATION_SIZE}",
                                 f"  Train folds:      {TRAIN_FOLD_COUNT}",
-                                f"  Negative_ratio:   {NEGATIVE_SAMPLE_RATIO}",
                                 f"  Random_state:     {seed}",
+                                "Training config:",
                                 f"  AutoGluon:        problem_type: {PROBLEM_TYPE} / eval_metric: {EVAL_METRIC} / presets: {PRESETS}",
                                 f"  Time limit:       {TIME_LIMIT}s",
                                 f"  CPUs:             {NUM_CPUS}",
