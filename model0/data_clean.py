@@ -1,11 +1,14 @@
-"""model0 全局数据清理、负样本下采样与生态区拼接。
+"""model0 全局数据清理、负样本下采样与辅助属性拼接。
 
-本模块负责在单个目标分类器的数据划分前完成全局预处理：读取 parquet、
-按年份/大洲/经纬度筛选、可选按候选物种生活型限制训练池、基于 YAML
-目标池创建临时标签，并按完整目标池统一下采样负样本。下采样后按 ``id``
-从 Step9 年度生态区汇总文件拼接 ``ECO_NAME``、``BIOME_NAME``、``REALM``。
-返回数据不包含临时 ``label`` 列，后续每个 taxon 的训练标签由
-``data_loader`` 单独生成。
+本模块负责在单个目标分类器的数据划分前完成共享预处理：读取 Step7
+parquet 数据、按年份文件和记录字段/大洲/经纬度筛选，并可在物种级模型中
+按候选物种 ``lifeform`` 先限制训练池。清理阶段会基于当前完整目标池创建
+临时 ``label``，将目标池记录全部保留，再按目标记录数倍数对背景记录做
+分层下采样；同属背景记录默认仍参与下采样，可通过
+``exclude_target_genus=True`` 将其全部保留并仅下采样不同属背景记录。
+下采样后按 ``id`` 从 Step9 年度生态区汇总文件拼接 ``ECO_NAME``、
+``BIOME_NAME``、``REALM``，并补充候选物种 ``lifeform``。返回数据不包含
+临时 ``label`` 列，后续每个 taxon 的训练标签由 ``data_loader`` 单独生成。
 """
 
 from __future__ import annotations
@@ -390,6 +393,7 @@ def data_clean(
     target_taxon: str | list[str] | tuple[str, ...],
     negative_sample_ratio: int = 10,
     negative_stratified_col: str = SPECIES_COLUMN,
+    exclude_target_genus: bool = False,
     random_state: int = 0,
     lifeform: LifeformFilter = None,
 ) -> pd.DataFrame:
@@ -426,6 +430,7 @@ def data_clean(
         genus_col=GENUS_COLUMN,
         stratified_col=negative_stratified_col,
         negative_sample_ratio=negative_sample_ratio,
+        exclude_target_genus=exclude_target_genus,
         random_state=random_state,
     )
     sampled_dataset = join_ecoregion_columns(

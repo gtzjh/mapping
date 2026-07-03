@@ -8,8 +8,8 @@ import pandas as pd
 
 from data_clean import data_clean
 from data_loader import load_dataset
-from evaluator import Evaluator  # noqa: F401
-from models import run_autogluon  # noqa: F401
+from evaluator import Evaluator
+from models import run_autogluon
 from taxon_config import load_target_species_by_lifeform, load_target_taxon
 
 
@@ -26,6 +26,7 @@ DATASET_PATH = Path("sync/step7_after_GEE/")  # 训练数据目录，需包含 p
 YEAR = (2024,)                               # 年份筛选，None 表示不限制
 CONTINENT = ("Europe",)                      # 大洲筛选，None 表示不限制
 NEGATIVE_SAMPLE_RATIO = 3                   # 不同属负样本被下采样到正样本的多少倍
+EXCLUDE_TARGET_GENUS = False                # 是否保留目标物种同属的全部背景记录
 BOUNDING_BOX: dict[str, float | None] = {    # 经纬度边界框筛选，None 表示不限制该方向
     "lon_min": -10.000,
     "lon_max": 50.000,
@@ -126,6 +127,7 @@ def pipeline() -> None:
             target_taxon=target_taxa,
             lifeform=lifeform,
             negative_sample_ratio=NEGATIVE_SAMPLE_RATIO,
+            exclude_target_genus=EXCLUDE_TARGET_GENUS,
         )
 
         for i in target_taxa:
@@ -133,13 +135,13 @@ def pipeline() -> None:
                 taxon_results_dir = ROOT_DIR / str(i.replace(" ", "_"))
             else:
                 taxon_results_dir = ROOT_DIR / str(lifeform) / str(i.replace(" ", "_"))
-            seed_metrics: list[dict[str, object]] = []  # noqa: F841
+            seed_metrics: list[dict[str, object]] = []
             failed_seeds: list[int] = []
 
             for seed in RANDOM_STATES:
                 results_dir = taxon_results_dir / f"seed_{seed}"
                 results_dir.mkdir(parents=True, exist_ok=True)
-                current_seed_metrics: list[dict[str, object]] = []  # noqa: F841
+                current_seed_metrics: list[dict[str, object]] = []
 
                 try:
                     dataset_bundle = load_dataset(
@@ -154,26 +156,9 @@ def pipeline() -> None:
                         train_group_col=TRAIN_GROUP_COL,
                         random_state=seed,
                     )
-                    train_data = dataset_bundle["train"]  # noqa: F841
-                    val_data = dataset_bundle["val"]  # noqa: F841
+                    train_data = dataset_bundle["train"]
+                    val_data = dataset_bundle["val"]
                     test_datasets = dataset_bundle["test"]
-
-                    # 先检查测试集有多少条正样本。如果少于50条就跳过
-                    test_positive_counts = {
-                        split_name: int((split_data[Y_NAME] == i).sum())
-                        for split_name, split_data in test_datasets.items()
-                    }
-                    low_positive_splits = {
-                        split_name: count
-                        for split_name, count in test_positive_counts.items()
-                        if count < 50
-                    }
-                    if low_positive_splits:
-                        logger.warning(
-                            f"Skipping {TARGET_LEVEL}: {i}, lifeform {lifeform}, seed {seed}; "
-                            f"test positive counts below 50: {low_positive_splits}"
-                        )
-                        continue
 
                     logger.info(
                         "\n".join(
@@ -198,7 +183,6 @@ def pipeline() -> None:
                         )
                     )
 
-                    '''
                     # 使用训练集空间 fold 分组训练；验证集仅用于后续阈值校准。
                     predictor = run_autogluon(
                         train_data=train_data,
@@ -267,7 +251,6 @@ def pipeline() -> None:
                         )
 
                     seed_metrics.extend(current_seed_metrics)
-                    '''
 
                 except Exception as exc:
                     failed_seeds.append(seed)
@@ -278,9 +261,8 @@ def pipeline() -> None:
                     continue
 
                 # 清除多余的文件释放空间；清理失败向外抛出，由 main() 入口层记录。
-                # predictor.save_space()
+                predictor.save_space()
 
-            '''
             # 写入汇总结果
             write_metrics_summary(
                 taxon=i,
@@ -288,7 +270,6 @@ def pipeline() -> None:
                 failed_seeds=failed_seeds,
                 output_path=taxon_results_dir / "metrics_summary.csv",
             )
-            '''
 
 
 def main() -> None:

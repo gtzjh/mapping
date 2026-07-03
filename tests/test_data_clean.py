@@ -502,6 +502,87 @@ def test_data_clean_downsamples_using_all_target_taxa_as_positive_pool(
     assert cleaned[LIFEFORM_COLUMN].tolist() == ["tree", "shrub", "herb"]
 
 
+def test_data_clean_can_preserve_same_genus_background_records(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    dataset_path = tmp_path / "dataset.parquet"
+    raw_dataset = pd.DataFrame(
+        {
+            "id": [1, 2, 3],
+            YEAR_COLUMN: [2024, 2024, 2024],
+            CONTINENT_COLUMN: ["Europe", "Europe", "Europe"],
+            URBAN_COLUMN: [False, False, False],
+            LATITUDE_COLUMN: [45.0, 46.0, 47.0],
+            LONGITUDE_COLUMN: [10.0, 11.0, 12.0],
+            FAMILY_COLUMN: ["Target family", "Target family", "Other family"],
+            GENUS_COLUMN: ["Target genus", "Target genus", "Other genus"],
+            SPECIES_COLUMN: [
+                "Target species",
+                "Related species",
+                "Other species",
+            ],
+            **{feature_column: [0.0, 0.0, 0.0] for feature_column in FEATURE_COLUMNS},
+        }
+    )
+    raw_dataset.to_parquet(dataset_path, index=False)
+    ecoregion_dir = tmp_path / "step9_tag_ecoregion"
+    write_ecoregion_file(
+        ecoregion_dir / "global_2024.parquet",
+        [
+            {
+                "id": str(row_id),
+                ECO_NAME_COLUMN: f"eco-{row_id}",
+                BIOME_NAME_COLUMN: f"biome-{row_id}",
+                REALM_COLUMN: f"realm-{row_id}",
+            }
+            for row_id in (1, 2, 3)
+        ],
+    )
+    candidate_path = tmp_path / "candidate_species.parquet"
+    write_candidate_species_file(
+        candidate_path,
+        [
+            {SPECIES_COLUMN: "Target species", LIFEFORM_COLUMN: "tree"},
+            {SPECIES_COLUMN: "Related species", LIFEFORM_COLUMN: "tree"},
+            {SPECIES_COLUMN: "Other species", LIFEFORM_COLUMN: "tree"},
+        ],
+    )
+    sampler_calls: list[list[int]] = []
+
+    class SpySampler:
+        def __init__(self, dataset: pd.DataFrame, random_state: int = 0) -> None:
+            self.dataset = dataset
+
+        def stratified_subsample(
+            self,
+            target_num: int,
+            stratified_col: str,
+        ) -> pd.DataFrame:
+            sampler_calls.append(self.dataset.index.tolist())
+            return self.dataset.copy()
+
+    monkeypatch.setattr(data_clean, "Sampler", SpySampler)
+    monkeypatch.setattr(data_clean, "ECOREGION_DIR", ecoregion_dir)
+    monkeypatch.setattr(data_clean, "CANDIDATE_SPECIES_PATH", candidate_path)
+
+    cleaned = data_clean.data_clean(
+        dataset_path,
+        target_level="species",
+        target_taxon="Target species",
+        negative_sample_ratio=1,
+        exclude_target_genus=True,
+    )
+
+    assert sampler_calls == [[3]]
+    assert cleaned.index.tolist() == [1, 2, 3]
+    assert cleaned[SPECIES_COLUMN].tolist() == [
+        "Target species",
+        "Related species",
+        "Other species",
+    ]
+
+
 def test_data_clean_filters_lifeform_before_negative_sampling(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
