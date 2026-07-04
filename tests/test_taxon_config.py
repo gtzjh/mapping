@@ -25,9 +25,7 @@ def _write_yaml(config_path: Path, config: object) -> Path:
     return config_path
 
 
-def test_load_target_species_by_lifeform_reads_grouped_species_in_order(
-    tmp_path: Path,
-) -> None:
+def test_load_target_taxon_reads_grouped_species_in_order(tmp_path: Path) -> None:
     config_path = _write_yaml(
         tmp_path / "target_taxon.yaml",
         {
@@ -39,7 +37,7 @@ def test_load_target_species_by_lifeform_reads_grouped_species_in_order(
         },
     )
 
-    result = taxon_config.load_target_species_by_lifeform(config_path)
+    result = taxon_config.load_target_taxon("species", config_path)
 
     assert list(result) == ["tree", "shrub", "herb"]
     assert result == {
@@ -49,71 +47,101 @@ def test_load_target_species_by_lifeform_reads_grouped_species_in_order(
     }
 
 
-def test_load_target_species_by_lifeform_reads_default_grouped_config() -> None:
-    result = taxon_config.load_target_species_by_lifeform()
+def test_load_target_taxon_reads_grouped_genus_in_order(tmp_path: Path) -> None:
+    config_path = _write_yaml(
+        tmp_path / "target_taxon.yaml",
+        {
+            "target_genus": {
+                "tree": ["Acer", "Quercus"],
+                "shrub": ["Sambucus"],
+                "herb": ["Urtica"],
+            }
+        },
+    )
 
+    result = taxon_config.load_target_taxon("genus", config_path)
+
+    assert list(result) == ["tree", "shrub", "herb"]
+    assert result == {
+        "tree": ("Acer", "Quercus"),
+        "shrub": ("Sambucus",),
+        "herb": ("Urtica",),
+    }
+
+
+def test_load_target_taxon_reads_default_grouped_species_config() -> None:
+    result = taxon_config.load_target_taxon("species")
+
+    assert list(result) == ["tree", "shrub", "herb"]
     assert result["tree"][:2] == ("Juniperus oxycedrus", "Olea europaea")
     assert result["shrub"] == ()
     assert result["herb"][:1] == ("Parietaria judaica",)
 
 
-def test_load_target_taxon_reads_flat_family_and_genus_lists(tmp_path: Path) -> None:
-    config_path = _write_yaml(
-        tmp_path / "target_taxon.yaml",
-        {
-            "target_family": ["Fagaceae", "Rosaceae"],
-            "target_genus": ["Quercus", "Rosa"],
-        },
-    )
+def test_load_target_taxon_reads_default_grouped_genus_config() -> None:
+    result = taxon_config.load_target_taxon("genus")
 
-    assert taxon_config.load_target_taxon("family", config_path) == (
-        "Fagaceae",
-        "Rosaceae",
-    )
-    assert taxon_config.load_target_taxon("genus", config_path) == ("Quercus", "Rosa")
+    assert list(result) == ["tree", "shrub", "herb"]
+    assert result["tree"][:2] == ("Acer", "Aesculus")
+    assert result["shrub"][:2] == ("Sambucus", "Corylus")
+    assert result["herb"][:2] == ("Artemisia", "Urtica")
 
 
-def test_load_target_taxon_species_rejects_grouped_species_yaml(
+@pytest.mark.parametrize("taxon_level", ["species", "genus"])
+def test_load_target_taxon_normalizes_empty_lifeform_to_tuple(
     tmp_path: Path,
+    taxon_level: str,
 ) -> None:
     config_path = _write_yaml(
         tmp_path / "target_taxon.yaml",
-        {"target_species": {"tree": ["Quercus robur"]}},
+        {f"target_{taxon_level}": {"tree": ["Acer"], "shrub": None}},
     )
 
-    with pytest.raises(
-        ValueError,
-        match=r"target_species .* must be a list of strings\.",
-    ):
-        taxon_config.load_target_taxon("species", config_path)
+    assert taxon_config.load_target_taxon(taxon_level, config_path) == {
+        "tree": ("Acer",),
+        "shrub": (),
+    }
 
 
 @pytest.mark.parametrize(
-    ("config", "message"),
+    ("taxon_level", "config", "message"),
     [
-        (["not", "a", "mapping"], r"Target taxon config must be a mapping:"),
-        ({"target_species": ["Quercus robur"]}, r"target_species .* must be a mapping"),
-        ({1: ["Quercus robur"]}, r"target_species .* must be a mapping"),
+        ("species", ["not", "a", "mapping"], r"Target taxon config must be a mapping:"),
         (
+            "species",
+            {"target_species": ["Quercus robur"]},
+            r"target_species .* must be a mapping",
+        ),
+        (
+            "genus",
+            {"target_genus": ["Quercus"]},
+            r"target_genus .* must be a mapping",
+        ),
+        ("species", {1: ["Quercus robur"]}, r"target_species .* must be a mapping"),
+        (
+            "species",
             {"target_species": {1: ["Quercus robur"]}},
             r"Lifeform keys in .* must be strings\.",
         ),
         (
-            {"target_species": {"tree": "Quercus robur"}},
-            r"target_species\[tree\] .* must be a list of strings\.",
+            "genus",
+            {"target_genus": {"tree": "Quercus"}},
+            r"target_genus\[tree\] .* must be a list of strings\.",
         ),
         (
+            "species",
             {"target_species": {"tree": ["Quercus robur", 42]}},
             r"target_species\[tree\] .* must be a list of strings\.",
         ),
     ],
 )
-def test_load_target_species_by_lifeform_rejects_invalid_config(
+def test_load_target_taxon_rejects_invalid_config(
     tmp_path: Path,
+    taxon_level: str,
     config: object,
     message: str,
 ) -> None:
     config_path = _write_yaml(tmp_path / "target_taxon.yaml", config)
 
     with pytest.raises(ValueError, match=message):
-        taxon_config.load_target_species_by_lifeform(config_path)
+        taxon_config.load_target_taxon(taxon_level, config_path)

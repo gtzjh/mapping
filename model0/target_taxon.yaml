@@ -6,40 +6,42 @@ target_family:
   - Pinaceae
 
 target_genus:
-  - Urtica
-  - Plantago
-  - Chenopodium
-  - Rumex
-  - Ambrosia
-  - Galium
-  - Humulus
-  - Impatiens
-  - Artemisia
-  - Sambucus
-  - Corylus
-  - Erica
-  - Acer
-  - Aesculus
-  - Alnus
-  - Betula
-  - Carpinus
-  - Pinus
-  - Quercus
-  - Salix
-  - Taxus
-  - Tilia
-  - Castanea
-  - Fagus
-  - Fraxinus
-  - Juglans
-  - Picea
-  - Populus
-  - Ulmus
-  # 数量太少，放弃
-  # - Platanus
-  # - Larix
-  # - Abies
-  # - Secale
+  tree:
+    - Acer
+    - Aesculus
+    - Alnus
+    - Betula
+    - Carpinus
+    - Pinus
+    - Quercus
+    - Taxus
+    - Tilia
+    - Castanea
+    - Fagus
+    - Fraxinus
+    - Juglans
+    - Picea
+    - Populus
+    - Ulmus
+    # - Platanus
+    # - Larix
+    # - Abies
+  shrub:
+    - Sambucus
+    - Corylus
+    - Erica
+    - Salix
+  herb:
+    - Artemisia
+    - Urtica
+    - Plantago
+    - Chenopodium
+    - Rumex
+    - Ambrosia
+    - Galium
+    - Humulus
+    - Impatiens
+    # - Secale
 
 target_species:
   tree:
