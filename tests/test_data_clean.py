@@ -1085,6 +1085,7 @@ def test_data_clean_honors_explicit_random_state(
         dataset_path,
         target_level="species",
         target_taxon=("Target species 1", "Target species 2"),
+        negative_sample_ratio=10,
         random_state=99,
         record_threshold=0,
     )
