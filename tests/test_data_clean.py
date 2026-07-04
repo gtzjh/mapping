@@ -510,6 +510,65 @@ def test_data_clean_filters_year_continent_and_bounding_box(
     assert cleaned[LIFEFORM_COLUMN].tolist() == ["tree", "shrub"]
 
 
+def test_data_clean_defaults_to_no_negative_downsampling(
+    raw_dataset: pd.DataFrame,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    dataset_path = tmp_path / "dataset.parquet"
+    raw_dataset.reset_index().to_parquet(dataset_path)
+    ecoregion_dir = tmp_path / "step9_tag_ecoregion"
+    write_ecoregion_file(
+        ecoregion_dir / "global_2024.parquet",
+        [
+            {
+                "id": str(row_id),
+                ECO_NAME_COLUMN: f"eco-{row_id}",
+                BIOME_NAME_COLUMN: f"biome-{row_id}",
+                REALM_COLUMN: f"realm-{row_id}",
+            }
+            for row_id in (0, 1, 2)
+        ],
+    )
+    candidate_path = tmp_path / "candidate_species.parquet"
+    write_candidate_species_file(
+        candidate_path,
+        [
+            {SPECIES_COLUMN: "Target species 1", LIFEFORM_COLUMN: "tree"},
+            {SPECIES_COLUMN: "Other species 1", LIFEFORM_COLUMN: "shrub"},
+            {SPECIES_COLUMN: "Target species 2", LIFEFORM_COLUMN: "herb"},
+        ],
+    )
+
+    class FailingSampler:
+        def __init__(self, dataset: pd.DataFrame, random_state: int = 0) -> None:
+            raise AssertionError("Sampler should not be used when ratio is None")
+
+    monkeypatch.setattr(data_clean, "Sampler", FailingSampler)
+    monkeypatch.setattr(data_clean, "ECOREGION_DIR", ecoregion_dir)
+    monkeypatch.setattr(data_clean, "CANDIDATE_SPECIES_PATH", candidate_path)
+
+    cleaned = data_clean.data_clean(
+        dataset_path,
+        year=(2024,),
+        continent="Europe",
+        bounding_box={"lat_max": 50.0, "lon_min": 0.0},
+        target_level="species",
+        target_taxon=("Target species 1", "Target species 2"),
+        record_threshold=0,
+    )
+
+    assert cleaned.index.tolist() == [0, 1, 2]
+    assert LABEL_COLUMN not in cleaned.columns
+    assert cleaned[SPECIES_COLUMN].tolist() == [
+        "Target species 1",
+        "Other species 1",
+        "Target species 2",
+    ]
+    assert cleaned[LIFEFORM_COLUMN].tolist() == ["tree", "shrub", "herb"]
+    assert cleaned[ECO_NAME_COLUMN].tolist() == ["eco-0", "eco-1", "eco-2"]
+
+
 def test_data_clean_downsamples_using_all_target_taxa_as_positive_pool(
     raw_dataset: pd.DataFrame,
     tmp_path: Path,
