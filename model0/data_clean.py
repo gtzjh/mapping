@@ -1,14 +1,17 @@
-"""model0 全局数据清理、负样本下采样与辅助属性拼接。
+"""model0 全局数据清理、可选负样本下采样与辅助属性拼接。
 
 本模块负责在单个目标分类器的数据划分前完成共享预处理：读取 Step7
 parquet 数据、按年份文件和记录字段/大洲/经纬度筛选，并可在物种级模型中
 按候选物种 ``lifeform`` 先限制训练池。清理阶段会基于当前完整目标池创建
-临时 ``label``，将目标池记录全部保留，再按目标记录数倍数对背景记录做
-分层下采样；同属背景记录默认仍参与下采样，可通过
+临时 ``label``，将目标池记录全部保留；当 ``negative_sample_ratio`` 为整数
+时，再按目标记录数倍数对背景记录做分层下采样。当
+``negative_sample_ratio=None`` 时，不进行负样本下采样，保留当前清理池中的
+全部目标和背景记录。同属背景记录在采样模式下默认仍参与下采样，可通过
 ``exclude_target_genus=True`` 将其全部保留并仅下采样不同属背景记录。
-下采样后按 ``id`` 从 Step9 年度生态区汇总文件拼接 ``ECO_NAME``、
-``BIOME_NAME``、``REALM``，并补充候选物种 ``lifeform``。返回数据不包含
-临时 ``label`` 列，后续每个 taxon 的训练标签由 ``data_loader`` 单独生成。
+下采样或完整保留后，按 ``id`` 从 Step9 年度生态区汇总文件拼接
+``ECO_NAME``、``BIOME_NAME``、``REALM``，并补充候选物种 ``lifeform``。
+返回数据不包含临时 ``label`` 列，后续每个 taxon 的训练标签由
+``data_loader`` 单独生成。
 """
 
 from __future__ import annotations
@@ -449,7 +452,7 @@ def data_clean(
     *,
     target_level: TargetLevel,
     target_taxon: str | list[str] | tuple[str, ...],
-    negative_sample_ratio: int = NEGATIVE_SAMPLE_RATIO,
+    negative_sample_ratio: int | None = None,
     negative_stratified_col: str = SPECIES_COLUMN,
     exclude_target_genus: bool = False,
     random_state: int = RANDOM_STATE,
@@ -466,7 +469,8 @@ def data_clean(
             ``lat_min`` 和 ``lat_max``；值为 ``None`` 的边界不生效。
         target_level: 用于创建临时标签和稀疏 taxon 过滤的分类级别。
         target_taxon: 需要标记为目标样本的 taxon 名称。
-        negative_sample_ratio: 背景负样本下采样到目标记录数的倍数，默认值为5。
+        negative_sample_ratio: 背景负样本下采样到目标记录数的倍数；为 ``None``
+            时不进行下采样并保留全部背景记录。默认值为 ``None``。
         negative_stratified_col: 负样本分层下采样使用的列名。
         exclude_target_genus: 是否保留目标属内背景记录并仅下采样其他背景记录。
         random_state: 全局负样本下采样随机种子；默认值 0 可保持清理结果可复现。
@@ -504,16 +508,19 @@ def data_clean(
         target_level,
         target_taxon,
     )
-    sampled_dataset = sparse_by_stratified_target(
-        dataset,
-        label_col=LABEL_COLUMN,
-        target_taxon=target_taxon,
-        genus_col=GENUS_COLUMN,
-        stratified_col=negative_stratified_col,
-        negative_sample_ratio=negative_sample_ratio,
-        exclude_target_genus=exclude_target_genus,
-        random_state=random_state,
-    )
+    if negative_sample_ratio is None:
+        sampled_dataset = dataset
+    else:
+        sampled_dataset = sparse_by_stratified_target(
+            dataset,
+            label_col=LABEL_COLUMN,
+            target_taxon=target_taxon,
+            genus_col=GENUS_COLUMN,
+            stratified_col=negative_stratified_col,
+            negative_sample_ratio=negative_sample_ratio,
+            exclude_target_genus=exclude_target_genus,
+            random_state=random_state,
+        )
     sampled_dataset = join_ecoregion_columns(
         sampled_dataset,
         ecoregion_dir=ECOREGION_DIR,
