@@ -5,6 +5,7 @@ import io
 import logging
 import sys
 import types
+from collections.abc import Callable
 from pathlib import Path
 from types import SimpleNamespace
 from typing import Any, cast
@@ -15,6 +16,17 @@ import pytest
 
 PROJECT_ROOT = Path(__file__).resolve().parents[1]
 MAIN_PATH = PROJECT_ROOT / "model0" / "main.py"
+
+
+def _target_taxa_for_level(
+    expected_level: str,
+    grouped_taxa: dict[str, tuple[str, ...]],
+) -> Callable[[str], dict[str, tuple[str, ...]]]:
+    def fake_load_target_taxon(level: str) -> dict[str, tuple[str, ...]]:
+        assert level == expected_level
+        return grouped_taxa
+
+    return fake_load_target_taxon
 
 
 def _load_main_module(monkeypatch: pytest.MonkeyPatch) -> types.ModuleType:
@@ -113,12 +125,9 @@ def _load_main_module(monkeypatch: pytest.MonkeyPatch) -> types.ModuleType:
     setattr(
         taxon_config_module,
         "load_target_taxon",
-        lambda _level: ("Target species", "Second species"),
-    )
-    setattr(
-        taxon_config_module,
-        "load_target_species_by_lifeform",
-        lambda: {"tree": ("Target species", "Second species")},
+        _target_taxa_for_level(
+            "species", {"tree": ("Target species", "Second species")}
+        ),
     )
     monkeypatch.setitem(sys.modules, "data_clean", data_clean_module)
     monkeypatch.setitem(sys.modules, "data_loader", data_loader_module)
@@ -152,8 +161,8 @@ def test_pipeline_trains_calibrates_threshold_evaluates_three_splits_and_cleans_
     main_module = _load_main_module(monkeypatch)
     setattr(
         main_module,
-        "load_target_species_by_lifeform",
-        lambda: {"tree": ("Target species",)},
+        "load_target_taxon",
+        _target_taxa_for_level("species", {"tree": ("Target species",)}),
     )
     main_module.RANDOM_STATES = (42,)
     dataframes = cast(dict[str, Any], main_module._test_dataframes)
@@ -288,8 +297,8 @@ def test_pipeline_runs_configured_random_states_and_writes_summary(
     main_module = _load_main_module(monkeypatch)
     setattr(
         main_module,
-        "load_target_species_by_lifeform",
-        lambda: {"tree": ("Target species",)},
+        "load_target_taxon",
+        _target_taxa_for_level("species", {"tree": ("Target species",)}),
     )
     main_module.RANDOM_STATES = (1, 100)
 
@@ -343,8 +352,8 @@ def test_pipeline_skips_empty_evaluation_splits(
     main_module = _load_main_module(monkeypatch)
     setattr(
         main_module,
-        "load_target_species_by_lifeform",
-        lambda: {"tree": ("Target species",)},
+        "load_target_taxon",
+        _target_taxa_for_level("species", {"tree": ("Target species",)}),
     )
     dataframes = cast(dict[str, object], main_module._test_dataframes)
     test_datasets = cast(dict[str, pd.DataFrame], dataframes["test"])
@@ -369,8 +378,8 @@ def test_pipeline_does_not_skip_empty_train_or_validation_splits(
     main_module = _load_main_module(monkeypatch)
     setattr(
         main_module,
-        "load_target_species_by_lifeform",
-        lambda: {"tree": ("Target species",)},
+        "load_target_taxon",
+        _target_taxa_for_level("species", {"tree": ("Target species",)}),
     )
     dataframes = cast(dict[str, object], main_module._test_dataframes)
     dataframes["val"] = cast(pd.DataFrame, dataframes["val"]).iloc[0:0].copy()
@@ -481,6 +490,46 @@ def test_pipeline_cleans_once_and_reuses_dataframe_for_all_taxa_and_seeds(
     assert all(call["dataset"] is cleaned_dataset for call in load_calls)
 
 
+def test_pipeline_groups_genus_by_lifeform_and_reuses_dataframe(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.chdir(tmp_path)
+    main_module = _load_main_module(monkeypatch)
+    main_module.TARGET_LEVEL = "genus"
+    main_module.RANDOM_STATES = (1, 2)
+    setattr(
+        main_module,
+        "load_target_taxon",
+        _target_taxa_for_level("genus", {"tree": ("Acer", "Quercus")}),
+    )
+
+    main_module.pipeline()
+
+    clean_calls = cast(list[dict[str, Any]], main_module._test_clean_calls)
+    cleaned_dataset = cast(pd.DataFrame, main_module._test_cleaned_dataset)
+    load_calls = cast(list[dict[str, Any]], main_module._test_load_calls)
+
+    assert len(clean_calls) == 1
+    assert clean_calls[0]["target_level"] == "genus"
+    assert clean_calls[0]["lifeform"] == "tree"
+    assert clean_calls[0]["target_taxon"] == ("Acer", "Quercus")
+    assert [call["target_level"] for call in load_calls] == [
+        "genus",
+        "genus",
+        "genus",
+        "genus",
+    ]
+    assert [call["target_taxon"] for call in load_calls] == [
+        "Acer",
+        "Acer",
+        "Quercus",
+        "Quercus",
+    ]
+    assert [call["random_state"] for call in load_calls] == [1, 2, 1, 2]
+    assert all(call["dataset"] is cleaned_dataset for call in load_calls)
+
+
 def test_pipeline_records_failed_seed_and_continues(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
@@ -489,8 +538,8 @@ def test_pipeline_records_failed_seed_and_continues(
     main_module = _load_main_module(monkeypatch)
     setattr(
         main_module,
-        "load_target_species_by_lifeform",
-        lambda: {"tree": ("Target species",)},
+        "load_target_taxon",
+        _target_taxa_for_level("species", {"tree": ("Target species",)}),
     )
     main_module.RANDOM_STATES = (1, 2)
     original_run_autogluon = main_module.run_autogluon
@@ -533,8 +582,8 @@ def test_pipeline_propagates_cleanup_failure(
     main_module = _load_main_module(monkeypatch)
     setattr(
         main_module,
-        "load_target_species_by_lifeform",
-        lambda: {"tree": ("Target species",)},
+        "load_target_taxon",
+        _target_taxa_for_level("species", {"tree": ("Target species",)}),
     )
     main_module.RANDOM_STATES = (42,)
     original_run_autogluon = main_module.run_autogluon
@@ -566,8 +615,8 @@ def test_pipeline_writes_empty_summary_when_all_seeds_fail(
     main_module = _load_main_module(monkeypatch)
     setattr(
         main_module,
-        "load_target_species_by_lifeform",
-        lambda: {"tree": ("Target species",)},
+        "load_target_taxon",
+        _target_taxa_for_level("species", {"tree": ("Target species",)}),
     )
     main_module.RANDOM_STATES = (1, 2)
 
@@ -612,8 +661,10 @@ def test_pipeline_continues_to_next_taxon_when_autogluon_training_fails(
 
     setattr(
         main_module,
-        "load_target_species_by_lifeform",
-        lambda: {"tree": ("Failing species", "Recovered species")},
+        "load_target_taxon",
+        _target_taxa_for_level(
+            "species", {"tree": ("Failing species", "Recovered species")}
+        ),
     )
     setattr(main_module, "run_autogluon", fake_run_autogluon)
 

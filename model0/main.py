@@ -10,7 +10,7 @@ from data_clean import data_clean
 from data_loader import load_dataset
 from evaluator import Evaluator
 from models import run_autogluon
-from taxon_config import load_target_species_by_lifeform, load_target_taxon
+from taxon_config import load_target_taxon
 
 
 # 本轮训练的结果目录
@@ -19,7 +19,7 @@ ROOT_DIR.mkdir(parents=True, exist_ok=True)
 
 # Public variables
 RANDOM_STATES = (42,)                 # repeated spatial holdout 使用的随机种子。
-TARGET_LEVEL: Literal["species", "genus", "family"] = "species"  # 目标分类级别："species" / "genus" / "family"
+TARGET_LEVEL: Literal["species", "genus"] = "species"  # 目标分类级别："species" / "genus"
 
 # For data_clean
 DATASET_PATH = Path("sync/step7_after_GEE/")  # 训练数据目录，需包含 parquet 文件
@@ -104,12 +104,10 @@ def write_metrics_summary(
     pd.DataFrame([summary_row]).to_csv(output_path, index=False)
 
 
-def iter_target_groups() -> tuple[tuple[str | None, tuple[str, ...]], ...]:
-    """Return target taxa grouped by lifeform for species, or one flat group otherwise."""
+def iter_target_groups() -> tuple[tuple[str, tuple[str, ...]], ...]:
+    """Return target species or genus grouped by lifeform."""
 
-    if TARGET_LEVEL == "species":
-        return tuple(load_target_species_by_lifeform().items())
-    return ((None, load_target_taxon(TARGET_LEVEL)),)
+    return tuple(load_target_taxon(TARGET_LEVEL).items())
 
 
 def pipeline() -> None:
