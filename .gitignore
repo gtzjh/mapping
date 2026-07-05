@@ -1,5 +1,6 @@
 # Self-defined files
 .worktrees/
+.worktree/
 .logs/
 .DS_Store
 .vscode
