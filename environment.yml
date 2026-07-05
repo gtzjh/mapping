@@ -29,4 +29,4 @@ dependencies:
   - pip:
       - pygbif==0.6.6
 
-  # 另外用pip安装了autogluon
+  # 另外用mamba安装了autogluon和s5cmd
