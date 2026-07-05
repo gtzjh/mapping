@@ -15,7 +15,7 @@
 可配置参数：
   YEARS、INPUT_DIR、AEF_DIR、OUTPUT_DIR、LOG_FILE 及输入输出字段常量。
 重要说明：
-  1. 年度结果按 OUTPUT_COLUMNS 固定字段顺序写出；无 part 时写出空 parquet。
+  1. 年度结果按 OUTPUT_COLUMNS 固定字段顺序写出；无 part 时写出显式字段类型的空 parquet。
   2. 日志同时输出到 stderr 和 LOG_FILE；直接运行脚本不接收 CLI 参数。
 """
 
@@ -104,7 +104,14 @@ def year_tmp_dir(year: int) -> Path:
 
 def empty_output_frame() -> pd.DataFrame:
     """返回符合 Step11 输出字段契约的空表。"""
-    return pd.DataFrame(columns=OUTPUT_COLUMNS)
+    columns = {
+        ID_COLUMN: pd.Series(dtype="string"),
+        YEAR_COLUMN: pd.Series(dtype="int64"),
+        LAT_COLUMN: pd.Series(dtype="float64"),
+        LON_COLUMN: pd.Series(dtype="float64"),
+    }
+    columns.update({band_column: pd.Series(dtype="float64") for band_column in BAND_COLUMNS})
+    return pd.DataFrame(columns, columns=OUTPUT_COLUMNS)
 
 
 def drop_all_empty_band_rows(df: pd.DataFrame) -> pd.DataFrame:

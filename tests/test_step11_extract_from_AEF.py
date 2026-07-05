@@ -20,7 +20,7 @@ def build_row(
     year: int = 2024,
     lat: float = 1.0,
     lon: float = 2.0,
-    band_value: int | None = 7,
+    band_value: int | float | None = 7,
 ) -> dict[str, object]:
     row = {
         step11.ID_COLUMN: row_id,
@@ -159,3 +159,20 @@ def test_finalize_year_writes_empty_output_when_no_parts(tmp_path) -> None:
     assert output.empty
     assert output.columns.tolist() == list(step11.OUTPUT_COLUMNS)
     assert not tmp_dir.exists()
+
+
+def test_empty_output_parquet_can_be_read_with_non_empty_output(tmp_path) -> None:
+    tmp_dir = tmp_path / "_tmp_2024"
+    tmp_dir.mkdir()
+    empty_path = tmp_path / "empty" / "global_2024.parquet"
+    non_empty_path = tmp_path / "non_empty" / "global_2024.parquet"
+
+    step11.finalize_year(tmp_dir, 2024, empty_path)
+    non_empty_path.parent.mkdir()
+    non_empty_row = build_row("present", band_value=7.0)
+    pd.DataFrame([non_empty_row], columns=step11.OUTPUT_COLUMNS).to_parquet(non_empty_path)
+
+    combined = pd.read_parquet([empty_path, non_empty_path])
+
+    assert combined.columns.tolist() == list(step11.OUTPUT_COLUMNS)
+    assert combined[step11.ID_COLUMN].tolist() == ["present"]
