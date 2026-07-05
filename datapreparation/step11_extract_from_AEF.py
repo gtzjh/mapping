@@ -56,7 +56,9 @@ LOGGER = logging.getLogger(__name__)
 
 def setup_logging(logger: logging.Logger = LOGGER) -> None:
     """配置 Step11 日志，确保重复调用不会叠加 handler。"""
-    logger.handlers.clear()
+    for handler in list(logger.handlers):
+        logger.removeHandler(handler)
+        handler.close()
     logger.setLevel(logging.INFO)
     logger.propagate = False
 
