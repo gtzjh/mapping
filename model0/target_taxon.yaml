@@ -60,7 +60,6 @@ target_species:
     # - Prunus persica
   shrub:
     # - Corylus avellana
-    # - Quercus ilex
     # - Prosopis juliflora
     # - Vachellia farnesiana
     # - Coffea arabica
@@ -68,10 +67,10 @@ target_species:
     # - Syringa vulgaris
   herb:
     - Parietaria judaica
-    # - Artemisia gmelinii
-    # - Artemisia desertorum
     # - Ambrosia trifida
     # - Ambrosia artemisiifolia
+    # - Artemisia gmelinii
+    # - Artemisia desertorum
     # - Artemisia argyi
     # - Artemisia capillaris
     # - Artemisia vulgaris
