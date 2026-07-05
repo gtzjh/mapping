@@ -4,6 +4,7 @@ import logging
 from pathlib import Path
 import sys
 
+import pandas as pd
 import pytest
 
 
@@ -12,6 +13,23 @@ if str(PROJECT_ROOT) not in sys.path:
     sys.path.insert(0, str(PROJECT_ROOT))
 
 from datapreparation import step11_extract_from_AEF as step11  # noqa: E402
+
+
+def build_row(
+    row_id: str,
+    year: int = 2024,
+    lat: float = 1.0,
+    lon: float = 2.0,
+    band_value: int | None = 7,
+) -> dict[str, object]:
+    row = {
+        step11.ID_COLUMN: row_id,
+        step11.YEAR_COLUMN: year,
+        step11.LAT_COLUMN: lat,
+        step11.LON_COLUMN: lon,
+    }
+    row.update({band_column: band_value for band_column in step11.BAND_COLUMNS})
+    return row
 
 
 def test_constants_and_path_helpers_use_configured_paths(
@@ -81,3 +99,63 @@ def test_setup_logging_creates_log_parent_and_two_handlers(
         for handler in list(logger.handlers):
             handler.close()
             logger.removeHandler(handler)
+
+
+def test_drop_all_empty_band_rows_keeps_partial_missing_rows() -> None:
+    full_row = build_row("full")
+    partial_missing_row = build_row("partial")
+    partial_missing_row["A00"] = None
+    all_missing_row = build_row("empty", band_value=None)
+    df = pd.DataFrame(
+        [full_row, partial_missing_row, all_missing_row],
+        columns=step11.OUTPUT_COLUMNS,
+    )
+
+    result = step11.drop_all_empty_band_rows(df)
+
+    assert result[step11.ID_COLUMN].tolist() == ["full", "partial"]
+    assert result.columns.tolist() == list(step11.OUTPUT_COLUMNS)
+
+
+def test_finalize_year_merges_parts_drops_empty_rows_and_deduplicates(tmp_path) -> None:
+    tmp_dir = tmp_path / "_tmp_2024"
+    tmp_dir.mkdir()
+    output_path = tmp_path / "global_2024.parquet"
+
+    first_duplicate = build_row("duplicate", band_value=11)
+    second_duplicate = build_row("duplicate", band_value=22)
+    partial_missing_row = build_row("partial")
+    partial_missing_row["A00"] = None
+    empty_band_row = build_row("empty", band_value=None)
+
+    pd.DataFrame(
+        [first_duplicate, empty_band_row],
+        columns=step11.OUTPUT_COLUMNS,
+    ).to_parquet(tmp_dir / "part_000000.parquet")
+    pd.DataFrame(
+        [second_duplicate, partial_missing_row],
+        columns=step11.OUTPUT_COLUMNS,
+    ).to_parquet(tmp_dir / "part_000001.parquet")
+
+    result = step11.finalize_year(tmp_dir, 2024, output_path)
+
+    assert result == step11.YearFinalizeResult(part_rows=4, final_rows=2)
+    output = pd.read_parquet(output_path)
+    assert output.columns.tolist() == list(step11.OUTPUT_COLUMNS)
+    assert output[step11.ID_COLUMN].tolist() == ["duplicate", "partial"]
+    assert output.loc[output[step11.ID_COLUMN] == "duplicate", "A00"].item() == 11
+    assert not tmp_dir.exists()
+
+
+def test_finalize_year_writes_empty_output_when_no_parts(tmp_path) -> None:
+    tmp_dir = tmp_path / "_tmp_2024"
+    tmp_dir.mkdir()
+    output_path = tmp_path / "nested" / "global_2024.parquet"
+
+    result = step11.finalize_year(tmp_dir, 2024, output_path)
+
+    assert result == step11.YearFinalizeResult(part_rows=0, final_rows=0)
+    output = pd.read_parquet(output_path)
+    assert output.empty
+    assert output.columns.tolist() == list(step11.OUTPUT_COLUMNS)
+    assert not tmp_dir.exists()

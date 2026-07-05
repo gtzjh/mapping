@@ -3,8 +3,8 @@
   为 Step11 从 AEF 年度栅格提取样点特征提供入口、路径约定和日志配置。
 核心流程：
   1. 按 YEARS 遍历需要处理的年份。
-  2. 从 Step4 清洗结果读取年度样点，后续任务将按经纬度抽取 AEF 栅格值。
-  3. 将年度结果写入 Step11 输出目录，并使用年度临时目录承载中间文件。
+  2. 从 Step4 清洗结果读取年度样点，后续任务将按经纬度抽取 AEF 栅格值到临时 part parquet。
+  3. 合并年度临时 part，移除全波段缺失行，按 id 保留首条记录，写出年度结果。
 参考文档：
   AEF 年度栅格目录：/mnt/d/AEF/v1/annual。
 输入目录与命名：
@@ -15,14 +15,18 @@
 可配置参数：
   YEARS、INPUT_DIR、AEF_DIR、OUTPUT_DIR、LOG_FILE 及输入输出字段常量。
 重要说明：
-  1. 本模块当前只搭建 Step11 公共骨架；实际栅格抽取逻辑将在后续任务中补充。
+  1. 年度结果按 OUTPUT_COLUMNS 固定字段顺序写出；无 part 时写出空 parquet。
   2. 日志同时输出到 stderr 和 LOG_FILE；直接运行脚本不接收 CLI 参数。
 """
 
 from __future__ import annotations
 
+from dataclasses import dataclass
 import logging
 from pathlib import Path
+import shutil
+
+import pandas as pd
 
 # 项目根目录；用于拼接默认输入输出路径。
 PROJECT_ROOT = Path(__file__).resolve().parents[1]
@@ -52,6 +56,12 @@ AEF_NODATA = -128
 LOG_FORMAT = "%(asctime)s - %(levelname)s - %(message)s"
 LOG_DATE_FORMAT = "%Y-%m-%d %H:%M:%S"
 LOGGER = logging.getLogger(__name__)
+
+
+@dataclass(frozen=True)
+class YearFinalizeResult:
+    part_rows: int
+    final_rows: int
 
 
 def setup_logging(logger: logging.Logger = LOGGER) -> None:
@@ -90,6 +100,53 @@ def year_output_path(year: int) -> Path:
 def year_tmp_dir(year: int) -> Path:
     """返回指定年份的 Step11 临时目录。"""
     return OUTPUT_DIR / f"_tmp_{year}"
+
+
+def empty_output_frame() -> pd.DataFrame:
+    """返回符合 Step11 输出字段契约的空表。"""
+    return pd.DataFrame(columns=OUTPUT_COLUMNS)
+
+
+def drop_all_empty_band_rows(df: pd.DataFrame) -> pd.DataFrame:
+    """移除所有 AEF 波段均缺失的记录，并保持输出字段顺序。"""
+    has_any_band_value = df.loc[:, BAND_COLUMNS].notna().any(axis=1)
+    return df.loc[has_any_band_value, OUTPUT_COLUMNS].copy()
+
+
+def read_part_files(tmp_dir: Path) -> list[pd.DataFrame]:
+    """按文件名顺序读取年度临时 part parquet。"""
+    return [pd.read_parquet(path) for path in sorted(tmp_dir.glob("part_*.parquet"))]
+
+
+def finalize_year(tmp_dir: Path, year: int, output_path: Path) -> YearFinalizeResult:
+    """合并并清理指定年份的临时 part parquet，写出最终年度结果。"""
+    output_path.parent.mkdir(parents=True, exist_ok=True)
+    parts = read_part_files(tmp_dir)
+
+    if not parts:
+        LOGGER.warning("No Step11 AEF part files found for year=%s in %s", year, tmp_dir)
+        empty_output_frame().to_parquet(output_path)
+        shutil.rmtree(tmp_dir, ignore_errors=True)
+        return YearFinalizeResult(part_rows=0, final_rows=0)
+
+    combined = pd.concat(parts, ignore_index=True)
+    part_rows = len(combined)
+    final = (
+        drop_all_empty_band_rows(combined)
+        .drop_duplicates(subset=ID_COLUMN, keep="first")
+        .loc[:, OUTPUT_COLUMNS]
+        .reset_index(drop=True)
+    )
+    final.to_parquet(output_path)
+    shutil.rmtree(tmp_dir, ignore_errors=True)
+    LOGGER.info(
+        "Finalized Step11 AEF year=%s from part_rows=%s to final_rows=%s at %s",
+        year,
+        part_rows,
+        len(final),
+        output_path,
+    )
+    return YearFinalizeResult(part_rows=part_rows, final_rows=len(final))
 
 
 def main() -> None:
