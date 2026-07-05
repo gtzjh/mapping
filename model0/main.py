@@ -47,7 +47,7 @@ TRAIN_GROUP_COL = "_spatial_fold"            # 训练集空间 fold 分组列
 # For model training
 PROBLEM_TYPE = "binary"                      # AutoGluon 训练任务类型
 EVAL_METRIC = "average_precision"            # AutoGluon 调参与模型选择指标
-PRESETS = "best_quality_v150"                # AutoGluon 训练预设
+PRESETS = "medium_quality"                # AutoGluon 训练预设
 TIME_LIMIT = 3600 * 1                       # AutoGluon 最大训练时间（秒）
 NUM_CPUS = 100                               # AutoGluon 可使用的 CPU 数量
 
