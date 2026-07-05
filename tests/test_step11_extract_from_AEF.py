@@ -36,6 +36,10 @@ def test_constants_and_path_helpers_use_configured_paths(
     assert step11.LOG_FILE == (
         tmp_path / "sync" / "step10_AEF_download" / "step11_extract_from_AEF.log"
     )
+    assert step11.BAND_COLUMNS[0] == "A00"
+    assert step11.BAND_COLUMNS[-1] == "A63"
+    assert len(step11.BAND_COLUMNS) == 64
+    assert step11.OUTPUT_COLUMNS == step11.POINT_COLUMNS + step11.BAND_COLUMNS
 
 
 def test_setup_logging_creates_log_parent_and_two_handlers(
