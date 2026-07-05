@@ -14,11 +14,13 @@
   datapreparation/step10_AEF_download.s5cmd；
   下载目标根目录由 OUT_DIR 指定，默认 /mnt/d/AEF。
 可配置参数：
-  YEAR、目标 bbox、MIN_LAND_FRACTION、S3/本地索引路径、OUT_DIR、DOWNLOAD_CMDS。
+  YEAR、目标 bbox、MIN_LAND_FRACTION、PATH_COLUMN、S3/本地索引路径、OUT_DIR、DOWNLOAD_CMDS。
 重要说明：
   需要本机可执行 s5cmd；面积计算使用 EPSG:6933；命令文件只生成下载命令，不直接下载影像。
+  直接运行脚本时日志默认输出到 stderr。
 """
 
+import logging
 import subprocess
 import tempfile
 from pathlib import Path
@@ -30,10 +32,10 @@ from shapely.geometry import box
 YEAR = 2024
 
 # 目标范围
-MIN_LON = -4.50
-MAX_LON = -2.50
-MIN_LAT = 39.00
-MAX_LAT = 41.00
+MIN_LON = -10.000
+MAX_LON = 40.000
+MIN_LAT = 35.0000
+MAX_LAT = 70.000
 
 # 如果瓦片在 bbox 内的部分超过 80% 都是海，则剔除
 MIN_LAND_FRACTION = 0.20
@@ -42,15 +44,23 @@ S3_ROOT = "s3://us-west-2.opendata.source.coop/tge-labs/aef/"
 INDEX_S3 = S3_ROOT + "v1/annual/aef_index.parquet"
 INDEX_LOCAL = Path("sync/step10_AEF_download/AEF_index.parquet")
 
+# AEF index 中存放完整 S3 TIFF URI 的字段名
+PATH_COLUMN = "path"
+
 LAND_URL = "https://naturalearth.s3.amazonaws.com/110m_physical/ne_110m_land.zip"
 
 OUT_DIR = Path("/mnt/d/AEF")
 DOWNLOAD_CMDS = Path("datapreparation/step10_AEF_download.s5cmd")
 
 
-def run(cmd):
-    print("+", " ".join(map(str, cmd)))
-    subprocess.run(cmd, check=True)
+LOG_FORMAT = "%(asctime)s - %(levelname)s - %(message)s"
+LOG_DATE_FORMAT = "%Y-%m-%d %H:%M:%S"
+LOGGER = logging.getLogger(__name__)
+logging.basicConfig(
+    level=logging.INFO,
+    format=LOG_FORMAT,
+    datefmt=LOG_DATE_FORMAT,
+)
 
 
 def human_size(num_bytes):
@@ -63,72 +73,36 @@ def human_size(num_bytes):
 
 def ensure_index():
     if INDEX_LOCAL.exists():
-        print(f"Using existing {INDEX_LOCAL}")
+        LOGGER.info("Using existing %s", INDEX_LOCAL)
         return
 
-    print("Downloading AEF index...")
-    run([
+    LOGGER.info("Downloading AEF index...")
+    cmd = [
         "s5cmd",
         "--no-sign-request",
         "cp",
         INDEX_S3,
         str(INDEX_LOCAL),
-    ])
-
-
-def find_path_column(gdf):
-    candidates = [
-        "path",
-        "s3_uri",
-        "uri",
-        "href",
-        "url",
-        "filename",
-        "file",
-        "name",
     ]
-    for c in candidates:
-        if c in gdf.columns:
-            return c
-
-    raise ValueError(f"找不到路径字段。索引字段为: {list(gdf.columns)}")
-
-
-def join_tile_stats(idx, selected_rows, stats):
-    hits = idx.loc[selected_rows].copy()
-    if hits.index.name in hits.columns:
-        hits.index.name = None
-    return hits.join(stats, on="tile_row")
-
-
-def normalize_to_s3(value):
-    s = str(value)
-
-    if s.startswith("s3://"):
-        return s
-
-    if "tge-labs/aef/" in s:
-        return S3_ROOT + s.split("tge-labs/aef/", 1)[1]
-
-    if s.startswith("v1/"):
-        return S3_ROOT + s
-
-    return S3_ROOT + s.lstrip("/")
-
-
-def to_vrt_uri(tiff_uri):
-    if tiff_uri.endswith(".tiff"):
-        return tiff_uri[:-5] + ".vrt"
-    if tiff_uri.endswith(".tif"):
-        return tiff_uri[:-4] + ".vrt"
-    return tiff_uri + ".vrt"
+    LOGGER.info("+ %s", " ".join(cmd))
+    subprocess.run(cmd, check=True)
 
 
 def build_download_uris(tiff_uris):
     download_uris = []
-    for uri in sorted(set(tiff_uris)):
+    for uri in sorted(set(map(str, tiff_uris))):
+        if not uri.startswith("s3://"):
+            raise ValueError(f"AEF 路径必须是完整 S3 URI: {uri}")
+
+        if uri.endswith(".tiff"):
+            vrt_uri = uri[:-5] + ".vrt"
+        elif uri.endswith(".tif"):
+            vrt_uri = uri[:-4] + ".vrt"
+        else:
+            vrt_uri = uri + ".vrt"
+
         download_uris.append(uri)
-        download_uris.append(to_vrt_uri(uri))
+        download_uris.append(vrt_uri)
     return download_uris
 
 
@@ -150,7 +124,7 @@ def estimate_size_with_s5cmd(file_uris):
         for uri in file_uris:
             f.write(f'ls "{uri}"\n')
 
-    print("Estimating download size with s5cmd...")
+    LOGGER.info("Estimating download size with s5cmd...")
 
     try:
         result = subprocess.run(
@@ -184,10 +158,10 @@ def estimate_size_with_s5cmd(file_uris):
 
 
 def main():
-    print("[Step 01] Ensure AEF index is available")
+    LOGGER.info("[Step 01] Ensure AEF index is available")
     ensure_index()
 
-    print("[Step 02] Create target bounding box")
+    LOGGER.info("[Step 02] Create target bounding box")
     bbox = box(MIN_LON, MIN_LAT, MAX_LON, MAX_LAT)
 
     bbox_gdf = gpd.GeoDataFrame(
@@ -196,33 +170,36 @@ def main():
         crs="EPSG:4326",
     )
 
-    print("[Step 03] Read AEF index")
+    LOGGER.info("[Step 03] Read AEF index")
     idx = gpd.read_parquet(INDEX_LOCAL)
 
-    print("[Step 04] Normalize index CRS to EPSG:4326")
+    LOGGER.info("[Step 04] Normalize index CRS to EPSG:4326")
     if idx.crs is None:
         idx = idx.set_crs("EPSG:4326")
     else:
         idx = idx.to_crs("EPSG:4326")
 
-    print(f"[Step 05] Filter index to year {YEAR}")
+    LOGGER.info("[Step 05] Filter index to year %s", YEAR)
     idx = idx[idx["year"] == YEAR].copy()
     idx = idx.reset_index(drop=True)
     idx["tile_row"] = idx.index
 
-    print("[Step 06] Find tile path column")
-    path_col = find_path_column(idx)
-    print(f"Path column: {path_col}")
+    LOGGER.info("[Step 06] Validate tile path column")
+    if PATH_COLUMN not in idx.columns:
+        raise ValueError(
+            f"找不到路径字段 {PATH_COLUMN!r}。索引字段为: {list(idx.columns)}"
+        )
+    LOGGER.info("Path column: %s", PATH_COLUMN)
 
-    print("[Step 07] Filter tiles by bbox")
+    LOGGER.info("[Step 07] Filter tiles by bbox")
     idx_bbox = idx[idx.geometry.intersects(bbox)].copy()
-    print(f"Tiles intersecting bbox: {len(idx_bbox)}")
+    LOGGER.info("Tiles intersecting bbox: %s", len(idx_bbox))
 
-    print("[Step 08] Read coarse land polygons")
-    print(f"Land dataset: {LAND_URL}")
+    LOGGER.info("[Step 08] Read coarse land polygons")
+    LOGGER.info("Land dataset: %s", LAND_URL)
     land = gpd.read_file(LAND_URL).to_crs("EPSG:4326")
 
-    print("[Step 09] Clip land polygons to bbox")
+    LOGGER.info("[Step 09] Clip land polygons to bbox")
     land_in_bbox = gpd.overlay(
         land[["geometry"]],
         bbox_gdf[["geometry"]],
@@ -232,15 +209,15 @@ def main():
     if land_in_bbox.empty:
         raise RuntimeError("bbox 内没有陆地，请检查经纬度范围。")
 
-    print("[Step 10] Project geometries to equal-area CRS")
+    LOGGER.info("[Step 10] Project geometries to equal-area CRS")
     # 用全球等面积投影计算面积
-    idx_ea = idx_bbox[["tile_row", path_col, idx_bbox.geometry.name]].to_crs(
+    idx_ea = idx_bbox[["tile_row", PATH_COLUMN, idx_bbox.geometry.name]].to_crs(
         "EPSG:6933"
     )
     bbox_ea = bbox_gdf.to_crs("EPSG:6933")
     land_ea = land_in_bbox.to_crs("EPSG:6933")
 
-    print("[Step 11] Compute each tile area inside bbox")
+    LOGGER.info("[Step 11] Compute each tile area inside bbox")
     # 先计算每个瓦片在 bbox 内的面积
     tile_bbox_intersection = gpd.overlay(
         idx_ea,
@@ -248,17 +225,11 @@ def main():
         how="intersection",
     )
 
-    tile_bbox_intersection["tile_bbox_km2"] = (
-        tile_bbox_intersection.geometry.area / 1e6
-    )
+    tile_bbox_intersection["tile_bbox_km2"] = tile_bbox_intersection.geometry.area / 1e6
 
-    tile_bbox_area = (
-        tile_bbox_intersection
-        .groupby("tile_row")["tile_bbox_km2"]
-        .sum()
-    )
+    tile_bbox_area = tile_bbox_intersection.groupby("tile_row")["tile_bbox_km2"].sum()
 
-    print("[Step 12] Compute each tile land intersection area")
+    LOGGER.info("[Step 12] Compute each tile land intersection area")
     # 再计算每个瓦片在 bbox 内和陆地的相交面积
     tile_land_intersection = gpd.overlay(
         idx_ea,
@@ -266,54 +237,51 @@ def main():
         how="intersection",
     )
 
-    tile_land_intersection["land_km2"] = (
-        tile_land_intersection.geometry.area / 1e6
-    )
+    tile_land_intersection["land_km2"] = tile_land_intersection.geometry.area / 1e6
 
-    tile_land_area = (
-        tile_land_intersection
-        .groupby("tile_row")["land_km2"]
-        .sum()
-    )
+    tile_land_area = tile_land_intersection.groupby("tile_row")["land_km2"].sum()
 
-    print("[Step 13] Build land and sea fraction table")
+    LOGGER.info("[Step 13] Build land and sea fraction table")
     stats = tile_bbox_area.to_frame("tile_bbox_km2")
     stats["land_km2"] = tile_land_area
     stats["land_km2"] = stats["land_km2"].fillna(0.0)
     stats["land_fraction"] = stats["land_km2"] / stats["tile_bbox_km2"]
     stats["sea_fraction"] = 1.0 - stats["land_fraction"]
 
-    print("[Step 14] Select tiles using land thresholds")
+    LOGGER.info("[Step 14] Select tiles using land thresholds")
     selected_rows = stats[(stats["land_fraction"] >= MIN_LAND_FRACTION)].index
 
-    hits = join_tile_stats(idx, selected_rows, stats)
+    hits = idx.loc[selected_rows].copy()
+    # selected_rows 的索引名也是 tile_row，避免 pandas join 时和列名歧义。
+    hits.index.name = None
+    hits = hits.join(stats, on="tile_row")
 
     if "utm_zone" in hits.columns:
         zones = sorted(map(str, hits["utm_zone"].unique()))
-        print("Selected UTM zones:")
-        print("  " + " ".join(zones))
+        LOGGER.info("Selected UTM zones:\n  %s", " ".join(zones))
 
-    print("[Step 15] Build download URI list")
-    tiff_uris = [normalize_to_s3(v) for v in hits[path_col]]
+    LOGGER.info("[Step 15] Build download URI list")
+    tiff_uris = hits[PATH_COLUMN]
     download_uris = build_download_uris(tiff_uris)
 
-    print("[Step 16] Write s5cmd download script")
+    LOGGER.info("[Step 16] Write s5cmd download script")
     write_download_commands(download_uris)
 
-    print(f"Download objects: {len(download_uris)}")
-    print(f"Wrote {DOWNLOAD_CMDS}")
+    LOGGER.info("Download objects: %s", len(download_uris))
+    LOGGER.info("Wrote %s", DOWNLOAD_CMDS)
 
-    print("[Step 17] Estimate selected download size")
+    LOGGER.info("[Step 17] Estimate selected download size")
     objects, total_bytes = estimate_size_with_s5cmd(download_uris)
 
-    print("Estimated download size:")
-    print(f"  objects: {objects}")
-    print(f"  bytes:   {total_bytes}")
-    print(f"  size:    {human_size(total_bytes)}")
+    LOGGER.info(
+        "Estimated download size:\n  objects: %s\n  bytes:   %s\n  size:    %s",
+        objects,
+        total_bytes,
+        human_size(total_bytes),
+    )
 
-    print("[Step 18] Print download command")
-    print("To download:")
-    print(f"  s5cmd --no-sign-request run {DOWNLOAD_CMDS}")
+    LOGGER.info("[Step 18] Log download command")
+    LOGGER.info("To download:\n  s5cmd --no-sign-request run %s", DOWNLOAD_CMDS)
 
 
 if __name__ == "__main__":
