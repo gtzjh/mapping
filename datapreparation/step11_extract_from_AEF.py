@@ -29,6 +29,7 @@ from pathlib import Path
 import shutil
 
 import pandas as pd
+import pyarrow.parquet as pq
 
 # 项目根目录；用于拼接默认输入输出路径。
 PROJECT_ROOT = Path(__file__).resolve().parents[1]
@@ -123,11 +124,13 @@ def find_year_rasters(year: int) -> list[Path]:
 
 def read_year_points(year: int) -> pd.DataFrame:
     """读取指定年份 Step4 样点，并保持输入字段顺序。"""
-    points = pd.read_parquet(year_input_path(year))
-    missing_columns = set(POINT_COLUMNS) - set(points.columns)
+    input_path = year_input_path(year)
+    schema_columns = set(pq.read_schema(input_path).names)
+    missing_columns = set(POINT_COLUMNS) - schema_columns
     if missing_columns:
         missing = ", ".join(sorted(missing_columns))
         raise ValueError(f"Step4 input for year={year} has missing columns: {missing}")
+    points = pd.read_parquet(input_path, columns=list(POINT_COLUMNS))
     return points.loc[:, POINT_COLUMNS].copy()
 
 
