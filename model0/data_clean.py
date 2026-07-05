@@ -407,7 +407,7 @@ def drop_sparse_taxa(
     }[target_level]
 
     if dataset.empty:
-        logger.info(
+        logger.warning(
             "drop_sparse_taxa dropped 0 %s taxa "
             "(0.00%% of 0 total %s taxa) and 0 records "
             "(0.00%% of 0 total records).",
@@ -533,3 +533,46 @@ def data_clean(
         )
 
     return sampled_dataset.drop(columns=[LABEL_COLUMN])
+
+
+if __name__ == "__main__":
+    from taxon_config import load_target_taxon
+
+    dataset_path = Path("sync/step7_after_GEE/")
+    year = (2024,)
+    continent = ("Europe",)
+    target_level: Literal["species", "genus"] = "genus"
+    negative_sample_ratio = None
+    exclude_target_genus = False
+    record_threshold = 100
+    bounding_box: dict[str, float | None] = {
+        "lon_min": -10.000,
+        "lon_max": 50.000,
+        "lat_min": 35.0000,
+        "lat_max": 70.000,
+    }
+
+    for lifeform, target_taxa in load_target_taxon(target_level).items():
+
+        cleaned_dataset = data_clean(
+            dataset_path=dataset_path,
+            year=year,
+            continent=continent,
+            bounding_box=bounding_box,
+            target_level=target_level,
+            target_taxon=target_taxa,
+            lifeform=lifeform,
+            negative_sample_ratio=negative_sample_ratio,
+            exclude_target_genus=exclude_target_genus,
+            record_threshold=record_threshold,
+        )
+
+        genus_counts = (
+            cleaned_dataset[GENUS_COLUMN]
+            .value_counts()
+            .rename_axis(GENUS_COLUMN)
+            .reset_index(name="count")
+        )
+        output_path = Path(f"{lifeform}.csv")
+        genus_counts.to_csv(output_path, index=False)
+        print(f"Wrote {output_path} with {len(genus_counts)} genus rows.")
