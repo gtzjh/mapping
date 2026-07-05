@@ -123,11 +123,11 @@ def find_year_rasters(year: int) -> list[Path]:
 
 def read_year_points(year: int) -> pd.DataFrame:
     """读取指定年份 Step4 样点，并保持输入字段顺序。"""
-    points = pd.read_parquet(year_input_path(year), columns=POINT_COLUMNS)
+    points = pd.read_parquet(year_input_path(year))
     missing_columns = set(POINT_COLUMNS) - set(points.columns)
     if missing_columns:
         missing = ", ".join(sorted(missing_columns))
-        raise ValueError(f"Missing Step4 point columns for year={year}: {missing}")
+        raise ValueError(f"Step4 input for year={year} has missing columns: {missing}")
     return points.loc[:, POINT_COLUMNS].copy()
 
 

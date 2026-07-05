@@ -215,6 +215,27 @@ def test_find_year_rasters_returns_sorted_tiffs(
     ]
 
 
+def test_read_year_points_reports_missing_required_columns(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path,
+) -> None:
+    input_dir = tmp_path / "step4"
+    input_dir.mkdir()
+    pd.DataFrame(
+        [
+            {
+                step11.ID_COLUMN: "id-1",
+                step11.YEAR_COLUMN: 2024,
+                step11.LAT_COLUMN: 1.0,
+            },
+        ],
+    ).to_parquet(input_dir / "global_2024.parquet")
+    monkeypatch.setattr(step11, "INPUT_DIR", input_dir)
+
+    with pytest.raises(ValueError, match="missing columns.*decimalLongitude"):
+        step11.read_year_points(2024)
+
+
 def test_process_year_warns_and_skips_missing_step4(
     monkeypatch: pytest.MonkeyPatch,
     tmp_path,
