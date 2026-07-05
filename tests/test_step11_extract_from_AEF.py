@@ -32,6 +32,20 @@ def build_row(
     return row
 
 
+def build_point_row(
+    row_id: str,
+    year: int = 2024,
+    lat: float = 1.0,
+    lon: float = 2.0,
+) -> dict[str, object]:
+    return {
+        step11.ID_COLUMN: row_id,
+        step11.YEAR_COLUMN: year,
+        step11.LAT_COLUMN: lat,
+        step11.LON_COLUMN: lon,
+    }
+
+
 def test_constants_and_path_helpers_use_configured_paths(
     monkeypatch: pytest.MonkeyPatch,
     tmp_path,
@@ -176,3 +190,157 @@ def test_empty_output_parquet_can_be_read_with_non_empty_output(tmp_path) -> Non
 
     assert combined.columns.tolist() == list(step11.OUTPUT_COLUMNS)
     assert combined[step11.ID_COLUMN].tolist() == ["present"]
+
+
+def test_find_year_rasters_returns_sorted_tiffs(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path,
+) -> None:
+    aef_dir = tmp_path / "AEF"
+    year_dir = aef_dir / "2024"
+    (year_dir / "nested").mkdir(parents=True)
+    for path in (
+        year_dir / "b.tiff",
+        year_dir / "a.tiff",
+        year_dir / "a.vrt",
+        year_dir / "nested" / "c.tiff",
+    ):
+        path.touch()
+    monkeypatch.setattr(step11, "AEF_DIR", aef_dir)
+
+    assert step11.find_year_rasters(2024) == [
+        year_dir / "a.tiff",
+        year_dir / "b.tiff",
+        year_dir / "nested" / "c.tiff",
+    ]
+
+
+def test_process_year_warns_and_skips_missing_step4(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    monkeypatch.setattr(step11, "INPUT_DIR", tmp_path / "step4")
+    monkeypatch.setattr(step11, "AEF_DIR", tmp_path / "AEF")
+    monkeypatch.setattr(step11, "OUTPUT_DIR", tmp_path / "step11")
+
+    with caplog.at_level(logging.WARNING, logger=step11.LOGGER.name):
+        result = step11.process_year(2024)
+
+    assert result == step11.YearProcessResult(
+        skipped=True,
+        raster_count=0,
+        skipped_rasters=0,
+        part_rows=0,
+        final_rows=0,
+    )
+    assert "Missing Step4 input" in caplog.text
+
+
+def test_process_year_warns_and_skips_missing_rasters(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    input_dir = tmp_path / "step4"
+    input_dir.mkdir()
+    pd.DataFrame([build_point_row("id-1")], columns=step11.POINT_COLUMNS).to_parquet(
+        input_dir / "global_2024.parquet",
+    )
+    monkeypatch.setattr(step11, "INPUT_DIR", input_dir)
+    monkeypatch.setattr(step11, "AEF_DIR", tmp_path / "AEF")
+    monkeypatch.setattr(step11, "OUTPUT_DIR", tmp_path / "step11")
+
+    with caplog.at_level(logging.WARNING, logger=step11.LOGGER.name):
+        result = step11.process_year(2024)
+
+    assert result == step11.YearProcessResult(
+        skipped=True,
+        raster_count=0,
+        skipped_rasters=0,
+        part_rows=0,
+        final_rows=0,
+    )
+    assert "No AEF TIFF files found" in caplog.text
+
+
+def test_process_year_writes_parts_finalizes_and_removes_tmp(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path,
+) -> None:
+    input_dir = tmp_path / "step4"
+    aef_dir = tmp_path / "AEF"
+    output_dir = tmp_path / "step11"
+    input_dir.mkdir()
+    year_aef_dir = aef_dir / "2024"
+    year_aef_dir.mkdir(parents=True)
+    first_raster = year_aef_dir / "a.tiff"
+    second_raster = year_aef_dir / "b.tiff"
+    first_raster.touch()
+    second_raster.touch()
+    pd.DataFrame(
+        [build_point_row("id-1"), build_point_row("id-2")],
+        columns=step11.POINT_COLUMNS,
+    ).to_parquet(input_dir / "global_2024.parquet")
+    monkeypatch.setattr(step11, "INPUT_DIR", input_dir)
+    monkeypatch.setattr(step11, "AEF_DIR", aef_dir)
+    monkeypatch.setattr(step11, "OUTPUT_DIR", output_dir)
+
+    def fake_extract_raster_points(raster_path: Path, points: pd.DataFrame) -> pd.DataFrame:
+        assert points.columns.tolist() == list(step11.POINT_COLUMNS)
+        if raster_path == first_raster:
+            return pd.DataFrame([build_row("id-1", band_value=1)], columns=step11.OUTPUT_COLUMNS)
+        return pd.DataFrame(
+            [build_row("id-1", band_value=2), build_row("id-2", band_value=3)],
+            columns=step11.OUTPUT_COLUMNS,
+        )
+
+    monkeypatch.setattr(step11, "extract_raster_points", fake_extract_raster_points)
+
+    result = step11.process_year(2024)
+
+    output = pd.read_parquet(output_dir / "global_2024.parquet")
+    assert output[step11.ID_COLUMN].tolist() == ["id-1", "id-2"]
+    assert output.loc[output[step11.ID_COLUMN] == "id-1", "A00"].item() == 1
+    assert result == step11.YearProcessResult(
+        skipped=False,
+        raster_count=2,
+        skipped_rasters=0,
+        part_rows=3,
+        final_rows=2,
+    )
+    assert not (output_dir / "_tmp_2024").exists()
+
+
+def test_process_year_keeps_tmp_dir_on_unexpected_failure(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path,
+) -> None:
+    input_dir = tmp_path / "step4"
+    aef_dir = tmp_path / "AEF"
+    output_dir = tmp_path / "step11"
+    input_dir.mkdir()
+    year_aef_dir = aef_dir / "2024"
+    year_aef_dir.mkdir(parents=True)
+    raster_path = year_aef_dir / "a.tiff"
+    raster_path.touch()
+    pd.DataFrame([build_point_row("id-1")], columns=step11.POINT_COLUMNS).to_parquet(
+        input_dir / "global_2024.parquet",
+    )
+    monkeypatch.setattr(step11, "INPUT_DIR", input_dir)
+    monkeypatch.setattr(step11, "AEF_DIR", aef_dir)
+    monkeypatch.setattr(step11, "OUTPUT_DIR", output_dir)
+
+    def fake_extract_raster_points(raster_path: Path, points: pd.DataFrame) -> pd.DataFrame:
+        return pd.DataFrame([build_row("id-1")], columns=step11.OUTPUT_COLUMNS)
+
+    def fail_finalize_year(tmp_dir: Path, year: int, output_path: Path) -> step11.YearFinalizeResult:
+        raise RuntimeError("final output failed")
+
+    monkeypatch.setattr(step11, "extract_raster_points", fake_extract_raster_points)
+    monkeypatch.setattr(step11, "finalize_year", fail_finalize_year)
+
+    with pytest.raises(RuntimeError, match="final output failed"):
+        step11.process_year(2024)
+
+    assert (output_dir / "_tmp_2024").is_dir()
