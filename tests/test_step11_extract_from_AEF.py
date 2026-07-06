@@ -68,6 +68,10 @@ def build_point_row(
     }
 
 
+def dequantized(raw_value: int | float) -> float:
+    return ((raw_value / 127.5) ** 2) * np.sign(raw_value)
+
+
 def test_constants_and_path_helpers_use_configured_paths(
     monkeypatch: pytest.MonkeyPatch,
     tmp_path,
@@ -154,6 +158,31 @@ def test_drop_all_empty_band_rows_keeps_partial_missing_rows() -> None:
     assert result.columns.tolist() == list(step11.OUTPUT_COLUMNS)
 
 
+def test_dequantize_aef_band_values_converts_raw_values_and_preserves_missing() -> None:
+    raw = pd.DataFrame(
+        [
+            {
+                **build_point_row("sample"),
+                **{band_column: 1 for band_column in step11.BAND_COLUMNS},
+                "A00": 127,
+                "A01": -127,
+                "A02": 0,
+                "A03": np.nan,
+            },
+        ],
+        columns=step11.OUTPUT_COLUMNS,
+    )
+    original = raw.copy(deep=True)
+
+    result = step11.dequantize_aef_band_values(raw)
+
+    assert np.isclose(result.loc[0, "A00"], dequantized(127))
+    assert np.isclose(result.loc[0, "A01"], dequantized(-127))
+    assert result.loc[0, "A02"] == 0.0
+    assert pd.isna(result.loc[0, "A03"])
+    assert raw.equals(original)
+
+
 def test_finalize_year_merges_parts_drops_empty_rows_and_deduplicates(tmp_path) -> None:
     tmp_dir = tmp_path / "_tmp_2024"
     tmp_dir.mkdir()
@@ -180,8 +209,39 @@ def test_finalize_year_merges_parts_drops_empty_rows_and_deduplicates(tmp_path) 
     output = pd.read_parquet(output_path)
     assert output.columns.tolist() == list(step11.OUTPUT_COLUMNS)
     assert output[step11.ID_COLUMN].tolist() == ["duplicate", "partial"]
-    assert output.loc[output[step11.ID_COLUMN] == "duplicate", "A00"].item() == 11
+    assert np.isclose(
+        output.loc[output[step11.ID_COLUMN] == "duplicate", "A00"].item(),
+        dequantized(11),
+    )
     assert not tmp_dir.exists()
+
+
+def test_finalize_year_dequantizes_after_deduplication_and_preserves_missing(tmp_path) -> None:
+    tmp_dir = tmp_path / "_tmp_2024"
+    tmp_dir.mkdir()
+    output_path = tmp_path / "global_2024.parquet"
+
+    first_duplicate = build_row("duplicate", band_value=127)
+    second_duplicate = build_row("duplicate", band_value=-127)
+    partial_missing_row = build_row("partial", band_value=0)
+    partial_missing_row["A00"] = None
+
+    pd.DataFrame(
+        [first_duplicate, second_duplicate, partial_missing_row],
+        columns=step11.OUTPUT_COLUMNS,
+    ).to_parquet(tmp_dir / "part_000000.parquet")
+
+    result = step11.finalize_year(tmp_dir, 2024, output_path)
+
+    assert result == step11.YearFinalizeResult(part_rows=3, final_rows=2)
+    output = pd.read_parquet(output_path)
+    assert output[step11.ID_COLUMN].tolist() == ["duplicate", "partial"]
+    duplicate = output.loc[output[step11.ID_COLUMN] == "duplicate"].iloc[0]
+    partial = output.loc[output[step11.ID_COLUMN] == "partial"].iloc[0]
+    assert np.isclose(duplicate["A00"], dequantized(127))
+    assert np.isclose(duplicate["A63"], dequantized(127))
+    assert pd.isna(partial["A00"])
+    assert partial["A01"] == 0.0
 
 
 def test_finalize_year_writes_empty_output_when_no_parts(tmp_path) -> None:
@@ -439,7 +499,10 @@ def test_process_year_writes_parts_from_temporary_vrts_finalizes_and_removes_tmp
 
     output = pd.read_parquet(output_dir / "global_2024.parquet")
     assert output[step11.ID_COLUMN].tolist() == ["id-1", "id-2"]
-    assert output.loc[output[step11.ID_COLUMN] == "id-1", "A00"].item() == 1
+    assert np.isclose(
+        output.loc[output[step11.ID_COLUMN] == "id-1", "A00"].item(),
+        dequantized(1),
+    )
     assert extraction_paths == [
         output_dir / "_tmp_2024" / "vrt" / "a.vrt",
         output_dir / "_tmp_2024" / "vrt" / "b.vrt",
@@ -753,5 +816,5 @@ def test_process_year_warns_and_skips_bad_raster_but_continues(
         part_rows=1,
         final_rows=1,
     )
-    assert output.loc[0, "A00"] == 5
+    assert np.isclose(output.loc[0, "A00"], dequantized(5))
     assert "Skipping raster after extraction error" in log_file.read_text(encoding="utf-8")

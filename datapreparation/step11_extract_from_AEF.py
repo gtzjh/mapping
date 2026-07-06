@@ -5,7 +5,7 @@
   1. 按 YEARS 遍历需要处理的年份。
   2. 检查 Step4 年度样点和 AEF 年度 VRT 栅格；缺失时记录 warning 并跳过。
   3. 从 Step4 清洗结果读取年度样点；每张 AEF VRT 先改写到年度临时 VRT 目录，再用临时 VRT 抽值到临时 part parquet。
-  4. 合并年度临时 part，移除全波段缺失行，按 id 保留首条记录，写出年度结果。
+  4. 合并年度临时 part，移除全波段缺失行，按 id 保留首条记录，反量化后写出年度结果。
 参考文档：
   docs/superpowers/specs/2026-07-05-step11-aef-extraction-design.md；
   docs/superpowers/specs/2026-07-06-step11-aef-bounds-prefilter-and-logging-design.md；
@@ -21,7 +21,7 @@
   YEARS、INPUT_DIR、AEF_DIR、OUTPUT_DIR、LOG_FILE 及输入输出字段常量。
 重要说明：
   1. 年度结果按 OUTPUT_COLUMNS 固定字段顺序写出；无 part 时写出显式字段类型的空 parquet。
-  2. 栅格抽取只读取点所在像素，不做插值；AEF_NODATA 写为缺失。
+  2. 栅格抽取只读取点所在像素，不做插值；AEF_NODATA 写为缺失，最终年度输出写为反量化浮点值。
   3. 栅格抽取先用 WGS84 bbox 粗筛候选点，再用栅格 CRS bounds 和像元行列号做最终判断，避免全球点直接进入分区投影。
   4. 日志同时输出到 stderr 和 LOG_FILE；直接调用 process_year() 时也会初始化文件日志并及时 flush。
   5. 直接运行脚本不接收 CLI 参数。
@@ -67,6 +67,8 @@ OUTPUT_COLUMNS = POINT_COLUMNS + BAND_COLUMNS
 
 # AEF 栅格中的 nodata 值。
 AEF_NODATA = -128
+# AEF 原始整数波段值反量化使用的缩放常数。
+AEF_DEQUANTIZATION_SCALE = 127.5
 # WGS84 bbox 粗筛缓冲（度）；最终是否入栅格仍由栅格 CRS 判断。
 RASTER_WGS84_BOUNDS_BUFFER = 1e-9
 
@@ -219,6 +221,20 @@ def drop_all_empty_band_rows(df: pd.DataFrame) -> pd.DataFrame:
     """移除所有 AEF 波段均缺失的记录，并保持输出字段顺序。"""
     has_any_band_value = df.loc[:, BAND_COLUMNS].notna().any(axis=1)
     return df.loc[has_any_band_value, OUTPUT_COLUMNS].copy()
+
+
+def dequantize_aef_band_values(df: pd.DataFrame) -> pd.DataFrame:
+    """将 AEF 原始整数波段值反量化为最终年度输出浮点值。"""
+    raw_values = df.loc[:, BAND_COLUMNS].astype("float64")
+    dequantized_values = ((raw_values / AEF_DEQUANTIZATION_SCALE) ** 2) * np.sign(raw_values)
+    result = pd.concat(
+        [
+            df.loc[:, POINT_COLUMNS].copy(),
+            dequantized_values,
+        ],
+        axis=1,
+    )
+    return result.loc[:, OUTPUT_COLUMNS]
 
 
 def read_part_files(tmp_dir: Path) -> list[pd.DataFrame]:
@@ -424,6 +440,7 @@ def finalize_year(tmp_dir: Path, year: int, output_path: Path) -> YearFinalizeRe
         .loc[:, OUTPUT_COLUMNS]
         .reset_index(drop=True)
     )
+    final = dequantize_aef_band_values(final)
     final.to_parquet(output_path, index=False)
     shutil.rmtree(tmp_dir, ignore_errors=True)
     LOGGER.info(
