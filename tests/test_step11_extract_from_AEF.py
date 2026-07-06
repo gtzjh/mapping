@@ -833,6 +833,71 @@ def test_run_raster_extraction_tasks_does_not_retry_done_success_after_broken_po
     assert not tasks[1].candidate_path.exists()
 
 
+def test_run_raster_extraction_tasks_preserves_submitted_future_after_submit_break(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path,
+) -> None:
+    tasks = [build_task(tmp_path, 0, "a"), build_task(tmp_path, 1, "b")]
+
+    class FakeProcessPoolExecutor:
+        def __init__(
+            self,
+            *,
+            max_workers: int,
+            max_tasks_per_child: int,
+            mp_context,
+        ) -> None:
+            self.submitted: list[step11.RasterExtractionTask] = []
+
+        def __enter__(self) -> "FakeProcessPoolExecutor":
+            return self
+
+        def __exit__(self, exc_type, exc, traceback) -> bool:
+            return False
+
+        def submit(self, fn, task: step11.RasterExtractionTask) -> Future:
+            self.submitted.append(task)
+            if task.raster_index == 1:
+                raise BrokenProcessPool("submit failed")
+            future: Future = Future()
+            future.set_result(
+                step11.RasterExtractionResult(
+                    raster_index=task.raster_index,
+                    raster_path=task.raster_path,
+                    part_path=task.part_path,
+                    rows=1,
+                ),
+            )
+            return future
+
+    fallback_calls: list[int] = []
+
+    def fake_run(task: step11.RasterExtractionTask) -> step11.RasterExtractionResult:
+        fallback_calls.append(task.raster_index)
+        return step11.RasterExtractionResult(
+            raster_index=task.raster_index,
+            raster_path=task.raster_path,
+            part_path=task.part_path,
+            rows=10 + task.raster_index,
+        )
+
+    monkeypatch.setattr(step11, "MAX_RASTER_WORKERS", 2)
+    monkeypatch.setattr(step11, "ProcessPoolExecutor", FakeProcessPoolExecutor)
+    monkeypatch.setattr(step11, "run_raster_extraction_task", fake_run)
+
+    results = list(step11.run_raster_extraction_tasks(tasks))
+
+    successful = {
+        task.raster_index: result.rows
+        for task, result, error in results
+        if result is not None and error is None
+    }
+    assert successful == {0: 1, 1: 11}
+    assert fallback_calls == [1]
+    assert not tasks[0].candidate_path.exists()
+    assert not tasks[1].candidate_path.exists()
+
+
 def test_run_raster_extraction_tasks_real_spawn_pool_reads_small_rasters(
     monkeypatch: pytest.MonkeyPatch,
     tmp_path,

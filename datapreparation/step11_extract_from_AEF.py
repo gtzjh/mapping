@@ -304,7 +304,8 @@ def run_raster_extraction_tasks(
             max_tasks_per_child=1,
             mp_context=multiprocessing.get_context("spawn"),
         ) as executor:
-            futures = {executor.submit(run_raster_extraction_task, task): task for task in tasks}
+            for task in tasks:
+                futures[executor.submit(run_raster_extraction_task, task)] = task
             for future in as_completed(futures):
                 task = futures[future]
                 try:
