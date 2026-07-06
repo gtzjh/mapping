@@ -4,9 +4,9 @@
 
 **Goal:** Parallelize Step11 AEF extraction across rasters within each year while keeping deterministic part ordering and releasing each raster worker process after one task.
 
-**Architecture:** Keep `main()` and year-level processing serial. Refactor `process_year()` into task preparation, task execution, and finalization. Candidate points are written to per-raster parquet files; each worker reads one candidate file, calls the existing `extract_raster_points()`, writes one fixed part parquet, and exits.
+**Architecture:** Keep `main()` and year-level processing serial. Refactor `process_year()` into task preparation, task execution, and finalization. Candidate points are written to per-raster parquet files; each worker reads one candidate file, calls the existing `extract_raster_points()`, writes one fixed part parquet, and exits. The process pool uses an explicit `spawn` context and falls back to serial execution for unfinished tasks if the pool breaks.
 
-**Tech Stack:** Python 3.12, pandas, pyarrow parquet, rasterio, numpy, `concurrent.futures.ProcessPoolExecutor`, pytest, ruff
+**Tech Stack:** Python 3.12, pandas, pyarrow parquet, rasterio, numpy, `concurrent.futures.ProcessPoolExecutor`, `multiprocessing.get_context("spawn")`, pytest, ruff
 
 ---
 
@@ -18,6 +18,8 @@
 - Do not add CLI arguments.
 - Keep Step11 as a single independent preprocessing module.
 - After every edit to `datapreparation/step11_extract_from_AEF.py`, re-check and update the top Chinese module comment.
+- Use explicit `spawn` for process-pool execution. Python 3.12 selects `spawn` when `max_tasks_per_child` is set, but the implementation must not rely on that implicit rule.
+- `MAX_RASTER_WORKERS = 2` can read two large windows at the same time. A worst-case window can approach a full 3.4-3.6 GB AEF TIFF, so increasing the worker count should be treated as a memory and disk-I/O decision.
 
 ## File Structure
 
@@ -25,13 +27,14 @@
   - Add raster worker configuration.
   - Add pickleable task/result dataclasses.
   - Add fixed path helpers for candidate and part parquet files.
+  - Add a shared raster metadata validation helper for 64-band, CRS, geometry, and WGS84 bounds checks.
   - Add main-process candidate prefilter and task preparation helpers.
-  - Add one-raster worker and task execution helpers.
+  - Add one-raster worker and task execution helpers with explicit `spawn` and BrokenProcessPool serial fallback.
   - Refactor `process_year()` to use prepared tasks.
   - Update the top Chinese comment block.
 - Modify `tests/test_step11_extract_from_AEF.py`
   - Update constants/path expectations.
-  - Add tests for task preparation, worker behavior, serial execution cleanup, fake process-pool execution, skipped candidates, stable part numbering, and process-year continuation after worker failures.
+  - Add tests for shared raster validation, task preparation, worker behavior, serial execution cleanup, fake process-pool execution, BrokenProcessPool fallback, real spawn-process raster extraction, skipped candidates, stable part numbering, and process-year continuation after worker failures.
 
 ## Preflight
 
@@ -89,7 +92,6 @@ Expected:
 In `datapreparation/step11_extract_from_AEF.py`, add this import near the other standard-library imports:
 
 ```python
-from concurrent.futures import ProcessPoolExecutor, as_completed
 from dataclasses import dataclass
 ```
 
@@ -124,6 +126,9 @@ Update the top Chinese comment block so it says:
 ```
 
 Also update the configurable-parameter line to include `MAX_RASTER_WORKERS`.
+
+Keep the existing `LOG_FILE` assertion in this test. Do not replace the whole
+test function with only the snippet above.
 
 - [ ] **Step 4: Verify focused test passes**
 
@@ -336,17 +341,47 @@ git commit -m "feat(step11): add raster extraction task worker"
 
 ---
 
-### Task 3: Candidate prefilter and task preparation
+### Task 3: Shared raster validation, candidate prefilter, and task preparation
 
 **Files:**
 - Modify: `datapreparation/step11_extract_from_AEF.py`
 - Modify: `tests/test_step11_extract_from_AEF.py`
 
-- [ ] **Step 1: Write failing task-preparation tests**
+- [ ] **Step 1: Write failing shared-validation and task-preparation tests**
 
 Add these tests after the worker tests:
 
 ```python
+def test_checked_raster_wgs84_bounds_returns_none_for_bad_band_count(
+    tmp_path,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    raster_path = tmp_path / "bad_band_count.tiff"
+    data = np.zeros((1, 2, 2), dtype=np.int16)
+    write_test_raster(raster_path, data)
+
+    with rasterio.open(raster_path) as dataset:
+        with capture_step11_logs(caplog), caplog.at_level(
+            logging.WARNING,
+            logger=step11.logger.name,
+        ):
+            result = step11.checked_raster_wgs84_bounds(dataset)
+
+    assert result is None
+    assert "expected 64 bands" in caplog.text
+
+
+def test_checked_raster_wgs84_bounds_returns_valid_bounds(tmp_path) -> None:
+    raster_path = tmp_path / "valid.tiff"
+    data = np.zeros((64, 2, 2), dtype=np.int16)
+    write_test_raster(raster_path, data)
+
+    with rasterio.open(raster_path) as dataset:
+        bounds = step11.checked_raster_wgs84_bounds(dataset)
+
+    assert bounds == pytest.approx((0.0, 0.0, 2.0, 2.0))
+
+
 def test_prepare_raster_extraction_task_writes_candidate_subset_with_stable_paths(
     monkeypatch: pytest.MonkeyPatch,
     tmp_path,
@@ -399,7 +434,11 @@ def test_prepare_raster_extraction_task_returns_none_for_empty_candidates(
     raster_path = tmp_path / "source" / "tile.vrt"
     points = pd.DataFrame([build_point_row("outside")], columns=step11.POINT_COLUMNS)
 
-    monkeypatch.setattr(step11, "write_local_source_vrt", lambda path, vrt_dir: tmp_vrt_dir / "tile.vrt")
+    monkeypatch.setattr(
+        step11,
+        "write_local_source_vrt",
+        lambda path, vrt_dir: tmp_vrt_dir / "tile.vrt",
+    )
     monkeypatch.setattr(
         step11,
         "prefilter_raster_candidates",
@@ -424,14 +463,74 @@ def test_prepare_raster_extraction_task_returns_none_for_empty_candidates(
 Run:
 ```bash
 conda run -n mapping2 pytest \
+  tests/test_step11_extract_from_AEF.py::test_checked_raster_wgs84_bounds_returns_none_for_bad_band_count \
+  tests/test_step11_extract_from_AEF.py::test_checked_raster_wgs84_bounds_returns_valid_bounds \
   tests/test_step11_extract_from_AEF.py::test_prepare_raster_extraction_task_writes_candidate_subset_with_stable_paths \
   tests/test_step11_extract_from_AEF.py::test_prepare_raster_extraction_task_returns_none_for_empty_candidates -q
 ```
 
 Expected:
-- Fails because `prefilter_raster_candidates()` and `prepare_raster_extraction_task()` are not defined.
+- Fails because `checked_raster_wgs84_bounds()`, `prefilter_raster_candidates()`, and `prepare_raster_extraction_task()` are not defined.
 
-- [ ] **Step 3: Implement candidate prefilter and task preparation**
+- [ ] **Step 3: Implement shared raster validation helper**
+
+Add this helper after `raster_geometry_is_valid()`:
+
+```python
+def checked_raster_wgs84_bounds(
+    dataset: rasterio.io.DatasetReader,
+) -> tuple[float, float, float, float] | None:
+    """检查 AEF 栅格元数据，并返回可用栅格的 WGS84 bbox。"""
+    if dataset.count != len(BAND_COLUMNS):
+        logger.warning(
+            "Skipping %s: expected 64 bands, found %s",
+            dataset.name,
+            dataset.count,
+        )
+        return None
+
+    if dataset.crs is None:
+        logger.warning("Skipping %s: raster CRS is missing", dataset.name)
+        return None
+
+    if not raster_geometry_is_valid(dataset):
+        return None
+
+    return raster_wgs84_bounds(dataset)
+```
+
+In `extract_raster_points()`, replace the duplicated initial metadata checks:
+
+```python
+            if dataset.count != len(BAND_COLUMNS):
+                logger.warning(
+                    "Skipping %s: expected 64 bands, found %s",
+                    raster_path,
+                    dataset.count,
+                )
+                return empty_output_frame()
+
+            if dataset.crs is None:
+                logger.warning("Skipping %s: raster CRS is missing", raster_path)
+                return empty_output_frame()
+
+            if not raster_geometry_is_valid(dataset):
+                return empty_output_frame()
+
+            lon_min, lat_min, lon_max, lat_max = raster_wgs84_bounds(dataset)
+```
+
+with:
+
+```python
+            raster_bounds = checked_raster_wgs84_bounds(dataset)
+            if raster_bounds is None:
+                return empty_output_frame()
+
+            lon_min, lat_min, lon_max, lat_max = raster_bounds
+```
+
+- [ ] **Step 4: Implement candidate prefilter and task preparation**
 
 Add these helpers after `write_local_source_vrt()` or after the raster geometry helpers:
 
@@ -443,25 +542,13 @@ def prefilter_raster_candidates(
     """在主进程中用栅格 WGS84 bbox 粗筛候选点。"""
     try:
         with rasterio.open(extraction_path) as dataset:
-            if dataset.count != len(BAND_COLUMNS):
-                logger.warning(
-                    "Skipping %s: expected 64 bands, found %s",
-                    extraction_path,
-                    dataset.count,
-                )
+            raster_bounds = checked_raster_wgs84_bounds(dataset)
+            if raster_bounds is None:
                 return points.iloc[0:0].loc[:, POINT_COLUMNS].copy()
-
-            if dataset.crs is None:
-                logger.warning("Skipping %s: raster CRS is missing", extraction_path)
-                return points.iloc[0:0].loc[:, POINT_COLUMNS].copy()
-
-            if not raster_geometry_is_valid(dataset):
-                return points.iloc[0:0].loc[:, POINT_COLUMNS].copy()
-
-            lon_min, lat_min, lon_max, lat_max = raster_wgs84_bounds(dataset)
     except (RasterioIOError, ValueError, RuntimeError) as exc:
         raise RuntimeError(f"raster candidate prefilter failed: {exc}") from exc
 
+    lon_min, lat_min, lon_max, lat_max = raster_bounds
     candidate_mask = wgs84_candidate_mask(points, lon_min, lat_min, lon_max, lat_max)
     return points.loc[candidate_mask, POINT_COLUMNS].copy()
 
@@ -492,18 +579,20 @@ def prepare_raster_extraction_task(
     )
 ```
 
-- [ ] **Step 4: Verify task-preparation tests pass**
+- [ ] **Step 5: Verify shared-validation and task-preparation tests pass**
 
 Run:
 ```bash
 conda run -n mapping2 pytest \
+  tests/test_step11_extract_from_AEF.py::test_checked_raster_wgs84_bounds_returns_none_for_bad_band_count \
+  tests/test_step11_extract_from_AEF.py::test_checked_raster_wgs84_bounds_returns_valid_bounds \
   tests/test_step11_extract_from_AEF.py::test_prepare_raster_extraction_task_writes_candidate_subset_with_stable_paths \
   tests/test_step11_extract_from_AEF.py::test_prepare_raster_extraction_task_returns_none_for_empty_candidates -q
 ```
 
-Expected: both tests pass.
+Expected: all selected tests pass.
 
-- [ ] **Step 5: Run relevant existing raster tests**
+- [ ] **Step 6: Run relevant existing raster tests**
 
 Run:
 ```bash
@@ -514,7 +603,7 @@ conda run -n mapping2 pytest \
 
 Expected: both tests pass.
 
-- [ ] **Step 6: Commit task 3**
+- [ ] **Step 7: Commit task 3**
 
 Stage only this task's hunks:
 ```bash
@@ -536,6 +625,7 @@ At the top of `tests/test_step11_extract_from_AEF.py`, add:
 
 ```python
 from concurrent.futures import Future
+from concurrent.futures.process import BrokenProcessPool
 ```
 
 - [ ] **Step 2: Write failing execution-helper tests**
@@ -605,9 +695,16 @@ def test_run_raster_extraction_tasks_uses_process_pool_and_cleans_candidates(
     executors: list[object] = []
 
     class FakeProcessPoolExecutor:
-        def __init__(self, *, max_workers: int, max_tasks_per_child: int) -> None:
+        def __init__(
+            self,
+            *,
+            max_workers: int,
+            max_tasks_per_child: int,
+            mp_context,
+        ) -> None:
             self.max_workers = max_workers
             self.max_tasks_per_child = max_tasks_per_child
+            self.mp_context = mp_context
             self.submitted: list[step11.RasterExtractionTask] = []
             executors.append(self)
 
@@ -644,11 +741,117 @@ def test_run_raster_extraction_tasks_uses_process_pool_and_cleans_candidates(
     executor = executors[0]
     assert executor.max_workers == 2
     assert executor.max_tasks_per_child == 1
+    assert executor.mp_context.get_start_method() == "spawn"
     assert executor.submitted == tasks
     assert sorted(result.rows for _, result, error in results if error is None) == [1, 2]
     assert all(error is None for _, _, error in results)
     assert not tasks[0].candidate_path.exists()
     assert not tasks[1].candidate_path.exists()
+
+
+def test_run_raster_extraction_tasks_retries_unfinished_after_broken_pool(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path,
+) -> None:
+    tasks = [build_task(tmp_path, 0, "a"), build_task(tmp_path, 1, "b")]
+
+    class FakeProcessPoolExecutor:
+        def __init__(
+            self,
+            *,
+            max_workers: int,
+            max_tasks_per_child: int,
+            mp_context,
+        ) -> None:
+            self.submitted: list[step11.RasterExtractionTask] = []
+
+        def __enter__(self) -> "FakeProcessPoolExecutor":
+            return self
+
+        def __exit__(self, exc_type, exc, traceback) -> bool:
+            return False
+
+        def submit(self, fn, task: step11.RasterExtractionTask) -> Future:
+            self.submitted.append(task)
+            future: Future = Future()
+            if task.raster_index == 0:
+                future.set_result(
+                    step11.RasterExtractionResult(
+                        raster_index=task.raster_index,
+                        raster_path=task.raster_path,
+                        part_path=task.part_path,
+                        rows=1,
+                    ),
+                )
+            else:
+                future.set_exception(BrokenProcessPool("worker died"))
+            return future
+
+    fallback_calls: list[int] = []
+
+    def fake_run(task: step11.RasterExtractionTask) -> step11.RasterExtractionResult:
+        fallback_calls.append(task.raster_index)
+        return step11.RasterExtractionResult(
+            raster_index=task.raster_index,
+            raster_path=task.raster_path,
+            part_path=task.part_path,
+            rows=10 + task.raster_index,
+        )
+
+    monkeypatch.setattr(step11, "MAX_RASTER_WORKERS", 2)
+    monkeypatch.setattr(step11, "ProcessPoolExecutor", FakeProcessPoolExecutor)
+    monkeypatch.setattr(step11, "run_raster_extraction_task", fake_run)
+    monkeypatch.setattr(step11, "as_completed", lambda futures: list(futures))
+
+    results = list(step11.run_raster_extraction_tasks(tasks))
+
+    successful = {
+        task.raster_index: result.rows
+        for task, result, error in results
+        if result is not None and error is None
+    }
+    assert successful == {0: 1, 1: 11}
+    assert fallback_calls == [1]
+    assert not tasks[0].candidate_path.exists()
+    assert not tasks[1].candidate_path.exists()
+
+
+def test_run_raster_extraction_tasks_real_spawn_pool_reads_small_rasters(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path,
+) -> None:
+    monkeypatch.setattr(step11, "MAX_RASTER_WORKERS", 2)
+    tasks: list[step11.RasterExtractionTask] = []
+
+    for raster_index, band_value in enumerate((11, 22)):
+        raster_path = tmp_path / f"raster_{raster_index}.tiff"
+        data = np.full((64, 2, 2), band_value, dtype=np.int16)
+        write_test_raster(raster_path, data)
+        candidate_path = tmp_path / "candidates" / f"candidate_{raster_index:06d}.parquet"
+        candidate_path.parent.mkdir(parents=True, exist_ok=True)
+        pd.DataFrame(
+            [build_point_row(f"id-{raster_index}", lat=1.5, lon=0.5)],
+            columns=step11.POINT_COLUMNS,
+        ).to_parquet(candidate_path)
+        tasks.append(
+            step11.RasterExtractionTask(
+                raster_index=raster_index,
+                raster_path=raster_path,
+                extraction_path=raster_path,
+                candidate_path=candidate_path,
+                part_path=tmp_path / f"part_{raster_index:06d}.parquet",
+            ),
+        )
+
+    results = list(step11.run_raster_extraction_tasks(tasks))
+
+    assert all(error is None for _, _, error in results)
+    assert {task.raster_index: result.rows for task, result, _ in results} == {0: 1, 1: 1}
+    for task, _, _ in results:
+        output = pd.read_parquet(task.part_path)
+        assert output[step11.ID_COLUMN].tolist() == [f"id-{task.raster_index}"]
+        assert output.loc[0, "A00"] == (11 if task.raster_index == 0 else 22)
+        assert not task.candidate_path.exists()
 ```
 
 - [ ] **Step 3: Run new execution tests and verify they fail**
@@ -657,17 +860,33 @@ Run:
 ```bash
 conda run -n mapping2 pytest \
   tests/test_step11_extract_from_AEF.py::test_run_raster_extraction_tasks_serial_cleans_candidates_and_reports_errors \
-  tests/test_step11_extract_from_AEF.py::test_run_raster_extraction_tasks_uses_process_pool_and_cleans_candidates -q
+  tests/test_step11_extract_from_AEF.py::test_run_raster_extraction_tasks_uses_process_pool_and_cleans_candidates \
+  tests/test_step11_extract_from_AEF.py::test_run_raster_extraction_tasks_retries_unfinished_after_broken_pool \
+  tests/test_step11_extract_from_AEF.py::test_run_raster_extraction_tasks_real_spawn_pool_reads_small_rasters -q
 ```
 
 Expected:
-- Fails because `run_raster_extraction_tasks()` is not defined.
+- Fails because `run_raster_extraction_tasks()` is not defined or does not handle `BrokenProcessPool` fallback yet.
 
 - [ ] **Step 4: Implement execution helper**
 
 Add this helper after `run_raster_extraction_task()`:
 
 ```python
+def run_raster_extraction_tasks_serial(
+    tasks: list[RasterExtractionTask],
+) -> Iterator[tuple[RasterExtractionTask, RasterExtractionResult | None, Exception | None]]:
+    """串行执行栅格任务，并由调用方复用同一结果协议。"""
+    for task in tasks:
+        try:
+            result = run_raster_extraction_task(task)
+            yield task, result, None
+        except Exception as exc:
+            yield task, None, exc
+        finally:
+            task.candidate_path.unlink(missing_ok=True)
+
+
 def run_raster_extraction_tasks(
     tasks: list[RasterExtractionTask],
 ) -> Iterator[tuple[RasterExtractionTask, RasterExtractionResult | None, Exception | None]]:
@@ -676,40 +895,66 @@ def run_raster_extraction_tasks(
         return
 
     if MAX_RASTER_WORKERS <= 1:
-        for task in tasks:
-            try:
-                result = run_raster_extraction_task(task)
-                yield task, result, None
-            except Exception as exc:
-                yield task, None, exc
-            finally:
-                task.candidate_path.unlink(missing_ok=True)
+        yield from run_raster_extraction_tasks_serial(tasks)
         return
 
     max_workers = min(MAX_RASTER_WORKERS, len(tasks))
-    with ProcessPoolExecutor(
-        max_workers=max_workers,
-        max_tasks_per_child=1,
-    ) as executor:
-        futures = {
-            executor.submit(run_raster_extraction_task, task): task
+    completed_indexes: set[int] = set()
+    pool_broken = False
+    try:
+        with ProcessPoolExecutor(
+            max_workers=max_workers,
+            max_tasks_per_child=1,
+            mp_context=multiprocessing.get_context("spawn"),
+        ) as executor:
+            futures = {
+                executor.submit(run_raster_extraction_task, task): task
+                for task in tasks
+            }
+            for future in as_completed(futures):
+                task = futures[future]
+                try:
+                    result = future.result()
+                except BrokenProcessPool as exc:
+                    pool_broken = True
+                    logger.warning(
+                        "Step11 AEF process pool broke; retrying unfinished raster tasks "
+                        "serially: %s",
+                        exc,
+                    )
+                    break
+                except Exception as exc:
+                    completed_indexes.add(task.raster_index)
+                    task.candidate_path.unlink(missing_ok=True)
+                    yield task, None, exc
+                else:
+                    completed_indexes.add(task.raster_index)
+                    task.candidate_path.unlink(missing_ok=True)
+                    yield task, result, None
+    except BrokenProcessPool as exc:
+        pool_broken = True
+        logger.warning(
+            "Step11 AEF process pool broke; retrying unfinished raster tasks "
+            "serially: %s",
+            exc,
+        )
+
+    if pool_broken:
+        fallback_tasks = [
+            task
             for task in tasks
-        }
-        for future in as_completed(futures):
-            task = futures[future]
-            try:
-                result = future.result()
-                yield task, result, None
-            except Exception as exc:
-                yield task, None, exc
-            finally:
-                task.candidate_path.unlink(missing_ok=True)
+            if task.raster_index not in completed_indexes and task.candidate_path.exists()
+        ]
+        yield from run_raster_extraction_tasks_serial(fallback_tasks)
 ```
 
-Also add this import near the top because the return type uses `Iterator`:
+Also add these imports near the top:
 
 ```python
 from collections.abc import Iterator
+from concurrent.futures import ProcessPoolExecutor, as_completed
+from concurrent.futures.process import BrokenProcessPool
+import multiprocessing
 ```
 
 - [ ] **Step 5: Verify execution tests pass**
@@ -718,10 +963,12 @@ Run:
 ```bash
 conda run -n mapping2 pytest \
   tests/test_step11_extract_from_AEF.py::test_run_raster_extraction_tasks_serial_cleans_candidates_and_reports_errors \
-  tests/test_step11_extract_from_AEF.py::test_run_raster_extraction_tasks_uses_process_pool_and_cleans_candidates -q
+  tests/test_step11_extract_from_AEF.py::test_run_raster_extraction_tasks_uses_process_pool_and_cleans_candidates \
+  tests/test_step11_extract_from_AEF.py::test_run_raster_extraction_tasks_retries_unfinished_after_broken_pool \
+  tests/test_step11_extract_from_AEF.py::test_run_raster_extraction_tasks_real_spawn_pool_reads_small_rasters -q
 ```
 
-Expected: both tests pass.
+Expected: all selected tests pass.
 
 - [ ] **Step 6: Run ruff**
 
@@ -844,20 +1091,43 @@ Keep the fake `extract_raster_points()` raising for the bad raster, but compare 
         return pd.DataFrame([build_row("id-1", band_value=5)], columns=step11.OUTPUT_COLUMNS)
 ```
 
-- [ ] **Step 4: Run updated/new process-year tests and verify at least one fails**
+- [ ] **Step 4: Preserve finalize-failure test intent**
+
+In `test_process_year_keeps_tmp_dir_on_unexpected_failure()`, add serial fallback
+and prefilter monkeypatches before calling `process_year()`:
+
+```python
+    monkeypatch.setattr(step11, "MAX_RASTER_WORKERS", 1)
+    monkeypatch.setattr(
+        step11,
+        "prefilter_raster_candidates",
+        lambda path, points: points.copy(),
+    )
+```
+
+After the existing `with pytest.raises(...)` block, strengthen the assertion so
+the test proves the part was written before `finalize_year()` failed:
+
+```python
+    assert (output_dir / "_tmp_2024").is_dir()
+    assert (output_dir / "_tmp_2024" / "part_000000.parquet").is_file()
+```
+
+- [ ] **Step 5: Run updated/new process-year tests and verify at least one fails**
 
 Run:
 ```bash
 conda run -n mapping2 pytest \
   tests/test_step11_extract_from_AEF.py::test_process_year_writes_parts_from_temporary_vrts_finalizes_and_removes_tmp \
   tests/test_step11_extract_from_AEF.py::test_process_year_skips_raster_without_prefilter_candidates \
-  tests/test_step11_extract_from_AEF.py::test_process_year_warns_and_skips_bad_raster_but_continues -q
+  tests/test_step11_extract_from_AEF.py::test_process_year_warns_and_skips_bad_raster_but_continues \
+  tests/test_step11_extract_from_AEF.py::test_process_year_keeps_tmp_dir_on_unexpected_failure -q
 ```
 
 Expected:
 - At least the new no-candidate test fails because `process_year()` does not use prepared tasks yet.
 
-- [ ] **Step 5: Refactor `process_year()`**
+- [ ] **Step 6: Refactor `process_year()`**
 
 Replace the raster loop inside `process_year()` with this structure:
 
@@ -936,19 +1206,20 @@ Replace the raster loop inside `process_year()` with this structure:
 
 Leave the `finalize_result = finalize_year(...)` block unchanged.
 
-- [ ] **Step 6: Verify process-year tests pass**
+- [ ] **Step 7: Verify process-year tests pass**
 
 Run:
 ```bash
 conda run -n mapping2 pytest \
   tests/test_step11_extract_from_AEF.py::test_process_year_writes_parts_from_temporary_vrts_finalizes_and_removes_tmp \
   tests/test_step11_extract_from_AEF.py::test_process_year_skips_raster_without_prefilter_candidates \
-  tests/test_step11_extract_from_AEF.py::test_process_year_warns_and_skips_bad_raster_but_continues -q
+  tests/test_step11_extract_from_AEF.py::test_process_year_warns_and_skips_bad_raster_but_continues \
+  tests/test_step11_extract_from_AEF.py::test_process_year_keeps_tmp_dir_on_unexpected_failure -q
 ```
 
 Expected: all selected tests pass.
 
-- [ ] **Step 7: Run full Step11 test file**
+- [ ] **Step 8: Run full Step11 test file**
 
 Run:
 ```bash
@@ -957,7 +1228,7 @@ conda run -n mapping2 pytest tests/test_step11_extract_from_AEF.py -q
 
 Expected: all Step11 tests pass.
 
-- [ ] **Step 8: Commit task 5**
+- [ ] **Step 9: Commit task 5**
 
 Stage only this task's hunks:
 ```bash
@@ -1035,7 +1306,7 @@ Review changed Python files using the Python skill checklist:
 - no hidden configurable constants were added inside functions;
 - no CLI args were added;
 - comments explain only non-obvious process and logging boundaries;
-- tests cover serial fallback and process-pool coordination without requiring real child processes.
+- tests cover serial fallback, fake process-pool coordination, BrokenProcessPool fallback, and one real spawn-process small-raster extraction.
 
 If code changes during this review, rerun Steps 1-3.
 

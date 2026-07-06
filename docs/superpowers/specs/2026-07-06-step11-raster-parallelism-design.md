@@ -11,6 +11,7 @@ The accepted design favors stable and simple behavior:
 - default raster concurrency is `MAX_RASTER_WORKERS = 2`;
 - each child process handles one raster task and then exits;
 - each raster task writes its own part parquet immediately;
+- the process pool uses an explicit `spawn` multiprocessing context;
 - candidate points are passed to workers through temporary parquet files, not
   through pickled pandas DataFrames;
 - part file names are based on the original sorted raster index, so merge order
@@ -28,6 +29,10 @@ a minimum-window read. The remaining bottleneck is that rasters are still handle
 one at a time. Local 2024 data currently includes 12 AEF VRTs, and individual
 TIFF files are roughly 3.4-3.6 GB, so memory release and deterministic behavior
 matter more than maximizing worker count.
+
+Because rasterio/GDAL are involved, the process pool must use `spawn` explicitly
+rather than relying on the platform default start method. This prevents worker
+processes from inheriting main-process GDAL state or file logging handlers.
 
 ## Requirements
 
@@ -58,10 +63,10 @@ internal raster loop will become a three-stage flow.
 2. **Task preparation**
    - Iterate over `find_year_rasters(year)` in sorted order.
    - For each raster, call `write_local_source_vrt()` in the main process.
-   - Open the temporary local-source VRT in the main process only for lightweight
-     validation and WGS84 bbox candidate filtering. Lightweight validation means
-     checking the expected 64-band count, CRS presence, valid raster geometry,
-     and transformable WGS84 bounds before a worker is started.
+   - Open the temporary local-source VRT in the main process only for shared
+     raster metadata validation and WGS84 bbox candidate filtering. Shared
+     validation means checking the expected 64-band count, CRS presence, valid
+     raster geometry, and transformable WGS84 bounds before a worker is started.
    - If the raster has no candidate points, count it as skipped and do not submit
      a worker task.
    - If the raster has candidates, write them to
@@ -71,7 +76,8 @@ internal raster loop will become a three-stage flow.
 
 3. **Task execution and finalization**
    - Execute prepared tasks with `ProcessPoolExecutor`.
-   - Use `max_workers=MAX_RASTER_WORKERS` and `max_tasks_per_child=1`.
+   - Use `max_workers=MAX_RASTER_WORKERS`, `max_tasks_per_child=1`, and
+     `mp_context=multiprocessing.get_context("spawn")`.
    - Each worker reads one candidate parquet, calls the existing
      `extract_raster_points()`, writes its fixed part parquet if non-empty, and
      returns a small status object.
@@ -112,10 +118,21 @@ The worker must not:
 - decide logging policy for the yearly process.
 
 Worker-side warnings emitted by `extract_raster_points()` may still appear on
-stderr because module-level logging is configured at import time. They should
-not be assumed to reach `LOG_FILE`, because `configure_file_logging()` is only
-called by `main()` in the main process. The main process remains responsible for
-the authoritative per-raster success, empty-result, and failure log messages.
+stderr because module-level logging is configured at import time. With the
+explicit `spawn` context, they should not inherit the main process `LOG_FILE`
+handler, because `configure_file_logging()` is only called by `main()` in the
+main process. The main process remains responsible for the authoritative
+per-raster success, empty-result, and failure log messages.
+
+## Shared Raster Validation
+
+Add one helper for raster metadata validation and WGS84 bounds calculation, and
+use it in both main-process candidate prefiltering and worker extraction. This
+avoids duplicating the 64-band, CRS, geometry, and bounds checks in two places.
+
+The helper should return a WGS84 bbox when the raster is usable and `None` when
+the raster should be skipped. It should log the same warnings as the current
+`extract_raster_points()` checks.
 
 ## Deterministic Ordering
 
@@ -148,6 +165,10 @@ Raster-level failures remain isolated:
 - Worker failure while reading candidates, extracting, or writing the part logs a
   warning in the main process, increments `skipped_rasters`, and does not stop
   other raster tasks.
+- If a native crash or OOM-killed worker breaks the process pool, already
+  successful task outputs remain valid. Any unfinished task whose candidate
+  parquet still exists is retried once through the serial task runner; only
+  tasks that also fail during this fallback are counted as skipped.
 - A worker that extracts zero valid rows does not write a part and is counted as
   skipped, matching the current "No Step11 AEF rows extracted" behavior.
 - `finalize_year()` failures still propagate and leave the temp directory in
@@ -176,6 +197,11 @@ changes. It should mention:
 
 No CLI arguments should be added.
 
+`MAX_RASTER_WORKERS = 2` may read up to two large raster windows concurrently.
+For current AEF tiles, a worst-case window can approach the size of the whole
+3.4-3.6 GB TIFF. Increasing worker count can therefore multiply peak memory and
+disk I/O pressure and should be done deliberately.
+
 ## Testing
 
 Update `tests/test_step11_extract_from_AEF.py` with focused tests for the new
@@ -189,6 +215,11 @@ coordination behavior:
 - successful tasks write fixed part files and final output order is stable;
 - worker failures do not stop other rasters and candidate parquet files are
   cleaned up;
+- one integration test uses the real `ProcessPoolExecutor` with `spawn` and
+  small on-disk rasters to verify dataclass pickling, child-process execution,
+  and rasterio/GDAL reads in workers;
+- process-pool breakage falls back to serial execution for unfinished candidate
+  tasks;
 - `MAX_RASTER_WORKERS <= 1` uses the serial fallback path with the same task
   boundary.
 
