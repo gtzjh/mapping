@@ -4,9 +4,11 @@
 核心流程：
   1. 按 YEARS 遍历需要处理的年份。
   2. 检查 Step4 年度样点和 AEF 年度 TIFF 栅格；缺失时记录 warning 并跳过。
-  3. 从 Step4 清洗结果读取年度样点，按栅格顺序抽取 AEF 值到临时 part parquet。
+  3. 从 Step4 清洗结果读取年度样点；每张 AEF 栅格先把 bounds 反算到 WGS84，经纬度粗筛候选点，再重投影候选点并抽值到临时 part parquet。
   4. 合并年度临时 part，移除全波段缺失行，按 id 保留首条记录，写出年度结果。
 参考文档：
+  docs/superpowers/specs/2026-07-05-step11-aef-extraction-design.md；
+  docs/superpowers/specs/2026-07-06-step11-aef-bounds-prefilter-and-logging-design.md；
   AEF 年度栅格目录：/mnt/d/AEF/v1/annual。
 输入目录与命名：
   sync/step4_clean/global_<year>.parquet；
@@ -19,7 +21,9 @@
 重要说明：
   1. 年度结果按 OUTPUT_COLUMNS 固定字段顺序写出；无 part 时写出显式字段类型的空 parquet。
   2. 栅格抽取只读取点所在像素，不做插值；AEF_NODATA 写为缺失。
-  3. 日志同时输出到 stderr 和 LOG_FILE；直接运行脚本不接收 CLI 参数。
+  3. 栅格抽取先用 WGS84 bbox 粗筛候选点，再用栅格 CRS bounds 和像元行列号做最终判断，避免全球点直接进入分区投影。
+  4. 日志同时输出到 stderr 和 LOG_FILE；直接调用 process_year() 时也会初始化文件日志并及时 flush。
+  5. 直接运行脚本不接收 CLI 参数。
 """
 
 from __future__ import annotations
@@ -35,6 +39,7 @@ import pyarrow.parquet as pq
 import rasterio
 from rasterio.errors import RasterioIOError
 from rasterio.warp import transform as transform_coordinates
+from rasterio.warp import transform_bounds
 
 # 项目根目录；用于拼接默认输入输出路径。
 PROJECT_ROOT = Path(__file__).resolve().parents[1]
@@ -60,6 +65,8 @@ OUTPUT_COLUMNS = POINT_COLUMNS + BAND_COLUMNS
 
 # AEF 栅格中的 nodata 值。
 AEF_NODATA = -128
+# WGS84 bbox 粗筛缓冲（度）；最终是否入栅格仍由栅格 CRS 判断。
+RASTER_WGS84_BOUNDS_BUFFER = 1e-9
 
 LOG_FORMAT = "%(asctime)s - %(levelname)s - %(message)s"
 LOG_DATE_FORMAT = "%Y-%m-%d %H:%M:%S"
@@ -81,6 +88,14 @@ class YearProcessResult:
     final_rows: int
 
 
+class FlushingFileHandler(logging.FileHandler):
+    """File handler that flushes each Step11 log record promptly."""
+
+    def emit(self, record: logging.LogRecord) -> None:
+        super().emit(record)
+        self.flush()
+
+
 def setup_logging(logger: logging.Logger = LOGGER) -> None:
     """配置 Step11 日志，确保重复调用不会叠加 handler。"""
     for handler in list(logger.handlers):
@@ -96,12 +111,26 @@ def setup_logging(logger: logging.Logger = LOGGER) -> None:
     stream_handler.setLevel(logging.INFO)
     stream_handler.setFormatter(formatter)
 
-    file_handler = logging.FileHandler(LOG_FILE, encoding="utf-8")
+    file_handler = FlushingFileHandler(LOG_FILE, encoding="utf-8")
     file_handler.setLevel(logging.INFO)
     file_handler.setFormatter(formatter)
 
     logger.addHandler(stream_handler)
     logger.addHandler(file_handler)
+
+
+def ensure_logging_configured(logger: logging.Logger = LOGGER) -> None:
+    """Ensure Step11 logging is available for direct function calls."""
+    has_step11_file_handler = any(
+        isinstance(handler, FlushingFileHandler) and Path(handler.baseFilename).resolve() == LOG_FILE.resolve()
+        for handler in logger.handlers
+    )
+    has_stream_handler = any(
+        isinstance(handler, logging.StreamHandler) and not isinstance(handler, logging.FileHandler)
+        for handler in logger.handlers
+    )
+    if not has_step11_file_handler or not has_stream_handler:
+        setup_logging(logger)
 
 
 def year_input_path(year: int) -> Path:
@@ -175,6 +204,81 @@ def empty_extraction_frame() -> pd.DataFrame:
     return empty_output_frame()
 
 
+def wgs84_candidate_mask(
+    points: pd.DataFrame,
+    lon_min: float,
+    lat_min: float,
+    lon_max: float,
+    lat_max: float,
+    buffer: float = RASTER_WGS84_BOUNDS_BUFFER,
+) -> pd.Series:
+    """Return a coarse WGS84 mask, including antimeridian-crossing bounds."""
+    lon_min -= buffer
+    lon_max += buffer
+    lat_min -= buffer
+    lat_max += buffer
+
+    latitudes = points[LAT_COLUMN]
+    longitudes = points[LON_COLUMN]
+    lat_mask = (latitudes >= lat_min) & (latitudes <= lat_max)
+
+    if lon_max - lon_min >= 360:
+        return lat_mask
+
+    if lon_min < -180 or lon_max > 180:
+        lon_min = ((lon_min + 180) % 360) - 180
+        lon_max = ((lon_max + 180) % 360) - 180
+
+    if lon_min <= lon_max:
+        lon_mask = (longitudes >= lon_min) & (longitudes <= lon_max)
+    else:
+        lon_mask = (longitudes >= lon_min) | (longitudes <= lon_max)
+    return lat_mask & lon_mask
+
+
+def raster_wgs84_bounds(dataset: rasterio.io.DatasetReader) -> tuple[float, float, float, float]:
+    """Return raster bounds as a WGS84 bbox: lon_min, lat_min, lon_max, lat_max."""
+    bounds = dataset.bounds
+    x_min = min(bounds.left, bounds.right)
+    x_max = max(bounds.left, bounds.right)
+    y_min = min(bounds.bottom, bounds.top)
+    y_max = max(bounds.bottom, bounds.top)
+    return transform_bounds(
+        dataset.crs,
+        "EPSG:4326",
+        x_min,
+        y_min,
+        x_max,
+        y_max,
+        densify_pts=21,
+    )
+
+
+def raster_geometry_is_valid(dataset: rasterio.io.DatasetReader) -> bool:
+    """检查栅格几何元数据是否足以进行点位像元抽取。"""
+    bounds = dataset.bounds
+    bounds_values = (bounds.left, bounds.right, bounds.bottom, bounds.top)
+    if not all(np.isfinite(value) for value in bounds_values):
+        LOGGER.warning("Skipping %s: raster bounds contain non-finite values", dataset.name)
+        return False
+
+    x_min = min(bounds.left, bounds.right)
+    x_max = max(bounds.left, bounds.right)
+    y_min = min(bounds.bottom, bounds.top)
+    y_max = max(bounds.bottom, bounds.top)
+    if x_min >= x_max or y_min >= y_max:
+        LOGGER.warning("Skipping %s: raster bounds are invalid: %s", dataset.name, bounds)
+        return False
+
+    transform = dataset.transform
+    determinant = (transform.a * transform.e) - (transform.b * transform.d)
+    if not np.isfinite(determinant) or determinant == 0:
+        LOGGER.warning("Skipping %s: raster transform is invalid: %s", dataset.name, transform)
+        return False
+
+    return True
+
+
 def extract_raster_points(raster_path: Path, points: pd.DataFrame) -> pd.DataFrame:
     """按样点从单个 AEF 栅格抽取波段值。"""
     try:
@@ -191,26 +295,39 @@ def extract_raster_points(raster_path: Path, points: pd.DataFrame) -> pd.DataFra
                 LOGGER.warning("Skipping %s: raster CRS is missing", raster_path)
                 return empty_extraction_frame()
 
+            if not raster_geometry_is_valid(dataset):
+                return empty_extraction_frame()
+
+            lon_min, lat_min, lon_max, lat_max = raster_wgs84_bounds(dataset)
+            candidate_mask = wgs84_candidate_mask(points, lon_min, lat_min, lon_max, lat_max)
+            if not candidate_mask.any():
+                return empty_extraction_frame()
+
+            candidate_points = points.loc[candidate_mask].reset_index(drop=True)
             xs, ys = transform_coordinates(
                 "EPSG:4326",
                 dataset.crs,
-                points[LON_COLUMN].to_numpy(),
-                points[LAT_COLUMN].to_numpy(),
+                candidate_points[LON_COLUMN].to_numpy(),
+                candidate_points[LAT_COLUMN].to_numpy(),
             )
             xs_array = np.asarray(xs)
             ys_array = np.asarray(ys)
             bounds = dataset.bounds
+            x_min = min(bounds.left, bounds.right)
+            x_max = max(bounds.left, bounds.right)
+            y_min = min(bounds.bottom, bounds.top)
+            y_max = max(bounds.bottom, bounds.top)
             in_bounds = (
-                (xs_array >= bounds.left)
-                & (xs_array < bounds.right)
-                & (ys_array > bounds.bottom)
-                & (ys_array <= bounds.top)
+                (xs_array >= x_min)
+                & (xs_array <= x_max)
+                & (ys_array >= y_min)
+                & (ys_array <= y_max)
             )
 
             if not in_bounds.any():
                 return empty_extraction_frame()
 
-            candidate_points = points.loc[in_bounds].reset_index(drop=True)
+            candidate_points = candidate_points.loc[in_bounds].reset_index(drop=True)
             candidate_xs = xs_array[in_bounds]
             candidate_ys = ys_array[in_bounds]
             rows, cols = rasterio.transform.rowcol(
@@ -286,6 +403,11 @@ def finalize_year(tmp_dir: Path, year: int, output_path: Path) -> YearFinalizeRe
 
 def process_year(year: int) -> YearProcessResult:
     """处理单个年份：查找栅格、写出 part，并合并为年度结果。"""
+    ensure_logging_configured()
+    tmp_dir = year_tmp_dir(year)
+    if tmp_dir.exists():
+        shutil.rmtree(tmp_dir)
+
     input_path = year_input_path(year)
     if not input_path.is_file():
         LOGGER.warning("Missing Step4 input for year=%s at %s; skipping", year, input_path)
@@ -308,9 +430,6 @@ def process_year(year: int) -> YearProcessResult:
             final_rows=0,
         )
 
-    tmp_dir = year_tmp_dir(year)
-    if tmp_dir.exists():
-        shutil.rmtree(tmp_dir)
     tmp_dir.mkdir(parents=True)
 
     points = read_year_points(year)

@@ -1,5 +1,7 @@
 from __future__ import annotations
 
+from collections.abc import Iterator
+from contextlib import contextmanager
 import logging
 from pathlib import Path
 import sys
@@ -8,6 +10,7 @@ import numpy as np
 import pandas as pd
 import pytest
 import rasterio
+from affine import Affine
 from rasterio.transform import from_origin
 
 
@@ -16,6 +19,21 @@ if str(PROJECT_ROOT) not in sys.path:
     sys.path.insert(0, str(PROJECT_ROOT))
 
 from datapreparation import step11_extract_from_AEF as step11  # noqa: E402
+
+
+@contextmanager
+def capture_step11_logs(caplog: pytest.LogCaptureFixture) -> Iterator[None]:
+    old_propagate = step11.LOGGER.propagate
+    for handler in list(step11.LOGGER.handlers):
+        handler.close()
+        step11.LOGGER.removeHandler(handler)
+    step11.LOGGER.addHandler(caplog.handler)
+    step11.LOGGER.propagate = False
+    try:
+        yield
+    finally:
+        step11.LOGGER.removeHandler(caplog.handler)
+        step11.LOGGER.propagate = old_propagate
 
 
 def build_row(
@@ -103,6 +121,7 @@ def test_setup_logging_creates_log_parent_and_two_handlers(
         assert len(logger.handlers) == 2
         assert logger.level == logging.INFO
         assert logger.propagate is False
+        assert sum(isinstance(handler, step11.FlushingFileHandler) for handler in logger.handlers) == 1
         assert sum(isinstance(handler, logging.FileHandler) for handler in logger.handlers) == 1
         assert (
             sum(
@@ -242,14 +261,19 @@ def test_read_year_points_reports_missing_required_columns(
 def test_process_year_warns_and_skips_missing_step4(
     monkeypatch: pytest.MonkeyPatch,
     tmp_path,
-    caplog: pytest.LogCaptureFixture,
 ) -> None:
+    output_dir = tmp_path / "step11"
+    log_file = tmp_path / "logs" / "step11_extract_from_AEF.log"
+    stale_tmp_dir = output_dir / "_tmp_2024"
+    stale_tmp_dir.mkdir(parents=True)
+    (stale_tmp_dir / "part_000000.parquet").touch()
+
     monkeypatch.setattr(step11, "INPUT_DIR", tmp_path / "step4")
     monkeypatch.setattr(step11, "AEF_DIR", tmp_path / "AEF")
-    monkeypatch.setattr(step11, "OUTPUT_DIR", tmp_path / "step11")
+    monkeypatch.setattr(step11, "OUTPUT_DIR", output_dir)
+    monkeypatch.setattr(step11, "LOG_FILE", log_file)
 
-    with caplog.at_level(logging.WARNING, logger=step11.LOGGER.name):
-        result = step11.process_year(2024)
+    result = step11.process_year(2024)
 
     assert result == step11.YearProcessResult(
         skipped=True,
@@ -258,15 +282,42 @@ def test_process_year_warns_and_skips_missing_step4(
         part_rows=0,
         final_rows=0,
     )
-    assert "Missing Step4 input" in caplog.text
+    assert "Missing Step4 input" in log_file.read_text(encoding="utf-8")
+    assert not stale_tmp_dir.exists()
+
+
+def test_process_year_direct_call_configures_file_logging(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path,
+) -> None:
+    input_dir = tmp_path / "step4"
+    output_dir = tmp_path / "step11"
+    log_file = tmp_path / "logs" / "step11_extract_from_AEF.log"
+
+    monkeypatch.setattr(step11, "INPUT_DIR", input_dir)
+    monkeypatch.setattr(step11, "AEF_DIR", tmp_path / "AEF")
+    monkeypatch.setattr(step11, "OUTPUT_DIR", output_dir)
+    monkeypatch.setattr(step11, "LOG_FILE", log_file)
+
+    for handler in list(step11.LOGGER.handlers):
+        handler.close()
+        step11.LOGGER.removeHandler(handler)
+    step11.LOGGER.addHandler(logging.NullHandler())
+    step11.LOGGER.propagate = False
+
+    result = step11.process_year(2024)
+
+    assert result.skipped is True
+    assert log_file.is_file()
+    assert "Missing Step4 input" in log_file.read_text(encoding="utf-8")
 
 
 def test_process_year_warns_and_skips_missing_rasters(
     monkeypatch: pytest.MonkeyPatch,
     tmp_path,
-    caplog: pytest.LogCaptureFixture,
 ) -> None:
     input_dir = tmp_path / "step4"
+    log_file = tmp_path / "logs" / "step11_extract_from_AEF.log"
     input_dir.mkdir()
     pd.DataFrame([build_point_row("id-1")], columns=step11.POINT_COLUMNS).to_parquet(
         input_dir / "global_2024.parquet",
@@ -274,9 +325,9 @@ def test_process_year_warns_and_skips_missing_rasters(
     monkeypatch.setattr(step11, "INPUT_DIR", input_dir)
     monkeypatch.setattr(step11, "AEF_DIR", tmp_path / "AEF")
     monkeypatch.setattr(step11, "OUTPUT_DIR", tmp_path / "step11")
+    monkeypatch.setattr(step11, "LOG_FILE", log_file)
 
-    with caplog.at_level(logging.WARNING, logger=step11.LOGGER.name):
-        result = step11.process_year(2024)
+    result = step11.process_year(2024)
 
     assert result == step11.YearProcessResult(
         skipped=True,
@@ -285,7 +336,7 @@ def test_process_year_warns_and_skips_missing_rasters(
         part_rows=0,
         final_rows=0,
     )
-    assert "No AEF TIFF files found" in caplog.text
+    assert "No AEF TIFF files found" in log_file.read_text(encoding="utf-8")
 
 
 def test_process_year_writes_parts_finalizes_and_removes_tmp(
@@ -370,7 +421,81 @@ def test_process_year_keeps_tmp_dir_on_unexpected_failure(
     assert (output_dir / "_tmp_2024").is_dir()
 
 
-def write_test_raster(path: Path, data: np.ndarray, nodata: int = -128) -> None:
+def test_wgs84_candidate_mask_uses_normal_longitude_bounds() -> None:
+    points = pd.DataFrame(
+        [
+            build_point_row("west", lat=0.0, lon=-2.0),
+            build_point_row("inside", lat=0.0, lon=1.0),
+            build_point_row("east", lat=0.0, lon=4.0),
+            build_point_row("north", lat=3.0, lon=1.0),
+        ],
+        columns=step11.POINT_COLUMNS,
+    )
+
+    mask = step11.wgs84_candidate_mask(
+        points,
+        lon_min=0.0,
+        lat_min=-1.0,
+        lon_max=2.0,
+        lat_max=1.0,
+        buffer=0.0,
+    )
+
+    assert points.loc[mask, step11.ID_COLUMN].tolist() == ["inside"]
+
+
+def test_wgs84_candidate_mask_handles_antimeridian_bounds() -> None:
+    points = pd.DataFrame(
+        [
+            build_point_row("west-edge", lat=0.0, lon=-179.5),
+            build_point_row("east-edge", lat=0.0, lon=179.5),
+            build_point_row("middle", lat=0.0, lon=0.0),
+            build_point_row("north", lat=5.0, lon=179.5),
+        ],
+        columns=step11.POINT_COLUMNS,
+    )
+
+    mask = step11.wgs84_candidate_mask(
+        points,
+        lon_min=179.0,
+        lat_min=-1.0,
+        lon_max=-179.0,
+        lat_max=1.0,
+        buffer=0.0,
+    )
+
+    assert points.loc[mask, step11.ID_COLUMN].tolist() == ["west-edge", "east-edge"]
+
+
+def test_wgs84_candidate_mask_wraps_unbounded_antimeridian_bounds() -> None:
+    points = pd.DataFrame(
+        [
+            build_point_row("west-edge", lat=0.0, lon=-179.5),
+            build_point_row("east-edge", lat=0.0, lon=179.5),
+            build_point_row("middle", lat=0.0, lon=0.0),
+        ],
+        columns=step11.POINT_COLUMNS,
+    )
+
+    mask = step11.wgs84_candidate_mask(
+        points,
+        lon_min=179.0,
+        lat_min=-1.0,
+        lon_max=181.0,
+        lat_max=1.0,
+        buffer=0.0,
+    )
+
+    assert points.loc[mask, step11.ID_COLUMN].tolist() == ["west-edge", "east-edge"]
+
+
+def write_test_raster(
+    path: Path,
+    data: np.ndarray,
+    nodata: int = -128,
+    transform: Affine | None = None,
+    crs: str = "EPSG:4326",
+) -> None:
     with rasterio.open(
         path,
         "w",
@@ -379,8 +504,8 @@ def write_test_raster(path: Path, data: np.ndarray, nodata: int = -128) -> None:
         width=data.shape[2],
         count=data.shape[0],
         dtype="int16",
-        crs="EPSG:4326",
-        transform=from_origin(0.0, 2.0, 1.0, 1.0),
+        crs=crs,
+        transform=transform if transform is not None else from_origin(0.0, 2.0, 1.0, 1.0),
         nodata=nodata,
     ) as dataset:
         dataset.write(data)
@@ -411,6 +536,79 @@ def test_extract_raster_points_reads_pixel_values_and_converts_nodata(tmp_path) 
     assert result.loc[0, "A63"] == 63
 
 
+def test_extract_raster_points_keeps_top_boundary_for_pixel_validation(tmp_path) -> None:
+    raster_path = tmp_path / "top_boundary.tiff"
+    data = np.zeros((64, 2, 2), dtype=np.int16)
+    for band_index in range(64):
+        data[band_index, :, :] = band_index
+    data[5, 0, 0] = 55
+    write_test_raster(raster_path, data)
+    points = pd.DataFrame(
+        [
+            build_point_row("top-left", lat=2.0, lon=0.5),
+            build_point_row("right-edge", lat=1.5, lon=2.0),
+            build_point_row("bottom-edge", lat=0.0, lon=0.5),
+        ],
+        columns=step11.POINT_COLUMNS,
+    )
+
+    result = step11.extract_raster_points(raster_path, points)
+
+    assert result[step11.ID_COLUMN].tolist() == ["top-left"]
+    assert result.loc[0, "A05"] == 55
+
+
+def test_extract_raster_points_handles_positive_y_pixel_size(tmp_path) -> None:
+    raster_path = tmp_path / "positive_y.tiff"
+    data = np.zeros((64, 2, 2), dtype=np.int16)
+    for band_index in range(64):
+        data[band_index, :, :] = band_index
+    data[7, 0, 0] = 77
+    write_test_raster(
+        raster_path,
+        data,
+        transform=Affine.translation(10.0, 20.0) * Affine.scale(0.1, 0.1),
+    )
+    points = pd.DataFrame(
+        [
+            build_point_row("inside", lat=20.05, lon=10.05),
+            build_point_row("outside", lat=9.0, lon=9.0),
+        ],
+        columns=step11.POINT_COLUMNS,
+    )
+
+    result = step11.extract_raster_points(raster_path, points)
+
+    assert result[step11.ID_COLUMN].tolist() == ["inside"]
+    assert result.loc[0, "A07"] == 77
+
+
+def test_extract_raster_points_prefilters_before_projected_reprojection(tmp_path) -> None:
+    raster_path = tmp_path / "utm30n.tiff"
+    data = np.zeros((64, 2, 2), dtype=np.int16)
+    for band_index in range(64):
+        data[band_index, :, :] = band_index
+    data[3, 0, 0] = 33
+    write_test_raster(
+        raster_path,
+        data,
+        transform=Affine.translation(500000.0, 4259840.0) * Affine.scale(10.0, 10.0),
+        crs="EPSG:32630",
+    )
+    points = pd.DataFrame(
+        [
+            build_point_row("inside", lat=38.486947, lon=-2.999943),
+            build_point_row("outside-domain", lat=-55.0, lon=150.0),
+        ],
+        columns=step11.POINT_COLUMNS,
+    )
+
+    result = step11.extract_raster_points(raster_path, points)
+
+    assert result[step11.ID_COLUMN].tolist() == ["inside"]
+    assert result.loc[0, "A03"] == 33
+
+
 def test_extract_raster_points_drops_all_nodata_rows(tmp_path) -> None:
     raster_path = tmp_path / "nodata.tiff"
     data = np.full((64, 2, 2), step11.AEF_NODATA, dtype=np.int16)
@@ -438,7 +636,7 @@ def test_extract_raster_points_warns_and_returns_empty_for_bad_band_count(
         columns=step11.POINT_COLUMNS,
     )
 
-    with caplog.at_level(logging.WARNING, logger=step11.LOGGER.name):
+    with capture_step11_logs(caplog), caplog.at_level(logging.WARNING, logger=step11.LOGGER.name):
         result = step11.extract_raster_points(raster_path, points)
 
     assert result.empty
@@ -449,11 +647,11 @@ def test_extract_raster_points_warns_and_returns_empty_for_bad_band_count(
 def test_process_year_warns_and_skips_bad_raster_but_continues(
     monkeypatch: pytest.MonkeyPatch,
     tmp_path,
-    caplog: pytest.LogCaptureFixture,
 ) -> None:
     input_dir = tmp_path / "step4"
     aef_dir = tmp_path / "AEF"
     output_dir = tmp_path / "step11"
+    log_file = tmp_path / "logs" / "step11_extract_from_AEF.log"
     input_dir.mkdir()
     year_aef_dir = aef_dir / "2024"
     year_aef_dir.mkdir(parents=True)
@@ -467,6 +665,7 @@ def test_process_year_warns_and_skips_bad_raster_but_continues(
     monkeypatch.setattr(step11, "INPUT_DIR", input_dir)
     monkeypatch.setattr(step11, "AEF_DIR", aef_dir)
     monkeypatch.setattr(step11, "OUTPUT_DIR", output_dir)
+    monkeypatch.setattr(step11, "LOG_FILE", log_file)
 
     def fake_extract_raster_points(raster_path: Path, points: pd.DataFrame) -> pd.DataFrame:
         if raster_path == bad_raster:
@@ -475,8 +674,7 @@ def test_process_year_warns_and_skips_bad_raster_but_continues(
 
     monkeypatch.setattr(step11, "extract_raster_points", fake_extract_raster_points)
 
-    with caplog.at_level(logging.WARNING, logger=step11.LOGGER.name):
-        result = step11.process_year(2024)
+    result = step11.process_year(2024)
 
     output = pd.read_parquet(output_dir / "global_2024.parquet")
     assert result == step11.YearProcessResult(
@@ -487,4 +685,4 @@ def test_process_year_warns_and_skips_bad_raster_but_continues(
         final_rows=1,
     )
     assert output.loc[0, "A00"] == 5
-    assert "Skipping raster after extraction error" in caplog.text
+    assert "Skipping raster after extraction error" in log_file.read_text(encoding="utf-8")
