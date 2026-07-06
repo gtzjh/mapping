@@ -2,10 +2,10 @@
 用途：
   从 AEF 年度 VRT 栅格中为年度样点抽取 64 个 AEF 波段特征。
 核心流程：
-  1. 按 YEARS 逐年处理；每个年份内按 MAX_RASTER_WORKERS 并行处理多个 AEF VRT 栅格。
+  1. 按 YEARS 逐年处理；当前 process_year() 逐个处理 AEF VRT 栅格，模块已提供后续并行所需的任务准备 helper。
   2. 清理年度临时目录，并检查年度样点和 AEF 年度 VRT；缺失时记录 warning 并跳过该年份。
-  3. 读取年度样点；每张 AEF VRT 改写为指向同目录本地 TIFF 的临时 VRT，再用栅格 WGS84 bbox 粗筛候选点并写入临时 candidate parquet。
-  4. 子进程读取单个栅格的 candidate parquet，将候选点重投影到栅格 CRS，按 bounds 和像元行列号再次过滤后，以最小包围窗口批量读取 raw AEF 波段值；任一波段为 AEF_NODATA 的像素整行移除，写入对应 part parquet 后退出。
+  3. 读取年度样点；每张 AEF VRT 改写为指向同目录本地 TIFF 的临时 VRT，再抽取候选点并写入 part parquet。
+  4. 栅格抽取会用 WGS84 bbox 粗筛候选点，将候选点重投影到栅格 CRS，按 bounds 和像元行列号再次过滤后，以最小包围窗口批量读取 raw AEF 波段值；任一波段为 AEF_NODATA 的像素整行移除。
   5. 合并年度 part，移除防御性空波段行，按 id 保留首条记录，将 AEF 波段反量化并 L2 归一化后写出年度结果并删除临时目录。
 参考文档：
   AEF README：https://source.coop/tge-labs/aef/README.md；
@@ -23,9 +23,10 @@
   1. 年度结果按 OUTPUT_COLUMNS 固定字段顺序写出；没有有效 part 时写出显式字段类型的空 parquet。
   2. 栅格必须包含 64 个波段、CRS 和有效几何元数据；不满足条件或抽取失败的栅格会记录 warning 并返回空结果。
   3. 栅格抽取通过最小包围窗口一次读入覆盖区域，再按像元行列号索引点值，不做插值；任一 AEF_NODATA 会使整行 AEF 记录被移除，不输出部分缺失的 embedding。
-  4. 临时 part 保存完整 raw AEF 整数值；最终年度 parquet 只保存反量化且 L2 归一化后的浮点 AEF 值。
-  5. 反量化后无法得到有限正 L2 范数的记录会在最终合并阶段被移除并记录 warning。
-  6. 模块导入时配置 stderr 日志；直接运行 main() 时额外向 LOG_FILE 追加文件日志，直接调用 process_year() 不会自动添加文件日志。
+  4. prepare_raster_extraction_task() 可在主进程中写出单栅格 candidate parquet；无候选点时不写 candidate 文件。
+  5. 临时 part 保存完整 raw AEF 整数值；最终年度 parquet 只保存反量化且 L2 归一化后的浮点 AEF 值。
+  6. 反量化后无法得到有限正 L2 范数的记录会在最终合并阶段被移除并记录 warning。
+  7. 模块导入时配置 stderr 日志；直接运行 main() 时额外向 LOG_FILE 追加文件日志，直接调用 process_year() 不会自动添加文件日志。
 """
 
 from __future__ import annotations
@@ -330,26 +331,81 @@ def raster_geometry_is_valid(dataset: rasterio.io.DatasetReader) -> bool:
     return True
 
 
+def checked_raster_wgs84_bounds(
+    dataset: rasterio.io.DatasetReader,
+) -> tuple[float, float, float, float] | None:
+    """检查 AEF 栅格元数据，并返回可用栅格的 WGS84 bbox。"""
+    if dataset.count != len(BAND_COLUMNS):
+        logger.warning(
+            "Skipping %s: expected 64 bands, found %s",
+            dataset.name,
+            dataset.count,
+        )
+        return None
+
+    if dataset.crs is None:
+        logger.warning("Skipping %s: raster CRS is missing", dataset.name)
+        return None
+
+    if not raster_geometry_is_valid(dataset):
+        return None
+
+    return raster_wgs84_bounds(dataset)
+
+
+def prefilter_raster_candidates(
+    extraction_path: Path,
+    points: pd.DataFrame,
+) -> pd.DataFrame:
+    """在主进程中用栅格 WGS84 bbox 粗筛候选点。"""
+    try:
+        with rasterio.open(extraction_path) as dataset:
+            raster_bounds = checked_raster_wgs84_bounds(dataset)
+            if raster_bounds is None:
+                return points.iloc[0:0].loc[:, POINT_COLUMNS].copy()
+    except (RasterioIOError, ValueError, RuntimeError) as exc:
+        raise RuntimeError(f"raster candidate prefilter failed: {exc}") from exc
+
+    lon_min, lat_min, lon_max, lat_max = raster_bounds
+    candidate_mask = wgs84_candidate_mask(points, lon_min, lat_min, lon_max, lat_max)
+    return points.loc[candidate_mask, POINT_COLUMNS].copy()
+
+
+def prepare_raster_extraction_task(
+    raster_path: Path,
+    raster_index: int,
+    points: pd.DataFrame,
+    tmp_dir: Path,
+    tmp_vrt_dir: Path,
+    tmp_candidate_dir: Path,
+) -> RasterExtractionTask | None:
+    """准备单个栅格任务；无候选点时不写 candidate parquet。"""
+    extraction_path = write_local_source_vrt(raster_path, tmp_vrt_dir)
+    candidate_points = prefilter_raster_candidates(extraction_path, points)
+    if candidate_points.empty:
+        return None
+
+    tmp_candidate_dir.mkdir(parents=True, exist_ok=True)
+    candidate_path = tmp_candidate_dir / f"candidate_{raster_index:06d}.parquet"
+    candidate_points.loc[:, POINT_COLUMNS].to_parquet(candidate_path, index=False)
+    return RasterExtractionTask(
+        raster_index=raster_index,
+        raster_path=raster_path,
+        extraction_path=extraction_path,
+        candidate_path=candidate_path,
+        part_path=tmp_dir / f"part_{raster_index:06d}.parquet",
+    )
+
+
 def extract_raster_points(raster_path: Path, points: pd.DataFrame) -> pd.DataFrame:
     """按样点从单个 AEF 栅格抽取波段值。"""
     try:
         with rasterio.open(raster_path) as dataset:
-            if dataset.count != len(BAND_COLUMNS):
-                logger.warning(
-                    "Skipping %s: expected 64 bands, found %s",
-                    raster_path,
-                    dataset.count,
-                )
+            raster_bounds = checked_raster_wgs84_bounds(dataset)
+            if raster_bounds is None:
                 return empty_output_frame()
 
-            if dataset.crs is None:
-                logger.warning("Skipping %s: raster CRS is missing", raster_path)
-                return empty_output_frame()
-
-            if not raster_geometry_is_valid(dataset):
-                return empty_output_frame()
-
-            lon_min, lat_min, lon_max, lat_max = raster_wgs84_bounds(dataset)
+            lon_min, lat_min, lon_max, lat_max = raster_bounds
             candidate_mask = wgs84_candidate_mask(points, lon_min, lat_min, lon_max, lat_max)
             if not candidate_mask.any():
                 return empty_output_frame()

@@ -469,6 +469,112 @@ def test_run_raster_extraction_task_writes_no_part_for_empty_result(
     assert candidate_path.is_file()
 
 
+def test_checked_raster_wgs84_bounds_returns_none_for_bad_band_count(
+    tmp_path,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    raster_path = tmp_path / "bad_band_count.tiff"
+    data = np.zeros((1, 2, 2), dtype=np.int16)
+    write_test_raster(raster_path, data)
+
+    with rasterio.open(raster_path) as dataset:
+        with capture_step11_logs(caplog), caplog.at_level(
+            logging.WARNING,
+            logger=step11.logger.name,
+        ):
+            result = step11.checked_raster_wgs84_bounds(dataset)
+
+    assert result is None
+    assert "expected 64 bands" in caplog.text
+
+
+def test_checked_raster_wgs84_bounds_returns_valid_bounds(tmp_path) -> None:
+    raster_path = tmp_path / "valid.tiff"
+    data = np.zeros((64, 2, 2), dtype=np.int16)
+    write_test_raster(raster_path, data)
+
+    with rasterio.open(raster_path) as dataset:
+        bounds = step11.checked_raster_wgs84_bounds(dataset)
+
+    assert bounds == pytest.approx((0.0, 0.0, 2.0, 2.0))
+
+
+def test_prepare_raster_extraction_task_writes_candidate_subset_with_stable_paths(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path,
+) -> None:
+    tmp_dir = tmp_path / "_tmp_2024"
+    tmp_vrt_dir = tmp_dir / "vrt"
+    tmp_candidate_dir = tmp_dir / "candidates"
+    raster_path = tmp_path / "source" / "tile.vrt"
+    extraction_path = tmp_vrt_dir / "tile.vrt"
+    points = pd.DataFrame(
+        [build_point_row("outside"), build_point_row("inside")],
+        columns=step11.POINT_COLUMNS,
+    )
+
+    monkeypatch.setattr(step11, "write_local_source_vrt", lambda path, vrt_dir: extraction_path)
+    monkeypatch.setattr(
+        step11,
+        "prefilter_raster_candidates",
+        lambda path, point_df: point_df.loc[[1], step11.POINT_COLUMNS].copy(),
+    )
+
+    task = step11.prepare_raster_extraction_task(
+        raster_path=raster_path,
+        raster_index=3,
+        points=points,
+        tmp_dir=tmp_dir,
+        tmp_vrt_dir=tmp_vrt_dir,
+        tmp_candidate_dir=tmp_candidate_dir,
+    )
+
+    assert task == step11.RasterExtractionTask(
+        raster_index=3,
+        raster_path=raster_path,
+        extraction_path=extraction_path,
+        candidate_path=tmp_candidate_dir / "candidate_000003.parquet",
+        part_path=tmp_dir / "part_000003.parquet",
+    )
+    candidate = pd.read_parquet(task.candidate_path)
+    assert candidate.columns.tolist() == list(step11.POINT_COLUMNS)
+    assert candidate[step11.ID_COLUMN].tolist() == ["inside"]
+
+
+def test_prepare_raster_extraction_task_returns_none_for_empty_candidates(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path,
+) -> None:
+    tmp_dir = tmp_path / "_tmp_2024"
+    tmp_vrt_dir = tmp_dir / "vrt"
+    tmp_candidate_dir = tmp_dir / "candidates"
+    raster_path = tmp_path / "source" / "tile.vrt"
+    points = pd.DataFrame([build_point_row("outside")], columns=step11.POINT_COLUMNS)
+
+    monkeypatch.setattr(
+        step11,
+        "write_local_source_vrt",
+        lambda path, vrt_dir: tmp_vrt_dir / "tile.vrt",
+    )
+    monkeypatch.setattr(
+        step11,
+        "prefilter_raster_candidates",
+        lambda path, point_df: point_df.iloc[0:0].loc[:, step11.POINT_COLUMNS].copy(),
+    )
+
+    task = step11.prepare_raster_extraction_task(
+        raster_path=raster_path,
+        raster_index=5,
+        points=points,
+        tmp_dir=tmp_dir,
+        tmp_vrt_dir=tmp_vrt_dir,
+        tmp_candidate_dir=tmp_candidate_dir,
+    )
+
+    assert task is None
+    assert not (tmp_candidate_dir / "candidate_000005.parquet").exists()
+
+
 def test_read_year_points_reports_missing_required_columns(
     tmp_path,
 ) -> None:
