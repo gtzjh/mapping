@@ -51,13 +51,17 @@ internal raster loop will become a three-stage flow.
    - Remove any stale yearly temp directory.
    - Validate the yearly point input and annual raster list.
    - Create `_tmp_<year>`, `_tmp_<year>/vrt`, and `_tmp_<year>/candidates`.
+   - Add `tmp_candidate_dir` to `year_paths()` so the candidate directory is
+     exposed consistently with `tmp_vrt_dir`.
    - Read yearly points once with `read_year_points()`.
 
 2. **Task preparation**
    - Iterate over `find_year_rasters(year)` in sorted order.
    - For each raster, call `write_local_source_vrt()` in the main process.
    - Open the temporary local-source VRT in the main process only for lightweight
-     validation and WGS84 bbox candidate filtering.
+     validation and WGS84 bbox candidate filtering. Lightweight validation means
+     checking the expected 64-band count, CRS presence, valid raster geometry,
+     and transformable WGS84 bounds before a worker is started.
    - If the raster has no candidate points, count it as skipped and do not submit
      a worker task.
    - If the raster has candidates, write them to
@@ -106,6 +110,12 @@ The worker must not:
 - update skipped counts;
 - perform final yearly merging;
 - decide logging policy for the yearly process.
+
+Worker-side warnings emitted by `extract_raster_points()` may still appear on
+stderr because module-level logging is configured at import time. They should
+not be assumed to reach `LOG_FILE`, because `configure_file_logging()` is only
+called by `main()` in the main process. The main process remains responsible for
+the authoritative per-raster success, empty-result, and failure log messages.
 
 ## Deterministic Ordering
 
