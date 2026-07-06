@@ -1410,7 +1410,11 @@ def test_process_year_warns_and_skips_bad_raster_but_continues(
             raise RuntimeError("bad raster")
         return pd.DataFrame([build_row("id-1", band_value=5)], columns=step11.OUTPUT_COLUMNS)
 
-    monkeypatch.setattr(step11, "write_local_source_vrt", lambda vrt_path, tmp_vrt_dir: vrt_path)
+    monkeypatch.setattr(
+        step11,
+        "write_local_source_vrt",
+        lambda vrt_path, tmp_vrt_dir: tmp_vrt_dir / vrt_path.name,
+    )
     monkeypatch.setattr(
         step11,
         "prefilter_raster_candidates",
