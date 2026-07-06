@@ -444,3 +444,47 @@ def test_extract_raster_points_warns_and_returns_empty_for_bad_band_count(
     assert result.empty
     assert result.columns.tolist() == list(step11.OUTPUT_COLUMNS)
     assert "expected 64 bands" in caplog.text
+
+
+def test_process_year_warns_and_skips_bad_raster_but_continues(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    input_dir = tmp_path / "step4"
+    aef_dir = tmp_path / "AEF"
+    output_dir = tmp_path / "step11"
+    input_dir.mkdir()
+    year_aef_dir = aef_dir / "2024"
+    year_aef_dir.mkdir(parents=True)
+    bad_raster = year_aef_dir / "bad.tiff"
+    good_raster = year_aef_dir / "good.tiff"
+    bad_raster.touch()
+    good_raster.touch()
+    pd.DataFrame([build_point_row("id-1")], columns=step11.POINT_COLUMNS).to_parquet(
+        input_dir / "global_2024.parquet",
+    )
+    monkeypatch.setattr(step11, "INPUT_DIR", input_dir)
+    monkeypatch.setattr(step11, "AEF_DIR", aef_dir)
+    monkeypatch.setattr(step11, "OUTPUT_DIR", output_dir)
+
+    def fake_extract_raster_points(raster_path: Path, points: pd.DataFrame) -> pd.DataFrame:
+        if raster_path == bad_raster:
+            raise RuntimeError("bad raster")
+        return pd.DataFrame([build_row("id-1", band_value=5)], columns=step11.OUTPUT_COLUMNS)
+
+    monkeypatch.setattr(step11, "extract_raster_points", fake_extract_raster_points)
+
+    with caplog.at_level(logging.WARNING, logger=step11.LOGGER.name):
+        result = step11.process_year(2024)
+
+    output = pd.read_parquet(output_dir / "global_2024.parquet")
+    assert result == step11.YearProcessResult(
+        skipped=False,
+        raster_count=2,
+        skipped_rasters=1,
+        part_rows=1,
+        final_rows=1,
+    )
+    assert output.loc[0, "A00"] == 5
+    assert "Skipping raster after extraction error" in caplog.text

@@ -323,7 +323,17 @@ def process_year(year: int) -> YearProcessResult:
     part_index = 0
     skipped_rasters = 0
     for raster_path in rasters:
-        part_df = extract_raster_points(raster_path, points)
+        try:
+            part_df = extract_raster_points(raster_path, points)
+        except Exception as exc:
+            skipped_rasters += 1
+            LOGGER.warning(
+                "Skipping raster after extraction error: %s; error=%s",
+                raster_path,
+                exc,
+            )
+            continue
+
         if part_df.empty:
             skipped_rasters += 1
             LOGGER.warning("No Step11 AEF rows extracted for year=%s raster=%s", year, raster_path)
