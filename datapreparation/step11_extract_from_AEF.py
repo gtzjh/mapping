@@ -9,7 +9,8 @@
 参考文档：
   AEF 年度栅格目录：/mnt/d/AEF/v1/annual。
 输入目录与命名：
-  sync/step4_clean/global_<year>.parquet。
+  sync/step4_clean/global_<year>.parquet；
+  /mnt/d/AEF/v1/annual/<year>/**/*.tiff。
 输出目录与命名：
   sync/step11_extract_from_AEF/global_<year>.parquet；
   sync/step11_extract_from_AEF/_tmp_<year>。
@@ -165,7 +166,7 @@ def write_part(part_df: pd.DataFrame, tmp_dir: Path, part_index: int) -> Path:
     """将单个栅格抽取结果写入年度临时 part parquet。"""
     tmp_dir.mkdir(parents=True, exist_ok=True)
     part_path = tmp_dir / f"part_{part_index:06d}.parquet"
-    part_df.loc[:, OUTPUT_COLUMNS].to_parquet(part_path)
+    part_df.loc[:, OUTPUT_COLUMNS].to_parquet(part_path, index=False)
     return part_path
 
 
@@ -259,7 +260,7 @@ def finalize_year(tmp_dir: Path, year: int, output_path: Path) -> YearFinalizeRe
 
     if not parts:
         LOGGER.warning("No Step11 AEF part files found for year=%s in %s", year, tmp_dir)
-        empty_output_frame().to_parquet(output_path)
+        empty_output_frame().to_parquet(output_path, index=False)
         shutil.rmtree(tmp_dir, ignore_errors=True)
         return YearFinalizeResult(part_rows=0, final_rows=0)
 
@@ -271,7 +272,7 @@ def finalize_year(tmp_dir: Path, year: int, output_path: Path) -> YearFinalizeRe
         .loc[:, OUTPUT_COLUMNS]
         .reset_index(drop=True)
     )
-    final.to_parquet(output_path)
+    final.to_parquet(output_path, index=False)
     shutil.rmtree(tmp_dir, ignore_errors=True)
     LOGGER.info(
         "Finalized Step11 AEF year=%s from part_rows=%s to final_rows=%s at %s",
