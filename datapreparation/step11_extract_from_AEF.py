@@ -25,14 +25,19 @@
   3. 栅格抽取通过最小包围窗口一次读入覆盖区域，再按像元行列号索引点值，不做插值；任一 AEF_NODATA 会使整行 AEF 记录被移除，不输出部分缺失的 embedding。
   4. prepare_raster_extraction_task() 可在主进程中写出单栅格 candidate parquet；无候选点时不写 candidate 文件。
   5. 临时 part 保存完整 raw AEF 整数值；最终年度 parquet 只保存反量化且 L2 归一化后的浮点 AEF 值。
-  6. 反量化后无法得到有限正 L2 范数的记录会在最终合并阶段被移除并记录 warning。
-  7. 模块导入时配置 stderr 日志；直接运行 main() 时额外向 LOG_FILE 追加文件日志，直接调用 process_year() 不会自动添加文件日志。
+  6. run_raster_extraction_tasks() 可用 spawn 进程池执行任务；主进程负责清理 candidate parquet，进程池损坏时串行重试未完成任务。
+  7. 反量化后无法得到有限正 L2 范数的记录会在最终合并阶段被移除并记录 warning。
+  8. 模块导入时配置 stderr 日志；直接运行 main() 时额外向 LOG_FILE 追加文件日志，直接调用 process_year() 不会自动添加文件日志。
 """
 
 from __future__ import annotations
 
+from collections.abc import Iterator
+from concurrent.futures import ProcessPoolExecutor, as_completed
+from concurrent.futures.process import BrokenProcessPool
 from dataclasses import dataclass
 import logging
+import multiprocessing
 from pathlib import Path
 import shutil
 import xml.etree.ElementTree as ET
@@ -262,6 +267,77 @@ def run_raster_extraction_task(task: RasterExtractionTask) -> RasterExtractionRe
         part_path=task.part_path,
         rows=len(part_df),
     )
+
+
+def run_raster_extraction_tasks_serial(
+    tasks: list[RasterExtractionTask],
+) -> Iterator[tuple[RasterExtractionTask, RasterExtractionResult | None, Exception | None]]:
+    """串行执行栅格任务，并由调用方复用同一结果协议。"""
+    for task in tasks:
+        try:
+            result = run_raster_extraction_task(task)
+            yield task, result, None
+        except Exception as exc:
+            yield task, None, exc
+        finally:
+            task.candidate_path.unlink(missing_ok=True)
+
+
+def run_raster_extraction_tasks(
+    tasks: list[RasterExtractionTask],
+) -> Iterator[tuple[RasterExtractionTask, RasterExtractionResult | None, Exception | None]]:
+    """执行栅格任务，并由主进程清理每个 candidate parquet。"""
+    if not tasks:
+        return
+
+    if MAX_RASTER_WORKERS <= 1:
+        yield from run_raster_extraction_tasks_serial(tasks)
+        return
+
+    max_workers = min(MAX_RASTER_WORKERS, len(tasks))
+    completed_indexes: set[int] = set()
+    pool_broken = False
+    try:
+        with ProcessPoolExecutor(
+            max_workers=max_workers,
+            max_tasks_per_child=1,
+            mp_context=multiprocessing.get_context("spawn"),
+        ) as executor:
+            futures = {executor.submit(run_raster_extraction_task, task): task for task in tasks}
+            for future in as_completed(futures):
+                task = futures[future]
+                try:
+                    result = future.result()
+                except BrokenProcessPool as exc:
+                    pool_broken = True
+                    logger.warning(
+                        "Step11 AEF process pool broke; retrying unfinished raster tasks "
+                        "serially: %s",
+                        exc,
+                    )
+                    break
+                except Exception as exc:
+                    completed_indexes.add(task.raster_index)
+                    task.candidate_path.unlink(missing_ok=True)
+                    yield task, None, exc
+                else:
+                    completed_indexes.add(task.raster_index)
+                    task.candidate_path.unlink(missing_ok=True)
+                    yield task, result, None
+    except BrokenProcessPool as exc:
+        pool_broken = True
+        logger.warning(
+            "Step11 AEF process pool broke; retrying unfinished raster tasks serially: %s",
+            exc,
+        )
+
+    if pool_broken:
+        fallback_tasks = [
+            task
+            for task in tasks
+            if task.raster_index not in completed_indexes and task.candidate_path.exists()
+        ]
+        yield from run_raster_extraction_tasks_serial(fallback_tasks)
 
 
 def wgs84_candidate_mask(
