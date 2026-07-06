@@ -4,8 +4,11 @@ import logging
 from pathlib import Path
 import sys
 
+import numpy as np
 import pandas as pd
 import pytest
+import rasterio
+from rasterio.transform import from_origin
 
 
 PROJECT_ROOT = Path(__file__).resolve().parents[1]
@@ -365,3 +368,79 @@ def test_process_year_keeps_tmp_dir_on_unexpected_failure(
         step11.process_year(2024)
 
     assert (output_dir / "_tmp_2024").is_dir()
+
+
+def write_test_raster(path: Path, data: np.ndarray, nodata: int = -128) -> None:
+    with rasterio.open(
+        path,
+        "w",
+        driver="GTiff",
+        height=data.shape[1],
+        width=data.shape[2],
+        count=data.shape[0],
+        dtype="int16",
+        crs="EPSG:4326",
+        transform=from_origin(0.0, 2.0, 1.0, 1.0),
+        nodata=nodata,
+    ) as dataset:
+        dataset.write(data)
+        dataset.descriptions = tuple(f"A{i:02d}" for i in range(data.shape[0]))
+
+
+def test_extract_raster_points_reads_pixel_values_and_converts_nodata(tmp_path) -> None:
+    raster_path = tmp_path / "a.tiff"
+    data = np.zeros((64, 2, 2), dtype=np.int16)
+    for band_index in range(64):
+        data[band_index, :, :] = band_index
+    data[0, 0, 0] = step11.AEF_NODATA
+    write_test_raster(raster_path, data)
+    points = pd.DataFrame(
+        [
+            build_point_row("inside", lat=1.5, lon=0.5),
+            build_point_row("outside", lat=9.0, lon=9.0),
+        ],
+        columns=step11.POINT_COLUMNS,
+    )
+
+    result = step11.extract_raster_points(raster_path, points)
+
+    assert result.columns.tolist() == list(step11.OUTPUT_COLUMNS)
+    assert result[step11.ID_COLUMN].tolist() == ["inside"]
+    assert pd.isna(result.loc[0, "A00"])
+    assert result.loc[0, "A01"] == 1
+    assert result.loc[0, "A63"] == 63
+
+
+def test_extract_raster_points_drops_all_nodata_rows(tmp_path) -> None:
+    raster_path = tmp_path / "nodata.tiff"
+    data = np.full((64, 2, 2), step11.AEF_NODATA, dtype=np.int16)
+    write_test_raster(raster_path, data)
+    points = pd.DataFrame(
+        [build_point_row("all-empty", lat=1.5, lon=0.5)],
+        columns=step11.POINT_COLUMNS,
+    )
+
+    result = step11.extract_raster_points(raster_path, points)
+
+    assert result.empty
+    assert result.columns.tolist() == list(step11.OUTPUT_COLUMNS)
+
+
+def test_extract_raster_points_warns_and_returns_empty_for_bad_band_count(
+    tmp_path,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    raster_path = tmp_path / "bad.tiff"
+    data = np.zeros((1, 2, 2), dtype=np.int16)
+    write_test_raster(raster_path, data)
+    points = pd.DataFrame(
+        [build_point_row("inside", lat=1.5, lon=0.5)],
+        columns=step11.POINT_COLUMNS,
+    )
+
+    with caplog.at_level(logging.WARNING, logger=step11.LOGGER.name):
+        result = step11.extract_raster_points(raster_path, points)
+
+    assert result.empty
+    assert result.columns.tolist() == list(step11.OUTPUT_COLUMNS)
+    assert "expected 64 bands" in caplog.text

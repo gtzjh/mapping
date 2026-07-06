@@ -17,7 +17,7 @@
   YEARS、INPUT_DIR、AEF_DIR、OUTPUT_DIR、LOG_FILE 及输入输出字段常量。
 重要说明：
   1. 年度结果按 OUTPUT_COLUMNS 固定字段顺序写出；无 part 时写出显式字段类型的空 parquet。
-  2. extract_raster_points 目前为 Task 4 占位函数，真实栅格抽取逻辑尚未启用。
+  2. 栅格抽取只读取点所在像素，不做插值；AEF_NODATA 写为缺失。
   3. 日志同时输出到 stderr 和 LOG_FILE；直接运行脚本不接收 CLI 参数。
 """
 
@@ -28,8 +28,12 @@ import logging
 from pathlib import Path
 import shutil
 
+import numpy as np
 import pandas as pd
 import pyarrow.parquet as pq
+import rasterio
+from rasterio.errors import RasterioIOError
+from rasterio.warp import transform as transform_coordinates
 
 # 项目根目录；用于拼接默认输入输出路径。
 PROJECT_ROOT = Path(__file__).resolve().parents[1]
@@ -165,9 +169,87 @@ def write_part(part_df: pd.DataFrame, tmp_dir: Path, part_index: int) -> Path:
     return part_path
 
 
+def empty_extraction_frame() -> pd.DataFrame:
+    """返回符合 Step11 输出字段契约的空抽取结果。"""
+    return empty_output_frame()
+
+
 def extract_raster_points(raster_path: Path, points: pd.DataFrame) -> pd.DataFrame:
     """按样点从单个 AEF 栅格抽取波段值。"""
-    raise NotImplementedError("Raster extraction is implemented in Task 4")
+    try:
+        with rasterio.open(raster_path) as dataset:
+            if dataset.count != len(BAND_COLUMNS):
+                LOGGER.warning(
+                    "Skipping %s: expected 64 bands, found %s",
+                    raster_path,
+                    dataset.count,
+                )
+                return empty_extraction_frame()
+
+            if dataset.crs is None:
+                LOGGER.warning("Skipping %s: raster CRS is missing", raster_path)
+                return empty_extraction_frame()
+
+            xs, ys = transform_coordinates(
+                "EPSG:4326",
+                dataset.crs,
+                points[LON_COLUMN].to_numpy(),
+                points[LAT_COLUMN].to_numpy(),
+            )
+            xs_array = np.asarray(xs)
+            ys_array = np.asarray(ys)
+            bounds = dataset.bounds
+            in_bounds = (
+                (xs_array >= bounds.left)
+                & (xs_array < bounds.right)
+                & (ys_array > bounds.bottom)
+                & (ys_array <= bounds.top)
+            )
+
+            if not in_bounds.any():
+                return empty_extraction_frame()
+
+            candidate_points = points.loc[in_bounds].reset_index(drop=True)
+            candidate_xs = xs_array[in_bounds]
+            candidate_ys = ys_array[in_bounds]
+            rows, cols = rasterio.transform.rowcol(
+                dataset.transform,
+                candidate_xs,
+                candidate_ys,
+                op=np.floor,
+            )
+            row_array = np.asarray(rows, dtype=int)
+            col_array = np.asarray(cols, dtype=int)
+            valid_pixels = (
+                (row_array >= 0)
+                & (row_array < dataset.height)
+                & (col_array >= 0)
+                & (col_array < dataset.width)
+            )
+
+            if not valid_pixels.any():
+                return empty_extraction_frame()
+
+            candidate_points = candidate_points.loc[valid_pixels].reset_index(drop=True)
+            candidate_xs = candidate_xs[valid_pixels]
+            candidate_ys = candidate_ys[valid_pixels]
+            band_values = np.asarray(
+                list(dataset.sample(zip(candidate_xs, candidate_ys, strict=True))),
+            )
+    except (RasterioIOError, ValueError, RuntimeError) as exc:
+        LOGGER.warning("Skipping %s: raster extraction failed: %s", raster_path, exc)
+        return empty_extraction_frame()
+
+    band_df = pd.DataFrame(band_values, columns=BAND_COLUMNS)
+    band_df = band_df.mask(band_df == AEF_NODATA)
+    result = pd.concat(
+        [
+            candidate_points.loc[:, POINT_COLUMNS].reset_index(drop=True),
+            band_df.reset_index(drop=True),
+        ],
+        axis=1,
+    )
+    return drop_all_empty_band_rows(result)
 
 
 def finalize_year(tmp_dir: Path, year: int, output_path: Path) -> YearFinalizeResult:
