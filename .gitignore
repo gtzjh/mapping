@@ -278,3 +278,4 @@ rsconnect/
 
 # Local implementation worktrees
 .worktrees/
+.worktree/
