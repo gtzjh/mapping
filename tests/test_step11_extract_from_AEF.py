@@ -386,10 +386,10 @@ def test_process_year_warns_and_skips_missing_rasters(
         part_rows=0,
         final_rows=0,
     )
-    assert "No AEF TIFF files found" in log_file.read_text(encoding="utf-8")
+    assert "No AEF VRT files found" in log_file.read_text(encoding="utf-8")
 
 
-def test_process_year_writes_parts_finalizes_and_removes_tmp(
+def test_process_year_writes_parts_from_temporary_vrts_finalizes_and_removes_tmp(
     monkeypatch: pytest.MonkeyPatch,
     tmp_path,
 ) -> None:
@@ -399,8 +399,8 @@ def test_process_year_writes_parts_finalizes_and_removes_tmp(
     input_dir.mkdir()
     year_aef_dir = aef_dir / "2024"
     year_aef_dir.mkdir(parents=True)
-    first_raster = year_aef_dir / "a.tiff"
-    second_raster = year_aef_dir / "b.tiff"
+    first_raster = year_aef_dir / "a.vrt"
+    second_raster = year_aef_dir / "b.vrt"
     first_raster.touch()
     second_raster.touch()
     pd.DataFrame(
@@ -411,15 +411,28 @@ def test_process_year_writes_parts_finalizes_and_removes_tmp(
     monkeypatch.setattr(step11, "AEF_DIR", aef_dir)
     monkeypatch.setattr(step11, "OUTPUT_DIR", output_dir)
 
+    extraction_paths: list[Path] = []
+
+    def fake_write_local_source_vrt(vrt_path: Path, tmp_vrt_dir: Path) -> Path:
+        assert tmp_vrt_dir == output_dir / "_tmp_2024" / "vrt"
+        rewritten_path = tmp_vrt_dir / vrt_path.name
+        rewritten_path.parent.mkdir(parents=True, exist_ok=True)
+        rewritten_path.touch()
+        return rewritten_path
+
     def fake_extract_raster_points(raster_path: Path, points: pd.DataFrame) -> pd.DataFrame:
         assert points.columns.tolist() == list(step11.POINT_COLUMNS)
-        if raster_path == first_raster:
+        extraction_paths.append(raster_path)
+        assert raster_path.suffix == ".vrt"
+        assert raster_path.parent == output_dir / "_tmp_2024" / "vrt"
+        if raster_path.name == first_raster.name:
             return pd.DataFrame([build_row("id-1", band_value=1)], columns=step11.OUTPUT_COLUMNS)
         return pd.DataFrame(
             [build_row("id-1", band_value=2), build_row("id-2", band_value=3)],
             columns=step11.OUTPUT_COLUMNS,
         )
 
+    monkeypatch.setattr(step11, "write_local_source_vrt", fake_write_local_source_vrt)
     monkeypatch.setattr(step11, "extract_raster_points", fake_extract_raster_points)
 
     result = step11.process_year(2024)
@@ -427,6 +440,10 @@ def test_process_year_writes_parts_finalizes_and_removes_tmp(
     output = pd.read_parquet(output_dir / "global_2024.parquet")
     assert output[step11.ID_COLUMN].tolist() == ["id-1", "id-2"]
     assert output.loc[output[step11.ID_COLUMN] == "id-1", "A00"].item() == 1
+    assert extraction_paths == [
+        output_dir / "_tmp_2024" / "vrt" / "a.vrt",
+        output_dir / "_tmp_2024" / "vrt" / "b.vrt",
+    ]
     assert result == step11.YearProcessResult(
         skipped=False,
         raster_count=2,
@@ -447,7 +464,7 @@ def test_process_year_keeps_tmp_dir_on_unexpected_failure(
     input_dir.mkdir()
     year_aef_dir = aef_dir / "2024"
     year_aef_dir.mkdir(parents=True)
-    raster_path = year_aef_dir / "a.tiff"
+    raster_path = year_aef_dir / "a.vrt"
     raster_path.touch()
     pd.DataFrame([build_point_row("id-1")], columns=step11.POINT_COLUMNS).to_parquet(
         input_dir / "global_2024.parquet",
@@ -462,6 +479,7 @@ def test_process_year_keeps_tmp_dir_on_unexpected_failure(
     def fail_finalize_year(tmp_dir: Path, year: int, output_path: Path) -> step11.YearFinalizeResult:
         raise RuntimeError("final output failed")
 
+    monkeypatch.setattr(step11, "write_local_source_vrt", lambda vrt_path, tmp_vrt_dir: vrt_path)
     monkeypatch.setattr(step11, "extract_raster_points", fake_extract_raster_points)
     monkeypatch.setattr(step11, "finalize_year", fail_finalize_year)
 
@@ -705,8 +723,8 @@ def test_process_year_warns_and_skips_bad_raster_but_continues(
     input_dir.mkdir()
     year_aef_dir = aef_dir / "2024"
     year_aef_dir.mkdir(parents=True)
-    bad_raster = year_aef_dir / "bad.tiff"
-    good_raster = year_aef_dir / "good.tiff"
+    bad_raster = year_aef_dir / "bad.vrt"
+    good_raster = year_aef_dir / "good.vrt"
     bad_raster.touch()
     good_raster.touch()
     pd.DataFrame([build_point_row("id-1")], columns=step11.POINT_COLUMNS).to_parquet(
@@ -722,6 +740,7 @@ def test_process_year_warns_and_skips_bad_raster_but_continues(
             raise RuntimeError("bad raster")
         return pd.DataFrame([build_row("id-1", band_value=5)], columns=step11.OUTPUT_COLUMNS)
 
+    monkeypatch.setattr(step11, "write_local_source_vrt", lambda vrt_path, tmp_vrt_dir: vrt_path)
     monkeypatch.setattr(step11, "extract_raster_points", fake_extract_raster_points)
 
     result = step11.process_year(2024)

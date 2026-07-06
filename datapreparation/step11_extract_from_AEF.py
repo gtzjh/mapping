@@ -3,8 +3,8 @@
   为 Step11 从 AEF 年度栅格提取样点特征提供入口、路径约定和日志配置。
 核心流程：
   1. 按 YEARS 遍历需要处理的年份。
-  2. 检查 Step4 年度样点和 AEF 年度 TIFF 栅格；缺失时记录 warning 并跳过。
-  3. 从 Step4 清洗结果读取年度样点；每张 AEF 栅格先把 bounds 反算到 WGS84，经纬度粗筛候选点，再重投影候选点并抽值到临时 part parquet。
+  2. 检查 Step4 年度样点和 AEF 年度 VRT 栅格；缺失时记录 warning 并跳过。
+  3. 从 Step4 清洗结果读取年度样点；每张 AEF VRT 先改写到年度临时 VRT 目录，再用临时 VRT 抽值到临时 part parquet。
   4. 合并年度临时 part，移除全波段缺失行，按 id 保留首条记录，写出年度结果。
 参考文档：
   docs/superpowers/specs/2026-07-05-step11-aef-extraction-design.md；
@@ -12,10 +12,11 @@
   AEF 年度栅格目录：/mnt/d/AEF/v1/annual。
 输入目录与命名：
   sync/step4_clean/global_<year>.parquet；
-  /mnt/d/AEF/v1/annual/<year>/**/*.tiff。
+  /mnt/d/AEF/v1/annual/<year>/**/*.vrt。
 输出目录与命名：
   sync/step11_extract_from_AEF/global_<year>.parquet；
-  sync/step11_extract_from_AEF/_tmp_<year>。
+  sync/step11_extract_from_AEF/_tmp_<year>；
+  sync/step11_extract_from_AEF/_tmp_<year>/vrt。
 可配置参数：
   YEARS、INPUT_DIR、AEF_DIR、OUTPUT_DIR、LOG_FILE 及输入输出字段常量。
 重要说明：
@@ -455,7 +456,7 @@ def process_year(year: int) -> YearProcessResult:
 
     rasters = find_year_rasters(year)
     if not rasters:
-        LOGGER.warning("No AEF TIFF files found for year=%s in %s; skipping", year, AEF_DIR / str(year))
+        LOGGER.warning("No AEF VRT files found for year=%s in %s; skipping", year, AEF_DIR / str(year))
         return YearProcessResult(
             skipped=True,
             raster_count=0,
@@ -465,6 +466,7 @@ def process_year(year: int) -> YearProcessResult:
         )
 
     tmp_dir.mkdir(parents=True)
+    tmp_vrt_dir = year_tmp_vrt_dir(year)
 
     points = read_year_points(year)
     LOGGER.info(
@@ -478,7 +480,8 @@ def process_year(year: int) -> YearProcessResult:
     skipped_rasters = 0
     for raster_path in rasters:
         try:
-            part_df = extract_raster_points(raster_path, points)
+            extraction_path = write_local_source_vrt(raster_path, tmp_vrt_dir)
+            part_df = extract_raster_points(extraction_path, points)
         except Exception as exc:
             skipped_rasters += 1
             LOGGER.warning(
