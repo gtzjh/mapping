@@ -48,14 +48,23 @@ valid_embedding_mask = ~(band_values == AEF_NODATA).any(axis=1)
 ```
 
 Only rows whose 64 AEF bands are all valid will be included in the returned part
-frame. This keeps temporary parts as complete raw embeddings.
+frame. This keeps temporary parts as complete raw embeddings. The current
+per-band masking step, `band_df.mask(band_df == AEF_NODATA)`, will be removed,
+because Step11 no longer represents partial AEF embeddings. The trailing
+`drop_all_empty_band_rows(result)` call inside `extract_raster_points()` will
+also be removed, because NoData filtering will already happen before the result
+frame is assembled.
 
 `finalize_year()` will keep its existing responsibility: read parts, combine
 them, remove empty rows defensively, deduplicate by `id`, transform AEF values
 to final output values, write the yearly parquet, and clean the temporary
-directory.
+directory. The `drop_all_empty_band_rows()` call in `finalize_year()` remains as
+a defensive cleanup for old or manually created part files; normal Step11 parts
+should already contain only complete embeddings.
 
-`dequantize_aef_band_values()` will become the final embedding preparation step:
+Rename `dequantize_aef_band_values()` to `prepare_aef_embeddings()` so the
+function name reflects its full responsibility. This function will be the final
+embedding preparation step:
 
 1. Convert raw AEF band values to `float64`.
 2. Apply the documented de-quantization formula:
@@ -70,6 +79,10 @@ directory.
 6. Return the unchanged output column set.
 
 Rows removed because of invalid norms will be excluded from final output.
+`prepare_aef_embeddings()` will remain a data transformation function without
+logging side effects. `finalize_year()` will compare the row count before and
+after calling it, and will log a warning if any rows were removed because their
+de-quantized embeddings were not normalizable.
 
 `wgs84_candidate_mask()` will become a plain buffered WGS84 bounding-box filter:
 latitude between `lat_min` and `lat_max`, and longitude between `lon_min` and
@@ -88,8 +101,8 @@ NoData behavior:
 Normalization behavior:
 
 - Rows with non-finite norms or norms less than or equal to zero are removed.
-- If any rows are removed for invalid norms, Step11 logs a warning with the
-  removed row count.
+- If any rows are removed for invalid norms, `finalize_year()` logs a warning
+  with the removed row count after `prepare_aef_embeddings()` returns.
 - Normal AEF data should not trigger this warning.
 
 Empty output behavior:
@@ -116,6 +129,11 @@ contract:
 - verify that the raw input DataFrame is not mutated;
 - add coverage for invalid, non-normalizable vectors such as all-zero raw bands;
 - update NoData extraction tests so any `-128` band drops the whole sampled row;
+- update extraction tests so part frames do not contain per-band `NaN` values
+  created from `AEF_NODATA`;
+- update finalization tests to call `prepare_aef_embeddings()` and assert that
+  invalid-norm row warnings are emitted by `finalize_year()`, not by the
+  transform helper;
 - remove antimeridian-specific tests;
 - keep ordinary WGS84 bbox filtering coverage, including buffered bounds;
 - update finalization expectations where normalized values replace plain
