@@ -1054,6 +1054,7 @@ def test_process_year_writes_parts_from_temporary_vrts_finalizes_and_removes_tmp
     monkeypatch.setattr(step11, "INPUT_DIR", input_dir)
     monkeypatch.setattr(step11, "AEF_DIR", aef_dir)
     monkeypatch.setattr(step11, "OUTPUT_DIR", output_dir)
+    monkeypatch.setattr(step11, "MAX_RASTER_WORKERS", 1)
 
     extraction_paths: list[Path] = []
 
@@ -1076,7 +1077,15 @@ def test_process_year_writes_parts_from_temporary_vrts_finalizes_and_removes_tmp
             columns=step11.OUTPUT_COLUMNS,
         )
 
+    def fake_prefilter_raster_candidates(
+        extraction_path: Path,
+        points: pd.DataFrame,
+    ) -> pd.DataFrame:
+        assert points.columns.tolist() == list(step11.POINT_COLUMNS)
+        return points.copy()
+
     monkeypatch.setattr(step11, "write_local_source_vrt", fake_write_local_source_vrt)
+    monkeypatch.setattr(step11, "prefilter_raster_candidates", fake_prefilter_raster_candidates)
     monkeypatch.setattr(step11, "extract_raster_points", fake_extract_raster_points)
 
     result = step11.process_year(2024)
@@ -1100,7 +1109,50 @@ def test_process_year_writes_parts_from_temporary_vrts_finalizes_and_removes_tmp
         "part_rows": 3,
         "final_rows": 2,
     }
+    assert not (output_dir / "_tmp_2024" / "candidates").exists()
     assert not (output_dir / "_tmp_2024").exists()
+
+
+def test_process_year_skips_raster_without_prefilter_candidates(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    input_dir = tmp_path / "step4"
+    aef_dir = tmp_path / "AEF"
+    output_dir = tmp_path / "step11"
+    input_dir.mkdir()
+    year_aef_dir = aef_dir / "2024"
+    year_aef_dir.mkdir(parents=True)
+    raster_path = year_aef_dir / "empty.vrt"
+    raster_path.touch()
+    pd.DataFrame([build_point_row("id-1")], columns=step11.POINT_COLUMNS).to_parquet(
+        input_dir / "global_2024.parquet",
+    )
+    monkeypatch.setattr(step11, "INPUT_DIR", input_dir)
+    monkeypatch.setattr(step11, "AEF_DIR", aef_dir)
+    monkeypatch.setattr(step11, "OUTPUT_DIR", output_dir)
+    monkeypatch.setattr(step11, "MAX_RASTER_WORKERS", 1)
+    monkeypatch.setattr(step11, "write_local_source_vrt", lambda path, vrt_dir: vrt_dir / path.name)
+    monkeypatch.setattr(
+        step11,
+        "prefilter_raster_candidates",
+        lambda path, points: points.iloc[0:0].loc[:, step11.POINT_COLUMNS].copy(),
+    )
+
+    with capture_step11_logs(caplog), caplog.at_level(logging.WARNING, logger=step11.logger.name):
+        result = step11.process_year(2024)
+
+    output = pd.read_parquet(output_dir / "global_2024.parquet")
+    assert result == {
+        "skipped": False,
+        "raster_count": 1,
+        "skipped_rasters": 1,
+        "part_rows": 0,
+        "final_rows": 0,
+    }
+    assert output.empty
+    assert "No Step11 AEF candidate rows" in caplog.text
 
 
 def test_process_year_keeps_tmp_dir_on_unexpected_failure(
@@ -1121,6 +1173,7 @@ def test_process_year_keeps_tmp_dir_on_unexpected_failure(
     monkeypatch.setattr(step11, "INPUT_DIR", input_dir)
     monkeypatch.setattr(step11, "AEF_DIR", aef_dir)
     monkeypatch.setattr(step11, "OUTPUT_DIR", output_dir)
+    monkeypatch.setattr(step11, "MAX_RASTER_WORKERS", 1)
 
     def fake_extract_raster_points(raster_path: Path, points: pd.DataFrame) -> pd.DataFrame:
         return pd.DataFrame([build_row("id-1")], columns=step11.OUTPUT_COLUMNS)
@@ -1129,6 +1182,11 @@ def test_process_year_keeps_tmp_dir_on_unexpected_failure(
         raise RuntimeError("final output failed")
 
     monkeypatch.setattr(step11, "write_local_source_vrt", lambda vrt_path, tmp_vrt_dir: vrt_path)
+    monkeypatch.setattr(
+        step11,
+        "prefilter_raster_candidates",
+        lambda path, points: points.copy(),
+    )
     monkeypatch.setattr(step11, "extract_raster_points", fake_extract_raster_points)
     monkeypatch.setattr(step11, "finalize_year", fail_finalize_year)
 
@@ -1136,6 +1194,7 @@ def test_process_year_keeps_tmp_dir_on_unexpected_failure(
         step11.process_year(2024)
 
     assert (output_dir / "_tmp_2024").is_dir()
+    assert (output_dir / "_tmp_2024" / "part_000000.parquet").is_file()
 
 
 def test_wgs84_candidate_mask_uses_buffered_longitude_latitude_bounds() -> None:
@@ -1344,13 +1403,19 @@ def test_process_year_warns_and_skips_bad_raster_but_continues(
     monkeypatch.setattr(step11, "INPUT_DIR", input_dir)
     monkeypatch.setattr(step11, "AEF_DIR", aef_dir)
     monkeypatch.setattr(step11, "OUTPUT_DIR", output_dir)
+    monkeypatch.setattr(step11, "MAX_RASTER_WORKERS", 1)
 
     def fake_extract_raster_points(raster_path: Path, points: pd.DataFrame) -> pd.DataFrame:
-        if raster_path == bad_raster:
+        if raster_path.name == bad_raster.name:
             raise RuntimeError("bad raster")
         return pd.DataFrame([build_row("id-1", band_value=5)], columns=step11.OUTPUT_COLUMNS)
 
     monkeypatch.setattr(step11, "write_local_source_vrt", lambda vrt_path, tmp_vrt_dir: vrt_path)
+    monkeypatch.setattr(
+        step11,
+        "prefilter_raster_candidates",
+        lambda path, points: points.copy(),
+    )
     monkeypatch.setattr(step11, "extract_raster_points", fake_extract_raster_points)
 
     with capture_step11_logs(caplog), caplog.at_level(logging.WARNING, logger=step11.logger.name):

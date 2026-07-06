@@ -2,10 +2,10 @@
 用途：
   从 AEF 年度 VRT 栅格中为年度样点抽取 64 个 AEF 波段特征。
 核心流程：
-  1. 按 YEARS 逐年处理；当前 process_year() 逐个处理 AEF VRT 栅格，模块已提供后续并行所需的任务准备 helper。
+  1. 按 YEARS 逐年处理；每个年份内按 MAX_RASTER_WORKERS 并行处理多个 AEF VRT 栅格。
   2. 清理年度临时目录，并检查年度样点和 AEF 年度 VRT；缺失时记录 warning 并跳过该年份。
-  3. 读取年度样点；每张 AEF VRT 改写为指向同目录本地 TIFF 的临时 VRT，再抽取候选点并写入 part parquet。
-  4. 栅格抽取会用 WGS84 bbox 粗筛候选点，将候选点重投影到栅格 CRS，按 bounds 和像元行列号再次过滤后，以最小包围窗口批量读取 raw AEF 波段值；任一波段为 AEF_NODATA 的像素整行移除。
+  3. 读取年度样点；每张 AEF VRT 改写为指向同目录本地 TIFF 的临时 VRT，再用栅格 WGS84 bbox 粗筛候选点并写入临时 candidate parquet。
+  4. 子进程读取单个栅格的 candidate parquet，将候选点重投影到栅格 CRS，按 bounds 和像元行列号再次过滤后，以最小包围窗口批量读取 raw AEF 波段值；任一波段为 AEF_NODATA 的像素整行移除，写入对应 part parquet 后退出。
   5. 合并年度 part，移除防御性空波段行，按 id 保留首条记录，将 AEF 波段反量化并 L2 归一化后写出年度结果并删除临时目录。
 参考文档：
   AEF README：https://source.coop/tge-labs/aef/README.md；
@@ -652,6 +652,7 @@ def process_year(year: int) -> dict[str, int | bool]:
 
     tmp_dir.mkdir(parents=True)
     tmp_vrt_dir = paths["tmp_vrt_dir"]
+    tmp_candidate_dir = paths["tmp_candidate_dir"]
 
     points = read_year_points(input_path, year)
     logger.info(
@@ -661,35 +662,64 @@ def process_year(year: int) -> dict[str, int | bool]:
         len(rasters),
     )
 
-    part_index = 0
+    tasks: list[RasterExtractionTask] = []
     skipped_rasters = 0
-    for raster_path in rasters:
+    for raster_index, raster_path in enumerate(rasters):
         try:
-            extraction_path = write_local_source_vrt(raster_path, tmp_vrt_dir)
-            part_df = extract_raster_points(extraction_path, points)
+            task = prepare_raster_extraction_task(
+                raster_path=raster_path,
+                raster_index=raster_index,
+                points=points,
+                tmp_dir=tmp_dir,
+                tmp_vrt_dir=tmp_vrt_dir,
+                tmp_candidate_dir=tmp_candidate_dir,
+            )
         except Exception as exc:
             skipped_rasters += 1
             logger.warning(
-                "Skipping raster after extraction error: %s; error=%s",
+                "Skipping raster during task preparation: %s; error=%s",
                 raster_path,
                 exc,
             )
             continue
 
-        if part_df.empty:
+        if task is None:
             skipped_rasters += 1
-            logger.warning("No Step11 AEF rows extracted for year=%s raster=%s", year, raster_path)
+            logger.warning(
+                "No Step11 AEF candidate rows for year=%s raster=%s",
+                year,
+                raster_path,
+            )
             continue
 
-        part_path = write_part(part_df, tmp_dir, part_index)
+        tasks.append(task)
+
+    for task, result, error in run_raster_extraction_tasks(tasks):
+        if error is not None:
+            skipped_rasters += 1
+            logger.warning(
+                "Skipping raster after extraction error: %s; error=%s",
+                task.raster_path,
+                error,
+            )
+            continue
+
+        if result is None or result.rows == 0:
+            skipped_rasters += 1
+            logger.warning(
+                "No Step11 AEF rows extracted for year=%s raster=%s",
+                year,
+                task.raster_path,
+            )
+            continue
+
         logger.info(
             "Wrote Step11 AEF part for year=%s raster=%s rows=%s path=%s",
             year,
-            raster_path,
-            len(part_df),
-            part_path,
+            task.raster_path,
+            result.rows,
+            result.part_path,
         )
-        part_index += 1
 
     finalize_result = finalize_year(tmp_dir, year, paths["output_path"])
     return {
