@@ -32,6 +32,7 @@ from dataclasses import dataclass
 import logging
 from pathlib import Path
 import shutil
+import xml.etree.ElementTree as ET
 
 import numpy as np
 import pandas as pd
@@ -148,12 +149,45 @@ def year_tmp_dir(year: int) -> Path:
     return OUTPUT_DIR / f"_tmp_{year}"
 
 
+def year_tmp_vrt_dir(year: int) -> Path:
+    """返回指定年份的 Step11 临时 VRT 目录。"""
+    return year_tmp_dir(year) / "vrt"
+
+
 def find_year_rasters(year: int) -> list[Path]:
-    """返回指定年份 AEF TIFF 栅格，按路径排序。"""
+    """返回指定年份 AEF VRT 栅格，按路径排序。"""
     year_dir = AEF_DIR / str(year)
     if not year_dir.is_dir():
         return []
-    return sorted(year_dir.rglob("*.tiff"))
+    return sorted(year_dir.rglob("*.vrt"))
+
+
+def local_tiff_for_vrt(vrt_path: Path) -> Path:
+    """返回本地 VRT 对应的同名 TIFF 路径。"""
+    return vrt_path.with_suffix(".tiff")
+
+
+def write_local_source_vrt(vrt_path: Path, tmp_vrt_dir: Path) -> Path:
+    """将 VRT 的源数据改写为同目录本地 TIFF，并写入临时 VRT 目录。"""
+    local_tiff = local_tiff_for_vrt(vrt_path)
+    tree = ET.parse(vrt_path)
+    root = tree.getroot()
+    source_nodes = root.findall(".//SourceDataset")
+    if not source_nodes:
+        raise ValueError(f"VRT has no SourceDataset nodes: {vrt_path}")
+
+    for source_node in source_nodes:
+        source_node.text = str(local_tiff)
+        source_node.set("relativeToVRT", "0")
+
+    try:
+        relative_vrt_path = vrt_path.relative_to(AEF_DIR)
+    except ValueError:
+        relative_vrt_path = Path(vrt_path.name)
+    rewritten_path = tmp_vrt_dir / relative_vrt_path
+    rewritten_path.parent.mkdir(parents=True, exist_ok=True)
+    tree.write(rewritten_path, encoding="utf-8", xml_declaration=False)
+    return rewritten_path
 
 
 def read_year_points(year: int) -> pd.DataFrame:

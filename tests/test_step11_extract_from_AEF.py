@@ -5,6 +5,7 @@ from contextlib import contextmanager
 import logging
 from pathlib import Path
 import sys
+import xml.etree.ElementTree as ET
 
 import numpy as np
 import pandas as pd
@@ -214,7 +215,7 @@ def test_empty_output_parquet_can_be_read_with_non_empty_output(tmp_path) -> Non
     assert combined[step11.ID_COLUMN].tolist() == ["present"]
 
 
-def test_find_year_rasters_returns_sorted_tiffs(
+def test_find_year_rasters_returns_sorted_vrts(
     monkeypatch: pytest.MonkeyPatch,
     tmp_path,
 ) -> None:
@@ -222,19 +223,68 @@ def test_find_year_rasters_returns_sorted_tiffs(
     year_dir = aef_dir / "2024"
     (year_dir / "nested").mkdir(parents=True)
     for path in (
-        year_dir / "b.tiff",
-        year_dir / "a.tiff",
+        year_dir / "b.vrt",
         year_dir / "a.vrt",
+        year_dir / "a.tiff",
+        year_dir / "nested" / "c.vrt",
         year_dir / "nested" / "c.tiff",
     ):
         path.touch()
     monkeypatch.setattr(step11, "AEF_DIR", aef_dir)
 
     assert step11.find_year_rasters(2024) == [
-        year_dir / "a.tiff",
-        year_dir / "b.tiff",
-        year_dir / "nested" / "c.tiff",
+        year_dir / "a.vrt",
+        year_dir / "b.vrt",
+        year_dir / "nested" / "c.vrt",
     ]
+
+
+def test_year_tmp_vrt_dir_uses_year_tmp_directory(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path,
+) -> None:
+    monkeypatch.setattr(step11, "OUTPUT_DIR", tmp_path / "step11")
+
+    assert step11.year_tmp_vrt_dir(2024) == tmp_path / "step11" / "_tmp_2024" / "vrt"
+
+
+def test_local_tiff_for_vrt_returns_paired_tiff_path(tmp_path) -> None:
+    vrt_path = tmp_path / "30N" / "tile.vrt"
+
+    assert step11.local_tiff_for_vrt(vrt_path) == tmp_path / "30N" / "tile.tiff"
+
+
+def test_write_local_source_vrt_rewrites_vsis3_source_to_local_tiff(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path,
+) -> None:
+    aef_dir = tmp_path / "AEF" / "v1" / "annual"
+    source_dir = aef_dir / "2024" / "30N"
+    source_dir.mkdir(parents=True)
+    vrt_path = source_dir / "tile.vrt"
+    local_tiff = source_dir / "tile.tiff"
+    local_tiff.touch()
+    vrt_path.write_text(
+        """<VRTDataset rasterXSize="2" rasterYSize="2" subClass="VRTWarpedDataset">
+  <GDALWarpOptions>
+    <SourceDataset relativeToVRT="0">/vsis3/us-west-2.opendata.source.coop/tge-labs/aef/v1/annual/2024/30N/tile.tiff</SourceDataset>
+  </GDALWarpOptions>
+</VRTDataset>
+""",
+        encoding="utf-8",
+    )
+    monkeypatch.setattr(step11, "AEF_DIR", aef_dir)
+    tmp_vrt_dir = tmp_path / "step11" / "_tmp_2024" / "vrt"
+
+    rewritten_path = step11.write_local_source_vrt(vrt_path, tmp_vrt_dir)
+
+    assert rewritten_path == tmp_vrt_dir / "2024" / "30N" / "tile.vrt"
+    root = ET.parse(rewritten_path).getroot()
+    source = root.find(".//SourceDataset")
+    assert source is not None
+    assert source.text == str(local_tiff)
+    assert source.attrib["relativeToVRT"] == "0"
+    assert "/vsis3/" not in rewritten_path.read_text(encoding="utf-8")
 
 
 def test_read_year_points_reports_missing_required_columns(
