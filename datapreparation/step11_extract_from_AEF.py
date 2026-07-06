@@ -2,10 +2,10 @@
 用途：
   从 AEF 年度 VRT 栅格中为年度样点抽取 64 个 AEF 波段特征。
 核心流程：
-  1. 按 YEARS 遍历需要处理的年份。
+  1. 按 YEARS 逐年处理；每个年份内按 MAX_RASTER_WORKERS 并行处理多个 AEF VRT 栅格。
   2. 清理年度临时目录，并检查年度样点和 AEF 年度 VRT；缺失时记录 warning 并跳过该年份。
-  3. 读取年度样点；每张 AEF VRT 改写为指向同目录本地 TIFF 的临时 VRT，再用栅格 WGS84 bbox 粗筛候选点。
-  4. 将候选点重投影到栅格 CRS，按 bounds 和像元行列号再次过滤后，以最小包围窗口批量读取 raw AEF 波段值；任一波段为 AEF_NODATA 的像素整行移除，写入临时 part parquet。
+  3. 读取年度样点；每张 AEF VRT 改写为指向同目录本地 TIFF 的临时 VRT，再用栅格 WGS84 bbox 粗筛候选点并写入临时 candidate parquet。
+  4. 子进程读取单个栅格的 candidate parquet，将候选点重投影到栅格 CRS，按 bounds 和像元行列号再次过滤后，以最小包围窗口批量读取 raw AEF 波段值；任一波段为 AEF_NODATA 的像素整行移除，写入对应 part parquet 后退出。
   5. 合并年度 part，移除防御性空波段行，按 id 保留首条记录，将 AEF 波段反量化并 L2 归一化后写出年度结果并删除临时目录。
 参考文档：
   AEF README：https://source.coop/tge-labs/aef/README.md；
@@ -18,7 +18,7 @@
   sync/step11_extract_from_AEF/global_<year>.parquet；
   sync/step11_extract_from_AEF/_tmp_<year>。
 可配置参数：
-  YEARS、INPUT_DIR、AEF_DIR、OUTPUT_DIR、LOG_FILE、AEF_NODATA、AEF_DEQUANTIZATION_SCALE、RASTER_WGS84_BOUNDS_BUFFER 及输入输出字段常量。
+  YEARS、MAX_RASTER_WORKERS、INPUT_DIR、AEF_DIR、OUTPUT_DIR、LOG_FILE、AEF_NODATA、AEF_DEQUANTIZATION_SCALE、RASTER_WGS84_BOUNDS_BUFFER 及输入输出字段常量。
 重要说明：
   1. 年度结果按 OUTPUT_COLUMNS 固定字段顺序写出；没有有效 part 时写出显式字段类型的空 parquet。
   2. 栅格必须包含 64 个波段、CRS 和有效几何元数据；不满足条件或抽取失败的栅格会记录 warning 并返回空结果。
@@ -30,6 +30,7 @@
 
 from __future__ import annotations
 
+from dataclasses import dataclass  # noqa: F401
 import logging
 from pathlib import Path
 import shutil
@@ -47,6 +48,8 @@ from rasterio.warp import transform_bounds
 PROJECT_ROOT = Path(__file__).resolve().parents[1]
 # 需要处理的年份；默认先处理 2024 年数据。
 YEARS = (2024,)
+# 同一年内并行处理的 AEF 栅格数量；设为 1 或更小可回退为串行执行。
+MAX_RASTER_WORKERS = 2
 # 年度样点输入目录。
 INPUT_DIR = PROJECT_ROOT / "sync" / "step7_after_GEE"
 # AEF 年度栅格根目录。
@@ -109,6 +112,7 @@ def year_paths(year: int) -> dict[str, Path]:
         "output_path": OUTPUT_DIR / f"global_{year}.parquet",
         "tmp_dir": tmp_dir,
         "tmp_vrt_dir": tmp_dir / "vrt",
+        "tmp_candidate_dir": tmp_dir / "candidates",
     }
 
 

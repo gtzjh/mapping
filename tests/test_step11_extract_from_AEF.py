@@ -96,11 +96,15 @@ def test_constants_and_path_helpers_use_configured_paths(
     )
 
     assert step11.YEARS == (2024,)
+    assert step11.MAX_RASTER_WORKERS == 2
     assert step11.year_paths(2024) == {
         "input_path": tmp_path / "sync" / "step4_clean" / "global_2024.parquet",
         "output_path": tmp_path / "sync" / "step11_extract_from_AEF" / "global_2024.parquet",
         "tmp_dir": tmp_path / "sync" / "step11_extract_from_AEF" / "_tmp_2024",
         "tmp_vrt_dir": tmp_path / "sync" / "step11_extract_from_AEF" / "_tmp_2024" / "vrt",
+        "tmp_candidate_dir": (
+            tmp_path / "sync" / "step11_extract_from_AEF" / "_tmp_2024" / "candidates"
+        ),
     }
     assert step11.LOG_FILE == (
         tmp_path / "sync" / "step10_AEF_download" / "step11_extract_from_AEF.log"
