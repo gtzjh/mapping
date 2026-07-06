@@ -395,6 +395,80 @@ def test_write_local_source_vrt_rewrites_vsis3_source_to_local_tiff(
     assert "/vsis3/" not in rewritten_path.read_text(encoding="utf-8")
 
 
+def test_run_raster_extraction_task_writes_fixed_part_and_keeps_candidate(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path,
+) -> None:
+    candidate_path = tmp_path / "candidates" / "candidate_000003.parquet"
+    candidate_path.parent.mkdir()
+    candidate_points = pd.DataFrame(
+        [build_point_row("id-1")],
+        columns=step11.POINT_COLUMNS,
+    )
+    candidate_points.to_parquet(candidate_path)
+    part_path = tmp_path / "part_000003.parquet"
+    extraction_path = tmp_path / "vrt" / "a.vrt"
+    raster_path = tmp_path / "a.vrt"
+    task = step11.RasterExtractionTask(
+        raster_index=3,
+        raster_path=raster_path,
+        extraction_path=extraction_path,
+        candidate_path=candidate_path,
+        part_path=part_path,
+    )
+
+    def fake_extract_raster_points(raster_path: Path, points: pd.DataFrame) -> pd.DataFrame:
+        assert raster_path == extraction_path
+        assert points[step11.ID_COLUMN].tolist() == ["id-1"]
+        return pd.DataFrame([build_row("id-1", band_value=9)], columns=step11.OUTPUT_COLUMNS)
+
+    monkeypatch.setattr(step11, "extract_raster_points", fake_extract_raster_points)
+
+    result = step11.run_raster_extraction_task(task)
+
+    assert result == step11.RasterExtractionResult(
+        raster_index=3,
+        raster_path=raster_path,
+        part_path=part_path,
+        rows=1,
+    )
+    assert candidate_path.is_file()
+    output = pd.read_parquet(part_path)
+    assert output[step11.ID_COLUMN].tolist() == ["id-1"]
+    assert output.loc[0, "A00"] == 9
+
+
+def test_run_raster_extraction_task_writes_no_part_for_empty_result(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path,
+) -> None:
+    candidate_path = tmp_path / "candidates" / "candidate_000004.parquet"
+    candidate_path.parent.mkdir()
+    pd.DataFrame([build_point_row("id-1")], columns=step11.POINT_COLUMNS).to_parquet(
+        candidate_path,
+    )
+    part_path = tmp_path / "part_000004.parquet"
+    task = step11.RasterExtractionTask(
+        raster_index=4,
+        raster_path=tmp_path / "a.vrt",
+        extraction_path=tmp_path / "vrt" / "a.vrt",
+        candidate_path=candidate_path,
+        part_path=part_path,
+    )
+
+    monkeypatch.setattr(
+        step11,
+        "extract_raster_points",
+        lambda raster_path, points: step11.empty_output_frame(),
+    )
+
+    result = step11.run_raster_extraction_task(task)
+
+    assert result.rows == 0
+    assert not part_path.exists()
+    assert candidate_path.is_file()
+
+
 def test_read_year_points_reports_missing_required_columns(
     tmp_path,
 ) -> None:

@@ -30,7 +30,7 @@
 
 from __future__ import annotations
 
-from dataclasses import dataclass  # noqa: F401
+from dataclasses import dataclass
 import logging
 from pathlib import Path
 import shutil
@@ -85,6 +85,28 @@ logging.basicConfig(
     force=True,
 )
 logger = logging.getLogger(__name__)
+
+
+@dataclass(frozen=True)
+class RasterExtractionTask:
+    """单个 AEF 栅格抽取任务，供主进程和子进程通过 pickle 传递。"""
+
+    raster_index: int
+    raster_path: Path
+    extraction_path: Path
+    candidate_path: Path
+    part_path: Path
+
+
+@dataclass(frozen=True)
+class RasterExtractionResult:
+    """单个 AEF 栅格抽取任务的最小返回状态。"""
+
+    raster_index: int
+    raster_path: Path
+    part_path: Path
+    rows: int
+
 
 def configure_file_logging(log_file: Path) -> None:
     """为当前脚本添加一个追加写入的文件日志 handler。"""
@@ -208,12 +230,37 @@ def read_part_files(tmp_dir: Path) -> list[pd.DataFrame]:
     return [pd.read_parquet(path) for path in sorted(tmp_dir.glob("part_*.parquet"))]
 
 
-def write_part(part_df: pd.DataFrame, tmp_dir: Path, part_index: int) -> Path:
-    """将单个栅格抽取结果写入年度临时 part parquet。"""
-    tmp_dir.mkdir(parents=True, exist_ok=True)
-    part_path = tmp_dir / f"part_{part_index:06d}.parquet"
+def write_part_file(part_df: pd.DataFrame, part_path: Path) -> Path:
+    """将单个栅格抽取结果写入固定路径的临时 part parquet。"""
+    part_path.parent.mkdir(parents=True, exist_ok=True)
     part_df.loc[:, OUTPUT_COLUMNS].to_parquet(part_path, index=False)
     return part_path
+
+
+def write_part(part_df: pd.DataFrame, tmp_dir: Path, part_index: int) -> Path:
+    """将单个栅格抽取结果写入年度临时 part parquet。"""
+    return write_part_file(part_df, tmp_dir / f"part_{part_index:06d}.parquet")
+
+
+def run_raster_extraction_task(task: RasterExtractionTask) -> RasterExtractionResult:
+    """在当前进程中执行单个栅格任务，并在有结果时写出固定 part parquet。"""
+    candidate_points = pd.read_parquet(task.candidate_path, columns=list(POINT_COLUMNS))
+    part_df = extract_raster_points(task.extraction_path, candidate_points)
+    if part_df.empty:
+        return RasterExtractionResult(
+            raster_index=task.raster_index,
+            raster_path=task.raster_path,
+            part_path=task.part_path,
+            rows=0,
+        )
+
+    write_part_file(part_df, task.part_path)
+    return RasterExtractionResult(
+        raster_index=task.raster_index,
+        raster_path=task.raster_path,
+        part_path=task.part_path,
+        rows=len(part_df),
+    )
 
 
 def wgs84_candidate_mask(
