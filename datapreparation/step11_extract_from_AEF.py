@@ -1,12 +1,12 @@
 """
 用途：
-  从 AEF 年度 VRT 栅格中为 Step4 年度样点抽取 64 个 AEF 波段特征。
+  从 AEF 年度 VRT 栅格中为年度样点抽取 64 个 AEF 波段特征。
 核心流程：
   1. 按 YEARS 遍历需要处理的年份。
-  2. 清理年度临时目录，并检查 Step4 年度样点和 AEF 年度 VRT；缺失时记录 warning 并跳过该年份。
-  3. 读取 Step4 样点；每张 AEF VRT 改写为指向同目录本地 TIFF 的临时 VRT，再用栅格 WGS84 bbox 粗筛候选点。
-  4. 将候选点重投影到栅格 CRS，按 bounds 和像元行列号再次过滤后抽取 raw AEF 波段值，写入临时 part parquet。
-  5. 合并年度 part，移除全波段缺失行，按 id 保留首条记录，反量化 AEF 波段后写出年度结果并删除临时目录。
+  2. 清理年度临时目录，并检查年度样点和 AEF 年度 VRT；缺失时记录 warning 并跳过该年份。
+  3. 读取年度样点；每张 AEF VRT 改写为指向同目录本地 TIFF 的临时 VRT，再用栅格 WGS84 bbox 粗筛候选点。
+  4. 将候选点重投影到栅格 CRS，按 bounds 和像元行列号再次过滤后抽取 raw AEF 波段值；任一波段为 AEF_NODATA 的像素整行移除，写入临时 part parquet。
+  5. 合并年度 part，移除防御性空波段行，按 id 保留首条记录，将 AEF 波段反量化并 L2 归一化后写出年度结果并删除临时目录。
 参考文档：
   AEF README：https://source.coop/tge-labs/aef/README.md；
   AEF 年度栅格目录：/mnt/d/AEF/v1/annual。
@@ -22,9 +22,10 @@
 重要说明：
   1. 年度结果按 OUTPUT_COLUMNS 固定字段顺序写出；没有有效 part 时写出显式字段类型的空 parquet。
   2. 栅格必须包含 64 个波段、CRS 和有效几何元数据；不满足条件或抽取失败的栅格会记录 warning 并返回空结果。
-  3. 栅格抽取只读取点所在像素，不做插值；AEF_NODATA 会写为缺失，整行 AEF 均缺失的记录会被移除。
-  4. 临时 part 保存 raw AEF 整数值；最终年度 parquet 只保存反量化后的浮点 AEF 值。
-  5. 模块导入时配置 stderr 日志；直接运行 main() 时额外向 LOG_FILE 追加文件日志，直接调用 process_year() 不会自动添加文件日志。
+  3. 栅格抽取只读取点所在像素，不做插值；任一 AEF_NODATA 会使整行 AEF 记录被移除，不输出部分缺失的 embedding。
+  4. 临时 part 保存完整 raw AEF 整数值；最终年度 parquet 只保存反量化且 L2 归一化后的浮点 AEF 值。
+  5. 反量化后无法得到有限正 L2 范数的记录会在最终合并阶段被移除并记录 warning。
+  6. 模块导入时配置 stderr 日志；直接运行 main() 时额外向 LOG_FILE 追加文件日志，直接调用 process_year() 不会自动添加文件日志。
 """
 
 from __future__ import annotations
@@ -46,7 +47,7 @@ from rasterio.warp import transform_bounds
 PROJECT_ROOT = Path(__file__).resolve().parents[1]
 # 需要处理的年份；默认先处理 2024 年数据。
 YEARS = (2024,)
-# Step4 清洗后的年度样点输入目录。
+# 年度样点输入目录。
 INPUT_DIR = PROJECT_ROOT / "sync" / "step4_clean"
 # AEF 年度栅格根目录。
 AEF_DIR = Path("/mnt/d/AEF/v1/annual")
@@ -143,12 +144,12 @@ def write_local_source_vrt(vrt_path: Path, tmp_vrt_dir: Path) -> Path:
 
 
 def read_year_points(input_path: Path, year: int) -> pd.DataFrame:
-    """读取指定年份 Step4 样点，并保持输入字段顺序。"""
+    """读取指定年份样点，并保持输入字段顺序。"""
     schema_columns = set(pq.read_schema(input_path).names)
     missing_columns = set(POINT_COLUMNS) - schema_columns
     if missing_columns:
         missing = ", ".join(sorted(missing_columns))
-        raise ValueError(f"Step4 input for year={year} has missing columns: {missing}")
+        raise ValueError(f"Year point input for year={year} has missing columns: {missing}")
     points = pd.read_parquet(input_path, columns=list(POINT_COLUMNS))
     return points.loc[:, POINT_COLUMNS].copy()
 
@@ -171,18 +172,31 @@ def drop_all_empty_band_rows(df: pd.DataFrame) -> pd.DataFrame:
     return df.loc[has_any_band_value, OUTPUT_COLUMNS].copy()
 
 
-def dequantize_aef_band_values(df: pd.DataFrame) -> pd.DataFrame:
-    """将 AEF 原始整数波段值反量化为最终年度输出浮点值。"""
+def prepare_aef_embeddings(df: pd.DataFrame) -> pd.DataFrame:
+    """将 AEF 原始整数波段值反量化并按行 L2 归一化为最终输出值。"""
     raw_values = df.loc[:, BAND_COLUMNS].astype("float64")
     dequantized_values = ((raw_values / AEF_DEQUANTIZATION_SCALE) ** 2) * np.sign(raw_values)
+    value_array = dequantized_values.to_numpy(dtype="float64")
+    norms = np.linalg.norm(value_array, axis=1, keepdims=True)
+    valid_norms = pd.Series(
+        np.isfinite(norms[:, 0]) & (norms[:, 0] > 0),
+        index=df.index,
+    )
+    valid_norm_array = valid_norms.to_numpy()
+
+    normalized_values = pd.DataFrame(
+        value_array[valid_norm_array] / norms[valid_norm_array],
+        columns=BAND_COLUMNS,
+        index=df.index[valid_norm_array],
+    )
     result = pd.concat(
         [
-            df.loc[:, POINT_COLUMNS].copy(),
-            dequantized_values,
+            df.loc[valid_norms, POINT_COLUMNS].copy(),
+            normalized_values,
         ],
         axis=1,
     )
-    return result.loc[:, OUTPUT_COLUMNS]
+    return result.loc[:, OUTPUT_COLUMNS].reset_index(drop=True)
 
 
 def read_part_files(tmp_dir: Path) -> list[pd.DataFrame]:
@@ -206,7 +220,7 @@ def wgs84_candidate_mask(
     lat_max: float,
     buffer: float = RASTER_WGS84_BOUNDS_BUFFER,
 ) -> pd.Series:
-    """Return a coarse WGS84 mask, including antimeridian-crossing bounds."""
+    """Return a coarse buffered WGS84 bbox mask for AEF rasters."""
     lon_min -= buffer
     lon_max += buffer
     lat_min -= buffer
@@ -214,20 +228,12 @@ def wgs84_candidate_mask(
 
     latitudes = points[LAT_COLUMN]
     longitudes = points[LON_COLUMN]
-    lat_mask = (latitudes >= lat_min) & (latitudes <= lat_max)
-
-    if lon_max - lon_min >= 360:
-        return lat_mask
-
-    if lon_min < -180 or lon_max > 180:
-        lon_min = ((lon_min + 180) % 360) - 180
-        lon_max = ((lon_max + 180) % 360) - 180
-
-    if lon_min <= lon_max:
-        lon_mask = (longitudes >= lon_min) & (longitudes <= lon_max)
-    else:
-        lon_mask = (longitudes >= lon_min) | (longitudes <= lon_max)
-    return lat_mask & lon_mask
+    return (
+        (latitudes >= lat_min)
+        & (latitudes <= lat_max)
+        & (longitudes >= lon_min)
+        & (longitudes <= lon_max)
+    )
 
 
 def raster_wgs84_bounds(dataset: rasterio.io.DatasetReader) -> tuple[float, float, float, float]:
@@ -352,8 +358,13 @@ def extract_raster_points(raster_path: Path, points: pd.DataFrame) -> pd.DataFra
         logger.warning("Skipping %s: raster extraction failed: %s", raster_path, exc)
         return empty_output_frame()
 
+    valid_embedding_mask = ~(band_values == AEF_NODATA).any(axis=1)
+    if not valid_embedding_mask.any():
+        return empty_output_frame()
+
+    candidate_points = candidate_points.loc[valid_embedding_mask].reset_index(drop=True)
+    band_values = band_values[valid_embedding_mask]
     band_df = pd.DataFrame(band_values, columns=BAND_COLUMNS)
-    band_df = band_df.mask(band_df == AEF_NODATA)
     result = pd.concat(
         [
             candidate_points.loc[:, POINT_COLUMNS].reset_index(drop=True),
@@ -361,7 +372,7 @@ def extract_raster_points(raster_path: Path, points: pd.DataFrame) -> pd.DataFra
         ],
         axis=1,
     )
-    return drop_all_empty_band_rows(result)
+    return result.loc[:, OUTPUT_COLUMNS]
 
 
 def finalize_year(tmp_dir: Path, year: int, output_path: Path) -> dict[str, int]:
@@ -383,7 +394,15 @@ def finalize_year(tmp_dir: Path, year: int, output_path: Path) -> dict[str, int]
         .loc[:, OUTPUT_COLUMNS]
         .reset_index(drop=True)
     )
-    final = dequantize_aef_band_values(final)
+    pre_normalization_rows = len(final)
+    final = prepare_aef_embeddings(final)
+    invalid_norm_rows = pre_normalization_rows - len(final)
+    if invalid_norm_rows:
+        logger.warning(
+            "Dropped %s Step11 AEF rows with non-normalizable embeddings for year=%s",
+            invalid_norm_rows,
+            year,
+        )
     final.to_parquet(output_path, index=False)
     shutil.rmtree(tmp_dir, ignore_errors=True)
     logger.info(
@@ -405,7 +424,7 @@ def process_year(year: int) -> dict[str, int | bool]:
 
     input_path = paths["input_path"]
     if not input_path.is_file():
-        logger.warning("Missing Step4 input for year=%s at %s; skipping", year, input_path)
+        logger.warning("Missing yearly point input for year=%s at %s; skipping", year, input_path)
         return {
             "skipped": True,
             "raster_count": 0,

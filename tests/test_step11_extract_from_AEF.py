@@ -70,8 +70,13 @@ def build_point_row(
     }
 
 
-def dequantized(raw_value: int | float) -> float:
-    return ((raw_value / 127.5) ** 2) * np.sign(raw_value)
+def normalized_dequantized(raw_values: list[int | float]) -> np.ndarray:
+    values = np.asarray(raw_values, dtype="float64")
+    dequantized_values = (
+        (values / step11.AEF_DEQUANTIZATION_SCALE) ** 2
+    ) * np.sign(values)
+    norm = np.linalg.norm(dequantized_values)
+    return dequantized_values / norm
 
 
 def test_constants_and_path_helpers_use_configured_paths(
@@ -158,29 +163,54 @@ def test_drop_all_empty_band_rows_keeps_partial_missing_rows() -> None:
     assert result.columns.tolist() == list(step11.OUTPUT_COLUMNS)
 
 
-def test_dequantize_aef_band_values_converts_raw_values_and_preserves_missing() -> None:
+def test_prepare_aef_embeddings_dequantizes_normalizes_and_preserves_input() -> None:
+    raw_band_values = {band_column: 1 for band_column in step11.BAND_COLUMNS}
+    raw_band_values.update({"A00": 127, "A01": -127, "A02": 0})
     raw = pd.DataFrame(
         [
             {
                 **build_point_row("sample"),
-                **{band_column: 1 for band_column in step11.BAND_COLUMNS},
-                "A00": 127,
-                "A01": -127,
-                "A02": 0,
-                "A03": np.nan,
+                **raw_band_values,
             },
         ],
         columns=step11.OUTPUT_COLUMNS,
     )
     original = raw.copy(deep=True)
 
-    result = step11.dequantize_aef_band_values(raw)
+    result = step11.prepare_aef_embeddings(raw)
 
-    assert np.isclose(result.loc[0, "A00"], dequantized(127))
-    assert np.isclose(result.loc[0, "A01"], dequantized(-127))
-    assert result.loc[0, "A02"] == 0.0
-    assert pd.isna(result.loc[0, "A03"])
+    expected = normalized_dequantized(
+        [raw_band_values[band_column] for band_column in step11.BAND_COLUMNS],
+    )
+    assert result.columns.tolist() == list(step11.OUTPUT_COLUMNS)
+    assert result[step11.ID_COLUMN].tolist() == ["sample"]
+    np.testing.assert_allclose(
+        result.loc[0, list(step11.BAND_COLUMNS)].to_numpy(dtype="float64"),
+        expected,
+    )
+    assert np.isclose(
+        np.linalg.norm(result.loc[0, list(step11.BAND_COLUMNS)].to_numpy(dtype="float64")),
+        1.0,
+    )
     assert raw.equals(original)
+
+
+def test_prepare_aef_embeddings_drops_non_normalizable_rows() -> None:
+    valid_raw = {band_column: 1 for band_column in step11.BAND_COLUMNS}
+    zero_raw = {band_column: 0 for band_column in step11.BAND_COLUMNS}
+    raw = pd.DataFrame(
+        [
+            {**build_point_row("valid"), **valid_raw},
+            {**build_point_row("zero"), **zero_raw},
+        ],
+        columns=step11.OUTPUT_COLUMNS,
+    )
+
+    result = step11.prepare_aef_embeddings(raw)
+
+    assert result[step11.ID_COLUMN].tolist() == ["valid"]
+    valid_values = result.loc[0, list(step11.BAND_COLUMNS)].to_numpy(dtype="float64")
+    assert np.isclose(np.linalg.norm(valid_values), 1.0)
 
 
 def test_finalize_year_merges_parts_drops_empty_rows_and_deduplicates(tmp_path) -> None:
@@ -190,8 +220,6 @@ def test_finalize_year_merges_parts_drops_empty_rows_and_deduplicates(tmp_path) 
 
     first_duplicate = build_row("duplicate", band_value=11)
     second_duplicate = build_row("duplicate", band_value=22)
-    partial_missing_row = build_row("partial")
-    partial_missing_row["A00"] = None
     empty_band_row = build_row("empty", band_value=None)
 
     pd.DataFrame(
@@ -199,35 +227,38 @@ def test_finalize_year_merges_parts_drops_empty_rows_and_deduplicates(tmp_path) 
         columns=step11.OUTPUT_COLUMNS,
     ).to_parquet(tmp_dir / "part_000000.parquet")
     pd.DataFrame(
-        [second_duplicate, partial_missing_row],
+        [second_duplicate],
         columns=step11.OUTPUT_COLUMNS,
     ).to_parquet(tmp_dir / "part_000001.parquet")
 
     result = step11.finalize_year(tmp_dir, 2024, output_path)
 
-    assert result == {"part_rows": 4, "final_rows": 2}
+    assert result == {"part_rows": 3, "final_rows": 1}
     output = pd.read_parquet(output_path)
     assert output.columns.tolist() == list(step11.OUTPUT_COLUMNS)
-    assert output[step11.ID_COLUMN].tolist() == ["duplicate", "partial"]
-    assert np.isclose(
-        output.loc[output[step11.ID_COLUMN] == "duplicate", "A00"].item(),
-        dequantized(11),
+    assert output[step11.ID_COLUMN].tolist() == ["duplicate"]
+    expected = normalized_dequantized([11] * len(step11.BAND_COLUMNS))
+    np.testing.assert_allclose(
+        output.loc[0, list(step11.BAND_COLUMNS)].to_numpy(dtype="float64"),
+        expected,
     )
     assert not tmp_dir.exists()
 
 
-def test_finalize_year_dequantizes_after_deduplication_and_preserves_missing(tmp_path) -> None:
+def test_finalize_year_normalizes_after_deduplication(tmp_path) -> None:
     tmp_dir = tmp_path / "_tmp_2024"
     tmp_dir.mkdir()
     output_path = tmp_path / "global_2024.parquet"
 
     first_duplicate = build_row("duplicate", band_value=127)
     second_duplicate = build_row("duplicate", band_value=-127)
-    partial_missing_row = build_row("partial", band_value=0)
-    partial_missing_row["A00"] = None
+    mixed_row = build_row("mixed", band_value=1)
+    mixed_row["A00"] = 127
+    mixed_row["A01"] = -127
+    mixed_row["A02"] = 0
 
     pd.DataFrame(
-        [first_duplicate, second_duplicate, partial_missing_row],
+        [first_duplicate, second_duplicate, mixed_row],
         columns=step11.OUTPUT_COLUMNS,
     ).to_parquet(tmp_dir / "part_000000.parquet")
 
@@ -235,13 +266,41 @@ def test_finalize_year_dequantizes_after_deduplication_and_preserves_missing(tmp
 
     assert result == {"part_rows": 3, "final_rows": 2}
     output = pd.read_parquet(output_path)
-    assert output[step11.ID_COLUMN].tolist() == ["duplicate", "partial"]
+    assert output[step11.ID_COLUMN].tolist() == ["duplicate", "mixed"]
     duplicate = output.loc[output[step11.ID_COLUMN] == "duplicate"].iloc[0]
-    partial = output.loc[output[step11.ID_COLUMN] == "partial"].iloc[0]
-    assert np.isclose(duplicate["A00"], dequantized(127))
-    assert np.isclose(duplicate["A63"], dequantized(127))
-    assert pd.isna(partial["A00"])
-    assert partial["A01"] == 0.0
+    mixed = output.loc[output[step11.ID_COLUMN] == "mixed"].iloc[0]
+    np.testing.assert_allclose(
+        duplicate.loc[list(step11.BAND_COLUMNS)].to_numpy(dtype="float64"),
+        normalized_dequantized([127] * len(step11.BAND_COLUMNS)),
+    )
+    mixed_expected_raw = [mixed_row[band_column] for band_column in step11.BAND_COLUMNS]
+    np.testing.assert_allclose(
+        mixed.loc[list(step11.BAND_COLUMNS)].to_numpy(dtype="float64"),
+        normalized_dequantized(mixed_expected_raw),
+    )
+
+
+def test_finalize_year_logs_invalid_norm_rows(
+    tmp_path,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    tmp_dir = tmp_path / "_tmp_2024"
+    tmp_dir.mkdir()
+    output_path = tmp_path / "global_2024.parquet"
+    valid_row = build_row("valid", band_value=1)
+    zero_row = build_row("zero", band_value=0)
+    pd.DataFrame(
+        [valid_row, zero_row],
+        columns=step11.OUTPUT_COLUMNS,
+    ).to_parquet(tmp_dir / "part_000000.parquet")
+
+    with capture_step11_logs(caplog), caplog.at_level(logging.WARNING, logger=step11.logger.name):
+        result = step11.finalize_year(tmp_dir, 2024, output_path)
+
+    output = pd.read_parquet(output_path)
+    assert result == {"part_rows": 2, "final_rows": 1}
+    assert output[step11.ID_COLUMN].tolist() == ["valid"]
+    assert "Dropped 1 Step11 AEF rows with non-normalizable embeddings" in caplog.text
 
 
 def test_finalize_year_writes_empty_output_when_no_parts(tmp_path) -> None:
@@ -348,11 +407,14 @@ def test_read_year_points_reports_missing_required_columns(
         ],
     ).to_parquet(input_path)
 
-    with pytest.raises(ValueError, match="missing columns.*decimalLongitude"):
+    with pytest.raises(
+        ValueError,
+        match="Year point input.*missing columns.*decimalLongitude",
+    ):
         step11.read_year_points(input_path, 2024)
 
 
-def test_process_year_warns_and_skips_missing_step4(
+def test_process_year_warns_and_skips_missing_yearly_points(
     monkeypatch: pytest.MonkeyPatch,
     tmp_path,
     caplog: pytest.LogCaptureFixture,
@@ -376,7 +438,7 @@ def test_process_year_warns_and_skips_missing_step4(
         "part_rows": 0,
         "final_rows": 0,
     }
-    assert "Missing Step4 input" in caplog.text
+    assert "Missing yearly point input" in caplog.text
     assert not stale_tmp_dir.exists()
 
 
@@ -396,7 +458,7 @@ def test_process_year_direct_call_logs_with_module_logger(
         result = step11.process_year(2024)
 
     assert result["skipped"] is True
-    assert "Missing Step4 input" in caplog.text
+    assert "Missing yearly point input" in caplog.text
 
 
 def test_process_year_warns_and_skips_missing_rasters(
@@ -476,9 +538,11 @@ def test_process_year_writes_parts_from_temporary_vrts_finalizes_and_removes_tmp
 
     output = pd.read_parquet(output_dir / "global_2024.parquet")
     assert output[step11.ID_COLUMN].tolist() == ["id-1", "id-2"]
-    assert np.isclose(
-        output.loc[output[step11.ID_COLUMN] == "id-1", "A00"].item(),
-        dequantized(1),
+    np.testing.assert_allclose(
+        output.loc[output[step11.ID_COLUMN] == "id-1", list(step11.BAND_COLUMNS)]
+        .iloc[0]
+        .to_numpy(dtype="float64"),
+        normalized_dequantized([1] * len(step11.BAND_COLUMNS)),
     )
     assert extraction_paths == [
         output_dir / "_tmp_2024" / "vrt" / "a.vrt",
@@ -529,13 +593,14 @@ def test_process_year_keeps_tmp_dir_on_unexpected_failure(
     assert (output_dir / "_tmp_2024").is_dir()
 
 
-def test_wgs84_candidate_mask_uses_normal_longitude_bounds() -> None:
+def test_wgs84_candidate_mask_uses_buffered_longitude_latitude_bounds() -> None:
     points = pd.DataFrame(
         [
-            build_point_row("west", lat=0.0, lon=-2.0),
+            build_point_row("west-buffer", lat=0.0, lon=-0.5),
             build_point_row("inside", lat=0.0, lon=1.0),
-            build_point_row("east", lat=0.0, lon=4.0),
-            build_point_row("north", lat=3.0, lon=1.0),
+            build_point_row("east-outside", lat=0.0, lon=4.0),
+            build_point_row("north-buffer", lat=1.5, lon=1.0),
+            build_point_row("north-outside", lat=2.0, lon=1.0),
         ],
         columns=step11.POINT_COLUMNS,
     )
@@ -546,55 +611,14 @@ def test_wgs84_candidate_mask_uses_normal_longitude_bounds() -> None:
         lat_min=-1.0,
         lon_max=2.0,
         lat_max=1.0,
-        buffer=0.0,
+        buffer=0.5,
     )
 
-    assert points.loc[mask, step11.ID_COLUMN].tolist() == ["inside"]
-
-
-def test_wgs84_candidate_mask_handles_antimeridian_bounds() -> None:
-    points = pd.DataFrame(
-        [
-            build_point_row("west-edge", lat=0.0, lon=-179.5),
-            build_point_row("east-edge", lat=0.0, lon=179.5),
-            build_point_row("middle", lat=0.0, lon=0.0),
-            build_point_row("north", lat=5.0, lon=179.5),
-        ],
-        columns=step11.POINT_COLUMNS,
-    )
-
-    mask = step11.wgs84_candidate_mask(
-        points,
-        lon_min=179.0,
-        lat_min=-1.0,
-        lon_max=-179.0,
-        lat_max=1.0,
-        buffer=0.0,
-    )
-
-    assert points.loc[mask, step11.ID_COLUMN].tolist() == ["west-edge", "east-edge"]
-
-
-def test_wgs84_candidate_mask_wraps_unbounded_antimeridian_bounds() -> None:
-    points = pd.DataFrame(
-        [
-            build_point_row("west-edge", lat=0.0, lon=-179.5),
-            build_point_row("east-edge", lat=0.0, lon=179.5),
-            build_point_row("middle", lat=0.0, lon=0.0),
-        ],
-        columns=step11.POINT_COLUMNS,
-    )
-
-    mask = step11.wgs84_candidate_mask(
-        points,
-        lon_min=179.0,
-        lat_min=-1.0,
-        lon_max=181.0,
-        lat_max=1.0,
-        buffer=0.0,
-    )
-
-    assert points.loc[mask, step11.ID_COLUMN].tolist() == ["west-edge", "east-edge"]
+    assert points.loc[mask, step11.ID_COLUMN].tolist() == [
+        "west-buffer",
+        "inside",
+        "north-buffer",
+    ]
 
 
 def write_test_raster(
@@ -620,16 +644,18 @@ def write_test_raster(
         dataset.descriptions = tuple(f"A{i:02d}" for i in range(data.shape[0]))
 
 
-def test_extract_raster_points_reads_pixel_values_and_converts_nodata(tmp_path) -> None:
+def test_extract_raster_points_reads_pixel_values_and_drops_any_nodata_pixel(tmp_path) -> None:
     raster_path = tmp_path / "a.tiff"
     data = np.zeros((64, 2, 2), dtype=np.int16)
     for band_index in range(64):
         data[band_index, :, :] = band_index
     data[0, 0, 0] = step11.AEF_NODATA
+    data[5, 0, 1] = 55
     write_test_raster(raster_path, data)
     points = pd.DataFrame(
         [
-            build_point_row("inside", lat=1.5, lon=0.5),
+            build_point_row("nodata", lat=1.5, lon=0.5),
+            build_point_row("inside", lat=1.5, lon=1.5),
             build_point_row("outside", lat=9.0, lon=9.0),
         ],
         columns=step11.POINT_COLUMNS,
@@ -639,8 +665,8 @@ def test_extract_raster_points_reads_pixel_values_and_converts_nodata(tmp_path) 
 
     assert result.columns.tolist() == list(step11.OUTPUT_COLUMNS)
     assert result[step11.ID_COLUMN].tolist() == ["inside"]
-    assert pd.isna(result.loc[0, "A00"])
-    assert result.loc[0, "A01"] == 1
+    assert not result.loc[:, step11.BAND_COLUMNS].isna().any().any()
+    assert result.loc[0, "A05"] == 55
     assert result.loc[0, "A63"] == 63
 
 
@@ -793,5 +819,8 @@ def test_process_year_warns_and_skips_bad_raster_but_continues(
         "part_rows": 1,
         "final_rows": 1,
     }
-    assert np.isclose(output.loc[0, "A00"], dequantized(5))
+    np.testing.assert_allclose(
+        output.loc[0, list(step11.BAND_COLUMNS)].to_numpy(dtype="float64"),
+        normalized_dequantized([5] * len(step11.BAND_COLUMNS)),
+    )
     assert "Skipping raster after extraction error" in caplog.text
