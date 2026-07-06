@@ -297,6 +297,7 @@ def run_raster_extraction_tasks(
     max_workers = min(MAX_RASTER_WORKERS, len(tasks))
     completed_indexes: set[int] = set()
     pool_broken = False
+    futures = {}
     try:
         with ProcessPoolExecutor(
             max_workers=max_workers,
@@ -332,6 +333,22 @@ def run_raster_extraction_tasks(
         )
 
     if pool_broken:
+        for future, task in futures.items():
+            if task.raster_index in completed_indexes or not future.done():
+                continue
+            try:
+                result = future.result()
+            except BrokenProcessPool:
+                continue
+            except Exception as exc:
+                completed_indexes.add(task.raster_index)
+                task.candidate_path.unlink(missing_ok=True)
+                yield task, None, exc
+            else:
+                completed_indexes.add(task.raster_index)
+                task.candidate_path.unlink(missing_ok=True)
+                yield task, result, None
+
         fallback_tasks = [
             task
             for task in tasks
