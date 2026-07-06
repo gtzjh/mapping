@@ -1,30 +1,34 @@
 """
 用途：
-  为 Step11 从 AEF 年度栅格提取样点特征提供入口、路径约定和日志配置。
+  为 Step11 从 AEF 年度 VRT 栅格提取样点特征提供入口、路径约定和日志配置。
 核心流程：
   1. 按 YEARS 遍历需要处理的年份。
   2. 检查 Step4 年度样点和 AEF 年度 VRT 栅格；缺失时记录 warning 并跳过。
-  3. 从 Step4 清洗结果读取年度样点；每张 AEF VRT 先改写到年度临时 VRT 目录，再用临时 VRT 抽值到临时 part parquet。
-  4. 合并年度临时 part，移除全波段缺失行，按 id 保留首条记录，反量化后写出年度结果。
+  3. 从 Step4 清洗结果读取年度样点；每张 AEF VRT 先改写为本地 TIFF 源的临时 VRT，再用 bounds 反算到 WGS84，经纬度粗筛候选点。
+  4. 重投影候选点并抽取 raw int8 AEF 值到临时 part parquet。
+  5. 合并年度临时 part，移除全波段缺失行，按 id 保留首条记录，反量化 AEF 波段后写出年度结果。
 参考文档：
   docs/superpowers/specs/2026-07-05-step11-aef-extraction-design.md；
   docs/superpowers/specs/2026-07-06-step11-aef-bounds-prefilter-and-logging-design.md；
+  docs/superpowers/specs/2026-07-06-step11-aef-local-vrt-dequantization-design.md；
+  AEF README：https://source.coop/tge-labs/aef/README.md；
   AEF 年度栅格目录：/mnt/d/AEF/v1/annual。
 输入目录与命名：
   sync/step4_clean/global_<year>.parquet；
-  /mnt/d/AEF/v1/annual/<year>/**/*.vrt。
+  /mnt/d/AEF/v1/annual/<year>/**/*.vrt；
+  同名本地 TIFF 作为临时 VRT 的 SourceDataset。
 输出目录与命名：
   sync/step11_extract_from_AEF/global_<year>.parquet；
-  sync/step11_extract_from_AEF/_tmp_<year>；
-  sync/step11_extract_from_AEF/_tmp_<year>/vrt。
+  sync/step11_extract_from_AEF/_tmp_<year>。
 可配置参数：
   YEARS、INPUT_DIR、AEF_DIR、OUTPUT_DIR、LOG_FILE 及输入输出字段常量。
 重要说明：
   1. 年度结果按 OUTPUT_COLUMNS 固定字段顺序写出；无 part 时写出显式字段类型的空 parquet。
-  2. 栅格抽取只读取点所在像素，不做插值；AEF_NODATA 写为缺失，最终年度输出写为反量化浮点值。
-  3. 栅格抽取先用 WGS84 bbox 粗筛候选点，再用栅格 CRS bounds 和像元行列号做最终判断，避免全球点直接进入分区投影。
-  4. 日志同时输出到 stderr 和 LOG_FILE；直接调用 process_year() 时也会初始化文件日志并及时 flush。
-  5. 直接运行脚本不接收 CLI 参数。
+  2. 栅格抽取只读取点所在像素，不做插值；AEF_NODATA 写为缺失。
+  3. 临时 part 保存 raw int8 AEF 值；最终年度 parquet 只保存反量化后的浮点 AEF 值。
+  4. 栅格抽取先用 WGS84 bbox 粗筛候选点，再用栅格 CRS bounds 和像元行列号做最终判断，避免全球点直接进入分区投影。
+  5. 日志同时输出到 stderr 和 LOG_FILE；直接调用 process_year() 时也会初始化文件日志并及时 flush。
+  6. 直接运行脚本不接收 CLI 参数。
 """
 
 from __future__ import annotations
