@@ -1,16 +1,13 @@
 """
 用途：
-  为 Step11 从 AEF 年度 VRT 栅格提取样点特征提供入口、路径约定和日志配置。
+  从 AEF 年度 VRT 栅格中为 Step4 年度样点抽取 64 个 AEF 波段特征。
 核心流程：
   1. 按 YEARS 遍历需要处理的年份。
-  2. 检查 Step4 年度样点和 AEF 年度 VRT 栅格；缺失时记录 warning 并跳过。
-  3. 从 Step4 清洗结果读取年度样点；每张 AEF VRT 先改写为本地 TIFF 源的临时 VRT，再用 bounds 反算到 WGS84，经纬度粗筛候选点。
-  4. 重投影候选点并抽取 raw int8 AEF 值到临时 part parquet。
-  5. 合并年度临时 part，移除全波段缺失行，按 id 保留首条记录，反量化 AEF 波段后写出年度结果。
+  2. 清理年度临时目录，并检查 Step4 年度样点和 AEF 年度 VRT；缺失时记录 warning 并跳过该年份。
+  3. 读取 Step4 样点；每张 AEF VRT 改写为指向同目录本地 TIFF 的临时 VRT，再用栅格 WGS84 bbox 粗筛候选点。
+  4. 将候选点重投影到栅格 CRS，按 bounds 和像元行列号再次过滤后抽取 raw AEF 波段值，写入临时 part parquet。
+  5. 合并年度 part，移除全波段缺失行，按 id 保留首条记录，反量化 AEF 波段后写出年度结果并删除临时目录。
 参考文档：
-  docs/superpowers/specs/2026-07-05-step11-aef-extraction-design.md；
-  docs/superpowers/specs/2026-07-06-step11-aef-bounds-prefilter-and-logging-design.md；
-  docs/superpowers/specs/2026-07-06-step11-aef-local-vrt-dequantization-design.md；
   AEF README：https://source.coop/tge-labs/aef/README.md；
   AEF 年度栅格目录：/mnt/d/AEF/v1/annual。
 输入目录与命名：
@@ -21,19 +18,17 @@
   sync/step11_extract_from_AEF/global_<year>.parquet；
   sync/step11_extract_from_AEF/_tmp_<year>。
 可配置参数：
-  YEARS、INPUT_DIR、AEF_DIR、OUTPUT_DIR、LOG_FILE 及输入输出字段常量。
+  YEARS、INPUT_DIR、AEF_DIR、OUTPUT_DIR、LOG_FILE、AEF_NODATA、AEF_DEQUANTIZATION_SCALE、RASTER_WGS84_BOUNDS_BUFFER 及输入输出字段常量。
 重要说明：
-  1. 年度结果按 OUTPUT_COLUMNS 固定字段顺序写出；无 part 时写出显式字段类型的空 parquet。
-  2. 栅格抽取只读取点所在像素，不做插值；AEF_NODATA 写为缺失。
-  3. 临时 part 保存 raw int8 AEF 值；最终年度 parquet 只保存反量化后的浮点 AEF 值。
-  4. 栅格抽取先用 WGS84 bbox 粗筛候选点，再用栅格 CRS bounds 和像元行列号做最终判断，避免全球点直接进入分区投影。
-  5. 日志同时输出到 stderr 和 LOG_FILE；直接调用 process_year() 时也会初始化文件日志并及时 flush。
-  6. 直接运行脚本不接收 CLI 参数。
+  1. 年度结果按 OUTPUT_COLUMNS 固定字段顺序写出；没有有效 part 时写出显式字段类型的空 parquet。
+  2. 栅格必须包含 64 个波段、CRS 和有效几何元数据；不满足条件或抽取失败的栅格会记录 warning 并返回空结果。
+  3. 栅格抽取只读取点所在像素，不做插值；AEF_NODATA 会写为缺失，整行 AEF 均缺失的记录会被移除。
+  4. 临时 part 保存 raw AEF 整数值；最终年度 parquet 只保存反量化后的浮点 AEF 值。
+  5. 模块导入时配置 stderr 日志；直接运行 main() 时额外向 LOG_FILE 追加文件日志，直接调用 process_year() 不会自动添加文件日志。
 """
 
 from __future__ import annotations
 
-from dataclasses import dataclass
 import logging
 from pathlib import Path
 import shutil
@@ -57,7 +52,7 @@ INPUT_DIR = PROJECT_ROOT / "sync" / "step4_clean"
 AEF_DIR = Path("/mnt/d/AEF/v1/annual")
 # Step11 年度 parquet 输出目录。
 OUTPUT_DIR = PROJECT_ROOT / "sync" / "step11_extract_from_AEF"
-# Step11 日志文件路径；沿用 AEF 下载目录集中保存 AEF 相关日志。
+# Step11 日志文件路径；直接运行脚本时追加写入。
 LOG_FILE = PROJECT_ROOT / "sync" / "step10_AEF_download" / "step11_extract_from_AEF.log"
 
 # 输入输出字段契约。
@@ -76,89 +71,44 @@ AEF_DEQUANTIZATION_SCALE = 127.5
 # WGS84 bbox 粗筛缓冲（度）；最终是否入栅格仍由栅格 CRS 判断。
 RASTER_WGS84_BOUNDS_BUFFER = 1e-9
 
+
 LOG_FORMAT = "%(asctime)s - %(levelname)s - %(message)s"
 LOG_DATE_FORMAT = "%Y-%m-%d %H:%M:%S"
-LOGGER = logging.getLogger(__name__)
+logging.basicConfig(
+    level=logging.INFO,
+    format=LOG_FORMAT,
+    datefmt=LOG_DATE_FORMAT,
+    force=True,
+)
+logger = logging.getLogger(__name__)
 
+def configure_file_logging(log_file: Path) -> None:
+    """为当前脚本添加一个追加写入的文件日志 handler。"""
+    log_file.parent.mkdir(parents=True, exist_ok=True)
+    resolved_log_file = log_file.resolve()
+    root_logger = logging.getLogger()
+    for handler in root_logger.handlers:
+        if not isinstance(handler, logging.FileHandler):
+            continue
+        if Path(handler.baseFilename).resolve() == resolved_log_file:
+            return
 
-@dataclass(frozen=True)
-class YearFinalizeResult:
-    part_rows: int
-    final_rows: int
-
-
-@dataclass(frozen=True)
-class YearProcessResult:
-    skipped: bool
-    raster_count: int
-    skipped_rasters: int
-    part_rows: int
-    final_rows: int
-
-
-class FlushingFileHandler(logging.FileHandler):
-    """File handler that flushes each Step11 log record promptly."""
-
-    def emit(self, record: logging.LogRecord) -> None:
-        super().emit(record)
-        self.flush()
-
-
-def setup_logging(logger: logging.Logger = LOGGER) -> None:
-    """配置 Step11 日志，确保重复调用不会叠加 handler。"""
-    for handler in list(logger.handlers):
-        logger.removeHandler(handler)
-        handler.close()
-    logger.setLevel(logging.INFO)
-    logger.propagate = False
-
-    LOG_FILE.parent.mkdir(parents=True, exist_ok=True)
-    formatter = logging.Formatter(LOG_FORMAT, datefmt=LOG_DATE_FORMAT)
-
-    stream_handler = logging.StreamHandler()
-    stream_handler.setLevel(logging.INFO)
-    stream_handler.setFormatter(formatter)
-
-    file_handler = FlushingFileHandler(LOG_FILE, encoding="utf-8")
+    file_handler = logging.FileHandler(resolved_log_file, mode="a", encoding="utf-8")
     file_handler.setLevel(logging.INFO)
-    file_handler.setFormatter(formatter)
-
-    logger.addHandler(stream_handler)
-    logger.addHandler(file_handler)
-
-
-def ensure_logging_configured(logger: logging.Logger = LOGGER) -> None:
-    """Ensure Step11 logging is available for direct function calls."""
-    has_step11_file_handler = any(
-        isinstance(handler, FlushingFileHandler) and Path(handler.baseFilename).resolve() == LOG_FILE.resolve()
-        for handler in logger.handlers
-    )
-    has_stream_handler = any(
-        isinstance(handler, logging.StreamHandler) and not isinstance(handler, logging.FileHandler)
-        for handler in logger.handlers
-    )
-    if not has_step11_file_handler or not has_stream_handler:
-        setup_logging(logger)
+    file_handler.setFormatter(logging.Formatter(LOG_FORMAT, datefmt=LOG_DATE_FORMAT))
+    root_logger.addHandler(file_handler)
+    logger.info("Logging to file: %s", resolved_log_file)
 
 
-def year_input_path(year: int) -> Path:
-    """返回指定年份的 Step4 输入 parquet 路径。"""
-    return INPUT_DIR / f"global_{year}.parquet"
-
-
-def year_output_path(year: int) -> Path:
-    """返回指定年份的 Step11 输出 parquet 路径。"""
-    return OUTPUT_DIR / f"global_{year}.parquet"
-
-
-def year_tmp_dir(year: int) -> Path:
-    """返回指定年份的 Step11 临时目录。"""
-    return OUTPUT_DIR / f"_tmp_{year}"
-
-
-def year_tmp_vrt_dir(year: int) -> Path:
-    """返回指定年份的 Step11 临时 VRT 目录。"""
-    return year_tmp_dir(year) / "vrt"
+def year_paths(year: int) -> dict[str, Path]:
+    """返回指定年份的 Step11 输入、输出和临时路径。"""
+    tmp_dir = OUTPUT_DIR / f"_tmp_{year}"
+    return {
+        "input_path": INPUT_DIR / f"global_{year}.parquet",
+        "output_path": OUTPUT_DIR / f"global_{year}.parquet",
+        "tmp_dir": tmp_dir,
+        "tmp_vrt_dir": tmp_dir / "vrt",
+    }
 
 
 def find_year_rasters(year: int) -> list[Path]:
@@ -169,14 +119,9 @@ def find_year_rasters(year: int) -> list[Path]:
     return sorted(year_dir.rglob("*.vrt"))
 
 
-def local_tiff_for_vrt(vrt_path: Path) -> Path:
-    """返回本地 VRT 对应的同名 TIFF 路径。"""
-    return vrt_path.with_suffix(".tiff")
-
-
 def write_local_source_vrt(vrt_path: Path, tmp_vrt_dir: Path) -> Path:
     """将 VRT 的源数据改写为同目录本地 TIFF，并写入临时 VRT 目录。"""
-    local_tiff = local_tiff_for_vrt(vrt_path)
+    local_tiff = vrt_path.with_suffix(".tiff")
     tree = ET.parse(vrt_path)
     root = tree.getroot()
     source_nodes = root.findall(".//SourceDataset")
@@ -197,9 +142,8 @@ def write_local_source_vrt(vrt_path: Path, tmp_vrt_dir: Path) -> Path:
     return rewritten_path
 
 
-def read_year_points(year: int) -> pd.DataFrame:
+def read_year_points(input_path: Path, year: int) -> pd.DataFrame:
     """读取指定年份 Step4 样点，并保持输入字段顺序。"""
-    input_path = year_input_path(year)
     schema_columns = set(pq.read_schema(input_path).names)
     missing_columns = set(POINT_COLUMNS) - schema_columns
     if missing_columns:
@@ -252,11 +196,6 @@ def write_part(part_df: pd.DataFrame, tmp_dir: Path, part_index: int) -> Path:
     part_path = tmp_dir / f"part_{part_index:06d}.parquet"
     part_df.loc[:, OUTPUT_COLUMNS].to_parquet(part_path, index=False)
     return part_path
-
-
-def empty_extraction_frame() -> pd.DataFrame:
-    """返回符合 Step11 输出字段契约的空抽取结果。"""
-    return empty_output_frame()
 
 
 def wgs84_candidate_mask(
@@ -314,7 +253,7 @@ def raster_geometry_is_valid(dataset: rasterio.io.DatasetReader) -> bool:
     bounds = dataset.bounds
     bounds_values = (bounds.left, bounds.right, bounds.bottom, bounds.top)
     if not all(np.isfinite(value) for value in bounds_values):
-        LOGGER.warning("Skipping %s: raster bounds contain non-finite values", dataset.name)
+        logger.warning("Skipping %s: raster bounds contain non-finite values", dataset.name)
         return False
 
     x_min = min(bounds.left, bounds.right)
@@ -322,13 +261,13 @@ def raster_geometry_is_valid(dataset: rasterio.io.DatasetReader) -> bool:
     y_min = min(bounds.bottom, bounds.top)
     y_max = max(bounds.bottom, bounds.top)
     if x_min >= x_max or y_min >= y_max:
-        LOGGER.warning("Skipping %s: raster bounds are invalid: %s", dataset.name, bounds)
+        logger.warning("Skipping %s: raster bounds are invalid: %s", dataset.name, bounds)
         return False
 
     transform = dataset.transform
     determinant = (transform.a * transform.e) - (transform.b * transform.d)
     if not np.isfinite(determinant) or determinant == 0:
-        LOGGER.warning("Skipping %s: raster transform is invalid: %s", dataset.name, transform)
+        logger.warning("Skipping %s: raster transform is invalid: %s", dataset.name, transform)
         return False
 
     return True
@@ -339,24 +278,24 @@ def extract_raster_points(raster_path: Path, points: pd.DataFrame) -> pd.DataFra
     try:
         with rasterio.open(raster_path) as dataset:
             if dataset.count != len(BAND_COLUMNS):
-                LOGGER.warning(
+                logger.warning(
                     "Skipping %s: expected 64 bands, found %s",
                     raster_path,
                     dataset.count,
                 )
-                return empty_extraction_frame()
+                return empty_output_frame()
 
             if dataset.crs is None:
-                LOGGER.warning("Skipping %s: raster CRS is missing", raster_path)
-                return empty_extraction_frame()
+                logger.warning("Skipping %s: raster CRS is missing", raster_path)
+                return empty_output_frame()
 
             if not raster_geometry_is_valid(dataset):
-                return empty_extraction_frame()
+                return empty_output_frame()
 
             lon_min, lat_min, lon_max, lat_max = raster_wgs84_bounds(dataset)
             candidate_mask = wgs84_candidate_mask(points, lon_min, lat_min, lon_max, lat_max)
             if not candidate_mask.any():
-                return empty_extraction_frame()
+                return empty_output_frame()
 
             candidate_points = points.loc[candidate_mask].reset_index(drop=True)
             xs, ys = transform_coordinates(
@@ -380,7 +319,7 @@ def extract_raster_points(raster_path: Path, points: pd.DataFrame) -> pd.DataFra
             )
 
             if not in_bounds.any():
-                return empty_extraction_frame()
+                return empty_output_frame()
 
             candidate_points = candidate_points.loc[in_bounds].reset_index(drop=True)
             candidate_xs = xs_array[in_bounds]
@@ -401,7 +340,7 @@ def extract_raster_points(raster_path: Path, points: pd.DataFrame) -> pd.DataFra
             )
 
             if not valid_pixels.any():
-                return empty_extraction_frame()
+                return empty_output_frame()
 
             candidate_points = candidate_points.loc[valid_pixels].reset_index(drop=True)
             candidate_xs = candidate_xs[valid_pixels]
@@ -410,8 +349,8 @@ def extract_raster_points(raster_path: Path, points: pd.DataFrame) -> pd.DataFra
                 list(dataset.sample(zip(candidate_xs, candidate_ys, strict=True))),
             )
     except (RasterioIOError, ValueError, RuntimeError) as exc:
-        LOGGER.warning("Skipping %s: raster extraction failed: %s", raster_path, exc)
-        return empty_extraction_frame()
+        logger.warning("Skipping %s: raster extraction failed: %s", raster_path, exc)
+        return empty_output_frame()
 
     band_df = pd.DataFrame(band_values, columns=BAND_COLUMNS)
     band_df = band_df.mask(band_df == AEF_NODATA)
@@ -425,16 +364,16 @@ def extract_raster_points(raster_path: Path, points: pd.DataFrame) -> pd.DataFra
     return drop_all_empty_band_rows(result)
 
 
-def finalize_year(tmp_dir: Path, year: int, output_path: Path) -> YearFinalizeResult:
+def finalize_year(tmp_dir: Path, year: int, output_path: Path) -> dict[str, int]:
     """合并并清理指定年份的临时 part parquet，写出最终年度结果。"""
     output_path.parent.mkdir(parents=True, exist_ok=True)
     parts = read_part_files(tmp_dir)
 
     if not parts:
-        LOGGER.warning("No Step11 AEF part files found for year=%s in %s", year, tmp_dir)
+        logger.warning("No Step11 AEF part files found for year=%s in %s", year, tmp_dir)
         empty_output_frame().to_parquet(output_path, index=False)
         shutil.rmtree(tmp_dir, ignore_errors=True)
-        return YearFinalizeResult(part_rows=0, final_rows=0)
+        return {"part_rows": 0, "final_rows": 0}
 
     combined = pd.concat(parts, ignore_index=True)
     part_rows = len(combined)
@@ -447,50 +386,50 @@ def finalize_year(tmp_dir: Path, year: int, output_path: Path) -> YearFinalizeRe
     final = dequantize_aef_band_values(final)
     final.to_parquet(output_path, index=False)
     shutil.rmtree(tmp_dir, ignore_errors=True)
-    LOGGER.info(
+    logger.info(
         "Finalized Step11 AEF year=%s from part_rows=%s to final_rows=%s at %s",
         year,
         part_rows,
         len(final),
         output_path,
     )
-    return YearFinalizeResult(part_rows=part_rows, final_rows=len(final))
+    return {"part_rows": part_rows, "final_rows": len(final)}
 
 
-def process_year(year: int) -> YearProcessResult:
+def process_year(year: int) -> dict[str, int | bool]:
     """处理单个年份：查找栅格、写出 part，并合并为年度结果。"""
-    ensure_logging_configured()
-    tmp_dir = year_tmp_dir(year)
+    paths = year_paths(year)
+    tmp_dir = paths["tmp_dir"]
     if tmp_dir.exists():
         shutil.rmtree(tmp_dir)
 
-    input_path = year_input_path(year)
+    input_path = paths["input_path"]
     if not input_path.is_file():
-        LOGGER.warning("Missing Step4 input for year=%s at %s; skipping", year, input_path)
-        return YearProcessResult(
-            skipped=True,
-            raster_count=0,
-            skipped_rasters=0,
-            part_rows=0,
-            final_rows=0,
-        )
+        logger.warning("Missing Step4 input for year=%s at %s; skipping", year, input_path)
+        return {
+            "skipped": True,
+            "raster_count": 0,
+            "skipped_rasters": 0,
+            "part_rows": 0,
+            "final_rows": 0,
+        }
 
     rasters = find_year_rasters(year)
     if not rasters:
-        LOGGER.warning("No AEF VRT files found for year=%s in %s; skipping", year, AEF_DIR / str(year))
-        return YearProcessResult(
-            skipped=True,
-            raster_count=0,
-            skipped_rasters=0,
-            part_rows=0,
-            final_rows=0,
-        )
+        logger.warning("No AEF VRT files found for year=%s in %s; skipping", year, AEF_DIR / str(year))
+        return {
+            "skipped": True,
+            "raster_count": 0,
+            "skipped_rasters": 0,
+            "part_rows": 0,
+            "final_rows": 0,
+        }
 
     tmp_dir.mkdir(parents=True)
-    tmp_vrt_dir = year_tmp_vrt_dir(year)
+    tmp_vrt_dir = paths["tmp_vrt_dir"]
 
-    points = read_year_points(year)
-    LOGGER.info(
+    points = read_year_points(input_path, year)
+    logger.info(
         "Starting Step11 AEF year=%s with point_rows=%s raster_count=%s",
         year,
         len(points),
@@ -505,7 +444,7 @@ def process_year(year: int) -> YearProcessResult:
             part_df = extract_raster_points(extraction_path, points)
         except Exception as exc:
             skipped_rasters += 1
-            LOGGER.warning(
+            logger.warning(
                 "Skipping raster after extraction error: %s; error=%s",
                 raster_path,
                 exc,
@@ -514,11 +453,11 @@ def process_year(year: int) -> YearProcessResult:
 
         if part_df.empty:
             skipped_rasters += 1
-            LOGGER.warning("No Step11 AEF rows extracted for year=%s raster=%s", year, raster_path)
+            logger.warning("No Step11 AEF rows extracted for year=%s raster=%s", year, raster_path)
             continue
 
         part_path = write_part(part_df, tmp_dir, part_index)
-        LOGGER.info(
+        logger.info(
             "Wrote Step11 AEF part for year=%s raster=%s rows=%s path=%s",
             year,
             raster_path,
@@ -527,20 +466,20 @@ def process_year(year: int) -> YearProcessResult:
         )
         part_index += 1
 
-    finalize_result = finalize_year(tmp_dir, year, year_output_path(year))
-    return YearProcessResult(
-        skipped=False,
-        raster_count=len(rasters),
-        skipped_rasters=skipped_rasters,
-        part_rows=finalize_result.part_rows,
-        final_rows=finalize_result.final_rows,
-    )
+    finalize_result = finalize_year(tmp_dir, year, paths["output_path"])
+    return {
+        "skipped": False,
+        "raster_count": len(rasters),
+        "skipped_rasters": skipped_rasters,
+        "part_rows": finalize_result["part_rows"],
+        "final_rows": finalize_result["final_rows"],
+    }
 
 
 def main() -> None:
     """运行 Step11 AEF 抽取入口。"""
-    setup_logging()
-    LOGGER.info("Starting Step11 AEF extraction for years=%s", YEARS)
+    configure_file_logging(LOG_FILE)
+    logger.info("Starting Step11 AEF extraction for years=%s", YEARS)
     for year in YEARS:
         process_year(year)
 

@@ -24,17 +24,19 @@ from datapreparation import step11_extract_from_AEF as step11  # noqa: E402
 
 @contextmanager
 def capture_step11_logs(caplog: pytest.LogCaptureFixture) -> Iterator[None]:
-    old_propagate = step11.LOGGER.propagate
-    for handler in list(step11.LOGGER.handlers):
-        handler.close()
-        step11.LOGGER.removeHandler(handler)
-    step11.LOGGER.addHandler(caplog.handler)
-    step11.LOGGER.propagate = False
+    old_handlers = list(step11.logger.handlers)
+    old_propagate = step11.logger.propagate
+    for handler in old_handlers:
+        step11.logger.removeHandler(handler)
+    step11.logger.addHandler(caplog.handler)
+    step11.logger.propagate = False
     try:
         yield
     finally:
-        step11.LOGGER.removeHandler(caplog.handler)
-        step11.LOGGER.propagate = old_propagate
+        step11.logger.removeHandler(caplog.handler)
+        for handler in old_handlers:
+            step11.logger.addHandler(handler)
+        step11.logger.propagate = old_propagate
 
 
 def build_row(
@@ -89,15 +91,12 @@ def test_constants_and_path_helpers_use_configured_paths(
     )
 
     assert step11.YEARS == (2024,)
-    assert step11.year_input_path(2024) == (
-        tmp_path / "sync" / "step4_clean" / "global_2024.parquet"
-    )
-    assert step11.year_output_path(2024) == (
-        tmp_path / "sync" / "step11_extract_from_AEF" / "global_2024.parquet"
-    )
-    assert step11.year_tmp_dir(2024) == (
-        tmp_path / "sync" / "step11_extract_from_AEF" / "_tmp_2024"
-    )
+    assert step11.year_paths(2024) == {
+        "input_path": tmp_path / "sync" / "step4_clean" / "global_2024.parquet",
+        "output_path": tmp_path / "sync" / "step11_extract_from_AEF" / "global_2024.parquet",
+        "tmp_dir": tmp_path / "sync" / "step11_extract_from_AEF" / "_tmp_2024",
+        "tmp_vrt_dir": tmp_path / "sync" / "step11_extract_from_AEF" / "_tmp_2024" / "vrt",
+    }
     assert step11.LOG_FILE == (
         tmp_path / "sync" / "step10_AEF_download" / "step11_extract_from_AEF.log"
     )
@@ -107,39 +106,40 @@ def test_constants_and_path_helpers_use_configured_paths(
     assert step11.OUTPUT_COLUMNS == step11.POINT_COLUMNS + step11.BAND_COLUMNS
 
 
-def test_setup_logging_creates_log_parent_and_two_handlers(
-    monkeypatch: pytest.MonkeyPatch,
-    tmp_path,
-) -> None:
-    monkeypatch.setattr(
-        step11,
-        "LOG_FILE",
-        tmp_path / "sync" / "step10_AEF_download" / "step11_extract_from_AEF.log",
-    )
-    logger = logging.getLogger("tests.step11_extract_from_AEF")
-    logger.addHandler(logging.NullHandler())
+def test_module_logging_uses_basic_configured_logger() -> None:
+    assert step11.logger.name == step11.__name__
+    assert step11.logger.level == logging.NOTSET
+    assert step11.logger.propagate is True
+    assert step11.logger.handlers == []
+
+
+def test_configure_file_logging_adds_single_root_file_handler(tmp_path) -> None:
+    log_file = tmp_path / "logs" / "step11_extract_from_AEF.log"
+    root_logger = logging.getLogger()
+    old_handlers = list(root_logger.handlers)
 
     try:
-        step11.setup_logging(logger)
+        for handler in old_handlers:
+            root_logger.removeHandler(handler)
 
-        assert step11.LOG_FILE.parent.is_dir()
-        assert len(logger.handlers) == 2
-        assert logger.level == logging.INFO
-        assert logger.propagate is False
-        assert sum(isinstance(handler, step11.FlushingFileHandler) for handler in logger.handlers) == 1
-        assert sum(isinstance(handler, logging.FileHandler) for handler in logger.handlers) == 1
-        assert (
-            sum(
-                isinstance(handler, logging.StreamHandler)
-                and not isinstance(handler, logging.FileHandler)
-                for handler in logger.handlers
-            )
-            == 1
-        )
+        step11.configure_file_logging(log_file)
+        step11.configure_file_logging(log_file)
+
+        file_handlers = [
+            handler
+            for handler in root_logger.handlers
+            if isinstance(handler, logging.FileHandler)
+            and Path(handler.baseFilename).resolve() == log_file.resolve()
+        ]
+        assert log_file.parent.is_dir()
+        assert len(file_handlers) == 1
+        assert file_handlers[0].level == logging.INFO
     finally:
-        for handler in list(logger.handlers):
+        for handler in list(root_logger.handlers):
             handler.close()
-            logger.removeHandler(handler)
+            root_logger.removeHandler(handler)
+        for handler in old_handlers:
+            root_logger.addHandler(handler)
 
 
 def test_drop_all_empty_band_rows_keeps_partial_missing_rows() -> None:
@@ -205,7 +205,7 @@ def test_finalize_year_merges_parts_drops_empty_rows_and_deduplicates(tmp_path) 
 
     result = step11.finalize_year(tmp_dir, 2024, output_path)
 
-    assert result == step11.YearFinalizeResult(part_rows=4, final_rows=2)
+    assert result == {"part_rows": 4, "final_rows": 2}
     output = pd.read_parquet(output_path)
     assert output.columns.tolist() == list(step11.OUTPUT_COLUMNS)
     assert output[step11.ID_COLUMN].tolist() == ["duplicate", "partial"]
@@ -233,7 +233,7 @@ def test_finalize_year_dequantizes_after_deduplication_and_preserves_missing(tmp
 
     result = step11.finalize_year(tmp_dir, 2024, output_path)
 
-    assert result == step11.YearFinalizeResult(part_rows=3, final_rows=2)
+    assert result == {"part_rows": 3, "final_rows": 2}
     output = pd.read_parquet(output_path)
     assert output[step11.ID_COLUMN].tolist() == ["duplicate", "partial"]
     duplicate = output.loc[output[step11.ID_COLUMN] == "duplicate"].iloc[0]
@@ -251,7 +251,7 @@ def test_finalize_year_writes_empty_output_when_no_parts(tmp_path) -> None:
 
     result = step11.finalize_year(tmp_dir, 2024, output_path)
 
-    assert result == step11.YearFinalizeResult(part_rows=0, final_rows=0)
+    assert result == {"part_rows": 0, "final_rows": 0}
     output = pd.read_parquet(output_path)
     assert output.empty
     assert output.columns.tolist() == list(step11.OUTPUT_COLUMNS)
@@ -299,21 +299,6 @@ def test_find_year_rasters_returns_sorted_vrts(
     ]
 
 
-def test_year_tmp_vrt_dir_uses_year_tmp_directory(
-    monkeypatch: pytest.MonkeyPatch,
-    tmp_path,
-) -> None:
-    monkeypatch.setattr(step11, "OUTPUT_DIR", tmp_path / "step11")
-
-    assert step11.year_tmp_vrt_dir(2024) == tmp_path / "step11" / "_tmp_2024" / "vrt"
-
-
-def test_local_tiff_for_vrt_returns_paired_tiff_path(tmp_path) -> None:
-    vrt_path = tmp_path / "30N" / "tile.vrt"
-
-    assert step11.local_tiff_for_vrt(vrt_path) == tmp_path / "30N" / "tile.tiff"
-
-
 def test_write_local_source_vrt_rewrites_vsis3_source_to_local_tiff(
     monkeypatch: pytest.MonkeyPatch,
     tmp_path,
@@ -348,11 +333,11 @@ def test_write_local_source_vrt_rewrites_vsis3_source_to_local_tiff(
 
 
 def test_read_year_points_reports_missing_required_columns(
-    monkeypatch: pytest.MonkeyPatch,
     tmp_path,
 ) -> None:
     input_dir = tmp_path / "step4"
     input_dir.mkdir()
+    input_path = input_dir / "global_2024.parquet"
     pd.DataFrame(
         [
             {
@@ -361,19 +346,18 @@ def test_read_year_points_reports_missing_required_columns(
                 step11.LAT_COLUMN: 1.0,
             },
         ],
-    ).to_parquet(input_dir / "global_2024.parquet")
-    monkeypatch.setattr(step11, "INPUT_DIR", input_dir)
+    ).to_parquet(input_path)
 
     with pytest.raises(ValueError, match="missing columns.*decimalLongitude"):
-        step11.read_year_points(2024)
+        step11.read_year_points(input_path, 2024)
 
 
 def test_process_year_warns_and_skips_missing_step4(
     monkeypatch: pytest.MonkeyPatch,
     tmp_path,
+    caplog: pytest.LogCaptureFixture,
 ) -> None:
     output_dir = tmp_path / "step11"
-    log_file = tmp_path / "logs" / "step11_extract_from_AEF.log"
     stale_tmp_dir = output_dir / "_tmp_2024"
     stale_tmp_dir.mkdir(parents=True)
     (stale_tmp_dir / "part_000000.parquet").touch()
@@ -381,53 +365,46 @@ def test_process_year_warns_and_skips_missing_step4(
     monkeypatch.setattr(step11, "INPUT_DIR", tmp_path / "step4")
     monkeypatch.setattr(step11, "AEF_DIR", tmp_path / "AEF")
     monkeypatch.setattr(step11, "OUTPUT_DIR", output_dir)
-    monkeypatch.setattr(step11, "LOG_FILE", log_file)
 
-    result = step11.process_year(2024)
+    with capture_step11_logs(caplog), caplog.at_level(logging.WARNING, logger=step11.logger.name):
+        result = step11.process_year(2024)
 
-    assert result == step11.YearProcessResult(
-        skipped=True,
-        raster_count=0,
-        skipped_rasters=0,
-        part_rows=0,
-        final_rows=0,
-    )
-    assert "Missing Step4 input" in log_file.read_text(encoding="utf-8")
+    assert result == {
+        "skipped": True,
+        "raster_count": 0,
+        "skipped_rasters": 0,
+        "part_rows": 0,
+        "final_rows": 0,
+    }
+    assert "Missing Step4 input" in caplog.text
     assert not stale_tmp_dir.exists()
 
 
-def test_process_year_direct_call_configures_file_logging(
+def test_process_year_direct_call_logs_with_module_logger(
     monkeypatch: pytest.MonkeyPatch,
     tmp_path,
+    caplog: pytest.LogCaptureFixture,
 ) -> None:
     input_dir = tmp_path / "step4"
     output_dir = tmp_path / "step11"
-    log_file = tmp_path / "logs" / "step11_extract_from_AEF.log"
 
     monkeypatch.setattr(step11, "INPUT_DIR", input_dir)
     monkeypatch.setattr(step11, "AEF_DIR", tmp_path / "AEF")
     monkeypatch.setattr(step11, "OUTPUT_DIR", output_dir)
-    monkeypatch.setattr(step11, "LOG_FILE", log_file)
 
-    for handler in list(step11.LOGGER.handlers):
-        handler.close()
-        step11.LOGGER.removeHandler(handler)
-    step11.LOGGER.addHandler(logging.NullHandler())
-    step11.LOGGER.propagate = False
+    with capture_step11_logs(caplog), caplog.at_level(logging.WARNING, logger=step11.logger.name):
+        result = step11.process_year(2024)
 
-    result = step11.process_year(2024)
-
-    assert result.skipped is True
-    assert log_file.is_file()
-    assert "Missing Step4 input" in log_file.read_text(encoding="utf-8")
+    assert result["skipped"] is True
+    assert "Missing Step4 input" in caplog.text
 
 
 def test_process_year_warns_and_skips_missing_rasters(
     monkeypatch: pytest.MonkeyPatch,
     tmp_path,
+    caplog: pytest.LogCaptureFixture,
 ) -> None:
     input_dir = tmp_path / "step4"
-    log_file = tmp_path / "logs" / "step11_extract_from_AEF.log"
     input_dir.mkdir()
     pd.DataFrame([build_point_row("id-1")], columns=step11.POINT_COLUMNS).to_parquet(
         input_dir / "global_2024.parquet",
@@ -435,18 +412,18 @@ def test_process_year_warns_and_skips_missing_rasters(
     monkeypatch.setattr(step11, "INPUT_DIR", input_dir)
     monkeypatch.setattr(step11, "AEF_DIR", tmp_path / "AEF")
     monkeypatch.setattr(step11, "OUTPUT_DIR", tmp_path / "step11")
-    monkeypatch.setattr(step11, "LOG_FILE", log_file)
 
-    result = step11.process_year(2024)
+    with capture_step11_logs(caplog), caplog.at_level(logging.WARNING, logger=step11.logger.name):
+        result = step11.process_year(2024)
 
-    assert result == step11.YearProcessResult(
-        skipped=True,
-        raster_count=0,
-        skipped_rasters=0,
-        part_rows=0,
-        final_rows=0,
-    )
-    assert "No AEF VRT files found" in log_file.read_text(encoding="utf-8")
+    assert result == {
+        "skipped": True,
+        "raster_count": 0,
+        "skipped_rasters": 0,
+        "part_rows": 0,
+        "final_rows": 0,
+    }
+    assert "No AEF VRT files found" in caplog.text
 
 
 def test_process_year_writes_parts_from_temporary_vrts_finalizes_and_removes_tmp(
@@ -507,13 +484,13 @@ def test_process_year_writes_parts_from_temporary_vrts_finalizes_and_removes_tmp
         output_dir / "_tmp_2024" / "vrt" / "a.vrt",
         output_dir / "_tmp_2024" / "vrt" / "b.vrt",
     ]
-    assert result == step11.YearProcessResult(
-        skipped=False,
-        raster_count=2,
-        skipped_rasters=0,
-        part_rows=3,
-        final_rows=2,
-    )
+    assert result == {
+        "skipped": False,
+        "raster_count": 2,
+        "skipped_rasters": 0,
+        "part_rows": 3,
+        "final_rows": 2,
+    }
     assert not (output_dir / "_tmp_2024").exists()
 
 
@@ -539,7 +516,7 @@ def test_process_year_keeps_tmp_dir_on_unexpected_failure(
     def fake_extract_raster_points(raster_path: Path, points: pd.DataFrame) -> pd.DataFrame:
         return pd.DataFrame([build_row("id-1")], columns=step11.OUTPUT_COLUMNS)
 
-    def fail_finalize_year(tmp_dir: Path, year: int, output_path: Path) -> step11.YearFinalizeResult:
+    def fail_finalize_year(tmp_dir: Path, year: int, output_path: Path) -> dict[str, int]:
         raise RuntimeError("final output failed")
 
     monkeypatch.setattr(step11, "write_local_source_vrt", lambda vrt_path, tmp_vrt_dir: vrt_path)
@@ -767,7 +744,7 @@ def test_extract_raster_points_warns_and_returns_empty_for_bad_band_count(
         columns=step11.POINT_COLUMNS,
     )
 
-    with capture_step11_logs(caplog), caplog.at_level(logging.WARNING, logger=step11.LOGGER.name):
+    with capture_step11_logs(caplog), caplog.at_level(logging.WARNING, logger=step11.logger.name):
         result = step11.extract_raster_points(raster_path, points)
 
     assert result.empty
@@ -778,11 +755,11 @@ def test_extract_raster_points_warns_and_returns_empty_for_bad_band_count(
 def test_process_year_warns_and_skips_bad_raster_but_continues(
     monkeypatch: pytest.MonkeyPatch,
     tmp_path,
+    caplog: pytest.LogCaptureFixture,
 ) -> None:
     input_dir = tmp_path / "step4"
     aef_dir = tmp_path / "AEF"
     output_dir = tmp_path / "step11"
-    log_file = tmp_path / "logs" / "step11_extract_from_AEF.log"
     input_dir.mkdir()
     year_aef_dir = aef_dir / "2024"
     year_aef_dir.mkdir(parents=True)
@@ -796,7 +773,6 @@ def test_process_year_warns_and_skips_bad_raster_but_continues(
     monkeypatch.setattr(step11, "INPUT_DIR", input_dir)
     monkeypatch.setattr(step11, "AEF_DIR", aef_dir)
     monkeypatch.setattr(step11, "OUTPUT_DIR", output_dir)
-    monkeypatch.setattr(step11, "LOG_FILE", log_file)
 
     def fake_extract_raster_points(raster_path: Path, points: pd.DataFrame) -> pd.DataFrame:
         if raster_path == bad_raster:
@@ -806,15 +782,16 @@ def test_process_year_warns_and_skips_bad_raster_but_continues(
     monkeypatch.setattr(step11, "write_local_source_vrt", lambda vrt_path, tmp_vrt_dir: vrt_path)
     monkeypatch.setattr(step11, "extract_raster_points", fake_extract_raster_points)
 
-    result = step11.process_year(2024)
+    with capture_step11_logs(caplog), caplog.at_level(logging.WARNING, logger=step11.logger.name):
+        result = step11.process_year(2024)
 
     output = pd.read_parquet(output_dir / "global_2024.parquet")
-    assert result == step11.YearProcessResult(
-        skipped=False,
-        raster_count=2,
-        skipped_rasters=1,
-        part_rows=1,
-        final_rows=1,
-    )
+    assert result == {
+        "skipped": False,
+        "raster_count": 2,
+        "skipped_rasters": 1,
+        "part_rows": 1,
+        "final_rows": 1,
+    }
     assert np.isclose(output.loc[0, "A00"], dequantized(5))
-    assert "Skipping raster after extraction error" in log_file.read_text(encoding="utf-8")
+    assert "Skipping raster after extraction error" in caplog.text
