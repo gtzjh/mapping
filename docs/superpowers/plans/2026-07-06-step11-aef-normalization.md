@@ -54,7 +54,7 @@ Expected: The spec says to use `prepare_aef_embeddings()`, remove per-band NoDat
 - Modify: `tests/test_step11_extract_from_AEF.py`
 - Later implementation target: `datapreparation/step11_extract_from_AEF.py`
 
-- [ ] **Step 1: Replace the scalar expectation helper with normalized-row helpers**
+- [ ] **Step 1: Replace the scalar expectation helper with a normalized-row helper**
 
 In `tests/test_step11_extract_from_AEF.py`, replace:
 
@@ -66,10 +66,6 @@ def dequantized(raw_value: int | float) -> float:
 with:
 
 ```python
-def dequantized(raw_value: int | float) -> float:
-    return ((raw_value / step11.AEF_DEQUANTIZATION_SCALE) ** 2) * np.sign(raw_value)
-
-
 def normalized_dequantized(raw_values: list[int | float]) -> np.ndarray:
     values = np.asarray(raw_values, dtype="float64")
     dequantized_values = (
@@ -168,12 +164,16 @@ def prepare_aef_embeddings(df: pd.DataFrame) -> pd.DataFrame:
     dequantized_values = ((raw_values / AEF_DEQUANTIZATION_SCALE) ** 2) * np.sign(raw_values)
     value_array = dequantized_values.to_numpy(dtype="float64")
     norms = np.linalg.norm(value_array, axis=1, keepdims=True)
-    valid_norms = np.isfinite(norms[:, 0]) & (norms[:, 0] > 0)
+    valid_norms = pd.Series(
+        np.isfinite(norms[:, 0]) & (norms[:, 0] > 0),
+        index=df.index,
+    )
+    valid_norm_array = valid_norms.to_numpy()
 
     normalized_values = pd.DataFrame(
-        value_array[valid_norms] / norms[valid_norms],
+        value_array[valid_norm_array] / norms[valid_norm_array],
         columns=BAND_COLUMNS,
-        index=df.index[valid_norms],
+        index=df.index[valid_norm_array],
     )
     result = pd.concat(
         [
@@ -184,6 +184,9 @@ def prepare_aef_embeddings(df: pd.DataFrame) -> pd.DataFrame:
     )
     return result.loc[:, OUTPUT_COLUMNS].reset_index(drop=True)
 ```
+
+The explicit `pd.Series(..., index=df.index)` avoids relying on a `RangeIndex`
+when filtering point columns with `df.loc[valid_norms, ...]`.
 
 - [ ] **Step 2: Update `finalize_year()` to call the new helper and log invalid norms**
 
@@ -571,6 +574,11 @@ conda run -n mapping2 pytest \
 
 Expected: PASS.
 
+`test_extract_raster_points_drops_all_nodata_rows` should not need code changes:
+it already uses all-`AEF_NODATA` pixels, and the new whole-row filter still
+returns an empty output frame. Keep it in this focused run as a compatibility
+check.
+
 - [ ] **Step 4: Search for deleted antimeridian test names**
 
 Run:
@@ -589,7 +597,9 @@ Expected: no test names or antimeridian implementation comments remain. If the t
 
 - [ ] **Step 1: Update process-year normalized output assertions**
 
-Replace these current final-output assertions:
+In
+`test_process_year_writes_parts_from_temporary_vrts_finalizes_and_removes_tmp`,
+replace this current final-output assertion:
 
 ```python
 assert np.isclose(
@@ -609,7 +619,7 @@ np.testing.assert_allclose(
 )
 ```
 
-Also replace:
+In `test_process_year_warns_and_skips_bad_raster_but_continues`, replace:
 
 ```python
 assert np.isclose(output.loc[0, "A00"], dequantized(5))
@@ -624,7 +634,17 @@ np.testing.assert_allclose(
 )
 ```
 
-- [ ] **Step 2: Update the top Chinese module comment**
+- [ ] **Step 2: Delete the now-unused scalar dequantized test helper**
+
+After Task 1 and this task replace all call sites with `normalized_dequantized()`,
+delete the dead helper:
+
+```python
+def dequantized(raw_value: int | float) -> float:
+    return ((raw_value / 127.5) ** 2) * np.sign(raw_value)
+```
+
+- [ ] **Step 3: Update the top Chinese module comment**
 
 In `datapreparation/step11_extract_from_AEF.py`, update the opening comment so these lines are true:
 
@@ -643,7 +663,7 @@ Also update the important notes to include:
 
 Keep the comment within the existing Chinese block and avoid adding long background explanation.
 
-- [ ] **Step 3: Run all Step11 tests**
+- [ ] **Step 4: Run all Step11 tests**
 
 Run:
 
@@ -711,7 +731,7 @@ Run:
 
 ```bash
 git add datapreparation/step11_extract_from_AEF.py tests/test_step11_extract_from_AEF.py
-git commit -m "fix: normalize step11 aef embeddings"
+git commit -m "feat: normalize step11 aef embeddings"
 ```
 
 Expected: commit includes only implementation and test changes for Step11. Do not add untracked `test_step11.py` unless the user explicitly asks for it.
