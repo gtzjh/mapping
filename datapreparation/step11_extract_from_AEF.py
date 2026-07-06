@@ -11,7 +11,7 @@
   AEF README：https://source.coop/tge-labs/aef/README.md；
   AEF 年度栅格目录：/mnt/d/AEF/v1/annual。
 输入目录与命名：
-  sync/step4_clean/global_<year>.parquet；
+  sync/step7_after_GEE/global_<year>.parquet；
   /mnt/d/AEF/v1/annual/<year>/**/*.vrt；
   同名本地 TIFF 作为临时 VRT 的 SourceDataset。
 输出目录与命名：
@@ -48,13 +48,13 @@ PROJECT_ROOT = Path(__file__).resolve().parents[1]
 # 需要处理的年份；默认先处理 2024 年数据。
 YEARS = (2024,)
 # 年度样点输入目录。
-INPUT_DIR = PROJECT_ROOT / "sync" / "step4_clean"
+INPUT_DIR = PROJECT_ROOT / "sync" / "step7_after_GEE"
 # AEF 年度栅格根目录。
 AEF_DIR = Path("/mnt/d/AEF/v1/annual")
 # Step11 年度 parquet 输出目录。
 OUTPUT_DIR = PROJECT_ROOT / "sync" / "step11_extract_from_AEF"
 # Step11 日志文件路径；直接运行脚本时追加写入。
-LOG_FILE = PROJECT_ROOT / "sync" / "step10_AEF_download" / "step11_extract_from_AEF.log"
+LOG_FILE = PROJECT_ROOT / "sync" / "step11_extract_from_AEF" / "step11_extract_from_AEF.log"
 
 # 输入输出字段契约。
 ID_COLUMN = "id"
@@ -313,10 +313,8 @@ def extract_raster_points(raster_path: Path, points: pd.DataFrame) -> pd.DataFra
             xs_array = np.asarray(xs)
             ys_array = np.asarray(ys)
             bounds = dataset.bounds
-            x_min = min(bounds.left, bounds.right)
-            x_max = max(bounds.left, bounds.right)
-            y_min = min(bounds.bottom, bounds.top)
-            y_max = max(bounds.bottom, bounds.top)
+            x_min, x_max = sorted((bounds.left, bounds.right))
+            y_min, y_max = sorted((bounds.bottom, bounds.top))
             in_bounds = (
                 (xs_array >= x_min)
                 & (xs_array <= x_max)
