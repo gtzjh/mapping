@@ -15,7 +15,7 @@ target_genus:
     - Pinus
     - Quercus     # 含致敏种
     # - Taxus
-    - Tilia
+    # - Tilia
     - Castanea    # 含致敏种
     - Fagus
     # - Fraxinus
@@ -30,7 +30,7 @@ target_genus:
     # - Sambucus
     # - Corylus   # 含致敏种
     # - Erica
-    - Salix
+    # - Salix
   herb:
     - Artemisia      # 含致敏种
     # - Urtica
