@@ -308,13 +308,13 @@ def test_project_source_builder_is_outside_generic_package(
         year=2022,
         region=cast(Any, "tile-region"),
         projection=cast(Any, "utm-projection"),
-        source_names=("DEM", "DynamicWorld"),
+        source_names=("LandsatEVI", "DynamicWorld"),
     )
 
-    assert image == ("cat", ("image-DEM", "image-DynamicWorld"))
+    assert image == ("cat", ("image-LandsatEVI", "image-DynamicWorld"))
     assert calls == [
         {
-            "source_name": "DEM",
+            "source_name": "LandsatEVI",
             "year": 2022,
             "region": "tile-region",
             "projection": "utm-projection",
