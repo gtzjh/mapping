@@ -8,40 +8,40 @@
 target_genus:
   tree:
     - Acer
-    - Aesculus
-    - Alnus
-    - Betula
-    - Carpinus
+    # - Aesculus
+    - Alnus       # 含致敏种
+    - Betula      # 含致敏种
+    # - Carpinus
     - Pinus
-    - Quercus
-    - Taxus
+    - Quercus     # 含致敏种
+    # - Taxus
     - Tilia
-    - Castanea
+    - Castanea    # 含致敏种
     - Fagus
-    - Fraxinus
-    - Juglans
-    - Picea
-    - Populus
-    - Ulmus
-    # - Platanus
-    # - Larix
-    # - Abies
+    # - Fraxinus
+    # - Juglans
+    # - Picea
+    # - Populus
+    # - Ulmus
+    # - Platanus  # 含致敏种
+    # - Larix     # 花粉量太小
+    # - Abies     # 花粉量太小
   shrub:
-    - Sambucus
-    - Corylus
-    - Erica
+    # - Sambucus
+    # - Corylus   # 含致敏种
+    # - Erica
     - Salix
   herb:
-    - Artemisia
-    - Urtica
-    - Plantago
-    - Chenopodium
-    - Rumex
-    - Ambrosia
-    - Galium
-    - Humulus
-    - Impatiens
-    # - Secale
+    - Artemisia      # 含致敏种
+    # - Urtica
+    # - Plantago     # 含致敏种
+    # - Chenopodium  # 含致敏种
+    # - Rumex
+    - Ambrosia       # 含致敏种
+    # - Galium
+    # - Humulus
+    # - Impatiens    # 花粉量太小
+    # - Secale       # 含致敏种
 
 target_species:
   tree:
