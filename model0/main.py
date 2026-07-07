@@ -48,7 +48,7 @@ TRAIN_GROUP_COL = "_spatial_fold"            # 训练集空间 fold 分组列
 PROBLEM_TYPE = "binary"                      # AutoGluon 训练任务类型
 EVAL_METRIC = "average_precision"            # AutoGluon 调参与模型选择指标
 PRESETS = "best_quality_v150"                     # AutoGluon 训练预设
-TIME_LIMIT = 3600 * 2                            # AutoGluon 最大训练时间（秒）
+TIME_LIMIT = 3600                            # AutoGluon 最大训练时间（秒）
 NUM_CPUS = 100                               # AutoGluon 可使用的 CPU 数量
 
 # For threshold
@@ -118,50 +118,55 @@ def iter_target_groups() -> tuple[tuple[str, tuple[str, ...]], ...]:
 
 
 def pipeline() -> None:
-    # 加载要处理的分类群，并按 lifeform 共享清洗后的数据。
+    # 按Tree shrub herb迭代
     for lifeform, target_taxa in iter_target_groups():
-        cleaned_dataset = data_clean(
-            dataset_path=DATASET_PATH,
-            year=YEAR,
-            continent=CONTINENT,
-            bounding_box=BOUNDING_BOX,
-            target_level=TARGET_LEVEL,
-            target_taxon=target_taxa,
-            lifeform=lifeform,
-            negative_sample_ratio=NEGATIVE_SAMPLE_RATIO,
-            exclude_target_genus=EXCLUDE_TARGET_GENUS,
-            record_threshold=RECORD_THRESHOLD,
-        )
-        logger.info(
-            "\n".join(
-                (
-                    "Cleaning config:",
-                    f"  Target level:      {TARGET_LEVEL}",
-                    f"  Target taxa:       {target_taxa}",
-                    f"  Lifeform:          {lifeform}",
-                    f"  Year:              {YEAR}",
-                    f"  Continent:         {CONTINENT}",
-                    f"  Boundary:          {BOUNDING_BOX}",
-                    f"  Negative_ratio:    {NEGATIVE_SAMPLE_RATIO}",
-                    f"  Record_threshold:  {RECORD_THRESHOLD}",
-                )
-            )
-        )
-
+        lifeform_results_dir = ROOT_DIR if lifeform is None else ROOT_DIR / str(lifeform)
+        
+        # 逐物种迭代
         for i in target_taxa:
-            if lifeform is None:
-                taxon_results_dir = ROOT_DIR / str(i.replace(" ", "_"))
-            else:
-                taxon_results_dir = ROOT_DIR / str(lifeform) / str(i.replace(" ", "_"))
+            taxon_results_dir = lifeform_results_dir / str(i.replace(" ", "_"))
             seed_metrics: list[dict[str, object]] = []
             failed_seeds: list[int] = []
 
+            # 数据清洗
+            cleaned_dataset = data_clean(
+                dataset_path=DATASET_PATH,
+                year=YEAR,
+                continent=CONTINENT,
+                bounding_box=BOUNDING_BOX,
+                target_level=TARGET_LEVEL,
+                # target_taxon=target_taxa,
+                target_taxon=i,
+                lifeform=lifeform,
+                negative_sample_ratio=NEGATIVE_SAMPLE_RATIO,
+                exclude_target_genus=EXCLUDE_TARGET_GENUS,
+                record_threshold=RECORD_THRESHOLD,
+            )
+            logger.info(
+                "\n".join(
+                    (
+                        "Cleaning config:",
+                        f"  Target level:      {TARGET_LEVEL}",
+                        # f"  Target taxa:       {target_taxa}",
+                        f"  Target taxa:       {i}",
+                        f"  Lifeform:          {lifeform}",
+                        f"  Year:              {YEAR}",
+                        f"  Continent:         {CONTINENT}",
+                        f"  Boundary:          {BOUNDING_BOX}",
+                        f"  Negative_ratio:    {NEGATIVE_SAMPLE_RATIO}",
+                        f"  Record_threshold:  {RECORD_THRESHOLD}",
+                    )
+                )
+            )
+
+            # 方便以后做不同随机种子的分析
             for seed in RANDOM_STATES:
                 results_dir = taxon_results_dir / f"seed_{seed}"
                 results_dir.mkdir(parents=True, exist_ok=True)
                 current_seed_metrics: list[dict[str, object]] = []
 
                 try:
+                    # 数据划分
                     dataset_bundle = load_dataset(
                         dataset=cleaned_dataset,
                         target_level=TARGET_LEVEL,

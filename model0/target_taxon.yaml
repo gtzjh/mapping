@@ -15,9 +15,9 @@ target_genus:
     - Pinus
     - Quercus     # 含致敏种
     # - Taxus
-    # - Tilia
+    - Tilia
     - Castanea    # 含致敏种
-    - Fagus
+    # - Fagus     # 这个直接用原始数据做就很高精度，可以先放着
     # - Fraxinus
     # - Juglans
     # - Picea
