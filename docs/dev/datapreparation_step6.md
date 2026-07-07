@@ -1,5 +1,37 @@
 # Step6 GEEcrawler 设计说明
 
+# 2026.7.7 改动
+
+## 目的
+
+下游模型不再需要 GSE（64-band 卫星嵌入）、LandsatBAI（火烧迹地指数）、DEM（高程/坡度/坡向）
+这三类特征。本次改动从 `step6_gee_sources.py` 中硬删除这三个数据源的全部代码，只保留
+`LandsatEVI` 和 `DynamicWorld`。Step7 的列读取在独立任务中同步修改。现有 progress 文件
+将由用户手动清空，重新跑全量采样。
+
+## 需要变更的 API
+
+- `DEFAULT_SOURCE_NAMES`：改为 `("LandsatEVI", "DynamicWorld")`。
+- `SOURCE_OUTPUT_COLUMNS`：删除 `"GSE"`、`"LandsatBAI"`、`"DEM"` 三个键。
+- 删除常量：`GSE_COLLECTION_ID`、`LANDSAT_BAI_COLLECTION_ID`、`DEM_IMAGE_ID`、
+  `GSE_START_MONTH_DAY`、`GSE_END_MONTH_DAY`、`_GSE_NATIVE_BANDS`、`_gse_band_count_checked`。
+- 删除函数：`_build_gse_image`、`_build_dem_image`、`_assert_gse_native_band_count`、
+  `_gse_year_window`。
+- `_build_source_image`：删除 GSE、LandsatBAI、DEM 三个 if 分支。
+- `_build_percentile_image` 保留（LandsatEVI 仍调用它）。
+- 顶部中文注释块更新，去掉已删除 source 的描述。
+
+## 需要变更的测试
+
+- 删除针对 GSE、BAI、DEM source 构建的测试用例。
+- 更新 `DEFAULT_SOURCE_NAMES` 和 `SOURCE_OUTPUT_COLUMNS` 的断言。
+- 保留 EVI 和 DynamicWorld 的 source 构建测试及 `_validate_source_names` 边界测试。
+
+## 与旧设计的差异
+
+旧设计包含五个 source：GSE、LandsatEVI、LandsatBAI、DynamicWorld、DEM。本次改动是纯删除：
+不新增 source，不改变通用 GEEcrawler 契约，不影响 `step6_fetch_GEE.py` 的公共入口逻辑。
+
 # 2026.6.24 19:05 改动
 
 ## 目的

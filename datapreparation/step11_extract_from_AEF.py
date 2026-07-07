@@ -63,7 +63,7 @@ AEF_DIR = Path("/mnt/d/AEF/v1/annual")
 # Step11 年度 parquet 输出目录。
 OUTPUT_DIR = PROJECT_ROOT / "sync" / "step11_extract_from_AEF"
 # Step11 日志文件路径；直接运行脚本时追加写入。
-LOG_FILE = PROJECT_ROOT / "sync" / "step11_extract_from_AEF" / "step11_extract_from_AEF.log"
+LOG_FILE = PROJECT_ROOT / "sync" / "step11_extract_from_AEF" / "step11.log"
 
 # 输入输出字段契约。
 ID_COLUMN = "id"
