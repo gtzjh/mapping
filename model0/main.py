@@ -197,7 +197,6 @@ def pipeline() -> None:
                         )
                     )
 
-                    '''
                     # 使用训练集空间 fold 分组训练；验证集仅用于后续阈值校准。
                     predictor = run_autogluon(
                         train_data=train_data,
@@ -266,7 +265,6 @@ def pipeline() -> None:
                         )
 
                     seed_metrics.extend(current_seed_metrics)
-                    '''
 
                 except Exception as exc:
                     failed_seeds.append(seed)
