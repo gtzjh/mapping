@@ -25,7 +25,7 @@ TARGET_LEVEL: Literal["species", "genus"] = "genus"  # 目标分类级别："spe
 DATASET_PATH = Path("sync/step7_after_GEE/")  # 训练数据目录，需包含 parquet 文件
 YEAR = (2024,)                                # 年份筛选，None 表示不限制
 CONTINENT = ("Europe",)                       # 大洲筛选，None 表示不限制
-NEGATIVE_SAMPLE_RATIO = None                  # 不同属负样本被下采样到正样本的多少倍
+NEGATIVE_SAMPLE_RATIO = 5                  # 不同属负样本被下采样到正样本的多少倍
 EXCLUDE_TARGET_GENUS = False                  # 是否保留目标物种同属的全部背景记录
 RECORD_THRESHOLD = 100                        # 删除记录数小于等于该值的稀疏 taxon
 BOUNDING_BOX: dict[str, float | None] = {     # 经纬度边界框筛选，None 表示不限制该方向
@@ -47,8 +47,8 @@ TRAIN_GROUP_COL = "_spatial_fold"            # 训练集空间 fold 分组列
 # For model training
 PROBLEM_TYPE = "binary"                      # AutoGluon 训练任务类型
 EVAL_METRIC = "average_precision"            # AutoGluon 调参与模型选择指标
-PRESETS = "good_quality"                     # AutoGluon 训练预设
-TIME_LIMIT = 2500                            # AutoGluon 最大训练时间（秒）
+PRESETS = "best_quality_v150"                     # AutoGluon 训练预设
+TIME_LIMIT = 3600 * 2                            # AutoGluon 最大训练时间（秒）
 NUM_CPUS = 100                               # AutoGluon 可使用的 CPU 数量
 
 # For threshold
@@ -197,6 +197,7 @@ def pipeline() -> None:
                         )
                     )
 
+                    '''
                     # 使用训练集空间 fold 分组训练；验证集仅用于后续阈值校准。
                     predictor = run_autogluon(
                         train_data=train_data,
@@ -265,6 +266,7 @@ def pipeline() -> None:
                         )
 
                     seed_metrics.extend(current_seed_metrics)
+                    '''
 
                 except Exception as exc:
                     failed_seeds.append(seed)

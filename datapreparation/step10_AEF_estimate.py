@@ -12,7 +12,7 @@
   sync/step10_AEF_download/AEF_index.parquet；缺失时从 INDEX_S3 下载。
 输出目录与命名：
   datapreparation/step10_AEF_download.s5cmd；
-  下载目标根目录由 OUT_DIR 指定，默认 /mnt/d/AEF。
+  下载目标根目录由 OUT_DIR 指定，默认 AEF/。
 可配置参数：
   YEAR、目标 bbox、MIN_LAND_FRACTION、PATH_COLUMN、S3/本地索引路径、OUT_DIR、DOWNLOAD_CMDS。
 重要说明：
@@ -52,7 +52,7 @@ PATH_COLUMN = "path"
 
 LAND_URL = "https://naturalearth.s3.amazonaws.com/110m_physical/ne_110m_land.zip"
 
-OUT_DIR = Path("/mnt/d/AEF")
+OUT_DIR = Path("AEF")
 DOWNLOAD_CMDS = Path("datapreparation/step10_AEF_download.s5cmd")
 
 
