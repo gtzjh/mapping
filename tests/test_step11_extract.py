@@ -128,20 +128,21 @@ def test_constants_and_year_paths_follow_spec(monkeypatch: pytest.MonkeyPatch, t
     assert step11.AEF_DIR == Path("LargeImages/AEF/v1/annual")
     assert step11.LULC_DIR == Path("LargeImages/LULC")
     assert step11.TMP_DIR_TEMPLATE == "_tmp_{year}"
-    assert step11.OUTPUT_BLOCK_SIZE == 512
+    assert step11.OUTPUT_BLOCK_SIZE == 1024
     assert step11.AEF_NODATA == -128
     assert step11.LULC_SOURCE_NODATA == 0
     assert step11.OUTPUT_NODATA == -128
     assert step11.OUTPUT_DTYPE == "int8"
     assert step11.LULC_RETAINED_CLASSES == (2, 11)
-    assert step11.OUTPUT_COMPRESSION == "deflate"
+    assert step11.OUTPUT_COMPRESSION == "zstd"
     assert step11.OUTPUT_PREDICTOR == 2
     assert step11.OUTPUT_ZLEVEL is None
-    assert step11.OUTPUT_ZSTD_LEVEL is None
-    assert step11.OUTPUT_NUM_THREADS is None
-    assert step11.BUILD_OVERVIEWS is True
-    assert step11.OVERVIEW_LEVELS == (2, 4, 8, 16, 32)
-    assert step11.OVERVIEW_RESAMPLING == rasterio.enums.Resampling.nearest
+    assert step11.OUTPUT_ZSTD_LEVEL == 3
+    assert step11.OUTPUT_NUM_THREADS == "ALL_CPUS"
+    assert not hasattr(step11, "BUILD_OVERVIEWS")
+    assert not hasattr(step11, "OVERVIEW_LEVELS")
+    assert not hasattr(step11, "OVERVIEW_RESAMPLING")
+    assert not hasattr(step11, "build_output_overviews")
     assert paths == {
         "output_year_dir": tmp_path / "LargeImages" / "masked" / "2024",
         "tmp_dir": tmp_path / "LargeImages" / "masked" / "_tmp_2024",
@@ -449,68 +450,16 @@ def test_build_output_profile_uses_configurable_compression(
         monkeypatch.setattr(step11, "OUTPUT_NUM_THREADS", "ALL_CPUS")
         zstd_profile = step11.build_output_profile(aef_dataset)
 
-    assert default_profile["compress"] == "deflate"
+    assert default_profile["compress"] == "zstd"
     assert default_profile["predictor"] == 2
+    assert default_profile["zstd_level"] == 3
+    assert default_profile["num_threads"] == "ALL_CPUS"
     assert "zlevel" not in default_profile
-    assert "zstd_level" not in default_profile
-    assert "num_threads" not in default_profile
     assert zstd_profile["compress"] == "zstd"
     assert zstd_profile["predictor"] == 2
     assert zstd_profile["zstd_level"] == 9
     assert zstd_profile["num_threads"] == "ALL_CPUS"
     assert "zlevel" not in zstd_profile
-
-
-def test_build_output_overviews_filters_duplicate_dimensions_for_small_output(
-    monkeypatch: pytest.MonkeyPatch,
-    tmp_path: Path,
-) -> None:
-    aef_path = tmp_path / "aef.tif"
-    output_path = tmp_path / "out.tif"
-    write_test_raster(
-        aef_path,
-        np.zeros((64, 2, 2), dtype=np.int8),
-        nodata=step11.AEF_NODATA,
-        descriptions=aef_descriptions(),
-    )
-    monkeypatch.setattr(step11, "BUILD_OVERVIEWS", True)
-    monkeypatch.setattr(step11, "OVERVIEW_LEVELS", (2, 4, 8, 16, 32))
-
-    with rasterio.open(aef_path) as aef_dataset:
-        profile = step11.build_output_profile(aef_dataset)
-        with rasterio.open(output_path, "w", **profile) as output:
-            output.write(np.zeros((65, 2, 2), dtype=np.int8))
-            step11.build_output_overviews(output)
-
-    with rasterio.open(output_path) as output:
-        assert output.overviews(1) == [2]
-        assert output.tags(ns="rio_overview")["resampling"] == "nearest"
-
-
-def test_build_output_overviews_skips_when_no_valid_levels_remain(
-    monkeypatch: pytest.MonkeyPatch,
-    tmp_path: Path,
-) -> None:
-    aef_path = tmp_path / "aef.tif"
-    output_path = tmp_path / "out.tif"
-    write_test_raster(
-        aef_path,
-        np.zeros((64, 1, 1), dtype=np.int8),
-        nodata=step11.AEF_NODATA,
-        descriptions=aef_descriptions(),
-    )
-    monkeypatch.setattr(step11, "BUILD_OVERVIEWS", True)
-    monkeypatch.setattr(step11, "OVERVIEW_LEVELS", (1, 2, 4))
-
-    with rasterio.open(aef_path) as aef_dataset:
-        profile = step11.build_output_profile(aef_dataset)
-        with rasterio.open(output_path, "w", **profile) as output:
-            output.write(np.zeros((65, 1, 1), dtype=np.int8))
-            step11.build_output_overviews(output)
-
-    with rasterio.open(output_path) as output:
-        assert output.overviews(1) == []
-        assert output.tags(ns="rio_overview") == {}
 
 
 def test_read_lulc_mosaic_same_grid_nearest_and_nodata_conversion(tmp_path: Path) -> None:
@@ -666,6 +615,49 @@ def test_read_lulc_mosaic_rejects_values_outside_int8_class_range(tmp_path: Path
         step11.validate_lulc_class_range(result)
 
 
+def test_retained_lulc_mask_keeps_only_configured_classes() -> None:
+    lulc_window = np.array(
+        [
+            [0, 1, 2],
+            [3, 11, 128],
+        ],
+        dtype=np.int16,
+    )
+
+    result = step11.retained_lulc_mask(lulc_window)
+
+    assert result.dtype == np.bool_
+    assert result.tolist() == [
+        [False, False, True],
+        [False, True, False],
+    ]
+
+
+def test_final_keep_mask_requires_retained_lulc_and_all_aef_bands_valid() -> None:
+    aef_window = np.array(
+        [
+            [[1, 1, step11.AEF_NODATA], [1, 1, 1]],
+            [[2, step11.AEF_NODATA, 2], [2, 2, 2]],
+        ],
+        dtype=np.int16,
+    )
+    retained_lulc = np.array(
+        [
+            [True, True, True],
+            [False, True, True],
+        ],
+        dtype=bool,
+    )
+
+    result = step11.final_keep_mask(aef_window, retained_lulc)
+
+    assert result.dtype == np.bool_
+    assert result.tolist() == [
+        [True, False, False],
+        [False, True, True],
+    ]
+
+
 def test_mask_output_with_retained_lulc_classes_masks_lulc_and_aef() -> None:
     aef_window = np.array(
         [
@@ -715,6 +707,126 @@ def test_validate_lulc_class_range_allows_non_retained_values_after_mask() -> No
     step11.validate_lulc_class_range(masked_lulc)
 
 
+def test_process_output_window_skips_aef_read_when_lulc_has_no_retained_classes(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    window = rasterio.windows.Window(0, 0, 2, 2)
+
+    monkeypatch.setattr(
+        step11,
+        "read_lulc_mosaic",
+        lambda lulc_vrts, window: np.array([[1, 3], [0, 4]], dtype=np.int16),
+    )
+
+    class AefDataset:
+        def read(self, *, window: rasterio.windows.Window) -> np.ndarray:
+            raise AssertionError("AEF read should be skipped")
+
+    class Output:
+        def write(
+            self,
+            data: np.ndarray,
+            indexes: int | list[int],
+            window: rasterio.windows.Window,
+        ) -> None:
+            raise AssertionError("output write should be skipped")
+
+    result = step11.process_output_window(AefDataset(), [], Output(), window)
+
+    assert result is False
+
+
+def test_process_output_window_skips_write_when_aef_nodata_removes_retained_pixels(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    window = rasterio.windows.Window(0, 0, 2, 2)
+
+    monkeypatch.setattr(
+        step11,
+        "read_lulc_mosaic",
+        lambda lulc_vrts, window: np.array([[2, 11], [2, 11]], dtype=np.int16),
+    )
+
+    class AefDataset:
+        def __init__(self) -> None:
+            self.read_calls = 0
+
+        def read(self, *, window: rasterio.windows.Window) -> np.ndarray:
+            self.read_calls += 1
+            return np.full((64, 2, 2), step11.AEF_NODATA, dtype=np.int16)
+
+    class Output:
+        def write(
+            self,
+            data: np.ndarray,
+            indexes: int | list[int],
+            window: rasterio.windows.Window,
+        ) -> None:
+            raise AssertionError("output write should be skipped")
+
+    aef_dataset = AefDataset()
+
+    result = step11.process_output_window(aef_dataset, [], Output(), window)
+
+    assert result is False
+    assert aef_dataset.read_calls == 1
+
+
+def test_process_output_window_writes_masked_data_when_final_keep_exists(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    window = rasterio.windows.Window(0, 0, 2, 2)
+
+    monkeypatch.setattr(
+        step11,
+        "read_lulc_mosaic",
+        lambda lulc_vrts, window: np.array([[2, 3], [11, 0]], dtype=np.int16),
+    )
+
+    class AefDataset:
+        def read(self, *, window: rasterio.windows.Window) -> np.ndarray:
+            data = np.zeros((64, 2, 2), dtype=np.int16)
+            data[:, 1, 0] = 5
+            return data
+
+    class Output:
+        def __init__(self) -> None:
+            self.writes: list[
+                tuple[np.ndarray, int | list[int], rasterio.windows.Window]
+            ] = []
+
+        def write(
+            self,
+            data: np.ndarray,
+            indexes: int | list[int],
+            window: rasterio.windows.Window,
+        ) -> None:
+            self.writes.append((data.copy(), indexes, window))
+
+    output = Output()
+
+    result = step11.process_output_window(AefDataset(), [], output, window)
+
+    assert result is True
+    assert len(output.writes) == 2
+    masked_aef, aef_indexes, aef_window = output.writes[0]
+    masked_lulc, lulc_index, lulc_window = output.writes[1]
+    assert aef_indexes == list(range(1, 65))
+    assert lulc_index == 65
+    assert aef_window == window
+    assert lulc_window == window
+    assert masked_aef.dtype == np.dtype(step11.OUTPUT_DTYPE)
+    assert masked_lulc.dtype == np.dtype(step11.OUTPUT_DTYPE)
+    assert masked_aef[0].tolist() == [
+        [0, step11.OUTPUT_NODATA],
+        [5, step11.OUTPUT_NODATA],
+    ]
+    assert masked_lulc.tolist() == [
+        [2, step11.OUTPUT_NODATA],
+        [11, step11.OUTPUT_NODATA],
+    ]
+
+
 def test_process_aef_tile_writes_retained_class_masked_output(
     monkeypatch: pytest.MonkeyPatch,
     tmp_path: Path,
@@ -754,7 +866,7 @@ def test_process_aef_tile_writes_retained_class_masked_output(
         assert output.read(65).tolist() == [[-128, 11], [-128, -128]]
 
 
-def test_process_aef_tile_builds_internal_overviews(
+def test_process_aef_tile_skipped_windows_reopen_as_output_nodata(
     monkeypatch: pytest.MonkeyPatch,
     tmp_path: Path,
 ) -> None:
@@ -762,62 +874,43 @@ def test_process_aef_tile_builds_internal_overviews(
     output_dir = tmp_path / "LargeImages" / "masked"
     monkeypatch.setattr(step11, "AEF_DIR", aef_dir)
     monkeypatch.setattr(step11, "OUTPUT_DIR", output_dir)
-    monkeypatch.setattr(step11, "BUILD_OVERVIEWS", True)
     vrt_path, tiff_path = make_aef_tile(tmp_path)
     monkeypatch.setattr(step11, "write_local_source_vrt", lambda path, tmp_vrt_dir: tiff_path)
     lulc_path = tmp_path / "LULC" / "30T_2024.tif"
     write_test_raster(
         lulc_path,
-        np.array([[[2, 11], [11, 2]]], dtype=np.uint8),
+        np.array([[[2, 3], [11, 4]]], dtype=np.uint8),
         transform=from_origin(0.0, 2.0, 1.0, 1.0),
         crs="EPSG:4326",
         nodata=0,
     )
+
+    def two_column_windows(
+        *,
+        width: int,
+        height: int,
+        block_size: int = step11.OUTPUT_BLOCK_SIZE,
+    ) -> Iterator[rasterio.windows.Window]:
+        assert width == 2
+        assert height == 2
+        yield rasterio.windows.Window(0, 0, 1, 2)
+        yield rasterio.windows.Window(1, 0, 1, 2)
+
+    monkeypatch.setattr(step11, "destination_windows", two_column_windows)
 
     result = step11.process_aef_tile(vrt_path, 2024, [lulc_path], tmp_path / "tmp_vrt")
 
     assert result.written is True
     with rasterio.open(result.output_path) as output:
-        assert output.overviews(1) == [2]
-        assert output.tags(ns="rio_overview")["resampling"] == "nearest"
+        assert output.read(65).tolist() == [
+            [step11.OUTPUT_NODATA, step11.OUTPUT_NODATA],
+            [11, step11.OUTPUT_NODATA],
+        ]
+        all_aef_bands = output.read(indexes=list(range(1, 65)))
+        assert (all_aef_bands[:, :, 1] == step11.OUTPUT_NODATA).all()
 
 
-def test_process_aef_tile_cleans_outputs_when_overview_building_fails(
-    monkeypatch: pytest.MonkeyPatch,
-    tmp_path: Path,
-    caplog: pytest.LogCaptureFixture,
-) -> None:
-    aef_dir = tmp_path / "AEF" / "v1" / "annual"
-    output_dir = tmp_path / "LargeImages" / "masked"
-    monkeypatch.setattr(step11, "AEF_DIR", aef_dir)
-    monkeypatch.setattr(step11, "OUTPUT_DIR", output_dir)
-    vrt_path, tiff_path = make_aef_tile(tmp_path)
-    monkeypatch.setattr(step11, "write_local_source_vrt", lambda path, tmp_vrt_dir: tiff_path)
-    lulc_path = tmp_path / "LULC" / "30T_2024.tif"
-    write_test_raster(
-        lulc_path,
-        np.array([[[2, 11], [11, 2]]], dtype=np.uint8),
-        transform=from_origin(0.0, 2.0, 1.0, 1.0),
-        crs="EPSG:4326",
-        nodata=0,
-    )
-
-    def raise_overview_error(output: rasterio.io.DatasetWriter) -> None:
-        raise rasterio.errors.RasterioError("overview failed")
-
-    monkeypatch.setattr(step11, "build_output_overviews", raise_overview_error)
-
-    with capture_step11_logs(caplog), caplog.at_level(logging.WARNING, logger=step11.logger.name):
-        result = step11.process_aef_tile(vrt_path, 2024, [lulc_path], tmp_path / "tmp_vrt")
-
-    assert result.written is False
-    assert "overview failed" in result.reason
-    assert "overview failed" in caplog.text
-    assert not result.output_path.exists()
-    assert not step11.temporary_output_path(result.output_path).exists()
-
-
-def test_process_aef_tile_skips_overviews_when_disabled(
+def test_process_aef_tile_writes_no_overviews(
     monkeypatch: pytest.MonkeyPatch,
     tmp_path: Path,
 ) -> None:
@@ -825,8 +918,6 @@ def test_process_aef_tile_skips_overviews_when_disabled(
     output_dir = tmp_path / "LargeImages" / "masked"
     monkeypatch.setattr(step11, "AEF_DIR", aef_dir)
     monkeypatch.setattr(step11, "OUTPUT_DIR", output_dir)
-    monkeypatch.setattr(step11, "OVERVIEW_LEVELS", (2,))
-    monkeypatch.setattr(step11, "BUILD_OVERVIEWS", False)
     vrt_path, tiff_path = make_aef_tile(tmp_path)
     monkeypatch.setattr(step11, "write_local_source_vrt", lambda path, tmp_vrt_dir: tiff_path)
     lulc_path = tmp_path / "LULC" / "30T_2024.tif"
@@ -873,6 +964,62 @@ def test_process_aef_tile_uses_rewritten_vrt_and_logs_candidate_count(
     assert "candidate_count=1" in caplog.text
     with rasterio.open(result.output_path) as output:
         assert output.read(65).tolist() == [[-128, 11], [-128, -128]]
+
+
+def test_process_aef_tile_delegates_each_window_to_output_window_processor(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+) -> None:
+    aef_dir = tmp_path / "AEF" / "v1" / "annual"
+    output_dir = tmp_path / "LargeImages" / "masked"
+    monkeypatch.setattr(step11, "AEF_DIR", aef_dir)
+    monkeypatch.setattr(step11, "OUTPUT_DIR", output_dir)
+    vrt_path, tiff_path = make_aef_tile(tmp_path)
+    monkeypatch.setattr(step11, "write_local_source_vrt", lambda path, tmp_vrt_dir: tiff_path)
+    lulc_path = tmp_path / "LULC" / "30T_2024.tif"
+    write_test_raster(
+        lulc_path,
+        np.array([[[2, 11], [11, 2]]], dtype=np.uint8),
+        transform=from_origin(0.0, 2.0, 1.0, 1.0),
+        crs="EPSG:4326",
+        nodata=0,
+    )
+    windows = [
+        rasterio.windows.Window(0, 0, 1, 2),
+        rasterio.windows.Window(1, 0, 1, 2),
+    ]
+
+    def fake_destination_windows(
+        *,
+        width: int,
+        height: int,
+        block_size: int = step11.OUTPUT_BLOCK_SIZE,
+    ) -> Iterator[rasterio.windows.Window]:
+        assert width == 2
+        assert height == 2
+        yield from windows
+
+    calls: list[tuple[int, int, rasterio.windows.Window]] = []
+
+    def fake_process_output_window(
+        aef_dataset: rasterio.io.DatasetReader,
+        lulc_vrts: list[rasterio.vrt.WarpedVRT],
+        output: rasterio.io.DatasetWriter,
+        window: rasterio.windows.Window,
+    ) -> bool:
+        calls.append((aef_dataset.width, len(lulc_vrts), window))
+        return len(calls) == 1
+
+    monkeypatch.setattr(step11, "destination_windows", fake_destination_windows)
+    monkeypatch.setattr(step11, "process_output_window", fake_process_output_window)
+
+    result = step11.process_aef_tile(vrt_path, 2024, [lulc_path], tmp_path / "tmp_vrt")
+
+    assert result.written is True
+    assert calls == [
+        (2, 1, windows[0]),
+        (2, 1, windows[1]),
+    ]
 
 
 def test_process_aef_tile_writes_when_invalid_lulc_is_masked_by_aef_nodata(
@@ -1085,15 +1232,18 @@ def test_process_year_cleans_tmp_and_summarizes_results(
     stale_tmp = output_dir / "_tmp_2024" / "stale.txt"
     stale_tmp.parent.mkdir(parents=True)
     stale_tmp.write_text("old", encoding="utf-8")
-    calls: list[tuple[Path, int, list[Path], Path]] = []
+    calls: list[
+        tuple[Path, int, list[Path], Path, dict[Path, tuple[float, float, float, float]] | None]
+    ] = []
 
     def fake_process_aef_tile(
         aef_vrt_path: Path,
         year: int,
         lulc_paths: list[Path],
         tmp_vrt_dir: Path,
+        lulc_bounds_index: dict[Path, tuple[float, float, float, float]] | None = None,
     ) -> step11.TileProcessResult:
-        calls.append((aef_vrt_path, year, lulc_paths, tmp_vrt_dir))
+        calls.append((aef_vrt_path, year, lulc_paths, tmp_vrt_dir, lulc_bounds_index))
         return step11.TileProcessResult(
             aef_vrt_path=aef_vrt_path,
             output_path=output_dir / "2024" / "30N" / "tile.tif",
@@ -1101,13 +1251,88 @@ def test_process_year_cleans_tmp_and_summarizes_results(
             reason="written",
         )
 
+    monkeypatch.setattr(step11, "raster_path_wgs84_bounds", lambda path: (0.0, 0.0, 0.0, 0.0))
     monkeypatch.setattr(step11, "process_aef_tile", fake_process_aef_tile)
 
     result = step11.process_year(2024)
 
     assert result == {"aef_tiles": 1, "lulc_rasters": 1, "written": 1, "skipped": 0}
     assert not stale_tmp.exists()
-    assert calls == [(aef_vrt, 2024, [lulc], output_dir / "_tmp_2024" / "vrt")]
+    assert calls == [
+        (
+            aef_vrt,
+            2024,
+            [lulc],
+            output_dir / "_tmp_2024" / "vrt",
+            {lulc: pytest.approx((0.0, 0.0, 0.0, 0.0))},
+        )
+    ]
+
+
+def test_process_year_builds_lulc_bounds_index_once_for_all_tiles(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+) -> None:
+    aef_dir = tmp_path / "AEF" / "v1" / "annual"
+    lulc_dir = tmp_path / "LULC"
+    output_dir = tmp_path / "LargeImages" / "masked"
+    monkeypatch.setattr(step11, "AEF_DIR", aef_dir)
+    monkeypatch.setattr(step11, "LULC_DIR", lulc_dir)
+    monkeypatch.setattr(step11, "OUTPUT_DIR", output_dir)
+
+    aef_paths = [
+        aef_dir / "2024" / "30N" / "a.vrt",
+        aef_dir / "2024" / "30N" / "b.vrt",
+    ]
+    lulc_paths = [
+        lulc_dir / "30T_2024.tif",
+        lulc_dir / "31T_2024.tif",
+    ]
+    for path in aef_paths + lulc_paths:
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.touch()
+
+    bounds_calls: list[Path] = []
+
+    def fake_raster_path_wgs84_bounds(path: Path) -> tuple[float, float, float, float]:
+        bounds_calls.append(path)
+        offset = float(len(bounds_calls))
+        return (offset, offset, offset + 1.0, offset + 1.0)
+
+    received_indexes: list[dict[Path, tuple[float, float, float, float]] | None] = []
+
+    def fake_process_aef_tile(
+        aef_vrt_path: Path,
+        year: int,
+        lulc_paths: list[Path],
+        tmp_vrt_dir: Path,
+        lulc_bounds_index: dict[Path, tuple[float, float, float, float]] | None = None,
+    ) -> step11.TileProcessResult:
+        received_indexes.append(lulc_bounds_index)
+        return step11.TileProcessResult(
+            aef_vrt_path=aef_vrt_path,
+            output_path=output_dir / str(year) / f"{aef_vrt_path.stem}.tif",
+            written=True,
+            reason="written",
+        )
+
+    monkeypatch.setattr(step11, "raster_path_wgs84_bounds", fake_raster_path_wgs84_bounds)
+    monkeypatch.setattr(step11, "process_aef_tile", fake_process_aef_tile)
+
+    result = step11.process_year(2024)
+
+    assert result == {"aef_tiles": 2, "lulc_rasters": 2, "written": 2, "skipped": 0}
+    assert bounds_calls == lulc_paths
+    assert received_indexes == [
+        {
+            lulc_paths[0]: pytest.approx((1.0, 1.0, 2.0, 2.0)),
+            lulc_paths[1]: pytest.approx((2.0, 2.0, 3.0, 3.0)),
+        },
+        {
+            lulc_paths[0]: pytest.approx((1.0, 1.0, 2.0, 2.0)),
+            lulc_paths[1]: pytest.approx((2.0, 2.0, 3.0, 3.0)),
+        },
+    ]
 
 
 def test_process_year_warns_when_no_aef_tiles(
