@@ -5,7 +5,7 @@
   1. 按 YEARS 逐年处理；每年按路径排序查找 AEF VRT 与 LULC GeoTIFF。
   2. 每个 AEF VRT 改写为指向同目录本地 TIFF 的临时 VRT，并以该 VRT 的 CRS、transform、宽高作为输出网格。
   3. 用 AEF WGS84 bbox 筛选候选 LULC，再通过 nearest-neighbor 对齐到 AEF 网格。
-  4. 按固定窗口写出 AEF 原始波段和 LULC 波段；LULC nodata 与无效 AEF 像元统一写为 -128。
+  4. 按固定窗口写出 AEF 与 LULC 波段；输出仅保留 LULC 2/11 像元，其余统一写为 -128。
 参考文档：
   AEF README：https://source.coop/tge-labs/aef/README.md；
   LULC STAC：https://api.impactobservatory.com/stac-aws/collections/io-10m-annual-lulc；
@@ -21,7 +21,7 @@
 重要说明：
   1. 默认相对路径要求从项目根目录运行。
   2. 本模块独立于旧的 step11_extract_from_AEF_LULC.py；相似工具函数在本文件内复刻。
-  3. 输出为实体 65 波段 GeoTIFF；不存在有效 LULC 覆盖的 AEF tile 不输出。
+  3. 输出为实体 65 波段 GeoTIFF；不存在保留 LULC 2/11 像元的 AEF tile 不输出。
 """
 
 from __future__ import annotations
@@ -402,14 +402,6 @@ def temporary_output_path(output_path: Path) -> Path:
     return output_path.with_name(f"{output_path.stem}.tmp{output_path.suffix}")
 
 
-def mask_lulc_with_aef_nodata(aef_window: np.ndarray, lulc_window: np.ndarray) -> np.ndarray:
-    """AEF 任一波段为 nodata 的像元强制 LULC 为 nodata。"""
-    aef_invalid = (aef_window == AEF_NODATA).any(axis=0)
-    result = lulc_window.copy()
-    result[aef_invalid] = OUTPUT_NODATA
-    return result
-
-
 def mask_output_with_retained_lulc_classes(
     aef_window: np.ndarray,
     lulc_window: np.ndarray,
@@ -471,17 +463,19 @@ def process_aef_tile(
                 for window in destination_windows(width=aef_dataset.width, height=aef_dataset.height):
                     aef_window = aef_dataset.read(window=window)
                     lulc_window = read_lulc_mosaic(lulc_vrts, window)
-                    lulc_window = mask_lulc_with_aef_nodata(aef_window, lulc_window)
-                    validate_lulc_class_range(lulc_window)
-                    if (lulc_window != OUTPUT_NODATA).any():
+                    masked_aef_window, masked_lulc_window = (
+                        mask_output_with_retained_lulc_classes(aef_window, lulc_window)
+                    )
+                    validate_lulc_class_range(masked_lulc_window)
+                    if (masked_lulc_window != OUTPUT_NODATA).any():
                         has_valid_lulc = True
                     output.write(
-                        aef_window.astype(OUTPUT_DTYPE, copy=False),
+                        masked_aef_window.astype(OUTPUT_DTYPE, copy=False),
                         indexes=list(range(1, 65)),
                         window=window,
                     )
                     output.write(
-                        lulc_window.astype(OUTPUT_DTYPE, copy=False),
+                        masked_lulc_window.astype(OUTPUT_DTYPE, copy=False),
                         indexes=65,
                         window=window,
                     )

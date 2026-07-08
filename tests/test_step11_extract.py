@@ -676,7 +676,7 @@ def test_process_aef_tile_writes_65_band_output_and_preserves_aef(
     lulc_path = tmp_path / "LULC" / "30T_2024.tif"
     write_test_raster(
         lulc_path,
-        np.array([[[1, 2], [0, 4]]], dtype=np.uint8),
+        np.array([[[2, 11], [0, 4]]], dtype=np.uint8),
         transform=from_origin(0.0, 2.0, 1.0, 1.0),
         crs="EPSG:4326",
         nodata=0,
@@ -697,9 +697,9 @@ def test_process_aef_tile_writes_65_band_output_and_preserves_aef(
         assert output.descriptions[0] == "A00"
         assert output.descriptions[63] == "A63"
         assert output.descriptions[64] == "LULC"
-        assert output.read(1).tolist() == [[-128, 0], [0, 0]]
-        assert output.read(6).tolist() == [[5, 5], [5, 5]]
-        assert output.read(65).tolist() == [[-128, 2], [-128, 4]]
+        assert output.read(1).tolist() == [[-128, 0], [-128, -128]]
+        assert output.read(6).tolist() == [[-128, 5], [-128, -128]]
+        assert output.read(65).tolist() == [[-128, 11], [-128, -128]]
 
 
 def test_process_aef_tile_uses_rewritten_vrt_and_logs_candidate_count(
@@ -715,7 +715,7 @@ def test_process_aef_tile_uses_rewritten_vrt_and_logs_candidate_count(
     lulc_path = tmp_path / "LULC" / "30T_2024.tif"
     write_test_raster(
         lulc_path,
-        np.array([[[1, 2], [3, 4]]], dtype=np.uint8),
+        np.array([[[2, 11], [3, 4]]], dtype=np.uint8),
         transform=from_origin(0.0, 2.0, 1.0, 1.0),
         crs="EPSG:4326",
         nodata=0,
@@ -728,7 +728,7 @@ def test_process_aef_tile_uses_rewritten_vrt_and_logs_candidate_count(
     assert "LULC candidate count for AEF tile" in caplog.text
     assert "candidate_count=1" in caplog.text
     with rasterio.open(result.output_path) as output:
-        assert output.read(65).tolist() == [[-128, 2], [3, 4]]
+        assert output.read(65).tolist() == [[-128, 11], [-128, -128]]
 
 
 def test_process_aef_tile_writes_when_invalid_lulc_is_masked_by_aef_nodata(
@@ -744,7 +744,7 @@ def test_process_aef_tile_writes_when_invalid_lulc_is_masked_by_aef_nodata(
     lulc_path = tmp_path / "LULC" / "30T_2024.tif"
     write_test_raster(
         lulc_path,
-        np.array([[[128, 2], [3, 4]]], dtype=np.uint8),
+        np.array([[[128, 2], [11, 4]]], dtype=np.uint8),
         transform=from_origin(0.0, 2.0, 1.0, 1.0),
         crs="EPSG:4326",
         nodata=0,
@@ -754,7 +754,8 @@ def test_process_aef_tile_writes_when_invalid_lulc_is_masked_by_aef_nodata(
 
     assert result.written is True
     with rasterio.open(result.output_path) as output:
-        assert output.read(65).tolist() == [[-128, 2], [3, 4]]
+        assert output.read(65).tolist() == [[-128, 2], [11, -128]]
+        assert output.read(1).tolist() == [[-128, 0], [0, -128]]
 
 
 def test_process_aef_tile_skips_without_lulc_candidates_and_removes_stale_output(
@@ -816,7 +817,7 @@ def test_process_aef_tile_skips_when_no_valid_lulc_after_masks(
     assert "No valid LULC values" in caplog.text
 
 
-def test_process_aef_tile_skips_invalid_lulc_value_ge_128(
+def test_process_aef_tile_skips_when_no_retained_lulc_after_masks(
     monkeypatch: pytest.MonkeyPatch,
     tmp_path: Path,
     caplog: pytest.LogCaptureFixture,
@@ -834,7 +835,7 @@ def test_process_aef_tile_skips_invalid_lulc_value_ge_128(
     lulc_path = tmp_path / "LULC" / "30T_2024.tif"
     write_test_raster(
         lulc_path,
-        np.array([[[1, 128], [2, 3]]], dtype=np.uint8),
+        np.array([[[1, 3], [4, 5]]], dtype=np.uint8),
         transform=from_origin(0.0, 2.0, 1.0, 1.0),
         crs="EPSG:4326",
         nodata=0,
@@ -845,7 +846,46 @@ def test_process_aef_tile_skips_invalid_lulc_value_ge_128(
 
     assert result.written is False
     assert not result.output_path.exists()
-    assert "outside valid int8 LULC class range" in caplog.text
+    assert "No valid LULC values" in caplog.text
+
+
+def test_process_aef_tile_allows_non_retained_lulc_value_ge_128(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    aef_dir = tmp_path / "AEF" / "v1" / "annual"
+    output_dir = tmp_path / "LargeImages" / "masked"
+    monkeypatch.setattr(step11, "AEF_DIR", aef_dir)
+    monkeypatch.setattr(step11, "OUTPUT_DIR", output_dir)
+    vrt_path, tiff_path = make_aef_tile(tmp_path)
+    with rasterio.open(tiff_path, "r+") as aef_dataset:
+        aef_dataset.write(
+            np.zeros((2, 2), dtype=np.int8),
+            indexes=1,
+        )
+    monkeypatch.setattr(
+        step11,
+        "write_local_source_vrt",
+        lambda path, tmp_vrt_dir: vrt_path.with_suffix(".tiff"),
+    )
+    lulc_path = tmp_path / "LULC" / "30T_2024.tif"
+    write_test_raster(
+        lulc_path,
+        np.array([[[2, 128], [11, 3]]], dtype=np.uint8),
+        transform=from_origin(0.0, 2.0, 1.0, 1.0),
+        crs="EPSG:4326",
+        nodata=0,
+    )
+
+    with capture_step11_logs(caplog), caplog.at_level(logging.WARNING, logger=step11.logger.name):
+        result = step11.process_aef_tile(vrt_path, 2024, [lulc_path], tmp_path / "tmp_vrt")
+
+    assert result.written is True
+    assert result.output_path.exists()
+    assert "outside valid int8 LULC class range" not in caplog.text
+    with rasterio.open(result.output_path) as output:
+        assert output.read(65).tolist() == [[2, -128], [11, -128]]
 
 
 def test_process_aef_tile_isolates_stale_output_removal_errors(
