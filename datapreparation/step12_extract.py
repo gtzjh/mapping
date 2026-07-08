@@ -1,0 +1,512 @@
+"""
+用途：
+  从 Step11 生成的 masked 65 波段 TIFF 中，为年度样点抽取 64 个 AEF 波段和 LULC 类别。
+核心流程：
+  1. 按 YEARS 逐年读取 sync/step7_after_GEE/global_<year>.parquet 中的点位字段。
+  2. 遍历 LargeImages/masked/<year>/**/*.tif，检查 65 波段、CRS 和有效几何元数据。
+  3. 先用栅格 WGS84 bbox 粗筛样点，再投影到栅格 CRS，按像元行列号筛选有效点。
+  4. 对有效点只读取一次最小包围 window，抽取 A00-A63 和 LULC，移除 nodata 行后写入 part parquet。
+  5. 合并 parts 目录，按 id 保留首条记录，AEF 反量化并 L2 归一化后写出年度 parquet，并删除临时目录。
+参考文档：
+  docs/superpowers/specs/2026-07-08-step12-masked-tif-point-extraction-design.md。
+输入目录与命名：
+  sync/step7_after_GEE/global_<year>.parquet；
+  LargeImages/masked/<year>/**/*.tif。
+输出目录与命名：
+  sync/step12_extract/global_<year>.parquet；
+  sync/step12_extract/_tmp_<year>/parts/part_<index>.parquet。
+可配置参数：
+  YEARS、INPUT_DIR、MASKED_TIF_DIR、OUTPUT_DIR、LOG_FILE、字段常量、nodata、反量化缩放和 bbox 缓冲。
+重要说明：
+  不使用 dataset.sample()；LULC 保留原始整数类别；缺少年样点或 masked TIFF 时跳过且不写最终 parquet。
+"""
+
+from __future__ import annotations
+
+import logging
+from pathlib import Path
+import shutil
+
+import numpy as np
+import pandas as pd
+import pyarrow.parquet as pq
+import rasterio
+from rasterio.errors import RasterioIOError
+from rasterio.warp import transform as transform_coordinates
+from rasterio.warp import transform_bounds
+from rasterio.windows import Window
+
+# 项目根目录；用于拼接默认同步目录。
+PROJECT_ROOT = Path(__file__).resolve().parents[1]
+# 需要处理的年份；默认先处理 2024 年。
+YEARS = (2024,)
+# 年度样点输入目录，文件名为 global_<year>.parquet。
+INPUT_DIR = PROJECT_ROOT / "sync" / "step7_after_GEE"
+# masked 65 波段 TIFF 根目录，年份位于该目录下一级。
+MASKED_TIF_DIR = Path("LargeImages/masked")
+# Step12 年度 parquet 输出目录。
+OUTPUT_DIR = PROJECT_ROOT / "sync" / "step12_extract"
+# Step12 日志文件路径；直接运行脚本时追加写入。
+LOG_FILE = OUTPUT_DIR / "step12.log"
+
+# 输入样点唯一标识字段。
+ID_COLUMN = "id"
+# 输入样点年份字段。
+YEAR_COLUMN = "year"
+# 输入样点纬度字段，坐标系为 WGS84。
+LAT_COLUMN = "decimalLatitude"
+# 输入样点经度字段，坐标系为 WGS84。
+LON_COLUMN = "decimalLongitude"
+# AEF 输出波段字段，来自 TIFF 第 1-64 波段。
+BAND_COLUMNS = tuple(f"A{i:02d}" for i in range(64))
+# LULC 输出字段，来自 TIFF 第 65 波段。
+LULC_COLUMN = "LULC"
+# 从 Step7 输入中读取的点位字段。
+POINT_COLUMNS = (ID_COLUMN, YEAR_COLUMN, LAT_COLUMN, LON_COLUMN)
+# Step12 固定输出字段顺序。
+OUTPUT_COLUMNS = POINT_COLUMNS + BAND_COLUMNS + (LULC_COLUMN,)
+
+# AEF 波段 nodata 值；任一 AEF 波段命中即删除整行。
+AEF_NODATA = -128
+# LULC 波段 nodata 值；命中即删除整行。
+LULC_NODATA = -128
+# AEF 原始整数值反量化缩放常数。
+AEF_DEQUANTIZATION_SCALE = 127.5
+# WGS84 bbox 粗筛缓冲（度）；最终仍以投影后像元筛选为准。
+RASTER_WGS84_BOUNDS_BUFFER = 1e-9
+
+
+LOG_FORMAT = "%(asctime)s - %(levelname)s - %(message)s"
+LOG_DATE_FORMAT = "%Y-%m-%d %H:%M:%S"
+logging.basicConfig(
+    level=logging.INFO,
+    format=LOG_FORMAT,
+    datefmt=LOG_DATE_FORMAT,
+    force=True,
+)
+logger = logging.getLogger(__name__)
+
+
+def configure_file_logging(log_file: Path) -> None:
+    """为当前脚本添加一个追加写入的文件日志 handler。"""
+    log_file.parent.mkdir(parents=True, exist_ok=True)
+    resolved_log_file = log_file.resolve()
+    root_logger = logging.getLogger()
+    for handler in root_logger.handlers:
+        if not isinstance(handler, logging.FileHandler):
+            continue
+        if Path(handler.baseFilename).resolve() == resolved_log_file:
+            return
+
+    file_handler = logging.FileHandler(resolved_log_file, mode="a", encoding="utf-8")
+    file_handler.setLevel(logging.INFO)
+    file_handler.setFormatter(logging.Formatter(LOG_FORMAT, datefmt=LOG_DATE_FORMAT))
+    root_logger.addHandler(file_handler)
+    logger.info("Logging to file: %s", resolved_log_file)
+
+
+def year_paths(year: int) -> dict[str, Path]:
+    """返回指定年份的 Step12 输入、输出和临时路径。"""
+    tmp_dir = OUTPUT_DIR / f"_tmp_{year}"
+    return {
+        "input_path": INPUT_DIR / f"global_{year}.parquet",
+        "output_path": OUTPUT_DIR / f"global_{year}.parquet",
+        "tmp_dir": tmp_dir,
+        "parts_dir": tmp_dir / "parts",
+    }
+
+
+def find_year_masked_tifs(year: int) -> list[Path]:
+    """返回指定年份 masked TIFF，按路径排序。"""
+    year_dir = MASKED_TIF_DIR / str(year)
+    if not year_dir.is_dir():
+        return []
+    return sorted(year_dir.rglob("*.tif"))
+
+
+def read_year_points(input_path: Path, year: int) -> pd.DataFrame:
+    """读取指定年份样点，只保留点位字段。"""
+    schema_columns = set(pq.read_schema(input_path).names)
+    missing_columns = set(POINT_COLUMNS) - schema_columns
+    if missing_columns:
+        missing = ", ".join(sorted(missing_columns))
+        raise ValueError(f"Year point input for year={year} has missing columns: {missing}")
+    points = pd.read_parquet(input_path, columns=list(POINT_COLUMNS))
+    return points.loc[:, POINT_COLUMNS].copy()
+
+
+def empty_output_frame() -> pd.DataFrame:
+    """返回符合 Step12 输出字段契约的空表。"""
+    columns = {
+        ID_COLUMN: pd.Series(dtype="string"),
+        YEAR_COLUMN: pd.Series(dtype="int64"),
+        LAT_COLUMN: pd.Series(dtype="float64"),
+        LON_COLUMN: pd.Series(dtype="float64"),
+    }
+    columns.update({band_column: pd.Series(dtype="float64") for band_column in BAND_COLUMNS})
+    columns[LULC_COLUMN] = pd.Series(dtype="Int16")
+    return pd.DataFrame(columns, columns=OUTPUT_COLUMNS)
+
+
+def drop_all_empty_band_rows(df: pd.DataFrame) -> pd.DataFrame:
+    """移除所有 AEF 波段均缺失的记录，并保持输出字段顺序。"""
+    has_any_band_value = df.loc[:, BAND_COLUMNS].notna().any(axis=1)
+    return df.loc[has_any_band_value, OUTPUT_COLUMNS].copy()
+
+
+def prepare_aef_embeddings(df: pd.DataFrame) -> pd.DataFrame:
+    """将 AEF 原始整数波段值反量化并按行 L2 归一化，LULC 保持原始类别。"""
+    if df.empty:
+        return empty_output_frame()
+
+    raw_values = df.loc[:, BAND_COLUMNS].astype("float64")
+    dequantized_values = ((raw_values / AEF_DEQUANTIZATION_SCALE) ** 2) * np.sign(raw_values)
+    value_array = dequantized_values.to_numpy(dtype="float64")
+    norms = np.linalg.norm(value_array, axis=1, keepdims=True)
+    valid_norms = pd.Series(
+        np.isfinite(norms[:, 0]) & (norms[:, 0] > 0),
+        index=df.index,
+    )
+    valid_norm_array = valid_norms.to_numpy()
+
+    normalized_values = pd.DataFrame(
+        value_array[valid_norm_array] / norms[valid_norm_array],
+        columns=BAND_COLUMNS,
+        index=df.index[valid_norm_array],
+    )
+    result = pd.concat(
+        [
+            df.loc[valid_norms, POINT_COLUMNS].copy(),
+            normalized_values,
+            df.loc[valid_norms, [LULC_COLUMN]].copy(),
+        ],
+        axis=1,
+    )
+    return result.loc[:, OUTPUT_COLUMNS].reset_index(drop=True)
+
+
+def write_part(part_df: pd.DataFrame, parts_dir: Path, part_index: int) -> Path:
+    """将单个栅格抽取结果写入年度 parts 目录。"""
+    part_path = parts_dir / f"part_{part_index:06d}.parquet"
+    part_path.parent.mkdir(parents=True, exist_ok=True)
+    part_df.loc[:, OUTPUT_COLUMNS].to_parquet(part_path, index=False)
+    return part_path
+
+
+def wgs84_candidate_mask(
+    points: pd.DataFrame,
+    lon_min: float,
+    lat_min: float,
+    lon_max: float,
+    lat_max: float,
+    buffer: float = RASTER_WGS84_BOUNDS_BUFFER,
+) -> pd.Series:
+    """返回 WGS84 bbox 粗筛结果。"""
+    lon_min -= buffer
+    lon_max += buffer
+    lat_min -= buffer
+    lat_max += buffer
+
+    latitudes = points[LAT_COLUMN]
+    longitudes = points[LON_COLUMN]
+    return (
+        (latitudes >= lat_min)
+        & (latitudes <= lat_max)
+        & (longitudes >= lon_min)
+        & (longitudes <= lon_max)
+    )
+
+
+def raster_geometry_is_valid(dataset: rasterio.io.DatasetReader) -> bool:
+    """检查栅格几何元数据是否足以进行点位像元抽取。"""
+    bounds = dataset.bounds
+    bounds_values = (bounds.left, bounds.right, bounds.bottom, bounds.top)
+    if not all(np.isfinite(value) for value in bounds_values):
+        logger.warning("Skipping %s: raster bounds contain non-finite values", dataset.name)
+        return False
+
+    x_min = min(bounds.left, bounds.right)
+    x_max = max(bounds.left, bounds.right)
+    y_min = min(bounds.bottom, bounds.top)
+    y_max = max(bounds.bottom, bounds.top)
+    if x_min >= x_max or y_min >= y_max:
+        logger.warning("Skipping %s: raster bounds are invalid: %s", dataset.name, bounds)
+        return False
+
+    transform = dataset.transform
+    determinant = (transform.a * transform.e) - (transform.b * transform.d)
+    if not np.isfinite(determinant) or determinant == 0:
+        logger.warning("Skipping %s: raster transform is invalid: %s", dataset.name, transform)
+        return False
+
+    return True
+
+
+def raster_wgs84_bounds(dataset: rasterio.io.DatasetReader) -> tuple[float, float, float, float]:
+    """返回栅格 WGS84 bbox：lon_min, lat_min, lon_max, lat_max。"""
+    bounds = dataset.bounds
+    x_min = min(bounds.left, bounds.right)
+    x_max = max(bounds.left, bounds.right)
+    y_min = min(bounds.bottom, bounds.top)
+    y_max = max(bounds.bottom, bounds.top)
+    return transform_bounds(
+        dataset.crs,
+        "EPSG:4326",
+        x_min,
+        y_min,
+        x_max,
+        y_max,
+        densify_pts=21,
+    )
+
+
+def checked_raster_wgs84_bounds(
+    dataset: rasterio.io.DatasetReader,
+) -> tuple[float, float, float, float] | None:
+    """检查 masked TIFF 元数据，并返回可用栅格的 WGS84 bbox。"""
+    if dataset.count != 65:
+        logger.warning(
+            "Skipping %s: expected 65 bands, found %s",
+            dataset.name,
+            dataset.count,
+        )
+        return None
+
+    if dataset.crs is None:
+        logger.warning("Skipping %s: raster CRS is missing", dataset.name)
+        return None
+
+    if not raster_geometry_is_valid(dataset):
+        return None
+
+    try:
+        return raster_wgs84_bounds(dataset)
+    except (ValueError, RuntimeError) as exc:
+        logger.warning("Skipping %s: raster bounds transform failed: %s", dataset.name, exc)
+        return None
+
+
+def extract_raster_points(raster_path: Path, points: pd.DataFrame) -> pd.DataFrame:
+    """按样点从单个 masked TIFF 抽取 AEF 和 LULC。"""
+    try:
+        with rasterio.open(raster_path) as dataset:
+            raster_bounds = checked_raster_wgs84_bounds(dataset)
+            if raster_bounds is None:
+                return empty_output_frame()
+
+            lon_min, lat_min, lon_max, lat_max = raster_bounds
+            candidate_mask = wgs84_candidate_mask(points, lon_min, lat_min, lon_max, lat_max)
+            if not candidate_mask.any():
+                return empty_output_frame()
+
+            candidate_points = points.loc[candidate_mask, POINT_COLUMNS].reset_index(drop=True)
+            xs, ys = transform_coordinates(
+                "EPSG:4326",
+                dataset.crs,
+                candidate_points[LON_COLUMN].to_numpy(),
+                candidate_points[LAT_COLUMN].to_numpy(),
+            )
+            xs_array = np.asarray(xs)
+            ys_array = np.asarray(ys)
+            bounds = dataset.bounds
+            x_min, x_max = sorted((bounds.left, bounds.right))
+            y_min, y_max = sorted((bounds.bottom, bounds.top))
+            in_bounds = (
+                (xs_array >= x_min)
+                & (xs_array <= x_max)
+                & (ys_array >= y_min)
+                & (ys_array <= y_max)
+            )
+            if not in_bounds.any():
+                return empty_output_frame()
+
+            candidate_points = candidate_points.loc[in_bounds].reset_index(drop=True)
+            candidate_xs = xs_array[in_bounds]
+            candidate_ys = ys_array[in_bounds]
+            rows, cols = rasterio.transform.rowcol(
+                dataset.transform,
+                candidate_xs,
+                candidate_ys,
+                op=np.floor,
+            )
+            row_array = np.asarray(rows, dtype=int)
+            col_array = np.asarray(cols, dtype=int)
+            valid_pixels = (
+                (row_array >= 0)
+                & (row_array < dataset.height)
+                & (col_array >= 0)
+                & (col_array < dataset.width)
+            )
+            if not valid_pixels.any():
+                return empty_output_frame()
+
+            candidate_points = candidate_points.loc[valid_pixels].reset_index(drop=True)
+            valid_rows = row_array[valid_pixels]
+            valid_cols = col_array[valid_pixels]
+            row_min, row_max = valid_rows.min(), valid_rows.max()
+            col_min, col_max = valid_cols.min(), valid_cols.max()
+            window = Window(
+                col_off=col_min,
+                row_off=row_min,
+                width=col_max - col_min + 1,
+                height=row_max - row_min + 1,
+            )
+            window_data = dataset.read(window=window)
+            extracted_values = window_data[:, valid_rows - row_min, valid_cols - col_min].T
+    except (RasterioIOError, ValueError, RuntimeError) as exc:
+        logger.warning("Skipping %s: raster extraction failed: %s", raster_path, exc)
+        return empty_output_frame()
+
+    aef_values = extracted_values[:, : len(BAND_COLUMNS)]
+    lulc_values = extracted_values[:, len(BAND_COLUMNS)]
+    valid_data = ~((aef_values == AEF_NODATA).any(axis=1) | (lulc_values == LULC_NODATA))
+    if not valid_data.any():
+        return empty_output_frame()
+
+    candidate_points = candidate_points.loc[valid_data].reset_index(drop=True)
+    band_df = pd.DataFrame(aef_values[valid_data], columns=BAND_COLUMNS)
+    lulc_df = pd.DataFrame({LULC_COLUMN: lulc_values[valid_data]})
+    result = pd.concat(
+        [
+            candidate_points.loc[:, POINT_COLUMNS].reset_index(drop=True),
+            band_df.reset_index(drop=True),
+            lulc_df.reset_index(drop=True),
+        ],
+        axis=1,
+    )
+    return result.loc[:, OUTPUT_COLUMNS]
+
+
+def finalize_year(
+    tmp_dir: Path,
+    parts_dir: Path,
+    year: int,
+    output_path: Path,
+) -> dict[str, int]:
+    """合并并清理指定年份的 part parquet，写出最终年度结果。"""
+    output_path.parent.mkdir(parents=True, exist_ok=True)
+    part_paths = sorted(parts_dir.glob("part_*.parquet")) if parts_dir.is_dir() else []
+
+    if not part_paths:
+        logger.warning("No Step12 part files found for year=%s in %s", year, parts_dir)
+        empty_output_frame().to_parquet(output_path, index=False)
+        shutil.rmtree(tmp_dir, ignore_errors=True)
+        return {"part_rows": 0, "final_rows": 0}
+
+    combined = pd.read_parquet(parts_dir)
+    combined = combined.loc[:, OUTPUT_COLUMNS].copy()
+    part_rows = len(combined)
+    final = (
+        drop_all_empty_band_rows(combined)
+        .drop_duplicates(subset=ID_COLUMN, keep="first")
+        .loc[:, OUTPUT_COLUMNS]
+        .reset_index(drop=True)
+    )
+    pre_normalization_rows = len(final)
+    final = prepare_aef_embeddings(final)
+    invalid_norm_rows = pre_normalization_rows - len(final)
+    if invalid_norm_rows:
+        logger.warning(
+            "Dropped %s Step12 rows with non-normalizable embeddings for year=%s",
+            invalid_norm_rows,
+            year,
+        )
+
+    final.to_parquet(output_path, index=False)
+    shutil.rmtree(tmp_dir, ignore_errors=True)
+    logger.info(
+        "Finalized Step12 year=%s from part_rows=%s to final_rows=%s at %s",
+        year,
+        part_rows,
+        len(final),
+        output_path,
+    )
+    return {"part_rows": part_rows, "final_rows": len(final)}
+
+
+def process_year(year: int) -> dict[str, int | bool]:
+    """处理单个年份：抽取 masked TIFF，写出 part，并合并为年度结果。"""
+    paths = year_paths(year)
+    tmp_dir = paths["tmp_dir"]
+    parts_dir = paths["parts_dir"]
+    if tmp_dir.exists():
+        shutil.rmtree(tmp_dir)
+
+    input_path = paths["input_path"]
+    if not input_path.is_file():
+        logger.warning("Missing yearly point input for year=%s at %s; skipping", year, input_path)
+        return {
+            "skipped": True,
+            "raster_count": 0,
+            "skipped_rasters": 0,
+            "part_rows": 0,
+            "final_rows": 0,
+        }
+
+    raster_paths = find_year_masked_tifs(year)
+    if not raster_paths:
+        logger.warning(
+            "No masked TIFF files found for year=%s in %s; skipping",
+            year,
+            MASKED_TIF_DIR / str(year),
+        )
+        return {
+            "skipped": True,
+            "raster_count": 0,
+            "skipped_rasters": 0,
+            "part_rows": 0,
+            "final_rows": 0,
+        }
+
+    points = read_year_points(input_path, year)
+    parts_dir.mkdir(parents=True, exist_ok=True)
+    logger.info(
+        "Starting Step12 year=%s with point_rows=%s raster_count=%s",
+        year,
+        len(points),
+        len(raster_paths),
+    )
+
+    skipped_rasters = 0
+    for raster_index, raster_path in enumerate(raster_paths):
+        try:
+            part_df = extract_raster_points(raster_path, points)
+        except Exception as exc:
+            skipped_rasters += 1
+            logger.warning("Skipping raster after extraction error: %s; error=%s", raster_path, exc)
+            continue
+
+        if part_df.empty:
+            skipped_rasters += 1
+            logger.warning("No Step12 rows extracted for year=%s raster=%s", year, raster_path)
+            continue
+
+        part_path = write_part(part_df, parts_dir, raster_index)
+        logger.info(
+            "Wrote Step12 part for year=%s raster=%s rows=%s path=%s",
+            year,
+            raster_path,
+            len(part_df),
+            part_path,
+        )
+
+    finalize_result = finalize_year(tmp_dir, parts_dir, year, paths["output_path"])
+    return {
+        "skipped": False,
+        "raster_count": len(raster_paths),
+        "skipped_rasters": skipped_rasters,
+        "part_rows": finalize_result["part_rows"],
+        "final_rows": finalize_result["final_rows"],
+    }
+
+
+def main() -> None:
+    """运行 Step12 masked TIFF 点位抽取入口。"""
+    configure_file_logging(LOG_FILE)
+    logger.info("Starting Step12 masked TIFF point extraction for years=%s", YEARS)
+    for year in YEARS:
+        process_year(year)
+
+
+if __name__ == "__main__":
+    main()
