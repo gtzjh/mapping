@@ -133,6 +133,15 @@ def test_constants_and_year_paths_follow_spec(monkeypatch: pytest.MonkeyPatch, t
     assert step11.LULC_SOURCE_NODATA == 0
     assert step11.OUTPUT_NODATA == -128
     assert step11.OUTPUT_DTYPE == "int8"
+    assert step11.LULC_RETAINED_CLASSES == (2, 11)
+    assert step11.OUTPUT_COMPRESSION == "deflate"
+    assert step11.OUTPUT_PREDICTOR == 2
+    assert step11.OUTPUT_ZLEVEL is None
+    assert step11.OUTPUT_ZSTD_LEVEL is None
+    assert step11.OUTPUT_NUM_THREADS is None
+    assert step11.BUILD_OVERVIEWS is True
+    assert step11.OVERVIEW_LEVELS == (2, 4, 8, 16, 32)
+    assert step11.OVERVIEW_RESAMPLING == rasterio.enums.Resampling.nearest
     assert paths == {
         "output_year_dir": tmp_path / "LargeImages" / "masked" / "2024",
         "tmp_dir": tmp_path / "LargeImages" / "masked" / "_tmp_2024",
@@ -418,6 +427,38 @@ def test_build_output_profile_and_band_descriptions_round_trip(tmp_path: Path) -
         assert result.descriptions[64] == step11.LULC_BAND_NAME
         assert result.dtypes[0] == "int8"
         assert result.read(1)[0, 0] == step11.OUTPUT_NODATA
+
+
+def test_build_output_profile_uses_configurable_compression(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+) -> None:
+    aef_path = tmp_path / "aef.tif"
+    write_test_raster(
+        aef_path,
+        np.zeros((64, 2, 2), dtype=np.int8),
+        nodata=step11.AEF_NODATA,
+        descriptions=aef_descriptions(),
+    )
+
+    with rasterio.open(aef_path) as aef_dataset:
+        default_profile = step11.build_output_profile(aef_dataset)
+
+        monkeypatch.setattr(step11, "OUTPUT_COMPRESSION", "zstd")
+        monkeypatch.setattr(step11, "OUTPUT_ZSTD_LEVEL", 9)
+        monkeypatch.setattr(step11, "OUTPUT_NUM_THREADS", "ALL_CPUS")
+        zstd_profile = step11.build_output_profile(aef_dataset)
+
+    assert default_profile["compress"] == "deflate"
+    assert default_profile["predictor"] == 2
+    assert "zlevel" not in default_profile
+    assert "zstd_level" not in default_profile
+    assert "num_threads" not in default_profile
+    assert zstd_profile["compress"] == "zstd"
+    assert zstd_profile["predictor"] == 2
+    assert zstd_profile["zstd_level"] == 9
+    assert zstd_profile["num_threads"] == "ALL_CPUS"
+    assert "zlevel" not in zstd_profile
 
 
 def test_read_lulc_mosaic_same_grid_nearest_and_nodata_conversion(tmp_path: Path) -> None:

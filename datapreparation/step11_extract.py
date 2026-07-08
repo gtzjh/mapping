@@ -17,7 +17,7 @@
   LargeImages/masked/<year>/<zone>/<aef_stem>.tif；
   LargeImages/masked/_tmp_<year>/vrt 为临时改写 VRT 目录。
 可配置参数：
-  YEARS、AEF_DIR、LULC_DIR、OUTPUT_DIR、LOG_FILE、TMP_DIR_TEMPLATE、OUTPUT_BLOCK_SIZE、AEF_NODATA、LULC_SOURCE_NODATA、OUTPUT_NODATA、OUTPUT_DTYPE。
+  YEARS、AEF_DIR、LULC_DIR、OUTPUT_DIR、LOG_FILE、TMP_DIR_TEMPLATE、OUTPUT_BLOCK_SIZE、AEF_NODATA、LULC_SOURCE_NODATA、OUTPUT_NODATA、OUTPUT_DTYPE、LULC_RETAINED_CLASSES、OUTPUT_COMPRESSION、OUTPUT_PREDICTOR、OUTPUT_ZLEVEL、OUTPUT_ZSTD_LEVEL、OUTPUT_NUM_THREADS、BUILD_OVERVIEWS、OVERVIEW_LEVELS、OVERVIEW_RESAMPLING。
 重要说明：
   1. 默认相对路径要求从项目根目录运行。
   2. 本模块独立于旧的 step11_extract_from_AEF_LULC.py；相似工具函数在本文件内复刻。
@@ -70,6 +70,24 @@ OUTPUT_NODATA = -128
 OUTPUT_DTYPE = "int8"
 # 输出 LULC 波段名称。
 LULC_BAND_NAME = "LULC"
+# 最终保留的 LULC 类别；2=tree，11=rangeland。
+LULC_RETAINED_CLASSES = (2, 11)
+# 输出 GeoTIFF 压缩方式；默认 deflate，支持 GDAL GTiff 可用压缩方式。
+OUTPUT_COMPRESSION = "deflate"
+# 输出 GeoTIFF predictor；默认 2 保持当前水平差分行为。
+OUTPUT_PREDICTOR = 2
+# DEFLATE 压缩等级；None 表示使用 GDAL 默认值。
+OUTPUT_ZLEVEL = None
+# ZSTD 压缩等级；None 表示使用 GDAL 默认值。
+OUTPUT_ZSTD_LEVEL = None
+# 压缩线程数；None 表示不显式设置，可设为 "ALL_CPUS"。
+OUTPUT_NUM_THREADS = None
+# 是否为输出 GeoTIFF 构建内建影像金字塔。
+BUILD_OVERVIEWS = True
+# 影像金字塔降采样倍率。
+OVERVIEW_LEVELS = (2, 4, 8, 16, 32)
+# 影像金字塔重采样方式；分类 LULC 使用 nearest。
+OVERVIEW_RESAMPLING = Resampling.nearest
 
 LOG_FORMAT = "%(asctime)s - %(levelname)s - %(message)s"
 LOG_DATE_FORMAT = "%Y-%m-%d %H:%M:%S"
@@ -289,10 +307,16 @@ def build_output_profile(aef_dataset: rasterio.io.DatasetReader) -> dict[str, ob
         tiled=True,
         blockxsize=OUTPUT_BLOCK_SIZE,
         blockysize=OUTPUT_BLOCK_SIZE,
-        compress="deflate",
-        predictor=2,
+        compress=OUTPUT_COMPRESSION,
+        predictor=OUTPUT_PREDICTOR,
         BIGTIFF="IF_SAFER",
     )
+    if OUTPUT_COMPRESSION.lower() == "deflate" and OUTPUT_ZLEVEL is not None:
+        profile["zlevel"] = OUTPUT_ZLEVEL
+    if OUTPUT_COMPRESSION.lower() == "zstd" and OUTPUT_ZSTD_LEVEL is not None:
+        profile["zstd_level"] = OUTPUT_ZSTD_LEVEL
+    if OUTPUT_NUM_THREADS is not None:
+        profile["num_threads"] = OUTPUT_NUM_THREADS
     return profile
 
 
