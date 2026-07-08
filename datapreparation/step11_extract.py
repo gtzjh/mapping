@@ -369,12 +369,13 @@ def validate_lulc_class_range(lulc_window: np.ndarray) -> None:
 def remove_existing_output(output_path: Path) -> None:
     """删除旧 final 和同目录临时输出，避免重跑残留。"""
     output_path.unlink(missing_ok=True)
+    temporary_output_path(output_path).unlink(missing_ok=True)
     output_path.with_suffix(output_path.suffix + ".tmp").unlink(missing_ok=True)
 
 
 def temporary_output_path(output_path: Path) -> Path:
     """返回与 final 同目录的临时 GeoTIFF 路径。"""
-    return output_path.with_suffix(output_path.suffix + ".tmp")
+    return output_path.with_name(f"{output_path.stem}.tmp{output_path.suffix}")
 
 
 def mask_lulc_with_aef_nodata(aef_window: np.ndarray, lulc_window: np.ndarray) -> np.ndarray:

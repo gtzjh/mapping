@@ -381,6 +381,12 @@ def test_destination_windows_use_fixed_block_size_and_clip_edges() -> None:
     ]
 
 
+def test_temporary_output_path_stays_in_same_dir_with_tmp_before_suffix(tmp_path: Path) -> None:
+    output_path = tmp_path / "tile.tif"
+
+    assert step11.temporary_output_path(output_path) == tmp_path / "tile.tmp.tif"
+
+
 def test_build_output_profile_and_band_descriptions_round_trip(tmp_path: Path) -> None:
     aef_path = tmp_path / "aef.tif"
     output_path = tmp_path / "out.tif"
