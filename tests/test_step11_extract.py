@@ -118,7 +118,9 @@ def make_aef_tile(tmp_path: Path, name: str = "tile") -> tuple[Path, Path]:
 
 
 def test_constants_and_year_paths_follow_spec(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
-    monkeypatch.setattr(step11, "OUTPUT_DIR", tmp_path / "sync" / "step11_extract")
+    assert step11.OUTPUT_DIR == Path("LargeImages/masked")
+
+    monkeypatch.setattr(step11, "OUTPUT_DIR", tmp_path / "LargeImages" / "masked")
 
     paths = step11.year_paths(2024)
 
@@ -132,9 +134,9 @@ def test_constants_and_year_paths_follow_spec(monkeypatch: pytest.MonkeyPatch, t
     assert step11.OUTPUT_NODATA == -128
     assert step11.OUTPUT_DTYPE == "int8"
     assert paths == {
-        "output_year_dir": tmp_path / "sync" / "step11_extract" / "2024",
-        "tmp_dir": tmp_path / "sync" / "step11_extract" / "_tmp_2024",
-        "tmp_vrt_dir": tmp_path / "sync" / "step11_extract" / "_tmp_2024" / "vrt",
+        "output_year_dir": tmp_path / "LargeImages" / "masked" / "2024",
+        "tmp_dir": tmp_path / "LargeImages" / "masked" / "_tmp_2024",
+        "tmp_vrt_dir": tmp_path / "LargeImages" / "masked" / "_tmp_2024" / "vrt",
     }
 
 
@@ -174,7 +176,7 @@ def test_output_path_for_aef_vrt_preserves_year_relative_structure(
     tmp_path: Path,
 ) -> None:
     aef_dir = tmp_path / "LargeImages" / "AEF" / "v1" / "annual"
-    output_dir = tmp_path / "sync" / "step11_extract"
+    output_dir = tmp_path / "LargeImages" / "masked"
     monkeypatch.setattr(step11, "AEF_DIR", aef_dir)
     monkeypatch.setattr(step11, "OUTPUT_DIR", output_dir)
     vrt_path = aef_dir / "2024" / "30N" / "tile-name.vrt"
@@ -576,7 +578,7 @@ def test_process_aef_tile_writes_65_band_output_and_preserves_aef(
     tmp_path: Path,
 ) -> None:
     aef_dir = tmp_path / "AEF" / "v1" / "annual"
-    output_dir = tmp_path / "sync" / "step11_extract"
+    output_dir = tmp_path / "LargeImages" / "masked"
     monkeypatch.setattr(step11, "AEF_DIR", aef_dir)
     monkeypatch.setattr(step11, "OUTPUT_DIR", output_dir)
     vrt_path, tiff_path = make_aef_tile(tmp_path)
@@ -616,7 +618,7 @@ def test_process_aef_tile_uses_rewritten_vrt_and_logs_candidate_count(
     caplog: pytest.LogCaptureFixture,
 ) -> None:
     aef_dir = tmp_path / "AEF" / "v1" / "annual"
-    output_dir = tmp_path / "sync" / "step11_extract"
+    output_dir = tmp_path / "LargeImages" / "masked"
     monkeypatch.setattr(step11, "AEF_DIR", aef_dir)
     monkeypatch.setattr(step11, "OUTPUT_DIR", output_dir)
     vrt_path, _ = make_aef_tile(tmp_path)
@@ -644,7 +646,7 @@ def test_process_aef_tile_writes_when_invalid_lulc_is_masked_by_aef_nodata(
     tmp_path: Path,
 ) -> None:
     aef_dir = tmp_path / "AEF" / "v1" / "annual"
-    output_dir = tmp_path / "sync" / "step11_extract"
+    output_dir = tmp_path / "LargeImages" / "masked"
     monkeypatch.setattr(step11, "AEF_DIR", aef_dir)
     monkeypatch.setattr(step11, "OUTPUT_DIR", output_dir)
     vrt_path, tiff_path = make_aef_tile(tmp_path)
@@ -671,7 +673,7 @@ def test_process_aef_tile_skips_without_lulc_candidates_and_removes_stale_output
     caplog: pytest.LogCaptureFixture,
 ) -> None:
     aef_dir = tmp_path / "AEF" / "v1" / "annual"
-    output_dir = tmp_path / "sync" / "step11_extract"
+    output_dir = tmp_path / "LargeImages" / "masked"
     monkeypatch.setattr(step11, "AEF_DIR", aef_dir)
     monkeypatch.setattr(step11, "OUTPUT_DIR", output_dir)
     vrt_path, _ = make_aef_tile(tmp_path)
@@ -698,7 +700,7 @@ def test_process_aef_tile_skips_when_no_valid_lulc_after_masks(
     caplog: pytest.LogCaptureFixture,
 ) -> None:
     aef_dir = tmp_path / "AEF" / "v1" / "annual"
-    output_dir = tmp_path / "sync" / "step11_extract"
+    output_dir = tmp_path / "LargeImages" / "masked"
     monkeypatch.setattr(step11, "AEF_DIR", aef_dir)
     monkeypatch.setattr(step11, "OUTPUT_DIR", output_dir)
     vrt_path, _ = make_aef_tile(tmp_path)
@@ -730,7 +732,7 @@ def test_process_aef_tile_skips_invalid_lulc_value_ge_128(
     caplog: pytest.LogCaptureFixture,
 ) -> None:
     aef_dir = tmp_path / "AEF" / "v1" / "annual"
-    output_dir = tmp_path / "sync" / "step11_extract"
+    output_dir = tmp_path / "LargeImages" / "masked"
     monkeypatch.setattr(step11, "AEF_DIR", aef_dir)
     monkeypatch.setattr(step11, "OUTPUT_DIR", output_dir)
     vrt_path, _ = make_aef_tile(tmp_path)
@@ -762,7 +764,7 @@ def test_process_aef_tile_isolates_stale_output_removal_errors(
     caplog: pytest.LogCaptureFixture,
 ) -> None:
     aef_dir = tmp_path / "AEF" / "v1" / "annual"
-    output_dir = tmp_path / "sync" / "step11_extract"
+    output_dir = tmp_path / "LargeImages" / "masked"
     monkeypatch.setattr(step11, "AEF_DIR", aef_dir)
     monkeypatch.setattr(step11, "OUTPUT_DIR", output_dir)
     vrt_path, _ = make_aef_tile(tmp_path)
@@ -796,7 +798,7 @@ def test_process_year_cleans_tmp_and_summarizes_results(
 ) -> None:
     aef_dir = tmp_path / "AEF" / "v1" / "annual"
     lulc_dir = tmp_path / "LULC"
-    output_dir = tmp_path / "sync" / "step11_extract"
+    output_dir = tmp_path / "LargeImages" / "masked"
     monkeypatch.setattr(step11, "AEF_DIR", aef_dir)
     monkeypatch.setattr(step11, "LULC_DIR", lulc_dir)
     monkeypatch.setattr(step11, "OUTPUT_DIR", output_dir)
@@ -841,7 +843,7 @@ def test_process_year_warns_when_no_aef_tiles(
 ) -> None:
     monkeypatch.setattr(step11, "AEF_DIR", tmp_path / "AEF" / "v1" / "annual")
     monkeypatch.setattr(step11, "LULC_DIR", tmp_path / "LULC")
-    monkeypatch.setattr(step11, "OUTPUT_DIR", tmp_path / "sync" / "step11_extract")
+    monkeypatch.setattr(step11, "OUTPUT_DIR", tmp_path / "LargeImages" / "masked")
     (step11.AEF_DIR / "2024").mkdir(parents=True)
     step11.LULC_DIR.mkdir(parents=True)
 

@@ -14,8 +14,8 @@
   LargeImages/AEF/v1/annual/<year>/**/*.vrt；
   LargeImages/LULC/*_<year>.tif。
 输出目录与命名：
-  sync/step11_extract/<year>/<zone>/<aef_stem>.tif；
-  sync/step11_extract/_tmp_<year>/vrt 为临时改写 VRT 目录。
+  LargeImages/masked/<year>/<zone>/<aef_stem>.tif；
+  LargeImages/masked/_tmp_<year>/vrt 为临时改写 VRT 目录。
 可配置参数：
   YEARS、AEF_DIR、LULC_DIR、OUTPUT_DIR、LOG_FILE、TMP_DIR_TEMPLATE、OUTPUT_BLOCK_SIZE、AEF_NODATA、LULC_SOURCE_NODATA、OUTPUT_NODATA、OUTPUT_DTYPE。
 重要说明：
@@ -53,7 +53,7 @@ AEF_DIR = Path("LargeImages/AEF/v1/annual")
 # LULC GeoTIFF 根目录，格式为 *_<year>.tif。
 LULC_DIR = Path("LargeImages/LULC")
 # 65 波段 GeoTIFF 输出目录。
-OUTPUT_DIR = PROJECT_ROOT / "sync" / "step11_extract"
+OUTPUT_DIR = Path("LargeImages/masked")
 # 直接运行脚本时追加写入的日志文件。
 LOG_FILE = OUTPUT_DIR / "step11_extract.log"
 # 年度临时目录命名模板。
