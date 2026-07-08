@@ -23,6 +23,7 @@
   1. 默认相对路径要求从项目根目录运行。
   2. 本模块独立于旧的 step11_extract_from_AEF_LULC.py；相似工具函数在本文件内复刻。
   3. 输出为实体 65 波段 GeoTIFF；不存在保留 LULC 2/11 像元的 AEF tile 不输出。
+  4. 小尺寸输出会先过滤无效或重复尺寸的 overview level，避免 GDAL 构建失败。
 """
 
 from __future__ import annotations
@@ -31,6 +32,7 @@ from collections.abc import Iterator
 from contextlib import ExitStack, contextmanager
 from dataclasses import dataclass
 import logging
+from math import ceil
 import os
 from pathlib import Path
 import shutil
@@ -40,7 +42,7 @@ import numpy as np
 import rasterio
 import rasterio.windows
 from rasterio.enums import Resampling
-from rasterio.errors import RasterioIOError
+from rasterio.errors import RasterioError, RasterioIOError
 from rasterio.vrt import WarpedVRT
 from rasterio.warp import transform_bounds
 
@@ -333,11 +335,30 @@ def set_output_band_descriptions(
     output.descriptions = aef_description_tuple + (LULC_BAND_NAME,)
 
 
+def valid_overview_levels(width: int, height: int, requested_levels: tuple[int, ...]) -> list[int]:
+    """返回不会产生完整尺寸或重复尺寸 overview 的有效降采样倍率。"""
+    valid_levels = []
+    seen_shapes: set[tuple[int, int]] = set()
+    full_shape = (width, height)
+    for level in requested_levels:
+        if not isinstance(level, int) or level <= 1:
+            continue
+        overview_shape = (max(1, ceil(width / level)), max(1, ceil(height / level)))
+        if overview_shape == full_shape or overview_shape in seen_shapes:
+            continue
+        valid_levels.append(level)
+        seen_shapes.add(overview_shape)
+    return valid_levels
+
+
 def build_output_overviews(output: rasterio.io.DatasetWriter) -> None:
     """按配置为输出 GeoTIFF 构建内建影像金字塔。"""
     if not BUILD_OVERVIEWS or not OVERVIEW_LEVELS:
         return
-    output.build_overviews(list(OVERVIEW_LEVELS), OVERVIEW_RESAMPLING)
+    overview_levels = valid_overview_levels(output.width, output.height, OVERVIEW_LEVELS)
+    if not overview_levels:
+        return
+    output.build_overviews(overview_levels, OVERVIEW_RESAMPLING)
     output.update_tags(ns="rio_overview", resampling=OVERVIEW_RESAMPLING.name.lower())
 
 
@@ -500,7 +521,7 @@ def process_aef_tile(
             os.replace(tmp_output_path, output_path)
             logger.info("Wrote Step11 LULC-AEF tile: %s", output_path)
             return TileProcessResult(aef_vrt_path, output_path, True, "written")
-    except (RasterioIOError, ValueError, RuntimeError, OSError) as exc:
+    except (RasterioError, ValueError, RuntimeError, OSError) as exc:
         cleanup_failed_tile_outputs(output_path, tmp_output_path)
         logger.warning("Skipping AEF tile %s: %s", aef_vrt_path, exc)
         return TileProcessResult(aef_vrt_path, output_path, False, str(exc))

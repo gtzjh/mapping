@@ -461,6 +461,58 @@ def test_build_output_profile_uses_configurable_compression(
     assert "zlevel" not in zstd_profile
 
 
+def test_build_output_overviews_filters_duplicate_dimensions_for_small_output(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+) -> None:
+    aef_path = tmp_path / "aef.tif"
+    output_path = tmp_path / "out.tif"
+    write_test_raster(
+        aef_path,
+        np.zeros((64, 2, 2), dtype=np.int8),
+        nodata=step11.AEF_NODATA,
+        descriptions=aef_descriptions(),
+    )
+    monkeypatch.setattr(step11, "BUILD_OVERVIEWS", True)
+    monkeypatch.setattr(step11, "OVERVIEW_LEVELS", (2, 4, 8, 16, 32))
+
+    with rasterio.open(aef_path) as aef_dataset:
+        profile = step11.build_output_profile(aef_dataset)
+        with rasterio.open(output_path, "w", **profile) as output:
+            output.write(np.zeros((65, 2, 2), dtype=np.int8))
+            step11.build_output_overviews(output)
+
+    with rasterio.open(output_path) as output:
+        assert output.overviews(1) == [2]
+        assert output.tags(ns="rio_overview")["resampling"] == "nearest"
+
+
+def test_build_output_overviews_skips_when_no_valid_levels_remain(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+) -> None:
+    aef_path = tmp_path / "aef.tif"
+    output_path = tmp_path / "out.tif"
+    write_test_raster(
+        aef_path,
+        np.zeros((64, 1, 1), dtype=np.int8),
+        nodata=step11.AEF_NODATA,
+        descriptions=aef_descriptions(),
+    )
+    monkeypatch.setattr(step11, "BUILD_OVERVIEWS", True)
+    monkeypatch.setattr(step11, "OVERVIEW_LEVELS", (1, 2, 4))
+
+    with rasterio.open(aef_path) as aef_dataset:
+        profile = step11.build_output_profile(aef_dataset)
+        with rasterio.open(output_path, "w", **profile) as output:
+            output.write(np.zeros((65, 1, 1), dtype=np.int8))
+            step11.build_output_overviews(output)
+
+    with rasterio.open(output_path) as output:
+        assert output.overviews(1) == []
+        assert output.tags(ns="rio_overview") == {}
+
+
 def test_read_lulc_mosaic_same_grid_nearest_and_nodata_conversion(tmp_path: Path) -> None:
     aef_path = tmp_path / "aef.tif"
     lulc_path = tmp_path / "lulc_2024.tif"
@@ -710,7 +762,6 @@ def test_process_aef_tile_builds_internal_overviews(
     output_dir = tmp_path / "LargeImages" / "masked"
     monkeypatch.setattr(step11, "AEF_DIR", aef_dir)
     monkeypatch.setattr(step11, "OUTPUT_DIR", output_dir)
-    monkeypatch.setattr(step11, "OVERVIEW_LEVELS", (2,))
     monkeypatch.setattr(step11, "BUILD_OVERVIEWS", True)
     vrt_path, tiff_path = make_aef_tile(tmp_path)
     monkeypatch.setattr(step11, "write_local_source_vrt", lambda path, tmp_vrt_dir: tiff_path)
@@ -729,6 +780,41 @@ def test_process_aef_tile_builds_internal_overviews(
     with rasterio.open(result.output_path) as output:
         assert output.overviews(1) == [2]
         assert output.tags(ns="rio_overview")["resampling"] == "nearest"
+
+
+def test_process_aef_tile_cleans_outputs_when_overview_building_fails(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    aef_dir = tmp_path / "AEF" / "v1" / "annual"
+    output_dir = tmp_path / "LargeImages" / "masked"
+    monkeypatch.setattr(step11, "AEF_DIR", aef_dir)
+    monkeypatch.setattr(step11, "OUTPUT_DIR", output_dir)
+    vrt_path, tiff_path = make_aef_tile(tmp_path)
+    monkeypatch.setattr(step11, "write_local_source_vrt", lambda path, tmp_vrt_dir: tiff_path)
+    lulc_path = tmp_path / "LULC" / "30T_2024.tif"
+    write_test_raster(
+        lulc_path,
+        np.array([[[2, 11], [11, 2]]], dtype=np.uint8),
+        transform=from_origin(0.0, 2.0, 1.0, 1.0),
+        crs="EPSG:4326",
+        nodata=0,
+    )
+
+    def raise_overview_error(output: rasterio.io.DatasetWriter) -> None:
+        raise rasterio.errors.RasterioError("overview failed")
+
+    monkeypatch.setattr(step11, "build_output_overviews", raise_overview_error)
+
+    with capture_step11_logs(caplog), caplog.at_level(logging.WARNING, logger=step11.logger.name):
+        result = step11.process_aef_tile(vrt_path, 2024, [lulc_path], tmp_path / "tmp_vrt")
+
+    assert result.written is False
+    assert "overview failed" in result.reason
+    assert "overview failed" in caplog.text
+    assert not result.output_path.exists()
+    assert not step11.temporary_output_path(result.output_path).exists()
 
 
 def test_process_aef_tile_skips_overviews_when_disabled(
