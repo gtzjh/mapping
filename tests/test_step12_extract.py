@@ -358,8 +358,8 @@ def test_finalize_year_reads_whole_parts_directory_once(
     recorded_read_paths: list[Path] = []
 
     def recording_read_parquet(path: object, *args: object, **kwargs: object) -> pd.DataFrame:
-        if isinstance(path, Path):
-            recorded_read_paths.append(path)
+        if isinstance(path, str | Path):
+            recorded_read_paths.append(Path(path))
         return real_read_parquet(path, *args, **kwargs)
 
     monkeypatch.setattr(step12.pd, "read_parquet", recording_read_parquet)
