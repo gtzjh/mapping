@@ -9,10 +9,10 @@
   5. 合并年度 part，移除防御性空波段行，按 id 保留首条记录，将 AEF 波段反量化并 L2 归一化后写出年度结果并删除临时目录。
 参考文档：
   AEF README：https://source.coop/tge-labs/aef/README.md；
-  AEF 年度栅格目录：AEF/v1/annual。
+  AEF 年度栅格目录：LargeImages/AEF/v1/annual。
 输入目录与命名：
   sync/step7_after_GEE/global_<year>.parquet；
-  AEF/v1/annual/<year>/**/*.vrt；
+  LargeImages/AEF/v1/annual/<year>/**/*.vrt；
   同名本地 TIFF 作为临时 VRT 的 SourceDataset。
 输出目录与命名：
   sync/step11_extract_from_AEF/global_<year>.parquet；
@@ -59,7 +59,7 @@ MAX_RASTER_WORKERS = 2
 # 年度样点输入目录。
 INPUT_DIR = PROJECT_ROOT / "sync" / "step7_after_GEE"
 # AEF 年度栅格根目录。
-AEF_DIR = Path("AEF/v1/annual")
+AEF_DIR = Path("LargeImages/AEF/v1/annual")
 # Step11 年度 parquet 输出目录。
 OUTPUT_DIR = PROJECT_ROOT / "sync" / "step11_extract_from_AEF"
 # Step11 日志文件路径；直接运行脚本时追加写入。
