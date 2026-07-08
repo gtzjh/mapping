@@ -614,6 +614,55 @@ def test_read_lulc_mosaic_rejects_values_outside_int8_class_range(tmp_path: Path
         step11.validate_lulc_class_range(result)
 
 
+def test_mask_output_with_retained_lulc_classes_masks_lulc_and_aef() -> None:
+    aef_window = np.array(
+        [
+            [[10, 10, 10], [10, 10, 10]],
+            [[20, 20, 20], [20, 20, step11.AEF_NODATA]],
+        ],
+        dtype=np.int16,
+    )
+    lulc_window = np.array(
+        [
+            [2, 11, 3],
+            [0, 128, 11],
+        ],
+        dtype=np.int16,
+    )
+
+    masked_aef, masked_lulc = step11.mask_output_with_retained_lulc_classes(
+        aef_window,
+        lulc_window,
+    )
+
+    assert masked_lulc.tolist() == [
+        [2, 11, step11.OUTPUT_NODATA],
+        [step11.OUTPUT_NODATA, step11.OUTPUT_NODATA, step11.OUTPUT_NODATA],
+    ]
+    assert masked_aef.tolist() == [
+        [
+            [10, 10, step11.OUTPUT_NODATA],
+            [step11.OUTPUT_NODATA, step11.OUTPUT_NODATA, step11.OUTPUT_NODATA],
+        ],
+        [
+            [20, 20, step11.OUTPUT_NODATA],
+            [step11.OUTPUT_NODATA, step11.OUTPUT_NODATA, step11.OUTPUT_NODATA],
+        ],
+    ]
+
+
+def test_validate_lulc_class_range_allows_non_retained_values_after_mask() -> None:
+    aef_window = np.ones((64, 2, 2), dtype=np.int16)
+    lulc_window = np.array([[2, 128], [11, 3]], dtype=np.int16)
+
+    _, masked_lulc = step11.mask_output_with_retained_lulc_classes(
+        aef_window,
+        lulc_window,
+    )
+
+    step11.validate_lulc_class_range(masked_lulc)
+
+
 def test_process_aef_tile_writes_65_band_output_and_preserves_aef(
     monkeypatch: pytest.MonkeyPatch,
     tmp_path: Path,

@@ -410,6 +410,20 @@ def mask_lulc_with_aef_nodata(aef_window: np.ndarray, lulc_window: np.ndarray) -
     return result
 
 
+def mask_output_with_retained_lulc_classes(
+    aef_window: np.ndarray,
+    lulc_window: np.ndarray,
+) -> tuple[np.ndarray, np.ndarray]:
+    """仅保留 LULC 指定类别覆盖的像元，并同步掩膜 AEF 与 LULC。"""
+    aef_valid = (aef_window != AEF_NODATA).all(axis=0)
+    retained_lulc = np.isin(lulc_window, LULC_RETAINED_CLASSES)
+    keep = retained_lulc & aef_valid
+
+    masked_aef = np.where(keep, aef_window, OUTPUT_NODATA)
+    masked_lulc = np.where(keep, lulc_window, OUTPUT_NODATA)
+    return masked_aef, masked_lulc
+
+
 def cleanup_failed_tile_outputs(output_path: Path, tmp_output_path: Path) -> None:
     """尽量清理失败 tile 的 final 和临时输出，不让清理异常中断年度流程。"""
     for path in (tmp_output_path, output_path):
