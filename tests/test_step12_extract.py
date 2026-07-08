@@ -341,6 +341,35 @@ def test_finalize_year_reads_parts_directory_deduplicates_normalizes_and_removes
     assert not tmp_dir.exists()
 
 
+def test_finalize_year_reads_whole_parts_directory_once(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+) -> None:
+    tmp_dir = tmp_path / "_tmp_2024"
+    parts_dir = tmp_dir / "parts"
+    parts_dir.mkdir(parents=True)
+    output_path = tmp_path / "global_2024.parquet"
+    pd.DataFrame(
+        [build_row("id-1", band_value=11, lulc_value=2)],
+        columns=step12.OUTPUT_COLUMNS,
+    ).to_parquet(parts_dir / "part_000000.parquet")
+
+    real_read_parquet = pd.read_parquet
+    recorded_read_paths: list[Path] = []
+
+    def recording_read_parquet(path: object, *args: object, **kwargs: object) -> pd.DataFrame:
+        if isinstance(path, Path):
+            recorded_read_paths.append(path)
+        return real_read_parquet(path, *args, **kwargs)
+
+    monkeypatch.setattr(step12.pd, "read_parquet", recording_read_parquet)
+
+    result = step12.finalize_year(tmp_dir, parts_dir, 2024, output_path)
+
+    assert result == {"part_rows": 1, "final_rows": 1}
+    assert recorded_read_paths.count(parts_dir) == 1
+
+
 def test_finalize_year_writes_empty_output_when_no_parts(tmp_path: Path) -> None:
     tmp_dir = tmp_path / "_tmp_2024"
     parts_dir = tmp_dir / "parts"
@@ -389,6 +418,36 @@ def test_extract_raster_points_extracts_65_bands_and_drops_aef_and_lulc_nodata(
     assert result.loc[0, "A63"] == 9
     assert result.loc[0, step12.LULC_COLUMN] == 11
     assert result.columns.tolist() == list(step12.OUTPUT_COLUMNS)
+
+
+def test_extract_raster_points_uses_windowed_batch_read_not_sample(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+) -> None:
+    raster_path = tmp_path / "masked.tif"
+    data = masked_raster_data(width=2, height=2, band_value=5, lulc_value=11)
+    write_test_raster(
+        raster_path,
+        data,
+        transform=from_origin(0.0, 2.0, 1.0, 1.0),
+        crs="EPSG:4326",
+        nodata=step12.AEF_NODATA,
+    )
+    points = pd.DataFrame(
+        [build_point_row("valid", lat=1.5, lon=0.5)],
+        columns=step12.POINT_COLUMNS,
+    )
+
+    def forbidden_sample(self: object, *args: object, **kwargs: object) -> object:
+        raise AssertionError("sample must not be used")
+
+    monkeypatch.setattr(rasterio.io.DatasetReader, "sample", forbidden_sample)
+
+    result = step12.extract_raster_points(raster_path, points)
+
+    assert result[step12.ID_COLUMN].tolist() == ["valid"]
+    assert result.loc[0, "A00"] == 5
+    assert result.loc[0, step12.LULC_COLUMN] == 11
 
 
 def test_extract_raster_points_reprojects_wgs84_points_to_raster_crs(
@@ -482,6 +541,50 @@ def test_process_year_writes_parts_finalizes_and_removes_tmp(
     }
     assert output[step12.ID_COLUMN].tolist() == ["id-1", "id-2"]
     assert output[step12.LULC_COLUMN].tolist() == [2, 11]
+    assert not (output_dir / "_tmp_2024").exists()
+
+
+def test_process_year_writes_empty_output_when_all_rasters_extract_no_rows(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+) -> None:
+    input_dir = tmp_path / "sync" / "step7_after_GEE"
+    masked_dir = tmp_path / "LargeImages" / "masked"
+    output_dir = tmp_path / "sync" / "step12_extract"
+    input_dir.mkdir(parents=True)
+    pd.DataFrame(
+        [build_point_row("id-1")],
+        columns=step12.POINT_COLUMNS,
+    ).to_parquet(input_dir / "global_2024.parquet")
+    raster_a = masked_dir / "2024" / "30N" / "a.tif"
+    raster_b = masked_dir / "2024" / "30N" / "b.tif"
+    raster_a.parent.mkdir(parents=True)
+    raster_a.touch()
+    raster_b.touch()
+
+    monkeypatch.setattr(step12, "INPUT_DIR", input_dir)
+    monkeypatch.setattr(step12, "MASKED_TIF_DIR", masked_dir)
+    monkeypatch.setattr(step12, "OUTPUT_DIR", output_dir)
+    monkeypatch.setattr(
+        step12,
+        "extract_raster_points",
+        lambda raster_path, points: step12.empty_output_frame(),
+    )
+
+    result = step12.process_year(2024)
+
+    output_path = output_dir / "global_2024.parquet"
+    output = pd.read_parquet(output_path)
+    assert result == {
+        "skipped": False,
+        "raster_count": 2,
+        "skipped_rasters": 2,
+        "part_rows": 0,
+        "final_rows": 0,
+    }
+    assert output_path.is_file()
+    assert output.empty
+    assert output.columns.tolist() == list(step12.OUTPUT_COLUMNS)
     assert not (output_dir / "_tmp_2024").exists()
 
 
