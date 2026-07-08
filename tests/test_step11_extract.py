@@ -715,7 +715,7 @@ def test_validate_lulc_class_range_allows_non_retained_values_after_mask() -> No
     step11.validate_lulc_class_range(masked_lulc)
 
 
-def test_process_aef_tile_writes_65_band_output_and_preserves_aef(
+def test_process_aef_tile_writes_retained_class_masked_output(
     monkeypatch: pytest.MonkeyPatch,
     tmp_path: Path,
 ) -> None:
@@ -929,7 +929,7 @@ def test_process_aef_tile_skips_without_lulc_candidates_and_removes_stale_output
     assert "No LULC candidates" in caplog.text
 
 
-def test_process_aef_tile_skips_when_no_valid_lulc_after_masks(
+def test_process_aef_tile_skips_when_lulc_is_all_source_nodata(
     monkeypatch: pytest.MonkeyPatch,
     tmp_path: Path,
     caplog: pytest.LogCaptureFixture,
@@ -958,7 +958,7 @@ def test_process_aef_tile_skips_when_no_valid_lulc_after_masks(
 
     assert result.written is False
     assert not result.output_path.exists()
-    assert "No valid LULC values" in caplog.text
+    assert "No retained LULC values" in caplog.text
 
 
 def test_process_aef_tile_skips_when_no_retained_lulc_after_masks(
@@ -990,7 +990,7 @@ def test_process_aef_tile_skips_when_no_retained_lulc_after_masks(
 
     assert result.written is False
     assert not result.output_path.exists()
-    assert "No valid LULC values" in caplog.text
+    assert "No retained LULC values" in caplog.text
 
 
 def test_process_aef_tile_allows_non_retained_lulc_value_ge_128(

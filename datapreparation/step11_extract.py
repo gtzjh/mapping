@@ -515,8 +515,11 @@ def process_aef_tile(
 
             if not has_valid_lulc:
                 tmp_output_path.unlink(missing_ok=True)
-                logger.warning("No valid LULC values after alignment for AEF tile: %s", aef_vrt_path)
-                return TileProcessResult(aef_vrt_path, output_path, False, "no valid LULC values")
+                logger.warning(
+                    "No retained LULC values after alignment for AEF tile: %s",
+                    aef_vrt_path,
+                )
+                return TileProcessResult(aef_vrt_path, output_path, False, "no retained LULC values")
 
             os.replace(tmp_output_path, output_path)
             logger.info("Wrote Step11 LULC-AEF tile: %s", output_path)
