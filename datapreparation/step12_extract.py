@@ -82,7 +82,6 @@ logging.basicConfig(
     level=logging.INFO,
     format=LOG_FORMAT,
     datefmt=LOG_DATE_FORMAT,
-    force=True,
 )
 logger = logging.getLogger(__name__)
 
@@ -135,17 +134,22 @@ def read_year_points(input_path: Path, year: int) -> pd.DataFrame:
     return points.loc[:, POINT_COLUMNS].copy()
 
 
+def coerce_output_schema(df: pd.DataFrame) -> pd.DataFrame:
+    """按 Step12 最终 parquet 契约固定字段顺序和 pandas dtype。"""
+    result = df.loc[:, OUTPUT_COLUMNS].copy()
+    result[ID_COLUMN] = result[ID_COLUMN].astype("string")
+    result[YEAR_COLUMN] = result[YEAR_COLUMN].astype("int64")
+    result[LAT_COLUMN] = result[LAT_COLUMN].astype("float64")
+    result[LON_COLUMN] = result[LON_COLUMN].astype("float64")
+    for band_column in BAND_COLUMNS:
+        result[band_column] = result[band_column].astype("float64")
+    result[LULC_COLUMN] = result[LULC_COLUMN].astype("Int16")
+    return result
+
+
 def empty_output_frame() -> pd.DataFrame:
     """返回符合 Step12 输出字段契约的空表。"""
-    columns = {
-        ID_COLUMN: pd.Series(dtype="string"),
-        YEAR_COLUMN: pd.Series(dtype="int64"),
-        LAT_COLUMN: pd.Series(dtype="float64"),
-        LON_COLUMN: pd.Series(dtype="float64"),
-    }
-    columns.update({band_column: pd.Series(dtype="float64") for band_column in BAND_COLUMNS})
-    columns[LULC_COLUMN] = pd.Series(dtype="Int16")
-    return pd.DataFrame(columns, columns=OUTPUT_COLUMNS)
+    return coerce_output_schema(pd.DataFrame(columns=OUTPUT_COLUMNS))
 
 
 def drop_all_empty_band_rows(df: pd.DataFrame) -> pd.DataFrame:
@@ -389,7 +393,7 @@ def finalize_year(
 
     if not part_paths:
         logger.warning("No Step12 part files found for year=%s in %s", year, parts_dir)
-        empty_output_frame().to_parquet(output_path, index=False)
+        coerce_output_schema(empty_output_frame()).to_parquet(output_path, index=False)
         shutil.rmtree(tmp_dir, ignore_errors=True)
         return {"part_rows": 0, "final_rows": 0}
 
@@ -412,6 +416,7 @@ def finalize_year(
             year,
         )
 
+    final = coerce_output_schema(final)
     final.to_parquet(output_path, index=False)
     shutil.rmtree(tmp_dir, ignore_errors=True)
     logger.info(

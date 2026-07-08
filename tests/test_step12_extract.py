@@ -385,6 +385,41 @@ def test_finalize_year_writes_empty_output_when_no_parts(tmp_path: Path) -> None
     assert not tmp_dir.exists()
 
 
+def test_finalize_year_writes_stable_schema_from_mixed_raw_part_dtypes(
+    tmp_path: Path,
+) -> None:
+    tmp_dir = tmp_path / "_tmp_2024"
+    parts_dir = tmp_dir / "parts"
+    parts_dir.mkdir(parents=True)
+    output_path = tmp_path / "global_2024.parquet"
+    raw_part = pd.DataFrame(
+        {
+            step12.ID_COLUMN: pd.Series(["id-1"], dtype="object"),
+            step12.YEAR_COLUMN: pd.Series([2024], dtype="int16"),
+            step12.LAT_COLUMN: pd.Series([1], dtype="int32"),
+            step12.LON_COLUMN: pd.Series([2], dtype="int32"),
+            **{
+                band_column: pd.Series([7], dtype="int8")
+                for band_column in step12.BAND_COLUMNS
+            },
+            step12.LULC_COLUMN: pd.Series([11], dtype="int8"),
+        },
+        columns=step12.OUTPUT_COLUMNS,
+    )
+    raw_part.to_parquet(parts_dir / "part_000000.parquet")
+
+    step12.finalize_year(tmp_dir, parts_dir, 2024, output_path)
+
+    output = pd.read_parquet(output_path)
+    assert pd.api.types.is_string_dtype(output[step12.ID_COLUMN])
+    assert output[step12.YEAR_COLUMN].dtype == "int64"
+    assert output[step12.LAT_COLUMN].dtype == "float64"
+    assert output[step12.LON_COLUMN].dtype == "float64"
+    assert all(output[band_column].dtype == "float64" for band_column in step12.BAND_COLUMNS)
+    assert str(output[step12.LULC_COLUMN].dtype) == "Int16"
+    assert output[step12.LULC_COLUMN].tolist() == [11]
+
+
 def test_extract_raster_points_extracts_65_bands_and_drops_aef_and_lulc_nodata(
     tmp_path: Path,
 ) -> None:
