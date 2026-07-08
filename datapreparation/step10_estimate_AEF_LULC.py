@@ -24,9 +24,6 @@
 重要说明：
   需要本机可执行 s5cmd；面积计算使用 EPSG:6933；命令文件只生成下载命令，不直接下载影像。
   直接运行脚本时日志默认输出到 stderr。
-
-TODO:
-使用指定的shp范围来筛选数据
 """
 
 import logging
@@ -43,32 +40,38 @@ from shapely.geometry import box, shape
 
 YEAR = 2024
 
-# 目标范围
-MIN_LON = -10.000
-MAX_LON = 40.000
-MIN_LAT = 35.0000
-MAX_LAT = 70.000
+# 欧洲范围
+# MIN_LON = -10.000
+# MAX_LON = 40.000
+# MIN_LAT = 35.0000
+# MAX_LAT = 70.000
+
+# 马德里范围
+MIN_LON = -4.0
+MAX_LON = -3.0
+MIN_LAT = 40.0
+MAX_LAT = 41.0
 
 # 生成的下载目标根目录
 LARGE_IMAGES_DIR = Path("LargeImages")
 OUT_DIR = LARGE_IMAGES_DIR / "AEF"
 LULC_OUT_DIR = LARGE_IMAGES_DIR / "LULC"
 
-# AEF: 如果瓦片在 bbox 内的部分超过 80% 都是海，则剔除；LULC: 保留任意含陆地 supercell。
-AEF_MIN_LAND_FRACTION = 0.20
-LULC_MIN_LAND_FRACTION = 0.0
+# 如果瓦片在 bbox 内的部分超过 95% 都是海，则剔除
+AEF_MIN_LAND_FRACTION = 0.05
+LULC_MIN_LAND_FRACTION = 0.05
 
 S3_ROOT = "s3://us-west-2.opendata.source.coop/tge-labs/aef/"
 INDEX_S3 = S3_ROOT + "v1/annual/aef_index.parquet"
-INDEX_LOCAL = Path("sync/step10_AEF_download/AEF_index.parquet")
+INDEX_LOCAL = Path("sync/step10_estimate_AEF_LULC/AEF_index.parquet")
 
 # AEF index 中存放完整 S3 TIFF URI 的字段名
 PATH_COLUMN = "path"
 
 LAND_URL = "https://naturalearth.s3.amazonaws.com/110m_physical/ne_110m_land.zip"
 
-DOWNLOAD_CMDS = Path("datapreparation/step10_AEF_download.s5cmd")
-LULC_DOWNLOAD_CMDS = Path("datapreparation/step10_LULC_download.s5cmd")
+DOWNLOAD_CMDS = Path("sync/step10_estimate_AEF_LULC/download_AEF.s5cmd")
+LULC_DOWNLOAD_CMDS = Path("sync/step10_estimate_AEF_LULC/download_LULC.s5cmd")
 
 LULC_STAC_COLLECTION_URL = (
     "https://api.impactobservatory.com/stac-aws/collections/io-10m-annual-lulc"
