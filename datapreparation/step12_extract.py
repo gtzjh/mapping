@@ -19,6 +19,7 @@
   YEARS、INPUT_DIR、MASKED_TIF_DIR、OUTPUT_DIR、LOG_FILE、字段常量、nodata、反量化缩放和 bbox 缓冲。
 重要说明：
   不使用 dataset.sample()；LULC 保留原始整数类别；缺少年样点或 masked TIFF 时跳过且不写最终 parquet。
+  单个 TIFF 抽取或 part 写入失败时仅警告并跳过该 TIFF，继续处理同一年其他 TIFF。
 """
 
 from __future__ import annotations
@@ -476,17 +477,18 @@ def process_year(year: int) -> dict[str, int | bool]:
     for raster_index, raster_path in enumerate(raster_paths):
         try:
             part_df = extract_raster_points(raster_path, points)
+
+            if part_df.empty:
+                skipped_rasters += 1
+                logger.warning("No Step12 rows extracted for year=%s raster=%s", year, raster_path)
+                continue
+
+            part_path = write_part(part_df, parts_dir, raster_index)
         except Exception as exc:
             skipped_rasters += 1
             logger.warning("Skipping raster after extraction error: %s; error=%s", raster_path, exc)
             continue
 
-        if part_df.empty:
-            skipped_rasters += 1
-            logger.warning("No Step12 rows extracted for year=%s raster=%s", year, raster_path)
-            continue
-
-        part_path = write_part(part_df, parts_dir, raster_index)
         logger.info(
             "Wrote Step12 part for year=%s raster=%s rows=%s path=%s",
             year,

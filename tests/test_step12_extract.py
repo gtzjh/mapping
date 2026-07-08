@@ -620,6 +620,66 @@ def test_process_year_writes_parts_finalizes_and_removes_tmp(
     assert not (output_dir / "_tmp_2024").exists()
 
 
+def test_process_year_warns_skips_and_cleans_up_when_part_write_fails(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    input_dir = tmp_path / "sync" / "step7_after_GEE"
+    masked_dir = tmp_path / "LargeImages" / "masked"
+    output_dir = tmp_path / "sync" / "step12_extract"
+    input_dir.mkdir(parents=True)
+    pd.DataFrame(
+        [build_point_row("id-1")],
+        columns=step12.POINT_COLUMNS,
+    ).to_parquet(input_dir / "global_2024.parquet")
+    raster_a = masked_dir / "2024" / "30N" / "a.tif"
+    raster_b = masked_dir / "2024" / "30N" / "b.tif"
+    raster_a.parent.mkdir(parents=True)
+    raster_a.touch()
+    raster_b.touch()
+
+    monkeypatch.setattr(step12, "INPUT_DIR", input_dir)
+    monkeypatch.setattr(step12, "MASKED_TIF_DIR", masked_dir)
+    monkeypatch.setattr(step12, "OUTPUT_DIR", output_dir)
+
+    def fake_extract_raster_points(raster_path: Path, points: pd.DataFrame) -> pd.DataFrame:
+        row_id = "first" if raster_path == raster_a else "second"
+        band_value = 1 if raster_path == raster_a else 2
+        return pd.DataFrame(
+            [build_row(row_id, band_value=band_value, lulc_value=11)],
+            columns=step12.OUTPUT_COLUMNS,
+        )
+
+    real_write_part = step12.write_part
+
+    def fake_write_part(part_df: pd.DataFrame, parts_dir: Path, part_index: int) -> Path:
+        if part_index == 0:
+            raise OSError("disk full")
+        return real_write_part(part_df, parts_dir, part_index)
+
+    monkeypatch.setattr(step12, "extract_raster_points", fake_extract_raster_points)
+    monkeypatch.setattr(step12, "write_part", fake_write_part)
+
+    with capture_step12_logs(caplog), caplog.at_level(logging.WARNING, logger=step12.logger.name):
+        result = step12.process_year(2024)
+
+    output_path = output_dir / "global_2024.parquet"
+    output = pd.read_parquet(output_path)
+    assert result == {
+        "skipped": False,
+        "raster_count": 2,
+        "skipped_rasters": 1,
+        "part_rows": 1,
+        "final_rows": 1,
+    }
+    assert "disk full" in caplog.text or "Skipping raster after extraction error" in caplog.text
+    assert output_path.is_file()
+    assert output[step12.ID_COLUMN].tolist() == ["second"]
+    assert output[step12.LULC_COLUMN].tolist() == [11]
+    assert not (output_dir / "_tmp_2024").exists()
+
+
 def test_process_year_writes_empty_output_when_all_rasters_extract_no_rows(
     monkeypatch: pytest.MonkeyPatch,
     tmp_path: Path,
