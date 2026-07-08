@@ -420,34 +420,75 @@ def test_extract_raster_points_extracts_65_bands_and_drops_aef_and_lulc_nodata(
     assert result.columns.tolist() == list(step12.OUTPUT_COLUMNS)
 
 
-def test_extract_raster_points_uses_windowed_batch_read_not_sample(
+def test_extract_raster_points_reads_one_minimum_window_not_sample(
     monkeypatch: pytest.MonkeyPatch,
     tmp_path: Path,
 ) -> None:
     raster_path = tmp_path / "masked.tif"
-    data = masked_raster_data(width=2, height=2, band_value=5, lulc_value=11)
+    data = masked_raster_data(width=4, height=4, band_value=5, lulc_value=2)
+    data[0, 1, 1] = 21
+    data[64, 1, 1] = 11
+    data[0, 3, 2] = 31
+    data[64, 3, 2] = 12
     write_test_raster(
         raster_path,
         data,
-        transform=from_origin(0.0, 2.0, 1.0, 1.0),
+        transform=from_origin(0.0, 4.0, 1.0, 1.0),
         crs="EPSG:4326",
         nodata=step12.AEF_NODATA,
     )
     points = pd.DataFrame(
-        [build_point_row("valid", lat=1.5, lon=0.5)],
+        [
+            build_point_row("upper", lat=2.5, lon=1.5),
+            build_point_row("lower", lat=0.5, lon=2.5),
+        ],
         columns=step12.POINT_COLUMNS,
     )
+    real_open = rasterio.open
+    recorded_windows: list[object] = []
 
-    def forbidden_sample(self: object, *args: object, **kwargs: object) -> object:
-        raise AssertionError("sample must not be used")
+    class RecordingDataset:
+        def __init__(self, dataset: object) -> None:
+            self._dataset = dataset
 
-    monkeypatch.setattr(rasterio.io.DatasetReader, "sample", forbidden_sample)
+        def __enter__(self) -> RecordingDataset:
+            self._dataset.__enter__()
+            return self
+
+        def __exit__(self, exc_type: object, exc: object, traceback: object) -> object:
+            return self._dataset.__exit__(exc_type, exc, traceback)
+
+        def __getattr__(self, name: str) -> object:
+            return getattr(self._dataset, name)
+
+        def read(self, *args: object, **kwargs: object) -> object:
+            window = kwargs.get("window")
+            if window is None and len(args) >= 3:
+                window = args[2]
+            if window is None:
+                raise AssertionError("read must use a window")
+            recorded_windows.append(window)
+            return self._dataset.read(*args, **kwargs)
+
+        def sample(self, *args: object, **kwargs: object) -> object:
+            raise AssertionError("sample must not be used")
+
+    def recording_open(*args: object, **kwargs: object) -> RecordingDataset:
+        return RecordingDataset(real_open(*args, **kwargs))
+
+    monkeypatch.setattr(step12.rasterio, "open", recording_open)
 
     result = step12.extract_raster_points(raster_path, points)
 
-    assert result[step12.ID_COLUMN].tolist() == ["valid"]
-    assert result.loc[0, "A00"] == 5
-    assert result.loc[0, step12.LULC_COLUMN] == 11
+    assert result[step12.ID_COLUMN].tolist() == ["upper", "lower"]
+    assert result["A00"].tolist() == [21, 31]
+    assert result[step12.LULC_COLUMN].tolist() == [11, 12]
+    assert len(recorded_windows) == 1
+    window = recorded_windows[0]
+    assert int(window.row_off) == 1
+    assert int(window.col_off) == 1
+    assert int(window.height) == 3
+    assert int(window.width) == 2
 
 
 def test_extract_raster_points_reprojects_wgs84_points_to_raster_crs(
