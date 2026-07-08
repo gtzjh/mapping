@@ -1,0 +1,527 @@
+from __future__ import annotations
+
+from collections.abc import Iterator
+from contextlib import contextmanager
+import logging
+from pathlib import Path
+import sys
+
+import numpy as np
+import pandas as pd
+import pytest
+import rasterio
+from affine import Affine
+from rasterio.transform import from_origin
+
+
+PROJECT_ROOT = Path(__file__).resolve().parents[1]
+if str(PROJECT_ROOT) not in sys.path:
+    sys.path.insert(0, str(PROJECT_ROOT))
+
+from datapreparation import step12_extract as step12  # noqa: E402
+
+
+@contextmanager
+def capture_step12_logs(caplog: pytest.LogCaptureFixture) -> Iterator[None]:
+    old_handlers = list(step12.logger.handlers)
+    old_propagate = step12.logger.propagate
+    for handler in old_handlers:
+        step12.logger.removeHandler(handler)
+    step12.logger.addHandler(caplog.handler)
+    step12.logger.propagate = False
+    try:
+        yield
+    finally:
+        step12.logger.removeHandler(caplog.handler)
+        for handler in old_handlers:
+            step12.logger.addHandler(handler)
+        step12.logger.propagate = old_propagate
+
+
+def build_point_row(
+    row_id: str,
+    year: int = 2024,
+    lat: float = 1.0,
+    lon: float = 2.0,
+) -> dict[str, object]:
+    return {
+        step12.ID_COLUMN: row_id,
+        step12.YEAR_COLUMN: year,
+        step12.LAT_COLUMN: lat,
+        step12.LON_COLUMN: lon,
+    }
+
+
+def build_row(
+    row_id: str,
+    year: int = 2024,
+    lat: float = 1.0,
+    lon: float = 2.0,
+    band_value: int | float | None = 7,
+    lulc_value: int | float | None = 2,
+) -> dict[str, object]:
+    row = build_point_row(row_id, year=year, lat=lat, lon=lon)
+    row.update({band_column: band_value for band_column in step12.BAND_COLUMNS})
+    row[step12.LULC_COLUMN] = lulc_value
+    return row
+
+
+def normalized_dequantized(raw_values: list[int | float]) -> np.ndarray:
+    values = np.asarray(raw_values, dtype="float64")
+    dequantized_values = (
+        (values / step12.AEF_DEQUANTIZATION_SCALE) ** 2
+    ) * np.sign(values)
+    norm = np.linalg.norm(dequantized_values)
+    return dequantized_values / norm
+
+
+def write_test_raster(
+    path: Path,
+    data: np.ndarray,
+    *,
+    transform: Affine | None = None,
+    crs: str | None = "EPSG:4326",
+    nodata: int | float | None = None,
+    dtype: str | None = None,
+) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    raster_dtype = dtype if dtype is not None else str(data.dtype)
+    with rasterio.open(
+        path,
+        "w",
+        driver="GTiff",
+        height=data.shape[1],
+        width=data.shape[2],
+        count=data.shape[0],
+        dtype=raster_dtype,
+        crs=crs,
+        transform=transform if transform is not None else from_origin(0.0, 2.0, 1.0, 1.0),
+        nodata=nodata,
+    ) as dataset:
+        dataset.write(data.astype(raster_dtype, copy=False))
+
+
+def masked_raster_data(
+    *,
+    width: int = 2,
+    height: int = 2,
+    band_value: int = 7,
+    lulc_value: int = 2,
+) -> np.ndarray:
+    data = np.full((65, height, width), band_value, dtype=np.int8)
+    data[64, :, :] = lulc_value
+    return data
+
+
+def test_constants_and_path_helpers_use_configured_paths(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+) -> None:
+    monkeypatch.setattr(step12, "INPUT_DIR", tmp_path / "sync" / "step7_after_GEE")
+    monkeypatch.setattr(step12, "MASKED_TIF_DIR", tmp_path / "LargeImages" / "masked")
+    monkeypatch.setattr(step12, "OUTPUT_DIR", tmp_path / "sync" / "step12_extract")
+
+    assert step12.YEARS == (2024,)
+    assert step12.MASKED_TIF_DIR == tmp_path / "LargeImages" / "masked"
+    assert step12.year_paths(2024) == {
+        "input_path": tmp_path / "sync" / "step7_after_GEE" / "global_2024.parquet",
+        "output_path": tmp_path / "sync" / "step12_extract" / "global_2024.parquet",
+        "tmp_dir": tmp_path / "sync" / "step12_extract" / "_tmp_2024",
+        "parts_dir": tmp_path / "sync" / "step12_extract" / "_tmp_2024" / "parts",
+    }
+    assert step12.BAND_COLUMNS[0] == "A00"
+    assert step12.BAND_COLUMNS[-1] == "A63"
+    assert len(step12.BAND_COLUMNS) == 64
+    assert step12.LULC_COLUMN == "LULC"
+    assert step12.OUTPUT_COLUMNS == step12.POINT_COLUMNS + step12.BAND_COLUMNS + (
+        step12.LULC_COLUMN,
+    )
+
+
+def test_configure_file_logging_adds_single_root_file_handler(tmp_path: Path) -> None:
+    log_file = tmp_path / "logs" / "step12.log"
+    root_logger = logging.getLogger()
+    old_handlers = list(root_logger.handlers)
+    try:
+        for handler in old_handlers:
+            root_logger.removeHandler(handler)
+
+        step12.configure_file_logging(log_file)
+        step12.configure_file_logging(log_file)
+
+        file_handlers = [
+            handler
+            for handler in root_logger.handlers
+            if isinstance(handler, logging.FileHandler)
+            and Path(handler.baseFilename).resolve() == log_file.resolve()
+        ]
+        assert log_file.parent.is_dir()
+        assert len(file_handlers) == 1
+        assert file_handlers[0].level == logging.INFO
+    finally:
+        for handler in list(root_logger.handlers):
+            handler.close()
+            root_logger.removeHandler(handler)
+        for handler in old_handlers:
+            root_logger.addHandler(handler)
+
+
+def test_read_year_points_reads_only_required_point_columns(tmp_path: Path) -> None:
+    input_path = tmp_path / "global_2024.parquet"
+    row = {
+        **build_point_row("id-1"),
+        "A00": 99,
+        "unused": "ignored",
+    }
+    pd.DataFrame([row]).to_parquet(input_path)
+
+    result = step12.read_year_points(input_path, 2024)
+
+    assert result.columns.tolist() == list(step12.POINT_COLUMNS)
+    assert result[step12.ID_COLUMN].tolist() == ["id-1"]
+    assert "A00" not in result.columns
+
+
+def test_read_year_points_reports_missing_required_columns(tmp_path: Path) -> None:
+    input_path = tmp_path / "global_2024.parquet"
+    pd.DataFrame(
+        [
+            {
+                step12.ID_COLUMN: "id-1",
+                step12.YEAR_COLUMN: 2024,
+                step12.LAT_COLUMN: 1.0,
+            },
+        ],
+    ).to_parquet(input_path)
+
+    with pytest.raises(
+        ValueError,
+        match="Year point input.*missing columns.*decimalLongitude",
+    ):
+        step12.read_year_points(input_path, 2024)
+
+
+def test_find_year_masked_tifs_returns_sorted_tifs(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+) -> None:
+    masked_dir = tmp_path / "LargeImages" / "masked"
+    for path in (
+        masked_dir / "2024" / "30N" / "b.tif",
+        masked_dir / "2024" / "30N" / "a.tif",
+        masked_dir / "2024" / "30N" / "ignore.tiff",
+        masked_dir / "2023" / "30N" / "old.tif",
+    ):
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.touch()
+    monkeypatch.setattr(step12, "MASKED_TIF_DIR", masked_dir)
+
+    assert step12.find_year_masked_tifs(2024) == [
+        masked_dir / "2024" / "30N" / "a.tif",
+        masked_dir / "2024" / "30N" / "b.tif",
+    ]
+
+
+def test_checked_raster_wgs84_bounds_requires_65_bands(
+    tmp_path: Path,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    raster_path = tmp_path / "bad_count.tif"
+    write_test_raster(
+        raster_path,
+        np.zeros((64, 2, 2), dtype=np.int8),
+        nodata=step12.AEF_NODATA,
+    )
+
+    with rasterio.open(raster_path) as dataset:
+        with capture_step12_logs(caplog), caplog.at_level(
+            logging.WARNING,
+            logger=step12.logger.name,
+        ):
+            result = step12.checked_raster_wgs84_bounds(dataset)
+
+    assert result is None
+    assert "expected 65 bands" in caplog.text
+
+
+def test_checked_raster_wgs84_bounds_requires_crs(tmp_path: Path) -> None:
+    raster_path = tmp_path / "missing_crs.tif"
+    write_test_raster(
+        raster_path,
+        masked_raster_data(),
+        crs=None,
+        nodata=step12.AEF_NODATA,
+    )
+
+    with rasterio.open(raster_path) as dataset:
+        assert step12.checked_raster_wgs84_bounds(dataset) is None
+
+
+def test_empty_output_frame_includes_lulc_column() -> None:
+    result = step12.empty_output_frame()
+
+    assert result.empty
+    assert result.columns.tolist() == list(step12.OUTPUT_COLUMNS)
+    assert str(result[step12.LULC_COLUMN].dtype) == "Int16"
+
+
+def test_drop_all_empty_band_rows_keeps_partial_missing_rows_and_lulc() -> None:
+    full_row = build_row("full", lulc_value=2)
+    partial_missing_row = build_row("partial", lulc_value=11)
+    partial_missing_row["A00"] = None
+    all_missing_row = build_row("empty", band_value=None, lulc_value=2)
+    df = pd.DataFrame(
+        [full_row, partial_missing_row, all_missing_row],
+        columns=step12.OUTPUT_COLUMNS,
+    )
+
+    result = step12.drop_all_empty_band_rows(df)
+
+    assert result[step12.ID_COLUMN].tolist() == ["full", "partial"]
+    assert result[step12.LULC_COLUMN].tolist() == [2, 11]
+    assert result.columns.tolist() == list(step12.OUTPUT_COLUMNS)
+
+
+def test_prepare_aef_embeddings_normalizes_and_preserves_lulc() -> None:
+    raw_band_values = {band_column: 1 for band_column in step12.BAND_COLUMNS}
+    raw_band_values.update({"A00": 127, "A01": -127, "A02": 0})
+    raw = pd.DataFrame(
+        [
+            {
+                **build_point_row("sample"),
+                **raw_band_values,
+                step12.LULC_COLUMN: 11,
+            },
+        ],
+        columns=step12.OUTPUT_COLUMNS,
+    )
+
+    result = step12.prepare_aef_embeddings(raw)
+
+    expected = normalized_dequantized(
+        [raw_band_values[band_column] for band_column in step12.BAND_COLUMNS],
+    )
+    assert result[step12.LULC_COLUMN].tolist() == [11]
+    np.testing.assert_allclose(
+        result.loc[0, list(step12.BAND_COLUMNS)].to_numpy(dtype="float64"),
+        expected,
+    )
+
+
+def test_finalize_year_reads_parts_directory_deduplicates_normalizes_and_removes_tmp(
+    tmp_path: Path,
+) -> None:
+    tmp_dir = tmp_path / "_tmp_2024"
+    parts_dir = tmp_dir / "parts"
+    parts_dir.mkdir(parents=True)
+    output_path = tmp_path / "global_2024.parquet"
+
+    first_duplicate = build_row("duplicate", band_value=11, lulc_value=2)
+    second_duplicate = build_row("duplicate", band_value=22, lulc_value=11)
+    present = build_row("present", band_value=7, lulc_value=11)
+    pd.DataFrame(
+        [first_duplicate],
+        columns=step12.OUTPUT_COLUMNS,
+    ).to_parquet(parts_dir / "part_000000.parquet")
+    pd.DataFrame(
+        [second_duplicate, present],
+        columns=step12.OUTPUT_COLUMNS,
+    ).to_parquet(parts_dir / "part_000001.parquet")
+
+    result = step12.finalize_year(tmp_dir, parts_dir, 2024, output_path)
+
+    output = pd.read_parquet(output_path)
+    assert result == {"part_rows": 3, "final_rows": 2}
+    assert output[step12.ID_COLUMN].tolist() == ["duplicate", "present"]
+    assert output[step12.LULC_COLUMN].tolist() == [2, 11]
+    np.testing.assert_allclose(
+        output.loc[0, list(step12.BAND_COLUMNS)].to_numpy(dtype="float64"),
+        normalized_dequantized([11] * len(step12.BAND_COLUMNS)),
+    )
+    assert not tmp_dir.exists()
+
+
+def test_finalize_year_writes_empty_output_when_no_parts(tmp_path: Path) -> None:
+    tmp_dir = tmp_path / "_tmp_2024"
+    parts_dir = tmp_dir / "parts"
+    parts_dir.mkdir(parents=True)
+    output_path = tmp_path / "nested" / "global_2024.parquet"
+
+    result = step12.finalize_year(tmp_dir, parts_dir, 2024, output_path)
+
+    output = pd.read_parquet(output_path)
+    assert result == {"part_rows": 0, "final_rows": 0}
+    assert output.empty
+    assert output.columns.tolist() == list(step12.OUTPUT_COLUMNS)
+    assert not tmp_dir.exists()
+
+
+def test_extract_raster_points_extracts_65_bands_and_drops_aef_and_lulc_nodata(
+    tmp_path: Path,
+) -> None:
+    raster_path = tmp_path / "masked.tif"
+    data = masked_raster_data(width=3, height=2, band_value=5, lulc_value=2)
+    data[:, 0, 0] = 9
+    data[64, 0, 0] = 11
+    data[0, 0, 1] = step12.AEF_NODATA
+    data[64, 1, 0] = step12.LULC_NODATA
+    write_test_raster(
+        raster_path,
+        data,
+        transform=from_origin(0.0, 2.0, 1.0, 1.0),
+        crs="EPSG:4326",
+        nodata=step12.AEF_NODATA,
+    )
+    points = pd.DataFrame(
+        [
+            build_point_row("valid", lat=1.5, lon=0.5),
+            build_point_row("aef_nodata", lat=1.5, lon=1.5),
+            build_point_row("lulc_nodata", lat=0.5, lon=0.5),
+            build_point_row("outside", lat=10.0, lon=10.0),
+        ],
+        columns=step12.POINT_COLUMNS,
+    )
+
+    result = step12.extract_raster_points(raster_path, points)
+
+    assert result[step12.ID_COLUMN].tolist() == ["valid"]
+    assert result.loc[0, "A00"] == 9
+    assert result.loc[0, "A63"] == 9
+    assert result.loc[0, step12.LULC_COLUMN] == 11
+    assert result.columns.tolist() == list(step12.OUTPUT_COLUMNS)
+
+
+def test_extract_raster_points_reprojects_wgs84_points_to_raster_crs(
+    tmp_path: Path,
+) -> None:
+    raster_path = tmp_path / "masked_mercator.tif"
+    data = masked_raster_data(width=2, height=2, band_value=3, lulc_value=2)
+    write_test_raster(
+        raster_path,
+        data,
+        transform=from_origin(0.0, 222684.0, 111342.0, 111342.0),
+        crs="EPSG:3857",
+        nodata=step12.AEF_NODATA,
+    )
+    points = pd.DataFrame(
+        [
+            build_point_row("inside", lat=0.5, lon=0.5),
+            build_point_row("outside", lat=5.0, lon=5.0),
+        ],
+        columns=step12.POINT_COLUMNS,
+    )
+
+    result = step12.extract_raster_points(raster_path, points)
+
+    assert result[step12.ID_COLUMN].tolist() == ["inside"]
+    assert result.loc[0, "A00"] == 3
+    assert result.loc[0, step12.LULC_COLUMN] == 2
+
+
+def test_write_part_writes_to_parts_directory(tmp_path: Path) -> None:
+    parts_dir = tmp_path / "parts"
+    part_df = pd.DataFrame([build_row("id-1")], columns=step12.OUTPUT_COLUMNS)
+
+    part_path = step12.write_part(part_df, parts_dir, 3)
+
+    assert part_path == parts_dir / "part_000003.parquet"
+    output = pd.read_parquet(part_path)
+    assert output[step12.ID_COLUMN].tolist() == ["id-1"]
+
+
+def test_process_year_writes_parts_finalizes_and_removes_tmp(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+) -> None:
+    input_dir = tmp_path / "sync" / "step7_after_GEE"
+    masked_dir = tmp_path / "LargeImages" / "masked"
+    output_dir = tmp_path / "sync" / "step12_extract"
+    input_dir.mkdir(parents=True)
+    pd.DataFrame(
+        [build_point_row("id-1"), build_point_row("id-2")],
+        columns=step12.POINT_COLUMNS,
+    ).to_parquet(input_dir / "global_2024.parquet")
+    raster_a = masked_dir / "2024" / "30N" / "a.tif"
+    raster_b = masked_dir / "2024" / "30N" / "b.tif"
+    raster_a.parent.mkdir(parents=True)
+    raster_a.touch()
+    raster_b.touch()
+    stale_tmp = output_dir / "_tmp_2024"
+    stale_tmp.mkdir(parents=True)
+    (stale_tmp / "stale.txt").write_text("stale", encoding="utf-8")
+
+    monkeypatch.setattr(step12, "INPUT_DIR", input_dir)
+    monkeypatch.setattr(step12, "MASKED_TIF_DIR", masked_dir)
+    monkeypatch.setattr(step12, "OUTPUT_DIR", output_dir)
+
+    def fake_extract_raster_points(raster_path: Path, points: pd.DataFrame) -> pd.DataFrame:
+        if raster_path == raster_a:
+            return pd.DataFrame(
+                [build_row("id-1", band_value=1, lulc_value=2)],
+                columns=step12.OUTPUT_COLUMNS,
+            )
+        return pd.DataFrame(
+            [
+                build_row("id-1", band_value=2, lulc_value=11),
+                build_row("id-2", band_value=3, lulc_value=11),
+            ],
+            columns=step12.OUTPUT_COLUMNS,
+        )
+
+    monkeypatch.setattr(step12, "extract_raster_points", fake_extract_raster_points)
+
+    result = step12.process_year(2024)
+
+    output = pd.read_parquet(output_dir / "global_2024.parquet")
+    assert result == {
+        "skipped": False,
+        "raster_count": 2,
+        "skipped_rasters": 0,
+        "part_rows": 3,
+        "final_rows": 2,
+    }
+    assert output[step12.ID_COLUMN].tolist() == ["id-1", "id-2"]
+    assert output[step12.LULC_COLUMN].tolist() == [2, 11]
+    assert not (output_dir / "_tmp_2024").exists()
+
+
+def test_process_year_warns_and_skips_missing_yearly_points(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    output_dir = tmp_path / "step12"
+    stale_tmp_dir = output_dir / "_tmp_2024"
+    stale_tmp_dir.mkdir(parents=True)
+    (stale_tmp_dir / "part_000000.parquet").touch()
+    monkeypatch.setattr(step12, "INPUT_DIR", tmp_path / "missing_input")
+    monkeypatch.setattr(step12, "MASKED_TIF_DIR", tmp_path / "masked")
+    monkeypatch.setattr(step12, "OUTPUT_DIR", output_dir)
+
+    with capture_step12_logs(caplog), caplog.at_level(logging.WARNING, logger=step12.logger.name):
+        result = step12.process_year(2024)
+
+    assert result["skipped"] is True
+    assert "Missing yearly point input" in caplog.text
+    assert not stale_tmp_dir.exists()
+
+
+def test_process_year_warns_and_skips_missing_masked_tifs(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    input_dir = tmp_path / "input"
+    input_dir.mkdir()
+    pd.DataFrame([build_point_row("id-1")], columns=step12.POINT_COLUMNS).to_parquet(
+        input_dir / "global_2024.parquet",
+    )
+    monkeypatch.setattr(step12, "INPUT_DIR", input_dir)
+    monkeypatch.setattr(step12, "MASKED_TIF_DIR", tmp_path / "missing_masked")
+    monkeypatch.setattr(step12, "OUTPUT_DIR", tmp_path / "output")
+
+    with capture_step12_logs(caplog), caplog.at_level(logging.WARNING, logger=step12.logger.name):
+        result = step12.process_year(2024)
+
+    assert result["skipped"] is True
+    assert "No masked TIFF files found" in caplog.text
