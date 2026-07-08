@@ -18,7 +18,7 @@ import pandas as pd
 import pyarrow.dataset as ds
 
 
-STEP11_PATH = Path("sync/step11_extract_from_AEF/global_2024.parquet")
+STEP11_PATH = Path("sync/step12_extract/global_2024.parquet")
 STEP7_PATH = Path("sync/step7_after_GEE/global_2024.parquet")
 BAND_COLUMNS = [f"A{i:02d}" for i in range(64)]
 READ_COLUMNS = ["id", *BAND_COLUMNS]
