@@ -702,6 +702,64 @@ def test_process_aef_tile_writes_65_band_output_and_preserves_aef(
         assert output.read(65).tolist() == [[-128, 11], [-128, -128]]
 
 
+def test_process_aef_tile_builds_internal_overviews(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+) -> None:
+    aef_dir = tmp_path / "AEF" / "v1" / "annual"
+    output_dir = tmp_path / "LargeImages" / "masked"
+    monkeypatch.setattr(step11, "AEF_DIR", aef_dir)
+    monkeypatch.setattr(step11, "OUTPUT_DIR", output_dir)
+    monkeypatch.setattr(step11, "OVERVIEW_LEVELS", (2,))
+    monkeypatch.setattr(step11, "BUILD_OVERVIEWS", True)
+    vrt_path, tiff_path = make_aef_tile(tmp_path)
+    monkeypatch.setattr(step11, "write_local_source_vrt", lambda path, tmp_vrt_dir: tiff_path)
+    lulc_path = tmp_path / "LULC" / "30T_2024.tif"
+    write_test_raster(
+        lulc_path,
+        np.array([[[2, 11], [11, 2]]], dtype=np.uint8),
+        transform=from_origin(0.0, 2.0, 1.0, 1.0),
+        crs="EPSG:4326",
+        nodata=0,
+    )
+
+    result = step11.process_aef_tile(vrt_path, 2024, [lulc_path], tmp_path / "tmp_vrt")
+
+    assert result.written is True
+    with rasterio.open(result.output_path) as output:
+        assert output.overviews(1) == [2]
+        assert output.tags(ns="rio_overview")["resampling"] == "nearest"
+
+
+def test_process_aef_tile_skips_overviews_when_disabled(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+) -> None:
+    aef_dir = tmp_path / "AEF" / "v1" / "annual"
+    output_dir = tmp_path / "LargeImages" / "masked"
+    monkeypatch.setattr(step11, "AEF_DIR", aef_dir)
+    monkeypatch.setattr(step11, "OUTPUT_DIR", output_dir)
+    monkeypatch.setattr(step11, "OVERVIEW_LEVELS", (2,))
+    monkeypatch.setattr(step11, "BUILD_OVERVIEWS", False)
+    vrt_path, tiff_path = make_aef_tile(tmp_path)
+    monkeypatch.setattr(step11, "write_local_source_vrt", lambda path, tmp_vrt_dir: tiff_path)
+    lulc_path = tmp_path / "LULC" / "30T_2024.tif"
+    write_test_raster(
+        lulc_path,
+        np.array([[[2, 11], [11, 2]]], dtype=np.uint8),
+        transform=from_origin(0.0, 2.0, 1.0, 1.0),
+        crs="EPSG:4326",
+        nodata=0,
+    )
+
+    result = step11.process_aef_tile(vrt_path, 2024, [lulc_path], tmp_path / "tmp_vrt")
+
+    assert result.written is True
+    with rasterio.open(result.output_path) as output:
+        assert output.overviews(1) == []
+        assert output.tags(ns="rio_overview") == {}
+
+
 def test_process_aef_tile_uses_rewritten_vrt_and_logs_candidate_count(
     monkeypatch: pytest.MonkeyPatch,
     tmp_path: Path,

@@ -6,6 +6,7 @@
   2. 每个 AEF VRT 改写为指向同目录本地 TIFF 的临时 VRT，并以该 VRT 的 CRS、transform、宽高作为输出网格。
   3. 用 AEF WGS84 bbox 筛选候选 LULC，再通过 nearest-neighbor 对齐到 AEF 网格。
   4. 按固定窗口写出 AEF 与 LULC 波段；输出仅保留 LULC 2/11 像元，其余统一写为 -128。
+  5. 对存在保留 LULC 像元的输出 GeoTIFF 按配置构建内建影像金字塔。
 参考文档：
   AEF README：https://source.coop/tge-labs/aef/README.md；
   LULC STAC：https://api.impactobservatory.com/stac-aws/collections/io-10m-annual-lulc；
@@ -332,6 +333,14 @@ def set_output_band_descriptions(
     output.descriptions = aef_description_tuple + (LULC_BAND_NAME,)
 
 
+def build_output_overviews(output: rasterio.io.DatasetWriter) -> None:
+    """按配置为输出 GeoTIFF 构建内建影像金字塔。"""
+    if not BUILD_OVERVIEWS or not OVERVIEW_LEVELS:
+        return
+    output.build_overviews(list(OVERVIEW_LEVELS), OVERVIEW_RESAMPLING)
+    output.update_tags(ns="rio_overview", resampling=OVERVIEW_RESAMPLING.name.lower())
+
+
 @contextmanager
 def open_lulc_vrts(
     lulc_paths: list[Path],
@@ -479,6 +488,9 @@ def process_aef_tile(
                         indexes=65,
                         window=window,
                     )
+
+                if has_valid_lulc:
+                    build_output_overviews(output)
 
             if not has_valid_lulc:
                 tmp_output_path.unlink(missing_ok=True)
