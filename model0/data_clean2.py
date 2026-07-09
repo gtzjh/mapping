@@ -297,6 +297,21 @@ def _select_year_files(directory: Path, year: tuple[int, ...] | None) -> list[Pa
     return [file for file in files if file.stem.endswith(year_suffixes)]
 
 
+def _missing_requested_years(
+    files: list[Path],
+    year: tuple[int, ...] | None,
+) -> tuple[int, ...]:
+    if year is None:
+        return ()
+
+    selected_years = {
+        int(file.stem.rsplit("_", maxsplit=1)[-1])
+        for file in files
+        if file.stem.rsplit("_", maxsplit=1)[-1].isdigit()
+    }
+    return tuple(value for value in year if value not in selected_years)
+
+
 def _combine_expressions(expressions: list[ds.Expression]) -> ds.Expression | None:
     if not expressions:
         return None
@@ -418,12 +433,26 @@ class Cleaner:
         step4_files = _select_year_files(STEP4_DIR, config.year)
         step9_files = _select_year_files(STEP9_DIR, config.year)
         step12_files = _select_year_files(STEP12_DIR, config.year)
-        if not step4_files or not step9_files or not step12_files:
+        step4_missing_years = _missing_requested_years(step4_files, config.year)
+        step9_missing_years = _missing_requested_years(step9_files, config.year)
+        step12_missing_years = _missing_requested_years(step12_files, config.year)
+        if (
+            not step4_files
+            or not step9_files
+            or not step12_files
+            or step4_missing_years
+            or step9_missing_years
+            or step12_missing_years
+        ):
             logger.warning(
-                "Missing requested yearly parquet files: step4=%s step9=%s step12=%s",
+                "Missing requested yearly parquet files: "
+                "step4=%s missing=%s step9=%s missing=%s step12=%s missing=%s",
                 len(step4_files),
+                step4_missing_years,
                 len(step9_files),
+                step9_missing_years,
                 len(step12_files),
+                step12_missing_years,
             )
             self._cleaned_dataset = empty_output_frame()
             return self._cleaned_dataset.copy()

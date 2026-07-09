@@ -429,3 +429,34 @@ def test_clean_filters_by_global_year_filename_rows_and_bounding_box(
     assert cleaned.loc["kept", data_clean2.SPECIES_COLUMN] == "Kept species"
     assert cleaned.loc["kept", data_clean2.ECO_NAME_COLUMN] == "kept-eco"
     assert cleaned.loc["kept", data_clean2.FEATURE_COLUMNS[0]] == 24.0
+
+
+def test_clean_returns_empty_when_source_missing_requested_year_file(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    paths = patch_input_dirs(monkeypatch, tmp_path)
+    write_complete_sources(
+        paths,
+        step4_rows=[step4_row("kept-2024", year=2024, species="Kept species")],
+        step9_rows=[step9_row("kept-2024")],
+        step12_rows=[step12_row("kept-2024", year=2024)],
+        year=2024,
+    )
+    write_parquet(paths["step9"] / "global_2023.parquet", [step9_row("kept-2023")])
+    write_parquet(
+        paths["step12"] / "global_2023.parquet",
+        [step12_row("kept-2023", year=2023)],
+    )
+
+    with caplog.at_level("WARNING", logger=data_clean2.__name__):
+        cleaned = data_clean2.Cleaner(target_level="species").clean(
+            year=(2023, 2024),
+            minimum_records=1,
+        )
+
+    assert cleaned.empty
+    assert cleaned.index.name == data_clean2.INDEX_COLUMN
+    assert cleaned.columns.tolist() == list(data_clean2.OUTPUT_COLUMNS)
+    assert "Missing requested yearly parquet files" in caplog.text
