@@ -415,6 +415,140 @@ def test_sparse_target_taxon_can_equal_background_label(
     assert "No positive target records found" not in caplog.text
 
 
+def test_sparse_downsamples_with_lightweight_view_and_returns_full_rows(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    paths = patch_input_dirs(monkeypatch, tmp_path)
+    write_complete_sources(
+        paths,
+        step4_rows=[
+            step4_row("target-1", family="Fam", genus="Target", species="Target species"),
+            step4_row("target-2", family="Fam", genus="Target", species="Target species"),
+            step4_row("negative-1", family="Fam", genus="Other", species="Other species"),
+            step4_row("negative-2", family="Fam", genus="Another", species="Another species"),
+        ],
+        step9_rows=[
+            step9_row("target-1"),
+            step9_row("target-2"),
+            step9_row("negative-1"),
+            step9_row("negative-2"),
+        ],
+        step12_rows=[
+            step12_row("target-1", feature_value=1.1),
+            step12_row("target-2", feature_value=2.2),
+            step12_row("negative-1", feature_value=3.3),
+            step12_row("negative-2", feature_value=4.4),
+        ],
+    )
+    sampler_call: dict[str, object] = {}
+
+    class SpySampler:
+        def __init__(self, dataset: pd.DataFrame, random_state: int) -> None:
+            sampler_call["dataset"] = dataset.copy()
+            sampler_call["random_state"] = random_state
+
+        def stratified_subsample(self, target_num: int, stratified_col: str) -> pd.DataFrame:
+            dataset = sampler_call["dataset"]
+            assert isinstance(dataset, pd.DataFrame)
+            sampler_call["target_num"] = target_num
+            sampler_call["stratified_col"] = stratified_col
+            return dataset.loc[["negative-1"]].copy()
+
+    monkeypatch.setattr(data_clean2, "Sampler", SpySampler, raising=False)
+    cleaner = data_clean2.Cleaner(target_level="species")
+    cleaner.clean(year=(2024,), minimum_records=1)
+
+    sparse = cleaner.sparse(
+        target_taxon="Target species",
+        negative_sample_ratio=2,
+        negative_stratified_col="species",
+        random_state=99,
+    )
+
+    sampled_view = sampler_call["dataset"]
+    assert isinstance(sampled_view, pd.DataFrame)
+    assert sampled_view.index.tolist() == ["negative-1", "negative-2"]
+    assert sampled_view.columns.tolist() == [
+        data_clean2.FAMILY_COLUMN,
+        data_clean2.GENUS_COLUMN,
+        data_clean2.SPECIES_COLUMN,
+        data_clean2.LABEL_COLUMN,
+    ]
+    assert data_clean2.LIFEFORM_COLUMN not in sampled_view.columns
+    assert data_clean2.YEAR_COLUMN not in sampled_view.columns
+    assert data_clean2.LATITUDE_COLUMN not in sampled_view.columns
+    assert data_clean2.LONGITUDE_COLUMN not in sampled_view.columns
+    assert data_clean2.ECO_NAME_COLUMN not in sampled_view.columns
+    assert data_clean2.FEATURE_COLUMNS[0] not in sampled_view.columns
+    assert sampler_call["target_num"] == 4
+    assert sampler_call["random_state"] == 99
+    assert sampler_call["stratified_col"] == data_clean2.SPECIES_COLUMN
+    assert sparse.index.tolist() == ["negative-1", "target-1", "target-2"]
+    assert sparse.columns.tolist() == list(data_clean2.OUTPUT_COLUMNS)
+    assert data_clean2.LABEL_COLUMN not in sparse.columns
+    assert sparse.loc["negative-1", "A00"] == 3.3
+
+
+def test_sparse_preserves_same_genus_background_when_requested(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    paths = patch_input_dirs(monkeypatch, tmp_path)
+    write_complete_sources(
+        paths,
+        step4_rows=[
+            step4_row("target", family="Fam", genus="Target", species="Target species"),
+            step4_row("same-genus", family="Fam", genus="Target", species="Other target species"),
+            step4_row("other-genus", family="Fam", genus="Other", species="Other species"),
+        ],
+        step9_rows=[
+            step9_row("target"),
+            step9_row("same-genus"),
+            step9_row("other-genus"),
+        ],
+        step12_rows=[
+            step12_row("target"),
+            step12_row("same-genus"),
+            step12_row("other-genus"),
+        ],
+    )
+    sampler_call: dict[str, object] = {}
+
+    class SpySampler:
+        def __init__(self, dataset: pd.DataFrame, random_state: int) -> None:
+            sampler_call["dataset"] = dataset.copy()
+            sampler_call["random_state"] = random_state
+
+        def stratified_subsample(self, target_num: int, stratified_col: str) -> pd.DataFrame:
+            dataset = sampler_call["dataset"]
+            assert isinstance(dataset, pd.DataFrame)
+            sampler_call["target_num"] = target_num
+            sampler_call["stratified_col"] = stratified_col
+            return dataset.iloc[0:0].copy()
+
+    monkeypatch.setattr(data_clean2, "Sampler", SpySampler, raising=False)
+    cleaner = data_clean2.Cleaner(target_level="species")
+    cleaner.clean(year=(2024,), minimum_records=1)
+
+    sparse = cleaner.sparse(
+        target_taxon="Target species",
+        negative_sample_ratio=1,
+        exclude_target_genus=True,
+        random_state=99,
+    )
+
+    sampled_view = sampler_call["dataset"]
+    assert isinstance(sampled_view, pd.DataFrame)
+    assert sampled_view.index.tolist() == ["other-genus"]
+    assert sampler_call["target_num"] == 1
+    assert sampler_call["random_state"] == 99
+    assert sampler_call["stratified_col"] == data_clean2.SPECIES_COLUMN
+    assert sparse.index.tolist() == ["same-genus", "target"]
+    assert sparse.columns.tolist() == list(data_clean2.OUTPUT_COLUMNS)
+    assert data_clean2.LABEL_COLUMN not in sparse.columns
+
+
 def test_empty_output_frame_uses_id_index_and_output_columns() -> None:
     frame = data_clean2.empty_output_frame()
 

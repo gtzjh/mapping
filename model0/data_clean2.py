@@ -17,6 +17,8 @@ from typing import Literal
 import pandas as pd
 import pyarrow.dataset as ds
 
+from utils.sampler import Sampler
+
 
 logger = logging.getLogger(__name__)
 if not logging.getLogger().handlers:
@@ -472,11 +474,33 @@ def _sparse_by_stratified_target(
     exclude_target_genus: bool,
     random_state: int,
 ) -> pd.DataFrame:
-    """Temporary Task 5 placeholder until Task 6 adds negative sampling."""
+    """Return target records plus stratified background samples."""
 
-    _ = negative_sample_ratio, negative_stratified_col, exclude_target_genus, random_state
     target_column = TARGET_LEVEL_COLUMNS[target_level]
-    return dataset.loc[dataset[target_column].isin(target_taxa)].copy()
+    target_mask = dataset[target_column].isin(target_taxa)
+    target_records = dataset.loc[target_mask]
+    negative_records = dataset.loc[~target_mask]
+    sample_target = len(target_records) * negative_sample_ratio
+
+    preserved_negatives = negative_records.iloc[0:0]
+    sampling_candidates = negative_records
+    if exclude_target_genus:
+        target_genera = target_records[GENUS_COLUMN].dropna().unique()
+        same_genus_mask = negative_records[GENUS_COLUMN].isin(target_genera)
+        preserved_negatives = negative_records.loc[same_genus_mask]
+        sampling_candidates = negative_records.loc[~same_genus_mask]
+
+    sampled_negatives = Sampler(
+        dataset=sampling_candidates,
+        random_state=random_state,
+    ).stratified_subsample(
+        target_num=sample_target,
+        stratified_col=negative_stratified_col,
+    )
+    return pd.concat(
+        [target_records, preserved_negatives, sampled_negatives],
+        axis=0,
+    ).sort_index().copy()
 
 
 class Cleaner:
