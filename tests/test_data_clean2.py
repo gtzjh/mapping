@@ -382,6 +382,39 @@ def test_sparse_without_negative_sampling_returns_full_cleaned_pool_copy(
     assert second_sparse.loc["target", data_clean2.SPECIES_COLUMN] == "Target species"
 
 
+def test_sparse_target_taxon_can_equal_background_label(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    paths = patch_input_dirs(monkeypatch, tmp_path)
+    write_complete_sources(
+        paths,
+        step4_rows=[
+            step4_row("background-label-target", species=data_clean2.BACKGROUND_LABEL),
+            step4_row("other-background", species="Other species"),
+        ],
+        step9_rows=[
+            step9_row("background-label-target"),
+            step9_row("other-background"),
+        ],
+        step12_rows=[
+            step12_row("background-label-target"),
+            step12_row("other-background"),
+        ],
+    )
+    cleaner = data_clean2.Cleaner(target_level="species")
+    cleaned = cleaner.clean(year=(2024,), minimum_records=1)
+
+    with caplog.at_level("WARNING", logger=data_clean2.__name__):
+        sparse = cleaner.sparse(target_taxon=data_clean2.BACKGROUND_LABEL)
+
+    assert cleaned.index.tolist() == ["background-label-target", "other-background"]
+    assert sparse.index.tolist() == cleaned.index.tolist()
+    assert sparse.columns.tolist() == list(data_clean2.OUTPUT_COLUMNS)
+    assert "No positive target records found" not in caplog.text
+
+
 def test_empty_output_frame_uses_id_index_and_output_columns() -> None:
     frame = data_clean2.empty_output_frame()
 

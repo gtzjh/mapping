@@ -662,7 +662,8 @@ class Cleaner:
             target_level=self.target_level,
             target_taxa=target_taxa,
         )
-        if not (label_view[LABEL_COLUMN] != BACKGROUND_LABEL).any():
+        target_column = TARGET_LEVEL_COLUMNS[self.target_level]
+        if not label_view[target_column].isin(target_taxa).any():
             logger.warning(
                 "No positive target records found for target_taxon=%s at target_level=%s.",
                 target_taxa,
