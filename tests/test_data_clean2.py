@@ -39,6 +39,7 @@ def test_path_constants_use_pipeline_directories() -> None:
     assert data_clean2.STEP4_DIR == Path("sync/step4_clean")
     assert data_clean2.STEP9_DIR == Path("sync/step9_tag_ecoregion")
     assert data_clean2.STEP12_DIR == Path("sync/step12_extract")
+    assert data_clean2.PARQUET_FILE_PATTERN == "global_*.parquet"
 
 
 @pytest.mark.parametrize("target_level", ["species", "genus", "family"])
@@ -117,8 +118,17 @@ def test_clean_rejects_changed_parameters_after_cache() -> None:
 @pytest.mark.parametrize(
     ("kwargs", "message"),
     [
+        ({"year": "2024"}, "year"),
+        ({"year": [2024, True]}, "year"),
+        ({"year": [2024, 2023.5]}, "year"),
         ({"minimum_records": 0}, "minimum_records"),
+        ({"minimum_records": True}, "minimum_records"),
+        ({"minimum_records": 1.5}, "minimum_records"),
         ({"max_coordinate_uncertainty_in_meters": -1}, "max_coordinate_uncertainty_in_meters"),
+        ({"max_coordinate_uncertainty_in_meters": True}, "max_coordinate_uncertainty_in_meters"),
+        ({"max_coordinate_uncertainty_in_meters": float("nan")}, "max_coordinate_uncertainty_in_meters"),
+        ({"max_coordinate_uncertainty_in_meters": float("inf")}, "max_coordinate_uncertainty_in_meters"),
+        ({"max_coordinate_uncertainty_in_meters": float("-inf")}, "max_coordinate_uncertainty_in_meters"),
         ({"bounding_box": {"region": 1}}, "unsupported"),
         ({"bounding_box": {"lat_min": "north"}}, "numeric"),
         ({"bounding_box": {"lat_min": -91.0}}, "latitude"),
@@ -163,10 +173,14 @@ def test_sparse_public_signature_matches_scaffold_spec() -> None:
     ("kwargs", "message"),
     [
         ({"target_taxon": ""}, "target_taxon"),
+        ({"target_taxon": "   "}, "target_taxon"),
         ({"target_taxon": []}, "target_taxon"),
         ({"target_taxon": [""]}, "target_taxon"),
+        ({"target_taxon": ["   "]}, "target_taxon"),
         ({"target_taxon": ["Quercus robur", 1]}, "target_taxon"),
         ({"negative_sample_ratio": -0.1}, "negative_sample_ratio"),
+        ({"negative_sample_ratio": True}, "negative_sample_ratio"),
+        ({"negative_sample_ratio": 0.5}, "negative_sample_ratio"),
         ({"negative_stratified_col": "realm"}, "negative_stratified_col"),
     ],
 )
@@ -200,10 +214,20 @@ def test_sparse_accepts_target_taxon_forms_and_public_options(
     assert sparse.empty
 
 
+def test_sparse_strips_target_taxon_values_for_validation() -> None:
+    cleaner = data_clean2.Cleaner(target_level="species")
+    cleaner.clean()
+
+    sparse = cleaner.sparse(target_taxon=[" Quercus robur "])
+
+    assert sparse.empty
+
+
 def test_empty_output_frame_uses_id_index_and_output_columns() -> None:
     frame = data_clean2.empty_output_frame()
 
     assert frame.index.name == data_clean2.INDEX_COLUMN
+    assert frame.index.dtype == object
     assert data_clean2.OUTPUT_COLUMNS == EXPECTED_OUTPUT_COLUMNS
     assert tuple(frame.columns) == EXPECTED_OUTPUT_COLUMNS
     assert data_clean2.LULC_COLUMN not in frame.columns

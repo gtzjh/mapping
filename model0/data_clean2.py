@@ -10,6 +10,7 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 import logging
+import math
 from numbers import Real
 from pathlib import Path
 from typing import Literal
@@ -74,7 +75,7 @@ ALLOWED_STRATIFIED_COLUMNS: tuple[StratifiedColumn, ...] = (
     GENUS_COLUMN,
     SPECIES_COLUMN,
 )
-PARQUET_FILE_PATTERN = "*.parquet"
+PARQUET_FILE_PATTERN = "global_*.parquet"
 
 
 BoundingBox = dict[str, float | None]
@@ -95,9 +96,10 @@ class CleanConfig:
 def empty_output_frame() -> pd.DataFrame:
     """Return an empty cleaned dataset with the public output schema."""
 
-    frame = pd.DataFrame(columns=list(OUTPUT_COLUMNS))
-    frame.index.name = INDEX_COLUMN
-    return frame
+    return pd.DataFrame(
+        columns=list(OUTPUT_COLUMNS),
+        index=pd.Index([], name=INDEX_COLUMN, dtype="object"),
+    )
 
 
 def _normalize_target_level(target_level: str) -> TargetLevel:
@@ -109,6 +111,9 @@ def _normalize_target_level(target_level: str) -> TargetLevel:
 
 
 def _validate_minimum_records(minimum_records: int) -> int:
+    if isinstance(minimum_records, bool) or not isinstance(minimum_records, int):
+        msg = "minimum_records must be an integer >= 1"
+        raise ValueError(msg)
     if minimum_records < 1:
         msg = "minimum_records must be >= 1"
         raise ValueError(msg)
@@ -118,14 +123,24 @@ def _validate_minimum_records(minimum_records: int) -> int:
 def _normalize_year(year: list[int] | tuple[int, ...] | None) -> tuple[int, ...] | None:
     if year is None:
         return None
+    if not isinstance(year, (list, tuple)):
+        msg = "year must be None or a list/tuple of integers"
+        raise ValueError(msg)
+    if any(isinstance(value, bool) or not isinstance(value, int) for value in year):
+        msg = "year values must be integers"
+        raise ValueError(msg)
     return tuple(year)
 
 
 def _validate_coordinate_uncertainty(value: float) -> float:
-    if value < 0:
-        msg = "max_coordinate_uncertainty_in_meters must be >= 0"
+    if isinstance(value, bool) or not isinstance(value, Real):
+        msg = "max_coordinate_uncertainty_in_meters must be finite numeric >= 0"
         raise ValueError(msg)
-    return float(value)
+    numeric_value = float(value)
+    if not math.isfinite(numeric_value) or numeric_value < 0:
+        msg = "max_coordinate_uncertainty_in_meters must be finite numeric >= 0"
+        raise ValueError(msg)
+    return numeric_value
 
 
 def _normalize_bounding_box(
@@ -200,23 +215,34 @@ def _validate_target_taxon(
     target_taxon: str | list[str] | tuple[str, ...],
 ) -> tuple[str, ...]:
     if isinstance(target_taxon, str):
-        if not target_taxon:
+        normalized_taxon = target_taxon.strip()
+        if not normalized_taxon:
             msg = "target_taxon must be non-empty"
             raise ValueError(msg)
-        return (target_taxon,)
+        return (normalized_taxon,)
 
     if not target_taxon:
         msg = "target_taxon must be non-empty"
         raise ValueError(msg)
 
-    if any(not isinstance(taxon, str) or not taxon for taxon in target_taxon):
-        msg = "target_taxon entries must be non-empty strings"
-        raise ValueError(msg)
+    normalized_taxa: list[str] = []
+    for taxon in target_taxon:
+        if not isinstance(taxon, str):
+            msg = "target_taxon entries must be non-empty strings"
+            raise ValueError(msg)
+        normalized_taxon = taxon.strip()
+        if not normalized_taxon:
+            msg = "target_taxon entries must be non-empty strings"
+            raise ValueError(msg)
+        normalized_taxa.append(normalized_taxon)
 
-    return tuple(target_taxon)
+    return tuple(normalized_taxa)
 
 
 def _validate_negative_sample_ratio(value: int | None) -> int | None:
+    if isinstance(value, bool) or (value is not None and not isinstance(value, int)):
+        msg = "negative_sample_ratio must be None or an integer >= 0"
+        raise ValueError(msg)
     if value is not None and value < 0:
         msg = "negative_sample_ratio must be None or >= 0"
         raise ValueError(msg)
