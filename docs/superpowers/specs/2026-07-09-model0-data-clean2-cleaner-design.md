@@ -4,6 +4,8 @@
 
 Create an independent `model0/data_clean2.py` module with an OOP cleaning API for the new Step4/Step9/Step12 data flow. The module must not change `model0/data_clean.py`, `model0/main.py`, or `model0/data_loader.py`.
 
+`data_clean2.py` is an independent module and currently does not promise compatibility with `model0/main.py`, `model0/data_loader.py`, or the legacy training pipeline.
+
 The public entry point is `Cleaner`. The module does not expose a top-level `data_clean()` function.
 
 ## Inputs
@@ -18,7 +20,7 @@ STEP12_DIR = Path("sync/step12_extract")
 
 These paths are not constructor or method parameters. Tests may monkeypatch the constants.
 
-Year filtering first narrows files by the `global_<year>.parquet` filename pattern. When `year=None`, the module reads all matching top-level parquet files and does not recurse into temporary directories. Step4 and Step12 also apply a parquet filter on the `year` column. Step9 has no year column and is filtered by filename only.
+Year filtering first narrows files by the `global_<year>.parquet` filename pattern. When `year=None`, the module reads all matching top-level parquet files and does not recurse into temporary directories. Step4 and Step12 also apply a parquet filter on the `year` column. Step9 has no year column and is filtered by filename only. If a requested yearly file is missing from any source, `clean()` returns a correctly shaped empty DataFrame and logs a warning.
 
 All three sources contain WGS84 coordinates and must apply `bounding_box` filters through parquet/dataset filters where possible.
 
@@ -45,7 +47,9 @@ clean(
 ) -> pd.DataFrame
 ```
 
-The first `clean()` call reads, joins, cleans, caches, and returns the full cleaned DataFrame. Later calls with the same parameters return the cached DataFrame. Calls with different parameters raise `RuntimeError`; callers should create a new `Cleaner` for a different cleaning configuration.
+The first `clean()` call reads, joins, cleans, caches, and returns a copy of the full cleaned DataFrame. Later calls with the same parameters return a copy of the cached DataFrame. Calls with different parameters raise `RuntimeError`; callers should create a new `Cleaner` for a different cleaning configuration.
+
+`clean()` returns a copy of the cached DataFrame. This prevents caller-side mutation from changing the internal cache.
 
 `sparse()` accepts sampling-stage parameters:
 
@@ -62,14 +66,27 @@ sparse(
 
 Calling `sparse()` before `clean()` raises `RuntimeError`.
 
+`sparse()` returns a copy of the sampled cached rows for the same cache-safety reason.
+
+## Parameter Validation
+
+Validate public parameters before reading or sampling:
+
+- `minimum_records >= 1`;
+- `max_coordinate_uncertainty_in_meters >= 0`;
+- `negative_sample_ratio is None` or `negative_sample_ratio >= 0`;
+- `bounding_box` longitude and latitude keys, when present, are numeric and in valid WGS84 ranges;
+- `bounding_box` min values must be less than or equal to max values when both sides are present;
+- `target_taxon` must not be an empty string or an empty sequence.
+
 ## Clean Flow
 
 `clean()` performs these steps:
 
-1. Read Step4 with `year`, `bounding_box`, optional `lifeform`, and `coordinateUncertaintyInMeters <= max_coordinate_uncertainty_in_meters` filters. It sets `id` as the index.
+1. Read Step4 with `year`, `bounding_box`, optional `lifeform`, and `coordinateUncertaintyInMeters <= max_coordinate_uncertainty_in_meters` filters. Missing or non-numeric coordinate uncertainty values fail this filter, are removed, and are counted in the uncertainty drop log. It sets `id` as the index.
 2. Read Step9 with the same `bounding_box` filter. It sets `id` as the index.
 3. Read Step12 with the same `year` and `bounding_box` filters. It sets `id` as the index.
-4. Use Step4 as the primary table and inner join Step9 and Step12 by `id`; only records present in all three sources remain.
+4. Use Step4 as the primary table and inner join Step9 and Step12 by `id`; only records present in all three sources remain. If Step9 or Step12 also has coordinate columns, those duplicate columns are discarded and Step4 coordinates are authoritative.
 5. On the joined table, apply the lifeform/LULC rule:
    - keep `lifeform == "tree"` and `LULC == 2`;
    - keep `lifeform in {"shrub", "herb"}` and `LULC == 11`.
@@ -98,6 +115,13 @@ REALM
 
 The output does not include `URBAN`, `LULC`, `coordinateUncertaintyInMeters`, `continent`, `countryCode`, `datasetKey`, `scientificName`, or temporary `label`.
 
+Column sources are fixed:
+
+- `year`, `decimalLatitude`, `decimalLongitude`, `family`, `genus`, `species`, and `lifeform` come from Step4.
+- `A00-A63` and `LULC` come from Step12; `LULC` is used internally and dropped from the returned output.
+- `ECO_NAME`, `BIOME_NAME`, and `REALM` come from Step9.
+- If Step9 or Step12 contains same-named coordinate fields after join, those fields are dropped and the output uses Step4 coordinates.
+
 ## Sparse Flow
 
 `sparse()` works only from the cached full cleaned DataFrame and never rereads parquet files.
@@ -123,6 +147,7 @@ When `negative_sample_ratio=None`, `sparse()` returns the full cached cleaned po
 Logs must distinguish read-stage and clean-stage reductions:
 
 - Step4, Step9, and Step12 candidate row counts after lazy filters;
+- missing requested yearly files in any source;
 - records dropped by coordinate uncertainty;
 - records dropped by three-source inner join;
 - records dropped by the lifeform/LULC rule;
@@ -136,12 +161,15 @@ Each cleaning or sampling log should include dropped count and percentage of the
 Add `tests/test_data_clean2.py` with focused temporary parquet fixtures. Cover:
 
 - Step4/Step9/Step12 filename, year, and bounding-box filtering;
-- `id` index handling and three-source inner join;
+- missing requested yearly files returning an empty output and warning;
+- `id` set as the index and three-source inner join retaining only shared ids;
 - coordinate uncertainty filtering;
+- missing or non-numeric coordinate uncertainty values being removed;
 - lifeform/LULC filtering after the three-source join;
 - `minimum_records` semantics as `count >= minimum_records`;
 - output fields and absence of internal columns;
-- `clean()` caching, same-parameter reuse, and changed-parameter `RuntimeError`;
+- public parameter validation;
+- `clean()` caching, same-parameter reuse, changed-parameter `RuntimeError`, and returned copies not mutating cache;
 - `sparse()` before `clean()` `RuntimeError`;
 - `negative_stratified_col` restricted to `family`, `genus`, and `species`;
 - no-positive-target handling returning an empty output;
