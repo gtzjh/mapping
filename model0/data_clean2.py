@@ -507,12 +507,17 @@ def _sparse_by_stratified_target(
     sampled_parts: list[pd.DataFrame] = []
     for lifeform in SAMPLE_LIFEFORMS:
         positive_count = int((target_records[LIFEFORM_COLUMN] == lifeform).sum())
-        if positive_count == 0:
-            continue
-
         lifeform_candidates = sampling_candidates.loc[
             sampling_candidates[LIFEFORM_COLUMN] == lifeform
         ]
+        if positive_count == 0:
+            if not lifeform_candidates.empty:
+                logger.warning(
+                    "Skipping %s background sampling because no positive target records exist for that lifeform.",
+                    lifeform,
+                )
+            continue
+
         sampled_parts.append(
             Sampler(
                 dataset=lifeform_candidates,

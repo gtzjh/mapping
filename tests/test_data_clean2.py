@@ -565,6 +565,79 @@ def test_sparse_downsamples_by_lifeform_with_lightweight_view_and_full_rows(
     ].tolist() == [1.1, 2.2, 3.3, 4.4]
 
 
+def test_sparse_warns_for_zero_positive_lifeform_with_background_candidates(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    paths = patch_input_dirs(monkeypatch, tmp_path)
+    write_complete_sources(
+        paths,
+        step4_rows=[
+            step4_row("target-tree", family="Fam", genus="Target", species="Target species", lifeform="tree"),
+            step4_row("negative-tree", family="Fam", genus="Other", species="Tree negative", lifeform="tree"),
+            step4_row("negative-shrub", family="Fam", genus="Other", species="Shrub negative", lifeform="shrub"),
+        ],
+        step9_rows=[
+            step9_row("target-tree"),
+            step9_row("negative-tree"),
+            step9_row("negative-shrub"),
+        ],
+        step12_rows=[
+            step12_row("target-tree", lulc=2),
+            step12_row("negative-tree", lulc=2),
+            step12_row("negative-shrub", lulc=11),
+        ],
+    )
+    cleaner = data_clean2.Cleaner(target_level="species")
+    cleaner.clean(year=(2024,), minimum_records=1)
+
+    with caplog.at_level("WARNING", logger=data_clean2.__name__):
+        sparse = cleaner.sparse(
+            target_taxon="Target species",
+            negative_sample_ratio={"tree": 1, "shrub": 1, "herb": 1},
+        )
+
+    assert sparse.index.tolist() == ["negative-tree", "target-tree"]
+    assert "Skipping shrub background sampling" in caplog.text
+    assert "Skipping herb background sampling" not in caplog.text
+
+
+def test_sparse_does_not_warn_for_zero_positive_lifeform_without_candidates(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    paths = patch_input_dirs(monkeypatch, tmp_path)
+    write_complete_sources(
+        paths,
+        step4_rows=[
+            step4_row("target-tree", family="Fam", genus="Target", species="Target species", lifeform="tree"),
+            step4_row("negative-tree", family="Fam", genus="Other", species="Tree negative", lifeform="tree"),
+        ],
+        step9_rows=[
+            step9_row("target-tree"),
+            step9_row("negative-tree"),
+        ],
+        step12_rows=[
+            step12_row("target-tree", lulc=2),
+            step12_row("negative-tree", lulc=2),
+        ],
+    )
+    cleaner = data_clean2.Cleaner(target_level="species")
+    cleaner.clean(year=(2024,), minimum_records=1, lifeform="tree")
+
+    with caplog.at_level("WARNING", logger=data_clean2.__name__):
+        sparse = cleaner.sparse(
+            target_taxon="Target species",
+            negative_sample_ratio={"tree": 1, "shrub": 1, "herb": 1},
+        )
+
+    assert sparse.index.tolist() == ["negative-tree", "target-tree"]
+    assert "Skipping shrub background sampling" not in caplog.text
+    assert "Skipping herb background sampling" not in caplog.text
+
+
 def test_sparse_preserves_same_genus_background_when_requested(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
