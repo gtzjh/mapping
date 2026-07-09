@@ -12,11 +12,11 @@
   LULC STAC: https://api.impactobservatory.com/stac-aws/collections/io-10m-annual-lulc
   LULC public bucket: s3://io-10m-annual-lulc/
 输入目录与命名：
-  sync/step10_AEF_download/AEF_index.parquet；缺失时从 INDEX_S3 下载。
+  sync/step10_estimate_AEF_LULC/AEF_index.parquet；缺失时自动创建目录并从 INDEX_S3 下载。
   LULC 输入来自 Impact Observatory STAC items。
 输出目录与命名：
-  datapreparation/step10_AEF_download.s5cmd；
-  datapreparation/step10_LULC_download.s5cmd；
+  sync/step10_estimate_AEF_LULC/download_AEF.s5cmd；
+  sync/step10_estimate_AEF_LULC/download_LULC.s5cmd；
   AEF 下载目标根目录为 LargeImages/AEF，LULC 下载目标根目录为 LargeImages/LULC。
 可配置参数：
   YEAR、目标 bbox、AEF/LULC 陆地占比阈值、PATH_COLUMN、S3/本地索引路径、输出目录与命令文件。
@@ -109,6 +109,7 @@ def ensure_index():
         LOGGER.info("Using existing %s", INDEX_LOCAL)
         return
 
+    INDEX_LOCAL.parent.mkdir(parents=True, exist_ok=True)
     LOGGER.info("Downloading AEF index...")
     cmd = [
         "s5cmd",

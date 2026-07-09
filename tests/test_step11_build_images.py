@@ -18,7 +18,7 @@ PROJECT_ROOT = Path(__file__).resolve().parents[1]
 if str(PROJECT_ROOT) not in sys.path:
     sys.path.insert(0, str(PROJECT_ROOT))
 
-from datapreparation import step11_extract as step11  # noqa: E402
+from datapreparation import step11_build_images as step11  # noqa: E402
 
 
 @contextmanager
@@ -197,7 +197,7 @@ def test_output_path_for_aef_vrt_preserves_year_relative_structure(
 
 
 def test_configure_file_logging_adds_single_root_file_handler(tmp_path: Path) -> None:
-    log_file = tmp_path / "logs" / "step11_extract.log"
+    log_file = tmp_path / "logs" / "step11_build_images.log"
     root_logger = logging.getLogger()
     old_handlers = list(root_logger.handlers)
     try:

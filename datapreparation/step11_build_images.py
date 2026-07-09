@@ -59,7 +59,7 @@ LULC_DIR = Path("LargeImages/LULC")
 # 65 波段 GeoTIFF 输出目录。
 OUTPUT_DIR = Path("LargeImages/masked")
 # 直接运行脚本时追加写入的日志文件。
-LOG_FILE = OUTPUT_DIR / "step11_extract.log"
+LOG_FILE = OUTPUT_DIR / "step11_build_images.log"
 # 年度临时目录命名模板。
 TMP_DIR_TEMPLATE = "_tmp_{year}"
 # 输出与处理窗口边长，单位为像元；默认匹配 AEF 源 GeoTIFF 1024 像元块。

@@ -2,7 +2,7 @@
 用途：
   从 Step11 生成的 masked 65 波段 TIFF 中，为年度样点抽取 64 个 AEF 波段和 LULC 类别。
 核心流程：
-  1. 按 YEARS 逐年读取 sync/step7_after_GEE/global_<year>.parquet 中的点位字段。
+  1. 按 YEARS 逐年读取 sync/step_clean/global_<year>.parquet 中的点位字段。
   2. 遍历 LargeImages/masked/<year>/**/*.tif，检查 65 波段、CRS 和有效几何元数据。
   3. 先用栅格 WGS84 bbox 粗筛样点，再投影到栅格 CRS，按像元行列号筛选有效点。
   4. 对有效点只读取一次最小包围 window，抽取 A00-A63 和 LULC，移除 nodata 行后写入 part parquet。
@@ -10,7 +10,7 @@
 参考文档：
   docs/superpowers/specs/2026-07-08-step12-masked-tif-point-extraction-design.md。
 输入目录与命名：
-  sync/step7_after_GEE/global_<year>.parquet；
+  sync/step4_clean/global_<year>.parquet；
   LargeImages/masked/<year>/**/*.tif。
 输出目录与命名：
   sync/step12_extract/global_<year>.parquet；
@@ -62,7 +62,7 @@ LON_COLUMN = "decimalLongitude"
 BAND_COLUMNS = tuple(f"A{i:02d}" for i in range(64))
 # LULC 输出字段，来自 TIFF 第 65 波段。
 LULC_COLUMN = "LULC"
-# 从 Step7 输入中读取的点位字段。
+# 从 Step4 输入中读取的点位字段。
 POINT_COLUMNS = (ID_COLUMN, YEAR_COLUMN, LAT_COLUMN, LON_COLUMN)
 # Step12 固定输出字段顺序。
 OUTPUT_COLUMNS = POINT_COLUMNS + BAND_COLUMNS + (LULC_COLUMN,)
