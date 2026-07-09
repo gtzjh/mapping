@@ -446,7 +446,7 @@ def test_sparse_target_taxon_can_equal_background_label(
     assert "No positive target records found" not in caplog.text
 
 
-def test_sparse_downsamples_with_lightweight_view_and_returns_full_rows(
+def test_sparse_downsamples_by_lifeform_with_lightweight_view_and_full_rows(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
@@ -454,37 +454,57 @@ def test_sparse_downsamples_with_lightweight_view_and_returns_full_rows(
     write_complete_sources(
         paths,
         step4_rows=[
-            step4_row("target-1", family="Fam", genus="Target", species="Target species"),
-            step4_row("target-2", family="Fam", genus="Target", species="Target species"),
-            step4_row("negative-1", family="Fam", genus="Other", species="Other species"),
-            step4_row("negative-2", family="Fam", genus="Another", species="Another species"),
+            step4_row("target-tree-1", family="Fam", genus="Target", species="Target species", lifeform="tree"),
+            step4_row("target-tree-2", family="Fam", genus="Target", species="Target species", lifeform="tree"),
+            step4_row("target-shrub-1", family="Fam", genus="Target", species="Target species", lifeform="shrub"),
+            step4_row("target-herb-1", family="Fam", genus="Target", species="Target species", lifeform="herb"),
+            step4_row("negative-tree-1", family="Fam", genus="Other", species="Tree negative 1", lifeform="tree"),
+            step4_row("negative-tree-2", family="Fam", genus="Another", species="Tree negative 2", lifeform="tree"),
+            step4_row("negative-shrub-1", family="Fam", genus="Other", species="Shrub negative 1", lifeform="shrub"),
+            step4_row("negative-shrub-2", family="Fam", genus="Another", species="Shrub negative 2", lifeform="shrub"),
+            step4_row("negative-herb-1", family="Fam", genus="Other", species="Herb negative 1", lifeform="herb"),
+            step4_row("negative-herb-2", family="Fam", genus="Another", species="Herb negative 2", lifeform="herb"),
         ],
         step9_rows=[
-            step9_row("target-1"),
-            step9_row("target-2"),
-            step9_row("negative-1"),
-            step9_row("negative-2"),
+            step9_row("target-tree-1"),
+            step9_row("target-tree-2"),
+            step9_row("target-shrub-1"),
+            step9_row("target-herb-1"),
+            step9_row("negative-tree-1"),
+            step9_row("negative-tree-2"),
+            step9_row("negative-shrub-1"),
+            step9_row("negative-shrub-2"),
+            step9_row("negative-herb-1"),
+            step9_row("negative-herb-2"),
         ],
         step12_rows=[
-            step12_row("target-1", feature_value=1.1),
-            step12_row("target-2", feature_value=2.2),
-            step12_row("negative-1", feature_value=3.3),
-            step12_row("negative-2", feature_value=4.4),
+            step12_row("target-tree-1", lulc=2, feature_value=1.1),
+            step12_row("target-tree-2", lulc=2, feature_value=2.2),
+            step12_row("target-shrub-1", lulc=11, feature_value=3.3),
+            step12_row("target-herb-1", lulc=11, feature_value=4.4),
+            step12_row("negative-tree-1", lulc=2, feature_value=5.5),
+            step12_row("negative-tree-2", lulc=2, feature_value=6.6),
+            step12_row("negative-shrub-1", lulc=11, feature_value=7.7),
+            step12_row("negative-shrub-2", lulc=11, feature_value=8.8),
+            step12_row("negative-herb-1", lulc=11, feature_value=9.9),
+            step12_row("negative-herb-2", lulc=11, feature_value=10.1),
         ],
     )
-    sampler_call: dict[str, object] = {}
+    sampler_calls: list[dict[str, object]] = []
 
     class SpySampler:
         def __init__(self, dataset: pd.DataFrame, random_state: int) -> None:
-            sampler_call["dataset"] = dataset.copy()
-            sampler_call["random_state"] = random_state
+            self.dataset = dataset.copy()
+            self.call = {
+                "dataset": self.dataset,
+                "random_state": random_state,
+            }
+            sampler_calls.append(self.call)
 
         def stratified_subsample(self, target_num: int, stratified_col: str) -> pd.DataFrame:
-            dataset = sampler_call["dataset"]
-            assert isinstance(dataset, pd.DataFrame)
-            sampler_call["target_num"] = target_num
-            sampler_call["stratified_col"] = stratified_col
-            return dataset.loc[["negative-1"]].copy()
+            self.call["target_num"] = target_num
+            self.call["stratified_col"] = stratified_col
+            return self.dataset.iloc[[0]].copy()
 
     monkeypatch.setattr(data_clean2, "Sampler", SpySampler, raising=False)
     cleaner = data_clean2.Cleaner(target_level="species")
@@ -492,33 +512,57 @@ def test_sparse_downsamples_with_lightweight_view_and_returns_full_rows(
 
     sparse = cleaner.sparse(
         target_taxon="Target species",
-        negative_sample_ratio=2,
+        negative_sample_ratio={"tree": 2, "shrub": 3, "herb": 5},
         negative_stratified_col="species",
         random_state=99,
     )
 
-    sampled_view = sampler_call["dataset"]
-    assert isinstance(sampled_view, pd.DataFrame)
-    assert sampled_view.index.tolist() == ["negative-1", "negative-2"]
-    assert sampled_view.columns.tolist() == [
-        data_clean2.FAMILY_COLUMN,
-        data_clean2.GENUS_COLUMN,
-        data_clean2.SPECIES_COLUMN,
-        data_clean2.LABEL_COLUMN,
+    assert [call["dataset"][data_clean2.LIFEFORM_COLUMN].unique().item() for call in sampler_calls] == [
+        "tree",
+        "shrub",
+        "herb",
     ]
-    assert data_clean2.LIFEFORM_COLUMN not in sampled_view.columns
-    assert data_clean2.YEAR_COLUMN not in sampled_view.columns
-    assert data_clean2.LATITUDE_COLUMN not in sampled_view.columns
-    assert data_clean2.LONGITUDE_COLUMN not in sampled_view.columns
-    assert data_clean2.ECO_NAME_COLUMN not in sampled_view.columns
-    assert data_clean2.FEATURE_COLUMNS[0] not in sampled_view.columns
-    assert sampler_call["target_num"] == 4
-    assert sampler_call["random_state"] == 99
-    assert sampler_call["stratified_col"] == data_clean2.SPECIES_COLUMN
-    assert sparse.index.tolist() == ["negative-1", "target-1", "target-2"]
+    assert [call["target_num"] for call in sampler_calls] == [4, 3, 5]
+    assert [call["random_state"] for call in sampler_calls] == [99, 99, 99]
+    assert [call["stratified_col"] for call in sampler_calls] == [
+        data_clean2.SPECIES_COLUMN,
+        data_clean2.SPECIES_COLUMN,
+        data_clean2.SPECIES_COLUMN,
+    ]
+    for call in sampler_calls:
+        sampled_view = call["dataset"]
+        assert isinstance(sampled_view, pd.DataFrame)
+        assert sampled_view.columns.tolist() == [
+            data_clean2.FAMILY_COLUMN,
+            data_clean2.GENUS_COLUMN,
+            data_clean2.SPECIES_COLUMN,
+            data_clean2.LIFEFORM_COLUMN,
+            data_clean2.LABEL_COLUMN,
+        ]
+        assert data_clean2.YEAR_COLUMN not in sampled_view.columns
+        assert data_clean2.LATITUDE_COLUMN not in sampled_view.columns
+        assert data_clean2.LONGITUDE_COLUMN not in sampled_view.columns
+        assert data_clean2.ECO_NAME_COLUMN not in sampled_view.columns
+        assert data_clean2.FEATURE_COLUMNS[0] not in sampled_view.columns
+    assert sparse.index.tolist() == [
+        "negative-herb-1",
+        "negative-shrub-1",
+        "negative-tree-1",
+        "target-herb-1",
+        "target-shrub-1",
+        "target-tree-1",
+        "target-tree-2",
+    ]
     assert sparse.columns.tolist() == list(data_clean2.OUTPUT_COLUMNS)
     assert data_clean2.LABEL_COLUMN not in sparse.columns
-    assert sparse.loc["negative-1", "A00"] == 3.3
+    assert sparse.loc[
+        ["negative-tree-1", "negative-shrub-1", "negative-herb-1"],
+        data_clean2.FEATURE_COLUMNS[0],
+    ].tolist() == [5.5, 7.7, 9.9]
+    assert sparse.loc[
+        ["target-tree-1", "target-tree-2", "target-shrub-1", "target-herb-1"],
+        data_clean2.FEATURE_COLUMNS[0],
+    ].tolist() == [1.1, 2.2, 3.3, 4.4]
 
 
 def test_sparse_preserves_same_genus_background_when_requested(
@@ -564,7 +608,7 @@ def test_sparse_preserves_same_genus_background_when_requested(
 
     sparse = cleaner.sparse(
         target_taxon="Target species",
-        negative_sample_ratio=1,
+        negative_sample_ratio={"tree": 1, "shrub": 1, "herb": 1},
         exclude_target_genus=True,
         random_state=99,
     )

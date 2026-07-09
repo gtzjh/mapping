@@ -484,7 +484,7 @@ def _sparse_by_stratified_target(
     *,
     target_level: TargetLevel,
     target_taxa: tuple[str, ...],
-    negative_sample_ratio: int,
+    negative_sample_ratio: NegativeSampleRatio,
     negative_stratified_col: StratifiedColumn,
     exclude_target_genus: bool,
     random_state: int,
@@ -495,7 +495,6 @@ def _sparse_by_stratified_target(
     target_mask = dataset[target_column].isin(target_taxa)
     target_records = dataset.loc[target_mask]
     negative_records = dataset.loc[~target_mask]
-    sample_target = len(target_records) * negative_sample_ratio
 
     preserved_negatives = negative_records.iloc[0:0]
     sampling_candidates = negative_records
@@ -505,15 +504,27 @@ def _sparse_by_stratified_target(
         preserved_negatives = negative_records.loc[same_genus_mask]
         sampling_candidates = negative_records.loc[~same_genus_mask]
 
-    sampled_negatives = Sampler(
-        dataset=sampling_candidates,
-        random_state=random_state,
-    ).stratified_subsample(
-        target_num=sample_target,
-        stratified_col=negative_stratified_col,
-    )
+    sampled_parts: list[pd.DataFrame] = []
+    for lifeform in SAMPLE_LIFEFORMS:
+        positive_count = int((target_records[LIFEFORM_COLUMN] == lifeform).sum())
+        if positive_count == 0:
+            continue
+
+        lifeform_candidates = sampling_candidates.loc[
+            sampling_candidates[LIFEFORM_COLUMN] == lifeform
+        ]
+        sampled_parts.append(
+            Sampler(
+                dataset=lifeform_candidates,
+                random_state=random_state,
+            ).stratified_subsample(
+                target_num=positive_count * negative_sample_ratio[lifeform],
+                stratified_col=negative_stratified_col,
+            )
+        )
+
     return pd.concat(
-        [target_records, preserved_negatives, sampled_negatives],
+        [target_records, preserved_negatives, *sampled_parts],
         axis=0,
     ).sort_index().copy()
 
@@ -692,6 +703,7 @@ class Cleaner:
                     FAMILY_COLUMN,
                     GENUS_COLUMN,
                     SPECIES_COLUMN,
+                    LIFEFORM_COLUMN,
                     negative_stratified_col,
                 )
             )
