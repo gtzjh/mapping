@@ -4,6 +4,7 @@ import inspect
 import sys
 from pathlib import Path
 
+import pandas as pd
 import pytest
 
 
@@ -28,6 +29,102 @@ EXPECTED_OUTPUT_COLUMNS = (
     "BIOME_NAME",
     "REALM",
 )
+
+
+def write_parquet(path: Path, rows: list[dict[str, object]]) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    pd.DataFrame(rows).to_parquet(path, index=False)
+
+
+def patch_input_dirs(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> dict[str, Path]:
+    paths = {
+        "step4": tmp_path / "sync" / "step4_clean",
+        "step9": tmp_path / "sync" / "step9_tag_ecoregion",
+        "step12": tmp_path / "sync" / "step12_extract",
+    }
+    monkeypatch.setattr(data_clean2, "STEP4_DIR", paths["step4"])
+    monkeypatch.setattr(data_clean2, "STEP9_DIR", paths["step9"])
+    monkeypatch.setattr(data_clean2, "STEP12_DIR", paths["step12"])
+    return paths
+
+
+def step4_row(
+    row_id: str,
+    *,
+    year: int = 2024,
+    lat: float = 45.0,
+    lon: float = 10.0,
+    uncertainty: object = 5.0,
+    family: str = "Family",
+    genus: str = "Genus",
+    species: str = "Species",
+    lifeform: str = "tree",
+) -> dict[str, object]:
+    return {
+        data_clean2.INDEX_COLUMN: row_id,
+        data_clean2.YEAR_COLUMN: year,
+        data_clean2.LATITUDE_COLUMN: lat,
+        data_clean2.LONGITUDE_COLUMN: lon,
+        data_clean2.COORDINATE_UNCERTAINTY_COLUMN: uncertainty,
+        data_clean2.FAMILY_COLUMN: family,
+        data_clean2.GENUS_COLUMN: genus,
+        data_clean2.SPECIES_COLUMN: species,
+        data_clean2.LIFEFORM_COLUMN: lifeform,
+        "countryCode": "FR",
+        "datasetKey": "dataset",
+        "scientificName": species,
+    }
+
+
+def step9_row(
+    row_id: str,
+    *,
+    lat: float = 45.0,
+    lon: float = 10.0,
+    eco: str = "eco",
+    biome: str = "biome",
+    realm: str = "realm",
+) -> dict[str, object]:
+    return {
+        data_clean2.INDEX_COLUMN: row_id,
+        data_clean2.LATITUDE_COLUMN: lat,
+        data_clean2.LONGITUDE_COLUMN: lon,
+        data_clean2.ECO_NAME_COLUMN: eco,
+        data_clean2.BIOME_NAME_COLUMN: biome,
+        data_clean2.REALM_COLUMN: realm,
+    }
+
+
+def step12_row(
+    row_id: str,
+    *,
+    year: int = 2024,
+    lat: float = 45.0,
+    lon: float = 10.0,
+    lulc: int = 2,
+    feature_value: float = 1.0,
+) -> dict[str, object]:
+    return {
+        data_clean2.INDEX_COLUMN: row_id,
+        data_clean2.YEAR_COLUMN: year,
+        data_clean2.LATITUDE_COLUMN: lat,
+        data_clean2.LONGITUDE_COLUMN: lon,
+        **{column: feature_value for column in data_clean2.FEATURE_COLUMNS},
+        data_clean2.LULC_COLUMN: lulc,
+    }
+
+
+def write_complete_sources(
+    paths: dict[str, Path],
+    *,
+    step4_rows: list[dict[str, object]],
+    step9_rows: list[dict[str, object]],
+    step12_rows: list[dict[str, object]],
+    year: int = 2024,
+) -> None:
+    write_parquet(paths["step4"] / f"global_{year}.parquet", step4_rows)
+    write_parquet(paths["step9"] / f"global_{year}.parquet", step9_rows)
+    write_parquet(paths["step12"] / f"global_{year}.parquet", step12_rows)
 
 
 def test_public_api_exposes_cleaner_without_top_level_data_clean() -> None:
@@ -233,3 +330,102 @@ def test_empty_output_frame_uses_id_index_and_output_columns() -> None:
     assert data_clean2.LULC_COLUMN not in frame.columns
     assert data_clean2.COORDINATE_UNCERTAINTY_COLUMN not in frame.columns
     assert data_clean2.URBAN_COLUMN not in frame.columns
+
+
+def test_clean_reads_three_sources_and_uses_step4_coordinates(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    paths = patch_input_dirs(monkeypatch, tmp_path)
+    write_complete_sources(
+        paths,
+        step4_rows=[
+            step4_row("shared-a", lat=45.0, lon=10.0, species="Target species"),
+            step4_row("shared-b", lat=46.0, lon=11.0, species="Target species"),
+            step4_row("step4-only", lat=47.0, lon=12.0, species="Target species"),
+        ],
+        step9_rows=[
+            step9_row("shared-a", lat=44.0, lon=9.0, eco="eco-a", biome="biome-a", realm="realm-a"),
+            step9_row("shared-b", lat=44.5, lon=9.5, eco="eco-b", biome="biome-b", realm="realm-b"),
+            step9_row("step9-only", eco="eco-c"),
+        ],
+        step12_rows=[
+            step12_row("shared-a", lat=43.0, lon=8.0, feature_value=0.1),
+            step12_row("shared-b", lat=43.5, lon=8.5, feature_value=0.2),
+            step12_row("step12-only", feature_value=0.3),
+        ],
+    )
+
+    cleaned = data_clean2.Cleaner(target_level="species").clean(
+        year=(2024,),
+        bounding_box={
+            "lat_min": 40.0,
+            "lat_max": 50.0,
+            "lon_min": 0.0,
+            "lon_max": 20.0,
+        },
+        minimum_records=1,
+    )
+
+    assert cleaned.index.name == data_clean2.INDEX_COLUMN
+    assert cleaned.index.tolist() == ["shared-a", "shared-b"]
+    assert cleaned.columns.tolist() == list(data_clean2.OUTPUT_COLUMNS)
+    assert cleaned[data_clean2.LATITUDE_COLUMN].tolist() == [45.0, 46.0]
+    assert cleaned[data_clean2.LONGITUDE_COLUMN].tolist() == [10.0, 11.0]
+    assert cleaned[data_clean2.ECO_NAME_COLUMN].tolist() == ["eco-a", "eco-b"]
+    assert cleaned[data_clean2.BIOME_NAME_COLUMN].tolist() == ["biome-a", "biome-b"]
+    assert cleaned[data_clean2.REALM_COLUMN].tolist() == ["realm-a", "realm-b"]
+    assert cleaned[data_clean2.FEATURE_COLUMNS[0]].tolist() == [0.1, 0.2]
+    assert data_clean2.LULC_COLUMN not in cleaned.columns
+    assert data_clean2.COORDINATE_UNCERTAINTY_COLUMN not in cleaned.columns
+
+
+def test_clean_filters_by_global_year_filename_rows_and_bounding_box(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    paths = patch_input_dirs(monkeypatch, tmp_path)
+    write_complete_sources(
+        paths,
+        step4_rows=[
+            step4_row("kept", species="Kept species"),
+            step4_row("step4-row-year-filtered", year=2023, species="Old step4 species"),
+            step4_row("step9-outside-bbox", species="Outside step9 species"),
+            step4_row("step12-row-year-filtered", species="Old step12 species"),
+            step4_row("step9-wrong-filename", species="Wrong filename species"),
+        ],
+        step9_rows=[
+            step9_row("kept", eco="kept-eco"),
+            step9_row("step4-row-year-filtered", eco="step4-old-eco"),
+            step9_row("step9-outside-bbox", lat=55.0, lon=10.0, eco="outside-eco"),
+            step9_row("step12-row-year-filtered", eco="step12-old-eco"),
+        ],
+        step12_rows=[
+            step12_row("kept", feature_value=24.0),
+            step12_row("step4-row-year-filtered", feature_value=23.0),
+            step12_row("step9-outside-bbox", feature_value=55.0),
+            step12_row("step12-row-year-filtered", year=2023, feature_value=12.0),
+            step12_row("step9-wrong-filename", feature_value=9.0),
+        ],
+    )
+    nonmatching_rows = [step4_row("ignored-nonmatching", species="Ignored species")]
+    write_parquet(paths["step4"] / "other_2024.parquet", nonmatching_rows)
+    write_parquet(paths["step9"] / "other_2024.parquet", [step9_row("ignored-nonmatching")])
+    write_parquet(paths["step12"] / "other_2024.parquet", [step12_row("ignored-nonmatching")])
+    write_parquet(paths["step9"] / "global_2023.parquet", [step9_row("step9-wrong-filename")])
+
+    cleaned = data_clean2.Cleaner(target_level="species").clean(
+        year=(2024,),
+        bounding_box={
+            "lat_min": 40.0,
+            "lat_max": 50.0,
+            "lon_min": 0.0,
+            "lon_max": 20.0,
+        },
+        minimum_records=1,
+    )
+
+    assert cleaned.index.tolist() == ["kept"]
+    assert cleaned.loc["kept", data_clean2.SPECIES_COLUMN] == "Kept species"
+    assert cleaned.loc["kept", data_clean2.ECO_NAME_COLUMN] == "kept-eco"
+    assert cleaned.loc["kept", data_clean2.FEATURE_COLUMNS[0]] == 24.0

@@ -1,9 +1,8 @@
-"""model0 second-generation data cleaning API scaffold.
+"""model0 second-generation data cleaning API.
 
 This module defines the public ``Cleaner`` interface, shared constants, output
-schema, and argument validation for the future data-cleaning implementation.
-The current implementation intentionally returns empty frames after validation
-so downstream API work can be developed against a stable contract.
+schema, argument validation, parquet discovery, source filtering, and the
+Step4/Step9/Step12 id join used by the current cleaning implementation.
 """
 
 from __future__ import annotations
@@ -16,6 +15,7 @@ from pathlib import Path
 from typing import Literal
 
 import pandas as pd
+import pyarrow.dataset as ds
 
 
 logger = logging.getLogger(__name__)
@@ -63,6 +63,33 @@ OUTPUT_COLUMNS = (
     ECO_NAME_COLUMN,
     BIOME_NAME_COLUMN,
     REALM_COLUMN,
+)
+STEP4_COLUMNS = (
+    INDEX_COLUMN,
+    YEAR_COLUMN,
+    LATITUDE_COLUMN,
+    LONGITUDE_COLUMN,
+    COORDINATE_UNCERTAINTY_COLUMN,
+    FAMILY_COLUMN,
+    GENUS_COLUMN,
+    SPECIES_COLUMN,
+    LIFEFORM_COLUMN,
+)
+STEP9_COLUMNS = (
+    INDEX_COLUMN,
+    LATITUDE_COLUMN,
+    LONGITUDE_COLUMN,
+    ECO_NAME_COLUMN,
+    BIOME_NAME_COLUMN,
+    REALM_COLUMN,
+)
+STEP12_COLUMNS = (
+    INDEX_COLUMN,
+    YEAR_COLUMN,
+    LATITUDE_COLUMN,
+    LONGITUDE_COLUMN,
+    *FEATURE_COLUMNS,
+    LULC_COLUMN,
 )
 
 TARGET_LEVEL_COLUMNS: dict[TargetLevel, str] = {
@@ -257,6 +284,103 @@ def _validate_stratified_column(value: str) -> StratifiedColumn:
     return value  # type: ignore[return-value]
 
 
+def _select_year_files(directory: Path, year: tuple[int, ...] | None) -> list[Path]:
+    path = Path(directory)
+    if not path.is_dir():
+        return []
+
+    files = sorted(path.glob(PARQUET_FILE_PATTERN))
+    if year is None:
+        return files
+
+    year_suffixes = tuple(f"_{value}" for value in year)
+    return [file for file in files if file.stem.endswith(year_suffixes)]
+
+
+def _combine_expressions(expressions: list[ds.Expression]) -> ds.Expression | None:
+    if not expressions:
+        return None
+
+    combined = expressions[0]
+    for expression in expressions[1:]:
+        combined &= expression
+    return combined
+
+
+def _dataset_filter(
+    *,
+    year: tuple[int, ...] | None,
+    bounding_box: NormalizedBoundingBox | None,
+    include_year: bool,
+    lifeform: str | None = None,
+) -> ds.Expression | None:
+    filters: list[ds.Expression] = []
+    if include_year and year is not None:
+        filters.append(ds.field(YEAR_COLUMN).isin(list(year)))
+
+    if bounding_box is not None:
+        bbox = dict(bounding_box)
+        if "lat_min" in bbox:
+            filters.append(ds.field(LATITUDE_COLUMN) >= bbox["lat_min"])
+        if "lat_max" in bbox:
+            filters.append(ds.field(LATITUDE_COLUMN) <= bbox["lat_max"])
+        if "lon_min" in bbox:
+            filters.append(ds.field(LONGITUDE_COLUMN) >= bbox["lon_min"])
+        if "lon_max" in bbox:
+            filters.append(ds.field(LONGITUDE_COLUMN) <= bbox["lon_max"])
+
+    if lifeform is not None:
+        filters.append(ds.field(LIFEFORM_COLUMN) == lifeform)
+
+    return _combine_expressions(filters)
+
+
+def _read_dataset(
+    files: list[Path],
+    columns: tuple[str, ...],
+    filter_expression: ds.Expression | None,
+) -> pd.DataFrame:
+    if not files:
+        return pd.DataFrame(columns=list(columns))
+
+    table = ds.dataset(files, format="parquet").to_table(
+        columns=list(columns),
+        filter=filter_expression,
+    )
+    return table.to_pandas()
+
+
+def _set_id_index(frame: pd.DataFrame) -> pd.DataFrame:
+    if frame.empty:
+        output = frame.copy()
+        output.index = pd.Index([], name=INDEX_COLUMN, dtype="object")
+        return output.drop(columns=[INDEX_COLUMN], errors="ignore")
+
+    output = frame.copy()
+    output[INDEX_COLUMN] = output[INDEX_COLUMN].astype(str)
+    return output.set_index(INDEX_COLUMN, drop=True)
+
+
+def _drop_duplicate_join_columns(frame: pd.DataFrame) -> pd.DataFrame:
+    duplicate_columns = [
+        column
+        for column in frame.columns
+        if column.endswith("_step9") or column.endswith("_step12")
+    ]
+    return frame.drop(columns=duplicate_columns)
+
+
+def _log_drop(stage: str, dropped_records: int, total_records: int) -> None:
+    percentage = dropped_records / total_records * 100 if total_records else 0.0
+    logger.info(
+        "%s dropped %s records (%.2f%% of %s records).",
+        stage,
+        dropped_records,
+        percentage,
+        total_records,
+    )
+
+
 class Cleaner:
     """Validate and cache a clean dataset for a configured target level."""
 
@@ -291,7 +415,90 @@ class Cleaner:
             raise RuntimeError(msg)
 
         self._clean_config = config
-        self._cleaned_dataset = empty_output_frame()
+        step4_files = _select_year_files(STEP4_DIR, config.year)
+        step9_files = _select_year_files(STEP9_DIR, config.year)
+        step12_files = _select_year_files(STEP12_DIR, config.year)
+        if not step4_files or not step9_files or not step12_files:
+            logger.warning(
+                "Missing requested yearly parquet files: step4=%s step9=%s step12=%s",
+                len(step4_files),
+                len(step9_files),
+                len(step12_files),
+            )
+            self._cleaned_dataset = empty_output_frame()
+            return self._cleaned_dataset.copy()
+
+        step4 = _read_dataset(
+            step4_files,
+            STEP4_COLUMNS,
+            _dataset_filter(
+                year=config.year,
+                bounding_box=config.bounding_box,
+                include_year=True,
+                lifeform=config.lifeform,
+            ),
+        )
+        logger.info("Step4 candidate records after lazy filters: %s", len(step4))
+        uncertainty_values = pd.to_numeric(
+            step4[COORDINATE_UNCERTAINTY_COLUMN],
+            errors="coerce",
+        )
+        uncertainty_mask = (
+            uncertainty_values <= config.max_coordinate_uncertainty_in_meters
+        )
+        _log_drop(
+            "coordinate uncertainty",
+            int((~uncertainty_mask).sum()),
+            len(step4),
+        )
+        step4 = _set_id_index(step4.loc[uncertainty_mask].copy())
+
+        step9 = _read_dataset(
+            step9_files,
+            STEP9_COLUMNS,
+            _dataset_filter(
+                year=None,
+                bounding_box=config.bounding_box,
+                include_year=False,
+            ),
+        )
+        logger.info("Step9 candidate records after lazy filters: %s", len(step9))
+        step9 = _set_id_index(step9)
+
+        step12 = _read_dataset(
+            step12_files,
+            STEP12_COLUMNS,
+            _dataset_filter(
+                year=config.year,
+                bounding_box=config.bounding_box,
+                include_year=True,
+            ),
+        )
+        logger.info("Step12 candidate records after lazy filters: %s", len(step12))
+        step12 = _set_id_index(step12)
+
+        joined = step4.merge(
+            step9,
+            how="inner",
+            left_index=True,
+            right_index=True,
+            suffixes=("", "_step9"),
+        )
+        joined = joined.merge(
+            step12,
+            how="inner",
+            left_index=True,
+            right_index=True,
+            suffixes=("", "_step12"),
+        )
+        joined = _drop_duplicate_join_columns(joined)
+        _log_drop("three-source inner join", len(step4) - len(joined), len(step4))
+        if joined.empty:
+            logger.warning("No records remain after joining Step4, Step9, and Step12.")
+            self._cleaned_dataset = empty_output_frame()
+            return self._cleaned_dataset.copy()
+
+        self._cleaned_dataset = joined.loc[:, OUTPUT_COLUMNS].copy().sort_index()
         return self._cleaned_dataset.copy()
 
     def sparse(
