@@ -446,6 +446,39 @@ def _filter_minimum_records(
     return dataset.loc[keep_mask].copy()
 
 
+def _create_label_view(
+    dataset: pd.DataFrame,
+    *,
+    target_level: TargetLevel,
+    target_taxa: tuple[str, ...],
+) -> pd.DataFrame:
+    """Return a copy labeled as target rows or background rows."""
+
+    output = dataset.copy()
+    target_column = TARGET_LEVEL_COLUMNS[target_level]
+    output[LABEL_COLUMN] = BACKGROUND_LABEL
+    positive_mask = output[target_column].isin(target_taxa)
+    output.loc[positive_mask, LABEL_COLUMN] = output.loc[positive_mask, target_column]
+    return output
+
+
+def _sparse_by_stratified_target(
+    dataset: pd.DataFrame,
+    *,
+    target_level: TargetLevel,
+    target_taxa: tuple[str, ...],
+    negative_sample_ratio: int,
+    negative_stratified_col: StratifiedColumn,
+    exclude_target_genus: bool,
+    random_state: int,
+) -> pd.DataFrame:
+    """Temporary Task 5 placeholder until Task 6 adds negative sampling."""
+
+    _ = negative_sample_ratio, negative_stratified_col, exclude_target_genus, random_state
+    target_column = TARGET_LEVEL_COLUMNS[target_level]
+    return dataset.loc[dataset[target_column].isin(target_taxa)].copy()
+
+
 class Cleaner:
     """Validate and cache a clean dataset for a configured target level."""
 
@@ -602,13 +635,57 @@ class Cleaner:
     ) -> pd.DataFrame:
         """Validate sparse sampling parameters and return a sampled dataset."""
 
-        _validate_target_taxon(target_taxon)
-        _validate_negative_sample_ratio(negative_sample_ratio)
-        _validate_stratified_column(negative_stratified_col)
-        _ = exclude_target_genus, random_state
+        target_taxa = _validate_target_taxon(target_taxon)
+        negative_sample_ratio = _validate_negative_sample_ratio(negative_sample_ratio)
+        negative_stratified_col = _validate_stratified_column(negative_stratified_col)
 
         if self._cleaned_dataset is None:
             msg = "clean() must be called before sparse()"
             raise RuntimeError(msg)
 
-        return empty_output_frame()
+        if self._cleaned_dataset.empty:
+            logger.warning("Sparse sampling received an empty cleaned dataset.")
+            return empty_output_frame()
+
+        working_columns = list(
+            dict.fromkeys(
+                (
+                    FAMILY_COLUMN,
+                    GENUS_COLUMN,
+                    SPECIES_COLUMN,
+                    negative_stratified_col,
+                )
+            )
+        )
+        label_view = _create_label_view(
+            self._cleaned_dataset.loc[:, working_columns],
+            target_level=self.target_level,
+            target_taxa=target_taxa,
+        )
+        if not (label_view[LABEL_COLUMN] != BACKGROUND_LABEL).any():
+            logger.warning(
+                "No positive target records found for target_taxon=%s at target_level=%s.",
+                target_taxa,
+                self.target_level,
+            )
+            return empty_output_frame()
+
+        if negative_sample_ratio is None:
+            return self._cleaned_dataset.copy()
+
+        sampled = _sparse_by_stratified_target(
+            label_view,
+            target_level=self.target_level,
+            target_taxa=target_taxa,
+            negative_sample_ratio=negative_sample_ratio,
+            negative_stratified_col=negative_stratified_col,
+            exclude_target_genus=exclude_target_genus,
+            random_state=random_state,
+        )
+        sparse_dataset = self._cleaned_dataset.loc[sampled.index, OUTPUT_COLUMNS].copy()
+        _log_drop(
+            "sparse downsampling",
+            len(self._cleaned_dataset) - len(sparse_dataset),
+            len(self._cleaned_dataset),
+        )
+        return sparse_dataset

@@ -320,6 +320,68 @@ def test_sparse_strips_target_taxon_values_for_validation() -> None:
     assert sparse.empty
 
 
+def test_sparse_before_clean_raises_runtime_error() -> None:
+    cleaner = data_clean2.Cleaner(target_level="species")
+
+    with pytest.raises(RuntimeError, match="clean\\(\\) must be called before sparse\\(\\)"):
+        cleaner.sparse(target_taxon="Target species")
+
+
+def test_sparse_no_positive_target_returns_empty_and_warns(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    paths = patch_input_dirs(monkeypatch, tmp_path)
+    write_complete_sources(
+        paths,
+        step4_rows=[step4_row("background", species="Background species")],
+        step9_rows=[step9_row("background")],
+        step12_rows=[step12_row("background")],
+    )
+    cleaner = data_clean2.Cleaner(target_level="species")
+    cleaner.clean(year=(2024,), minimum_records=1)
+
+    with caplog.at_level("WARNING", logger=data_clean2.__name__):
+        sparse = cleaner.sparse(target_taxon="Missing species")
+
+    assert sparse.empty
+    assert sparse.index.name == data_clean2.INDEX_COLUMN
+    assert sparse.columns.tolist() == list(data_clean2.OUTPUT_COLUMNS)
+    assert data_clean2.LABEL_COLUMN not in sparse.columns
+    assert "No positive target records found" in caplog.text
+
+
+def test_sparse_without_negative_sampling_returns_full_cleaned_pool_copy(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    paths = patch_input_dirs(monkeypatch, tmp_path)
+    write_complete_sources(
+        paths,
+        step4_rows=[
+            step4_row("background", species="Background species"),
+            step4_row("target", species="Target species"),
+        ],
+        step9_rows=[step9_row("background"), step9_row("target")],
+        step12_rows=[step12_row("background"), step12_row("target")],
+    )
+    cleaner = data_clean2.Cleaner(target_level="species")
+    cleaned = cleaner.clean(year=(2024,), minimum_records=1)
+
+    sparse = cleaner.sparse(target_taxon="Target species")
+
+    assert sparse.index.tolist() == cleaned.index.tolist()
+    assert sparse.columns.tolist() == cleaned.columns.tolist()
+    assert sparse.columns.tolist() == list(data_clean2.OUTPUT_COLUMNS)
+    assert data_clean2.LABEL_COLUMN not in sparse.columns
+
+    sparse.loc["target", data_clean2.SPECIES_COLUMN] = "Mutated species"
+    second_sparse = cleaner.sparse(target_taxon="Target species")
+
+    assert second_sparse.loc["target", data_clean2.SPECIES_COLUMN] == "Target species"
+
+
 def test_empty_output_frame_uses_id_index_and_output_columns() -> None:
     frame = data_clean2.empty_output_frame()
 
