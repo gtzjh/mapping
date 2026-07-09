@@ -31,6 +31,8 @@ if not logging.getLogger().handlers:
 
 TargetLevel = Literal["species", "genus", "family"]
 StratifiedColumn = Literal["family", "genus", "species"]
+Lifeform = Literal["tree", "shrub", "herb"]
+NegativeSampleRatio = dict[Lifeform, int]
 
 STEP4_DIR = Path("sync/step4_clean")
 STEP9_DIR = Path("sync/step9_tag_ecoregion")
@@ -104,6 +106,7 @@ ALLOWED_STRATIFIED_COLUMNS: tuple[StratifiedColumn, ...] = (
     GENUS_COLUMN,
     SPECIES_COLUMN,
 )
+SAMPLE_LIFEFORMS: tuple[Lifeform, ...] = ("tree", "shrub", "herb")
 PARQUET_FILE_PATTERN = "global_*.parquet"
 
 
@@ -268,14 +271,26 @@ def _validate_target_taxon(
     return tuple(normalized_taxa)
 
 
-def _validate_negative_sample_ratio(value: int | None) -> int | None:
-    if isinstance(value, bool) or (value is not None and not isinstance(value, int)):
-        msg = "negative_sample_ratio must be None or an integer >= 0"
+def _validate_negative_sample_ratio(
+    value: dict[str, int] | None,
+) -> NegativeSampleRatio | None:
+    if value is None:
+        return None
+
+    if not isinstance(value, dict):
+        msg = "negative_sample_ratio must be None or a dict with tree, shrub, and herb ratios"
         raise ValueError(msg)
-    if value is not None and value < 0:
-        msg = "negative_sample_ratio must be None or >= 0"
+
+    if set(value) != set(SAMPLE_LIFEFORMS):
+        msg = "negative_sample_ratio must contain exactly tree, shrub, and herb keys"
         raise ValueError(msg)
-    return value
+
+    for ratio in value.values():
+        if isinstance(ratio, bool) or not isinstance(ratio, int) or ratio <= 0:
+            msg = "negative_sample_ratio values must be positive integers"
+            raise ValueError(msg)
+
+    return {lifeform: value[lifeform] for lifeform in SAMPLE_LIFEFORMS}
 
 
 def _validate_stratified_column(value: str) -> StratifiedColumn:
@@ -652,7 +667,7 @@ class Cleaner:
         self,
         *,
         target_taxon: str | list[str] | tuple[str, ...],
-        negative_sample_ratio: int | None = None,
+        negative_sample_ratio: dict[str, int] | None = None,
         negative_stratified_col: StratifiedColumn = SPECIES_COLUMN,
         exclude_target_genus: bool = False,
         random_state: int = 0,

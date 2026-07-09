@@ -267,6 +267,7 @@ def test_sparse_public_signature_matches_scaffold_spec() -> None:
     ]
     assert signature.parameters["target_taxon"].default is inspect.Parameter.empty
     assert signature.parameters["negative_sample_ratio"].default is None
+    assert signature.parameters["negative_sample_ratio"].annotation == "dict[str, int] | None"
     assert signature.parameters["negative_stratified_col"].default == data_clean2.SPECIES_COLUMN
     assert signature.parameters["exclude_target_genus"].default is False
     assert signature.parameters["random_state"].default == 0
@@ -288,7 +289,19 @@ def test_sparse_public_signature_matches_scaffold_spec() -> None:
         ({"target_taxon": ["Quercus robur", 1]}, "target_taxon"),
         ({"negative_sample_ratio": -0.1}, "negative_sample_ratio"),
         ({"negative_sample_ratio": True}, "negative_sample_ratio"),
+        ({"negative_sample_ratio": 0}, "negative_sample_ratio"),
+        ({"negative_sample_ratio": 2}, "negative_sample_ratio"),
         ({"negative_sample_ratio": 0.5}, "negative_sample_ratio"),
+        ({"negative_sample_ratio": [1, 1, 1]}, "negative_sample_ratio"),
+        ({"negative_sample_ratio": {"tree": 1, "shrub": 1}}, "negative_sample_ratio"),
+        (
+            {"negative_sample_ratio": {"tree": 1, "shrub": 1, "herb": 1, "grass": 1}},
+            "negative_sample_ratio",
+        ),
+        ({"negative_sample_ratio": {"tree": 0, "shrub": 1, "herb": 1}}, "negative_sample_ratio"),
+        ({"negative_sample_ratio": {"tree": -1, "shrub": 1, "herb": 1}}, "negative_sample_ratio"),
+        ({"negative_sample_ratio": {"tree": 1.5, "shrub": 1, "herb": 1}}, "negative_sample_ratio"),
+        ({"negative_sample_ratio": {"tree": True, "shrub": 1, "herb": 1}}, "negative_sample_ratio"),
         ({"negative_stratified_col": "realm"}, "negative_stratified_col"),
     ],
 )
@@ -300,6 +313,13 @@ def test_sparse_validates_public_parameters(kwargs: dict[str, object], message: 
 
     with pytest.raises(ValueError, match=message):
         cleaner.sparse(**sparse_kwargs)
+
+
+def test_sparse_validates_negative_sample_ratio_before_clean() -> None:
+    cleaner = data_clean2.Cleaner(target_level="species")
+
+    with pytest.raises(ValueError, match="negative_sample_ratio"):
+        cleaner.sparse(target_taxon="Target species", negative_sample_ratio=2)
 
 
 @pytest.mark.parametrize(
@@ -314,7 +334,7 @@ def test_sparse_accepts_target_taxon_forms_and_public_options(
 
     sparse = cleaner.sparse(
         target_taxon=target_taxon,
-        negative_sample_ratio=0,
+        negative_sample_ratio={"tree": 1, "shrub": 1, "herb": 1},
         exclude_target_genus=True,
         random_state=42,
     )
