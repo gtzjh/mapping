@@ -42,7 +42,7 @@ PROJECT_ROOT = Path(__file__).resolve().parents[1]
 # 需要处理的年份；默认先处理 2024 年。
 YEARS = (2024,)
 # 年度样点输入目录，文件名为 global_<year>.parquet。
-INPUT_DIR = PROJECT_ROOT / "sync" / "step7_after_GEE"
+INPUT_DIR = PROJECT_ROOT / "sync" / "step4_clean"
 # masked 65 波段 TIFF 根目录，年份位于该目录下一级。
 MASKED_TIF_DIR = Path("LargeImages/masked")
 # Step12 年度 parquet 输出目录。

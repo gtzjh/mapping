@@ -41,16 +41,16 @@ from shapely.geometry import box, shape
 YEAR = 2024
 
 # 欧洲范围
-# MIN_LON = -10.000
-# MAX_LON = 40.000
-# MIN_LAT = 35.0000
-# MAX_LAT = 70.000
+MIN_LON = -10.000
+MAX_LON = 40.000
+MIN_LAT = 35.0000
+MAX_LAT = 70.000
 
 # 马德里范围
-MIN_LON = -4.0
-MAX_LON = -3.0
-MIN_LAT = 40.0
-MAX_LAT = 41.0
+# MIN_LON = -4.0
+# MAX_LON = -3.0
+# MIN_LAT = 40.0
+# MAX_LAT = 41.0
 
 # 生成的下载目标根目录
 LARGE_IMAGES_DIR = Path("LargeImages")
