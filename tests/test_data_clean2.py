@@ -48,6 +48,17 @@ def patch_input_dirs(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> dict[st
     return paths
 
 
+@pytest.fixture(autouse=True)
+def isolate_default_input_dirs(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+    request: pytest.FixtureRequest,
+) -> None:
+    if request.node.name == "test_path_constants_use_pipeline_directories":
+        return
+    patch_input_dirs(monkeypatch, tmp_path / "isolated_default")
+
+
 def step4_row(
     row_id: str,
     *,
