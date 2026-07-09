@@ -379,7 +379,7 @@ def test_sparse_no_positive_target_returns_empty_and_warns(
     assert sparse.empty
     assert sparse.index.name == data_clean2.INDEX_COLUMN
     assert sparse.columns.tolist() == list(data_clean2.OUTPUT_COLUMNS)
-    assert data_clean2.LABEL_COLUMN not in sparse.columns
+    assert "label" not in sparse.columns
     assert "No positive target records found" in caplog.text
 
 
@@ -405,7 +405,7 @@ def test_sparse_without_negative_sampling_returns_full_cleaned_pool_copy(
     assert sparse.index.tolist() == cleaned.index.tolist()
     assert sparse.columns.tolist() == cleaned.columns.tolist()
     assert sparse.columns.tolist() == list(data_clean2.OUTPUT_COLUMNS)
-    assert data_clean2.LABEL_COLUMN not in sparse.columns
+    assert "label" not in sparse.columns
 
     sparse.loc["target", data_clean2.SPECIES_COLUMN] = "Mutated species"
     second_sparse = cleaner.sparse(target_taxon="Target species")
@@ -422,7 +422,7 @@ def test_sparse_target_taxon_can_equal_background_label(
     write_complete_sources(
         paths,
         step4_rows=[
-            step4_row("background-label-target", species=data_clean2.BACKGROUND_LABEL),
+            step4_row("background-label-target", species="background"),
             step4_row("other-background", species="Other species"),
         ],
         step9_rows=[
@@ -454,16 +454,16 @@ def test_sparse_target_taxon_can_equal_background_label(
 
     with caplog.at_level("WARNING", logger=data_clean2.__name__):
         sparse = cleaner.sparse(
-            target_taxon=data_clean2.BACKGROUND_LABEL,
+            target_taxon="background",
             negative_sample_ratio={"tree": 1, "shrub": 1, "herb": 1},
         )
 
     assert cleaned.index.tolist() == ["background-label-target", "other-background"]
     assert cleaned.columns.tolist() == list(data_clean2.OUTPUT_COLUMNS)
-    assert data_clean2.LABEL_COLUMN not in cleaned.columns
+    assert "label" not in cleaned.columns
     assert sparse.index.tolist() == cleaned.index.tolist()
     assert sparse.columns.tolist() == list(data_clean2.OUTPUT_COLUMNS)
-    assert data_clean2.LABEL_COLUMN not in sparse.columns
+    assert "label" not in sparse.columns
     sampled_view = sampler_call["dataset"]
     assert isinstance(sampled_view, pd.DataFrame)
     assert sampled_view.index.tolist() == ["other-background"]
@@ -564,7 +564,6 @@ def test_sparse_downsamples_by_lifeform_with_lightweight_view_and_full_rows(
             data_clean2.GENUS_COLUMN,
             data_clean2.SPECIES_COLUMN,
             data_clean2.LIFEFORM_COLUMN,
-            data_clean2.LABEL_COLUMN,
         ]
         assert data_clean2.YEAR_COLUMN not in sampled_view.columns
         assert data_clean2.LATITUDE_COLUMN not in sampled_view.columns
@@ -581,7 +580,7 @@ def test_sparse_downsamples_by_lifeform_with_lightweight_view_and_full_rows(
         "target-tree-2",
     ]
     assert sparse.columns.tolist() == list(data_clean2.OUTPUT_COLUMNS)
-    assert data_clean2.LABEL_COLUMN not in sparse.columns
+    assert "label" not in sparse.columns
     assert sparse.loc[
         ["negative-tree-1", "negative-shrub-1", "negative-herb-1"],
         data_clean2.FEATURE_COLUMNS[0],
@@ -755,7 +754,7 @@ def test_sparse_preserves_same_genus_background_without_reducing_lifeform_quota(
         "target-tree",
     ]
     assert sparse.columns.tolist() == list(data_clean2.OUTPUT_COLUMNS)
-    assert data_clean2.LABEL_COLUMN not in sparse.columns
+    assert "label" not in sparse.columns
 
 
 def test_empty_output_frame_uses_id_index_and_output_columns() -> None:
@@ -765,9 +764,10 @@ def test_empty_output_frame_uses_id_index_and_output_columns() -> None:
     assert frame.index.dtype == object
     assert data_clean2.OUTPUT_COLUMNS == EXPECTED_OUTPUT_COLUMNS
     assert tuple(frame.columns) == EXPECTED_OUTPUT_COLUMNS
+    assert not hasattr(data_clean2, "URBAN_COLUMN")
     assert data_clean2.LULC_COLUMN not in frame.columns
     assert data_clean2.COORDINATE_UNCERTAINTY_COLUMN not in frame.columns
-    assert data_clean2.URBAN_COLUMN not in frame.columns
+    assert "URBAN" not in frame.columns
 
 
 def test_clean_reads_three_sources_and_uses_step4_coordinates(

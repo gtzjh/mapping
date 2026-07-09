@@ -46,10 +46,7 @@ FAMILY_COLUMN = "family"
 GENUS_COLUMN = "genus"
 SPECIES_COLUMN = "species"
 LIFEFORM_COLUMN = "lifeform"
-LABEL_COLUMN = "label"
-BACKGROUND_LABEL = "background"
 COORDINATE_UNCERTAINTY_COLUMN = "coordinateUncertaintyInMeters"
-URBAN_COLUMN = "URBAN"
 LULC_COLUMN = "LULC"
 ECO_NAME_COLUMN = "ECO_NAME"
 BIOME_NAME_COLUMN = "BIOME_NAME"
@@ -81,17 +78,12 @@ STEP4_COLUMNS = (
 )
 STEP9_COLUMNS = (
     INDEX_COLUMN,
-    LATITUDE_COLUMN,
-    LONGITUDE_COLUMN,
     ECO_NAME_COLUMN,
     BIOME_NAME_COLUMN,
     REALM_COLUMN,
 )
 STEP12_COLUMNS = (
     INDEX_COLUMN,
-    YEAR_COLUMN,
-    LATITUDE_COLUMN,
-    LONGITUDE_COLUMN,
     *FEATURE_COLUMNS,
     LULC_COLUMN,
 )
@@ -393,15 +385,6 @@ def _set_id_index(frame: pd.DataFrame) -> pd.DataFrame:
     return output.set_index(INDEX_COLUMN, drop=True)
 
 
-def _drop_duplicate_join_columns(frame: pd.DataFrame) -> pd.DataFrame:
-    duplicate_columns = [
-        column
-        for column in frame.columns
-        if column.endswith("_step9") or column.endswith("_step12")
-    ]
-    return frame.drop(columns=duplicate_columns)
-
-
 def _log_drop(stage: str, dropped_records: int, total_records: int) -> None:
     percentage = dropped_records / total_records * 100 if total_records else 0.0
     logger.info(
@@ -461,22 +444,6 @@ def _filter_minimum_records(
         len(dataset),
     )
     return dataset.loc[keep_mask].copy()
-
-
-def _create_label_view(
-    dataset: pd.DataFrame,
-    *,
-    target_level: TargetLevel,
-    target_taxa: tuple[str, ...],
-) -> pd.DataFrame:
-    """Return a copy labeled as target rows or background rows."""
-
-    output = dataset.copy()
-    target_column = TARGET_LEVEL_COLUMNS[target_level]
-    output[LABEL_COLUMN] = BACKGROUND_LABEL
-    positive_mask = output[target_column].isin(target_taxa)
-    output.loc[positive_mask, LABEL_COLUMN] = output.loc[positive_mask, target_column]
-    return output
 
 
 def _sparse_by_stratified_target(
@@ -658,7 +625,6 @@ class Cleaner:
             right_index=True,
             suffixes=("", "_step12"),
         )
-        joined = _drop_duplicate_join_columns(joined)
         _log_drop("three-source inner join", len(step4) - len(joined), len(step4))
         if joined.empty:
             logger.warning("No records remain after joining Step4, Step9, and Step12.")
@@ -713,13 +679,9 @@ class Cleaner:
                 )
             )
         )
-        label_view = _create_label_view(
-            self._cleaned_dataset.loc[:, working_columns],
-            target_level=self.target_level,
-            target_taxa=target_taxa,
-        )
+        working_view = self._cleaned_dataset.loc[:, working_columns].copy()
         target_column = TARGET_LEVEL_COLUMNS[self.target_level]
-        if not label_view[target_column].isin(target_taxa).any():
+        if not working_view[target_column].isin(target_taxa).any():
             logger.warning(
                 "No positive target records found for target_taxon=%s at target_level=%s.",
                 target_taxa,
@@ -731,7 +693,7 @@ class Cleaner:
             return self._cleaned_dataset.copy()
 
         sampled = _sparse_by_stratified_target(
-            label_view,
+            working_view,
             target_level=self.target_level,
             target_taxa=target_taxa,
             negative_sample_ratio=negative_sample_ratio,
