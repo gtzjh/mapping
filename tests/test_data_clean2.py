@@ -438,11 +438,17 @@ def test_sparse_target_taxon_can_equal_background_label(
     cleaned = cleaner.clean(year=(2024,), minimum_records=1)
 
     with caplog.at_level("WARNING", logger=data_clean2.__name__):
-        sparse = cleaner.sparse(target_taxon=data_clean2.BACKGROUND_LABEL)
+        sparse = cleaner.sparse(
+            target_taxon=data_clean2.BACKGROUND_LABEL,
+            negative_sample_ratio={"tree": 1, "shrub": 1, "herb": 1},
+        )
 
     assert cleaned.index.tolist() == ["background-label-target", "other-background"]
+    assert cleaned.columns.tolist() == list(data_clean2.OUTPUT_COLUMNS)
+    assert data_clean2.LABEL_COLUMN not in cleaned.columns
     assert sparse.index.tolist() == cleaned.index.tolist()
     assert sparse.columns.tolist() == list(data_clean2.OUTPUT_COLUMNS)
+    assert data_clean2.LABEL_COLUMN not in sparse.columns
     assert "No positive target records found" not in caplog.text
 
 
@@ -638,7 +644,7 @@ def test_sparse_does_not_warn_for_zero_positive_lifeform_without_candidates(
     assert "Skipping herb background sampling" not in caplog.text
 
 
-def test_sparse_preserves_same_genus_background_when_requested(
+def test_sparse_preserves_same_genus_background_without_reducing_lifeform_quota(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
@@ -646,34 +652,60 @@ def test_sparse_preserves_same_genus_background_when_requested(
     write_complete_sources(
         paths,
         step4_rows=[
-            step4_row("target", family="Fam", genus="Target", species="Target species"),
-            step4_row("same-genus", family="Fam", genus="Target", species="Other target species"),
-            step4_row("other-genus", family="Fam", genus="Other", species="Other species"),
+            step4_row("target-tree", family="Fam", genus="Target", species="Target species", lifeform="tree"),
+            step4_row(
+                "same-genus-tree",
+                family="Fam",
+                genus="Target",
+                species="Other target tree",
+                lifeform="tree",
+            ),
+            step4_row(
+                "same-genus-shrub",
+                family="Fam",
+                genus="Target",
+                species="Other target shrub",
+                lifeform="shrub",
+            ),
+            step4_row(
+                "same-genus-herb",
+                family="Fam",
+                genus="Target",
+                species="Other target herb",
+                lifeform="herb",
+            ),
+            step4_row("other-tree", family="Fam", genus="Other", species="Other tree", lifeform="tree"),
         ],
         step9_rows=[
-            step9_row("target"),
-            step9_row("same-genus"),
-            step9_row("other-genus"),
+            step9_row("target-tree"),
+            step9_row("same-genus-tree"),
+            step9_row("same-genus-shrub"),
+            step9_row("same-genus-herb"),
+            step9_row("other-tree"),
         ],
         step12_rows=[
-            step12_row("target"),
-            step12_row("same-genus"),
-            step12_row("other-genus"),
+            step12_row("target-tree", lulc=2),
+            step12_row("same-genus-tree", lulc=2),
+            step12_row("same-genus-shrub", lulc=11),
+            step12_row("same-genus-herb", lulc=11),
+            step12_row("other-tree", lulc=2),
         ],
     )
-    sampler_call: dict[str, object] = {}
+    sampler_calls: list[dict[str, object]] = []
 
     class SpySampler:
         def __init__(self, dataset: pd.DataFrame, random_state: int) -> None:
-            sampler_call["dataset"] = dataset.copy()
-            sampler_call["random_state"] = random_state
+            self.dataset = dataset.copy()
+            self.call = {
+                "dataset": self.dataset,
+                "random_state": random_state,
+            }
+            sampler_calls.append(self.call)
 
         def stratified_subsample(self, target_num: int, stratified_col: str) -> pd.DataFrame:
-            dataset = sampler_call["dataset"]
-            assert isinstance(dataset, pd.DataFrame)
-            sampler_call["target_num"] = target_num
-            sampler_call["stratified_col"] = stratified_col
-            return dataset.iloc[0:0].copy()
+            self.call["target_num"] = target_num
+            self.call["stratified_col"] = stratified_col
+            return self.dataset.copy()
 
     monkeypatch.setattr(data_clean2, "Sampler", SpySampler, raising=False)
     cleaner = data_clean2.Cleaner(target_level="species")
@@ -686,13 +718,21 @@ def test_sparse_preserves_same_genus_background_when_requested(
         random_state=99,
     )
 
+    assert len(sampler_calls) == 1
+    sampler_call = sampler_calls[0]
     sampled_view = sampler_call["dataset"]
     assert isinstance(sampled_view, pd.DataFrame)
-    assert sampled_view.index.tolist() == ["other-genus"]
+    assert sampled_view.index.tolist() == ["other-tree"]
     assert sampler_call["target_num"] == 1
     assert sampler_call["random_state"] == 99
     assert sampler_call["stratified_col"] == data_clean2.SPECIES_COLUMN
-    assert sparse.index.tolist() == ["same-genus", "target"]
+    assert sparse.index.tolist() == [
+        "other-tree",
+        "same-genus-herb",
+        "same-genus-shrub",
+        "same-genus-tree",
+        "target-tree",
+    ]
     assert sparse.columns.tolist() == list(data_clean2.OUTPUT_COLUMNS)
     assert data_clean2.LABEL_COLUMN not in sparse.columns
 
