@@ -436,6 +436,21 @@ def test_sparse_target_taxon_can_equal_background_label(
     )
     cleaner = data_clean2.Cleaner(target_level="species")
     cleaned = cleaner.clean(year=(2024,), minimum_records=1)
+    sampler_call: dict[str, object] = {}
+
+    class SpySampler:
+        def __init__(self, dataset: pd.DataFrame, random_state: int) -> None:
+            sampler_call["dataset"] = dataset.copy()
+            sampler_call["random_state"] = random_state
+
+        def stratified_subsample(self, target_num: int, stratified_col: str) -> pd.DataFrame:
+            dataset = sampler_call["dataset"]
+            assert isinstance(dataset, pd.DataFrame)
+            sampler_call["target_num"] = target_num
+            sampler_call["stratified_col"] = stratified_col
+            return dataset.copy()
+
+    monkeypatch.setattr(data_clean2, "Sampler", SpySampler, raising=False)
 
     with caplog.at_level("WARNING", logger=data_clean2.__name__):
         sparse = cleaner.sparse(
@@ -449,6 +464,12 @@ def test_sparse_target_taxon_can_equal_background_label(
     assert sparse.index.tolist() == cleaned.index.tolist()
     assert sparse.columns.tolist() == list(data_clean2.OUTPUT_COLUMNS)
     assert data_clean2.LABEL_COLUMN not in sparse.columns
+    sampled_view = sampler_call["dataset"]
+    assert isinstance(sampled_view, pd.DataFrame)
+    assert sampled_view.index.tolist() == ["other-background"]
+    assert sampler_call["target_num"] == 1
+    assert sampler_call["random_state"] == 0
+    assert sampler_call["stratified_col"] == data_clean2.SPECIES_COLUMN
     assert "No positive target records found" not in caplog.text
 
 
