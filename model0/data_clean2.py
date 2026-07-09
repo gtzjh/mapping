@@ -396,6 +396,55 @@ def _log_drop(stage: str, dropped_records: int, total_records: int) -> None:
     )
 
 
+def _filter_lifeform_lulc(dataset: pd.DataFrame) -> pd.DataFrame:
+    """Keep records whose joined lifeform and LULC class agree."""
+
+    if dataset.empty:
+        logger.info("lifeform/LULC filter received an empty dataset.")
+        return dataset.copy()
+
+    tree_mask = (dataset[LIFEFORM_COLUMN] == "tree") & (dataset[LULC_COLUMN] == 2)
+    low_plant_mask = dataset[LIFEFORM_COLUMN].isin({"shrub", "herb"}) & (
+        dataset[LULC_COLUMN] == 11
+    )
+    keep_mask = tree_mask | low_plant_mask
+    _log_drop("lifeform/LULC", int((~keep_mask).sum()), len(dataset))
+    return dataset.loc[keep_mask].copy()
+
+
+def _filter_minimum_records(
+    dataset: pd.DataFrame,
+    *,
+    target_level: TargetLevel,
+    minimum_records: int,
+) -> pd.DataFrame:
+    """Keep taxa at the target level with at least ``minimum_records`` rows."""
+
+    if dataset.empty:
+        logger.info("minimum records filter received an empty dataset.")
+        return dataset.copy()
+
+    target_column = TARGET_LEVEL_COLUMNS[target_level]
+    taxon_counts = dataset[target_column].value_counts(dropna=False).sort_index()
+    kept_taxa = taxon_counts[taxon_counts >= minimum_records].index
+    keep_mask = dataset[target_column].isin(kept_taxa)
+    dropped_records = int((~keep_mask).sum())
+    dropped_taxa = int((taxon_counts < minimum_records).sum())
+    record_percentage = dropped_records / len(dataset) * 100 if len(dataset) else 0.0
+    taxon_percentage = dropped_taxa / len(taxon_counts) * 100 if len(taxon_counts) else 0.0
+    logger.info(
+        "minimum records dropped %s taxa and %s records "
+        "(%.2f%% of %s taxa, %.2f%% of %s records).",
+        dropped_taxa,
+        dropped_records,
+        taxon_percentage,
+        len(taxon_counts),
+        record_percentage,
+        len(dataset),
+    )
+    return dataset.loc[keep_mask].copy()
+
+
 class Cleaner:
     """Validate and cache a clean dataset for a configured target level."""
 
@@ -524,6 +573,17 @@ class Cleaner:
         _log_drop("three-source inner join", len(step4) - len(joined), len(step4))
         if joined.empty:
             logger.warning("No records remain after joining Step4, Step9, and Step12.")
+            self._cleaned_dataset = empty_output_frame()
+            return self._cleaned_dataset.copy()
+
+        joined = _filter_lifeform_lulc(joined)
+        joined = _filter_minimum_records(
+            joined,
+            target_level=self.target_level,
+            minimum_records=config.minimum_records,
+        )
+        if joined.empty:
+            logger.warning("No records remain after applying clean rules.")
             self._cleaned_dataset = empty_output_frame()
             return self._cleaned_dataset.copy()
 

@@ -460,3 +460,175 @@ def test_clean_returns_empty_when_source_missing_requested_year_file(
     assert cleaned.index.name == data_clean2.INDEX_COLUMN
     assert cleaned.columns.tolist() == list(data_clean2.OUTPUT_COLUMNS)
     assert "Missing requested yearly parquet files" in caplog.text
+
+
+def test_clean_missing_requested_source_file_returns_empty_and_warns(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    paths = patch_input_dirs(monkeypatch, tmp_path)
+    write_parquet(
+        paths["step4"] / "global_2024.parquet",
+        [step4_row("kept-2024", species="Kept species")],
+    )
+    write_parquet(paths["step9"] / "global_2024.parquet", [step9_row("kept-2024")])
+
+    with caplog.at_level("WARNING", logger=data_clean2.__name__):
+        cleaned = data_clean2.Cleaner(target_level="species").clean(
+            year=(2024,),
+            minimum_records=1,
+        )
+
+    assert cleaned.empty
+    assert cleaned.index.name == data_clean2.INDEX_COLUMN
+    assert cleaned.columns.tolist() == list(data_clean2.OUTPUT_COLUMNS)
+    assert "Missing requested yearly parquet files" in caplog.text
+    assert "step12=0" in caplog.text
+
+
+def test_clean_applies_uncertainty_lulc_lifeform_and_minimum_records(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    paths = patch_input_dirs(monkeypatch, tmp_path)
+    step4_rows = [
+        step4_row(
+            "tree-a",
+            species="Kept tree",
+            family="Fagaceae",
+            genus="Quercus",
+            lifeform="tree",
+            uncertainty="5",
+        ),
+        step4_row(
+            "tree-b",
+            species="Kept tree",
+            family="Fagaceae",
+            genus="Quercus",
+            lifeform="tree",
+            uncertainty="5",
+        ),
+        step4_row(
+            "herb-a",
+            species="Kept herb",
+            family="Poaceae",
+            genus="Poa",
+            lifeform="herb",
+            uncertainty="5",
+        ),
+        step4_row(
+            "herb-b",
+            species="Kept herb",
+            family="Poaceae",
+            genus="Poa",
+            lifeform="herb",
+            uncertainty="5",
+        ),
+        step4_row(
+            "shrub-a",
+            species="Sparse shrub",
+            family="Rosaceae",
+            genus="Rosa",
+            lifeform="shrub",
+            uncertainty="5",
+        ),
+        step4_row("tree-wrong-lulc", species="Wrong lulc", lifeform="tree", uncertainty="5"),
+        step4_row("tree-missing-uncertainty", species="Missing uncertainty", uncertainty=None),
+        step4_row("tree-text-uncertainty", species="Text uncertainty", uncertainty="unknown"),
+    ]
+    row_ids = [row[data_clean2.INDEX_COLUMN] for row in step4_rows]
+    step12_lulc = {
+        "tree-a": 2,
+        "tree-b": 2,
+        "herb-a": 11,
+        "herb-b": 11,
+        "shrub-a": 11,
+        "tree-wrong-lulc": 11,
+        "tree-missing-uncertainty": 2,
+        "tree-text-uncertainty": 2,
+    }
+    feature_values = {
+        "tree-a": 1.0,
+        "tree-b": 2.0,
+        "herb-a": 3.0,
+        "herb-b": 4.0,
+        "shrub-a": 5.0,
+        "tree-wrong-lulc": 6.0,
+        "tree-missing-uncertainty": 7.0,
+        "tree-text-uncertainty": 8.0,
+    }
+    write_complete_sources(
+        paths,
+        step4_rows=step4_rows,
+        step9_rows=[step9_row(row_id) for row_id in row_ids],
+        step12_rows=[
+            step12_row(
+                row_id,
+                lulc=step12_lulc[row_id],
+                feature_value=feature_values[row_id],
+            )
+            for row_id in row_ids
+        ],
+    )
+
+    with caplog.at_level("INFO", logger=data_clean2.__name__):
+        cleaned = data_clean2.Cleaner(target_level="species").clean(
+            year=(2024,),
+            max_coordinate_uncertainty_in_meters=10,
+            minimum_records=2,
+        )
+
+    assert cleaned.index.tolist() == ["herb-a", "herb-b", "tree-a", "tree-b"]
+    assert cleaned[data_clean2.SPECIES_COLUMN].tolist() == [
+        "Kept herb",
+        "Kept herb",
+        "Kept tree",
+        "Kept tree",
+    ]
+    assert cleaned[data_clean2.LIFEFORM_COLUMN].tolist() == ["herb", "herb", "tree", "tree"]
+    assert cleaned[data_clean2.FEATURE_COLUMNS[0]].tolist() == [3.0, 4.0, 1.0, 2.0]
+    assert data_clean2.LULC_COLUMN not in cleaned.columns
+    assert data_clean2.COORDINATE_UNCERTAINTY_COLUMN not in cleaned.columns
+    assert "coordinate uncertainty dropped 2 records" in caplog.text
+    assert "lifeform/LULC dropped 1 records" in caplog.text
+    assert "minimum records dropped 1 taxa and 1 records" in caplog.text
+
+
+def test_clean_lifeform_parameter_prefilters_step4(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    paths = patch_input_dirs(monkeypatch, tmp_path)
+    write_complete_sources(
+        paths,
+        step4_rows=[
+            step4_row("herb-a", species="Kept herb", family="Poaceae", genus="Poa", lifeform="herb"),
+            step4_row("herb-b", species="Kept herb", family="Poaceae", genus="Poa", lifeform="herb"),
+            step4_row("tree-a", species="Kept tree", family="Fagaceae", genus="Quercus", lifeform="tree"),
+            step4_row("tree-b", species="Kept tree", family="Fagaceae", genus="Quercus", lifeform="tree"),
+        ],
+        step9_rows=[
+            step9_row("herb-a"),
+            step9_row("herb-b"),
+            step9_row("tree-a"),
+            step9_row("tree-b"),
+        ],
+        step12_rows=[
+            step12_row("herb-a", lulc=11, feature_value=1.0),
+            step12_row("herb-b", lulc=11, feature_value=2.0),
+            step12_row("tree-a", lulc=2, feature_value=3.0),
+            step12_row("tree-b", lulc=2, feature_value=4.0),
+        ],
+    )
+
+    cleaned = data_clean2.Cleaner(target_level="species").clean(
+        year=(2024,),
+        lifeform="herb",
+        minimum_records=2,
+    )
+
+    assert cleaned.index.tolist() == ["herb-a", "herb-b"]
+    assert cleaned[data_clean2.LIFEFORM_COLUMN].tolist() == ["herb", "herb"]
+    assert cleaned[data_clean2.FEATURE_COLUMNS[0]].tolist() == [1.0, 2.0]
