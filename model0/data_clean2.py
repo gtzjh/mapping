@@ -433,8 +433,9 @@ def _filter_minimum_records(
     record_percentage = dropped_records / len(dataset) * 100 if len(dataset) else 0.0
     taxon_percentage = dropped_taxa / len(taxon_counts) * 100 if len(taxon_counts) else 0.0
     logger.info(
-        "minimum records dropped %s taxa and %s records "
+        "minimum records for %s dropped %s taxa and %s records "
         "(%.2f%% of %s taxa, %.2f%% of %s records).",
+        target_level,
         dropped_taxa,
         dropped_records,
         taxon_percentage,

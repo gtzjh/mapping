@@ -593,7 +593,48 @@ def test_clean_applies_uncertainty_lulc_lifeform_and_minimum_records(
     assert data_clean2.COORDINATE_UNCERTAINTY_COLUMN not in cleaned.columns
     assert "coordinate uncertainty dropped 2 records" in caplog.text
     assert "lifeform/LULC dropped 1 records" in caplog.text
-    assert "minimum records dropped 1 taxa and 1 records" in caplog.text
+    assert "minimum records for species dropped 1 taxa and 1 records" in caplog.text
+
+
+@pytest.mark.parametrize(
+    ("target_level", "expected_ids"),
+    [
+        ("species", ["a", "b"]),
+        ("genus", ["a", "b", "c"]),
+        ("family", ["a", "b", "c", "d"]),
+    ],
+)
+def test_clean_minimum_records_uses_target_level(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
+    target_level: data_clean2.TargetLevel,
+    expected_ids: list[str],
+) -> None:
+    paths = patch_input_dirs(monkeypatch, tmp_path)
+    rows = [
+        step4_row("a", family="F1", genus="G1", species="S1", uncertainty="5"),
+        step4_row("b", family="F1", genus="G1", species="S1", uncertainty="5"),
+        step4_row("c", family="F1", genus="G1", species="S2", uncertainty="5"),
+        step4_row("d", family="F1", genus="G2", species="S3", uncertainty="5"),
+        step4_row("e", family="F2", genus="G3", species="S4", uncertainty="5"),
+    ]
+    row_ids = [row[data_clean2.INDEX_COLUMN] for row in rows]
+    write_complete_sources(
+        paths,
+        step4_rows=rows,
+        step9_rows=[step9_row(row_id) for row_id in row_ids],
+        step12_rows=[step12_row(row_id, lulc=2) for row_id in row_ids],
+    )
+
+    with caplog.at_level("INFO", logger=data_clean2.__name__):
+        cleaned = data_clean2.Cleaner(target_level=target_level).clean(
+            year=(2024,),
+            minimum_records=2,
+        )
+
+    assert cleaned.index.tolist() == expected_ids
+    assert f"minimum records for {target_level} dropped" in caplog.text
 
 
 def test_clean_lifeform_parameter_prefilters_step4(
