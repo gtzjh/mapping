@@ -10,6 +10,7 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 import logging
+from numbers import Real
 from pathlib import Path
 from typing import Literal
 
@@ -57,10 +58,10 @@ OUTPUT_COLUMNS = (
     GENUS_COLUMN,
     SPECIES_COLUMN,
     LIFEFORM_COLUMN,
+    *FEATURE_COLUMNS,
     ECO_NAME_COLUMN,
     BIOME_NAME_COLUMN,
     REALM_COLUMN,
-    *FEATURE_COLUMNS,
 )
 
 TARGET_LEVEL_COLUMNS: dict[TargetLevel, str] = {
@@ -76,25 +77,27 @@ ALLOWED_STRATIFIED_COLUMNS: tuple[StratifiedColumn, ...] = (
 PARQUET_FILE_PATTERN = "*.parquet"
 
 
-BoundingBox = tuple[float, float, float, float]
+BoundingBox = dict[str, float | None]
+NormalizedBoundingBox = tuple[tuple[str, float], ...]
 
 
 @dataclass(frozen=True)
 class CleanConfig:
     """Immutable normalized configuration for one ``Cleaner.clean`` run."""
 
-    target_level: TargetLevel
+    year: tuple[int, ...] | None
+    bounding_box: NormalizedBoundingBox | None
+    lifeform: str | None
+    max_coordinate_uncertainty_in_meters: float
     minimum_records: int
-    max_coordinate_uncertainty_in_meters: float | None
-    bbox: BoundingBox | None
 
 
 def empty_output_frame() -> pd.DataFrame:
     """Return an empty cleaned dataset with the public output schema."""
 
-    return pd.DataFrame(columns=list(OUTPUT_COLUMNS)).set_index(
-        pd.Index([], name=INDEX_COLUMN)
-    )
+    frame = pd.DataFrame(columns=list(OUTPUT_COLUMNS))
+    frame.index.name = INDEX_COLUMN
+    return frame
 
 
 def _normalize_target_level(target_level: str) -> TargetLevel:
@@ -112,59 +115,108 @@ def _validate_minimum_records(minimum_records: int) -> int:
     return minimum_records
 
 
-def _validate_coordinate_uncertainty(value: float | None) -> float | None:
-    if value is not None and value < 0:
+def _normalize_year(year: list[int] | tuple[int, ...] | None) -> tuple[int, ...] | None:
+    if year is None:
+        return None
+    return tuple(year)
+
+
+def _validate_coordinate_uncertainty(value: float) -> float:
+    if value < 0:
         msg = "max_coordinate_uncertainty_in_meters must be >= 0"
         raise ValueError(msg)
-    return value
+    return float(value)
 
 
-def _normalize_bbox(bbox: BoundingBox | None) -> BoundingBox | None:
-    if bbox is None:
+def _normalize_bounding_box(
+    bounding_box: BoundingBox | None,
+) -> NormalizedBoundingBox | None:
+    if bounding_box is None:
         return None
 
-    lat_min, lon_min, lat_max, lon_max = bbox
-    if not -90 <= lat_min <= 90 or not -90 <= lat_max <= 90:
-        msg = "bbox latitude values must be between -90 and 90"
-        raise ValueError(msg)
-    if not -180 <= lon_min <= 180 or not -180 <= lon_max <= 180:
-        msg = "bbox longitude values must be between -180 and 180"
-        raise ValueError(msg)
-    if lat_min > lat_max:
-        msg = "bbox latitude min must be <= max"
-        raise ValueError(msg)
-    if lon_min > lon_max:
-        msg = "bbox longitude min must be <= max"
+    allowed_keys = {"lat_min", "lat_max", "lon_min", "lon_max"}
+    unsupported_keys = set(bounding_box) - allowed_keys
+    if unsupported_keys:
+        keys = ", ".join(sorted(unsupported_keys))
+        msg = f"bounding_box contains unsupported keys: {keys}"
         raise ValueError(msg)
 
-    return (float(lat_min), float(lon_min), float(lat_max), float(lon_max))
+    normalized: dict[str, float] = {}
+    for key, value in bounding_box.items():
+        if value is None:
+            continue
+        if isinstance(value, bool) or not isinstance(value, Real):
+            msg = "bounding_box values must be numeric"
+            raise ValueError(msg)
+
+        numeric_value = float(value)
+        if key.startswith("lat") and not -90 <= numeric_value <= 90:
+            msg = "bounding_box latitude values must be between -90 and 90"
+            raise ValueError(msg)
+        if key.startswith("lon") and not -180 <= numeric_value <= 180:
+            msg = "bounding_box longitude values must be between -180 and 180"
+            raise ValueError(msg)
+
+        normalized[key] = numeric_value
+
+    if (
+        "lat_min" in normalized
+        and "lat_max" in normalized
+        and normalized["lat_min"] > normalized["lat_max"]
+    ):
+        msg = "bounding_box latitude min must be <= max"
+        raise ValueError(msg)
+    if (
+        "lon_min" in normalized
+        and "lon_max" in normalized
+        and normalized["lon_min"] > normalized["lon_max"]
+    ):
+        msg = "bounding_box longitude min must be <= max"
+        raise ValueError(msg)
+
+    return tuple(sorted(normalized.items()))
 
 
 def _build_clean_config(
     *,
-    target_level: TargetLevel,
+    year: list[int] | tuple[int, ...] | None,
+    bounding_box: BoundingBox | None,
+    lifeform: str | None,
     minimum_records: int,
-    max_coordinate_uncertainty_in_meters: float | None,
-    bbox: BoundingBox | None,
+    max_coordinate_uncertainty_in_meters: float,
 ) -> CleanConfig:
     return CleanConfig(
-        target_level=target_level,
+        year=_normalize_year(year),
+        bounding_box=_normalize_bounding_box(bounding_box),
+        lifeform=lifeform,
         minimum_records=_validate_minimum_records(minimum_records),
         max_coordinate_uncertainty_in_meters=_validate_coordinate_uncertainty(
             max_coordinate_uncertainty_in_meters
         ),
-        bbox=_normalize_bbox(bbox),
     )
 
 
-def _validate_target_taxon(target_taxon: str) -> str:
+def _validate_target_taxon(
+    target_taxon: str | list[str] | tuple[str, ...],
+) -> tuple[str, ...]:
+    if isinstance(target_taxon, str):
+        if not target_taxon:
+            msg = "target_taxon must be non-empty"
+            raise ValueError(msg)
+        return (target_taxon,)
+
     if not target_taxon:
         msg = "target_taxon must be non-empty"
         raise ValueError(msg)
-    return target_taxon
+
+    if any(not isinstance(taxon, str) or not taxon for taxon in target_taxon):
+        msg = "target_taxon entries must be non-empty strings"
+        raise ValueError(msg)
+
+    return tuple(target_taxon)
 
 
-def _validate_negative_sample_ratio(value: float | None) -> float | None:
+def _validate_negative_sample_ratio(value: int | None) -> int | None:
     if value is not None and value < 0:
         msg = "negative_sample_ratio must be None or >= 0"
         raise ValueError(msg)
@@ -190,17 +242,20 @@ class Cleaner:
     def clean(
         self,
         *,
-        minimum_records: int = 1,
-        max_coordinate_uncertainty_in_meters: float | None = None,
-        bbox: BoundingBox | None = None,
+        year: list[int] | tuple[int, ...] | None = None,
+        bounding_box: BoundingBox | None = None,
+        lifeform: str | None = None,
+        max_coordinate_uncertainty_in_meters: float = 10,
+        minimum_records: int = 10,
     ) -> pd.DataFrame:
         """Validate global cleaning parameters and return the cleaned dataset."""
 
         config = _build_clean_config(
-            target_level=self.target_level,
+            year=year,
+            bounding_box=bounding_box,
+            lifeform=lifeform,
             minimum_records=minimum_records,
             max_coordinate_uncertainty_in_meters=max_coordinate_uncertainty_in_meters,
-            bbox=bbox,
         )
 
         if self._clean_config == config and self._cleaned_dataset is not None:
@@ -216,15 +271,18 @@ class Cleaner:
     def sparse(
         self,
         *,
-        target_taxon: str = "",
-        negative_sample_ratio: float | None = None,
+        target_taxon: str | list[str] | tuple[str, ...],
+        negative_sample_ratio: int | None = None,
         negative_stratified_col: StratifiedColumn = SPECIES_COLUMN,
+        exclude_target_genus: bool = False,
+        random_state: int = 0,
     ) -> pd.DataFrame:
         """Validate sparse sampling parameters and return a sampled dataset."""
 
         _validate_target_taxon(target_taxon)
         _validate_negative_sample_ratio(negative_sample_ratio)
         _validate_stratified_column(negative_stratified_col)
+        _ = exclude_target_genus, random_state
 
         if self._cleaned_dataset is None:
             msg = "clean() must be called before sparse()"
