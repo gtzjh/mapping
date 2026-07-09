@@ -637,6 +637,47 @@ def test_clean_minimum_records_uses_target_level(
     assert f"minimum records for {target_level} dropped" in caplog.text
 
 
+def test_clean_reuses_cache_for_same_parameters_and_returns_copy(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    paths = patch_input_dirs(monkeypatch, tmp_path)
+    write_complete_sources(
+        paths,
+        step4_rows=[step4_row("shared-a", species="Target species")],
+        step9_rows=[step9_row("shared-a")],
+        step12_rows=[step12_row("shared-a", lulc=2, feature_value=1.0)],
+    )
+    cleaner = data_clean2.Cleaner(target_level="species")
+
+    first = cleaner.clean(year=(2024,), minimum_records=1)
+    first.loc["shared-a", data_clean2.SPECIES_COLUMN] = "Mutated species"
+    monkeypatch.setattr(data_clean2, "STEP4_DIR", tmp_path / "missing_step4")
+    monkeypatch.setattr(data_clean2, "STEP9_DIR", tmp_path / "missing_step9")
+    monkeypatch.setattr(data_clean2, "STEP12_DIR", tmp_path / "missing_step12")
+    second = cleaner.clean(year=(2024,), minimum_records=1)
+
+    assert second.loc["shared-a", data_clean2.SPECIES_COLUMN] == "Target species"
+
+
+def test_clean_rejects_changed_parameters_after_cache_exists(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    paths = patch_input_dirs(monkeypatch, tmp_path)
+    write_complete_sources(
+        paths,
+        step4_rows=[step4_row("shared-a", species="Target species")],
+        step9_rows=[step9_row("shared-a")],
+        step12_rows=[step12_row("shared-a", lulc=2)],
+    )
+    cleaner = data_clean2.Cleaner(target_level="species")
+    cleaner.clean(year=(2024,), minimum_records=1)
+
+    with pytest.raises(RuntimeError, match="different config"):
+        cleaner.clean(year=(2023,), minimum_records=1)
+
+
 def test_clean_lifeform_parameter_prefilters_step4(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
