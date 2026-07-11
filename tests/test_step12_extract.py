@@ -979,6 +979,7 @@ def test_process_year_part_write_failure_blocks_publication_and_cleans_up(
     monkeypatch.setattr(step12, "INPUT_DIR", input_dir)
     monkeypatch.setattr(step12, "MASKED_TIF_DIR", masked_dir)
     monkeypatch.setattr(step12, "OUTPUT_DIR", output_dir)
+    processed: list[Path] = []
 
     def fake_extract_raster_points(
         raster_path: Path,
@@ -986,6 +987,7 @@ def test_process_year_part_write_failure_blocks_publication_and_cleans_up(
         *,
         year: int,
     ) -> pd.DataFrame:
+        processed.append(raster_path)
         row_id = "first" if raster_path == raster_a else "second"
         band_value = 1 if raster_path == raster_a else 2
         return pd.DataFrame(
@@ -1008,6 +1010,7 @@ def test_process_year_part_write_failure_blocks_publication_and_cleans_up(
             step12.process_year(2024)
 
     output_path = output_dir / "global_2024.parquet"
+    assert processed == [raster_a, raster_b]
     assert any("PART_WRITE_FAILED" in failure for failure in error.value.failures)
     assert "PART_WRITE_FAILED" in caplog.text
     assert not output_path.exists()
@@ -1177,6 +1180,47 @@ def test_process_year_cleanup_failure_is_a_year_failure(
         step12,
         "extract_raster_points",
         lambda raster_path, points, *, year: step12.empty_output_frame(),
+    )
+    monkeypatch.setattr(
+        step12,
+        "cleanup_year_artifacts",
+        lambda year, tmp_dir, output_path: (_ for _ in ()).throw(OSError("cleanup denied")),
+    )
+
+    with capture_step12_logs(caplog), caplog.at_level(logging.ERROR, logger=step12.logger.name):
+        with pytest.raises(step12.YearProcessingError) as error:
+            step12.process_year(2024)
+
+    assert any("CLEANUP_FAILED" in failure for failure in error.value.failures)
+    assert "CLEANUP_FAILED" in caplog.text
+    assert not (output_dir / "global_2024.parquet").exists()
+
+
+def test_process_year_cleanup_failure_removes_published_output(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    input_dir = tmp_path / "sync" / "step4_clean"
+    masked_dir = tmp_path / "masked"
+    output_dir = tmp_path / "output"
+    input_dir.mkdir(parents=True)
+    pd.DataFrame([build_point_row("id-1")], columns=step12.POINT_COLUMNS).to_parquet(
+        input_dir / "global_2024.parquet"
+    )
+    raster_path = masked_dir / "2024" / "a.tif"
+    raster_path.parent.mkdir(parents=True)
+    raster_path.touch()
+    monkeypatch.setattr(step12, "INPUT_DIR", input_dir)
+    monkeypatch.setattr(step12, "MASKED_TIF_DIR", masked_dir)
+    monkeypatch.setattr(step12, "OUTPUT_DIR", output_dir)
+    monkeypatch.setattr(
+        step12,
+        "extract_raster_points",
+        lambda raster_path, points, *, year: pd.DataFrame(
+            [build_row("id-1")],
+            columns=step12.OUTPUT_COLUMNS,
+        ),
     )
     monkeypatch.setattr(
         step12,

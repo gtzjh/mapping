@@ -681,7 +681,21 @@ def process_year(year: int) -> dict[str, int | str]:
             logger.error("CLEANUP_FAILED year=%s stage=final error=%s", year, exc)
             cleanup_failure = f"CLEANUP_FAILED stage=final: {exc}"
             prior_failures = () if run_error is None else run_error.failures
-            run_error = YearProcessingError(year, [*prior_failures, cleanup_failure])
+            failures = [*prior_failures, cleanup_failure]
+            try:
+                output_path.unlink()
+                logger.info("CLEANUP_REMOVED_OUTPUT year=%s path=%s", year, output_path)
+            except FileNotFoundError:
+                pass
+            except OSError as output_exc:
+                logger.error(
+                    "OUTPUT_REMOVAL_FAILED year=%s path=%s error=%s",
+                    year,
+                    output_path,
+                    output_exc,
+                )
+                failures.append(f"OUTPUT_REMOVAL_FAILED path={output_path}: {output_exc}")
+            run_error = YearProcessingError(year, failures)
 
     if run_error is not None:
         raise run_error
