@@ -289,6 +289,8 @@ for seed in RANDOM_STATES:
         dataset=cleaned_dataset,
         target_level=TARGET_LEVEL,
         target_taxon=target_taxon,
+        train_fold_count=TRAIN_FOLD_COUNT,
+        train_group_col=TRAIN_GROUP_COL,
         random_state=seed,
     )
     train_data = dataset_bundle["train"]
@@ -371,7 +373,7 @@ CSV 采用 wide format，每个 taxon 一行。metadata 列为 `taxon`、`n_succ
 - `true_taxon`/`confusion_table_path` 成对、类型和严格索引校验。
 - prediction CSV 列、标签、概率、TP/FP/FN/TN 和 threshold 语义。
 - PR 曲线和 threshold 点、指标、固定返回键及日志。
-- `B -> A` 的计数与比率、六列契约、降序与稳定排序、零混淆行。
+- `B -> A` 的计数与比率、六列契约、按比率降序、比率相同时按混淆数降序，以及零混淆行。
 - 目标 taxon 排除、缺失真实 taxon 分组和仅目标 taxon 时的零行固定表头。
 - taxonomy 不传给 predictor，并且省略可选参数时不生成混淆表且返回路径为 `None`。
 
@@ -380,7 +382,7 @@ CSV 采用 wide format，每个 taxon 一行。metadata 列为 `taxon`、`n_succ
 - 主流程训练、完整 validation threshold 校准、所有 split 评估、默认输出命名和清理顺序。
 - train/validation 不接收 taxon 混淆参数；每个非空测试 split 都按原始索引与
   `TARGET_LEVEL` 恢复 taxonomy，并生成 `<split_name>_confusion.csv`。
-- 空测试 split 被跳过，空 train/validation 的既有失败行为不变。
+- 空测试 split 被跳过；空 validation 不被跳过，并保留由 evaluator 触发 seed 失败的行为。
 - 多 test split、species/genus 两种 target level、repeated seed、失败继续和指标汇总。
 - evaluator 调用中不包含已移除的旧图片参数。
 
