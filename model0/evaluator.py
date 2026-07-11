@@ -284,7 +284,9 @@ class Evaluator:
             confusion_data = pd.DataFrame(columns=columns)
         else:
             confusion_data = (
-                rows.groupby("actual_taxon", dropna=False, sort=False)["is_confused"]
+                rows.groupby("actual_taxon", dropna=False, sort=False, observed=True)[
+                    "is_confused"
+                ]
                 .agg(evaluated_count="size", confused_count="sum")
                 .reset_index()
             )

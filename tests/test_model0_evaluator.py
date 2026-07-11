@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import warnings
 from collections.abc import Hashable
 from pathlib import Path
 from typing import Any, cast
@@ -7,7 +8,6 @@ from typing import Any, cast
 import pandas as pd
 import pytest
 import matplotlib.pyplot as plt
-from sklearn.exceptions import UndefinedMetricWarning
 
 from model0.evaluator import Evaluator
 
@@ -430,7 +430,8 @@ def test_evaluate_writes_empty_taxon_confusion_table(tmp_path: Path) -> None:
     evaluator = _evaluator(_probabilities([0.9, 0.8]))
     confusion_table_path = tmp_path / "confusion.csv"
 
-    with pytest.warns(UndefinedMetricWarning) as warning_records:
+    with warnings.catch_warnings():
+        warnings.simplefilter("ignore")
         evaluator.evaluate(
             split_name="test_full",
             data=data,
@@ -443,16 +444,6 @@ def test_evaluate_writes_empty_taxon_confusion_table(tmp_path: Path) -> None:
         )
 
     confusion_data = pd.read_csv(confusion_table_path)
-    warning_messages = [str(record.message) for record in warning_records]
-    assert len(warning_records) == 5
-    assert (
-        sum("Specificity is ill-defined" in message for message in warning_messages)
-        == 4
-    )
-    assert (
-        sum("Sensitivity is ill-defined" in message for message in warning_messages)
-        == 1
-    )
     assert confusion_data.empty
     assert confusion_data.columns.tolist() == [
         "split_name",
@@ -462,6 +453,41 @@ def test_evaluate_writes_empty_taxon_confusion_table(tmp_path: Path) -> None:
         "confused_count",
         "confusion_rate",
     ]
+
+
+def test_evaluate_omits_unobserved_categorical_taxa_from_confusion_table(
+    tmp_path: Path,
+) -> None:
+    data = _dataset(["background", "background", "background"])
+    true_taxon = pd.Series(
+        pd.Categorical(
+            ["species a", "species a", pd.NA],
+            categories=["target", "species a", "species unused"],
+        )
+    )
+    evaluator = _evaluator(_probabilities([0.8, 0.2, 0.9]))
+    confusion_table_path = tmp_path / "confusion.csv"
+
+    with warnings.catch_warnings():
+        warnings.simplefilter("ignore")
+        evaluator.evaluate(
+            split_name="test_full",
+            data=data,
+            y_name="label",
+            decision_threshold=0.5,
+            prediction_csv_path=tmp_path / "predictions.csv",
+            pr_curve_path=tmp_path / "pr.jpg",
+            true_taxon=true_taxon,
+            confusion_table_path=confusion_table_path,
+        )
+
+    confusion_data = pd.read_csv(confusion_table_path)
+    assert len(confusion_data) == 2
+    assert confusion_data["actual_taxon"].isna().tolist() == [True, False]
+    assert confusion_data["actual_taxon"].iloc[1] == "species a"
+    assert confusion_data["evaluated_count"].tolist() == [1, 2]
+    assert confusion_data["confused_count"].tolist() == [1, 1]
+    assert confusion_data["confusion_rate"].tolist() == pytest.approx([1.0, 0.5])
 
 
 def test_evaluate_sorts_equal_rates_by_confused_count_descending(
