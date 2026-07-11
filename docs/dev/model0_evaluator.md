@@ -339,8 +339,8 @@ for seed in RANDOM_STATES:
 
 `tests/test_model0_evaluator.py` 覆盖：
 
-- `Evaluator` 构造参数校验。
-- `evaluate()` 输入校验。
+- predictor callable 契约以及正类、背景类标签的 hashable 校验。
+- `split_name`、`y_name`、DataFrame 类型、空数据、标签列和三个输出 Path 的输入校验。
 - `decision_threshold` 必须是严格 `float` 且位于 `[0.0, 1.0]`。
 - prediction CSV 列和预测标签。
 - TP、FP、FN、TN 布尔列。

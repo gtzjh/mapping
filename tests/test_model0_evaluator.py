@@ -54,6 +54,18 @@ def _evaluator(
     )
 
 
+def _evaluate_kwargs() -> dict[str, Any]:
+    return {
+        "split_name": "Test",
+        "data": _dataset(["target"]),
+        "y_name": "label",
+        "decision_threshold": 0.5,
+        "prediction_csv_path": Path("predictions.csv"),
+        "pr_curve_path": Path("pr.jpg"),
+        "confusion_matrix_path": Path("matrix.jpg"),
+    }
+
+
 def test_evaluator_accepts_predictor_with_predict_proba() -> None:
     evaluator = _evaluator(_probabilities([0.8, 0.2]))
 
@@ -71,6 +83,70 @@ def test_evaluator_rejects_unhashable_positive_class() -> None:
             predictor=FakePredictor(_probabilities([0.8])),
             positive_class=["target"],
         )
+
+
+def test_evaluator_rejects_unhashable_background_label() -> None:
+    with pytest.raises(TypeError, match="background_label must be hashable"):
+        Evaluator(
+            predictor=FakePredictor(_probabilities([0.8])),
+            positive_class="target",
+            background_label=["background"],
+        )
+
+
+@pytest.mark.parametrize(
+    ("argument_name", "invalid_value", "exception_type", "message"),
+    [
+        ("split_name", 1, TypeError, "split_name must be a string"),
+        (
+            "split_name",
+            " \t",
+            ValueError,
+            "split_name must contain non-whitespace characters",
+        ),
+        ("y_name", 1, TypeError, "y_name must be a string"),
+        (
+            "y_name",
+            " \t",
+            ValueError,
+            "y_name must contain non-whitespace characters",
+        ),
+    ],
+)
+def test_evaluate_rejects_invalid_names(
+    argument_name: str,
+    invalid_value: object,
+    exception_type: type[Exception],
+    message: str,
+) -> None:
+    evaluator = _evaluator(_probabilities([0.8]))
+    evaluate_kwargs = _evaluate_kwargs()
+    evaluate_kwargs[argument_name] = invalid_value
+
+    with pytest.raises(exception_type, match=message):
+        evaluator.evaluate(**evaluate_kwargs)
+
+
+def test_evaluate_rejects_non_dataframe_data() -> None:
+    evaluator = _evaluator(_probabilities([0.8]))
+    evaluate_kwargs = _evaluate_kwargs()
+    evaluate_kwargs["data"] = {"label": ["target"]}
+
+    with pytest.raises(TypeError, match="data must be a pandas DataFrame"):
+        evaluator.evaluate(**evaluate_kwargs)
+
+
+@pytest.mark.parametrize(
+    "argument_name",
+    ["prediction_csv_path", "pr_curve_path", "confusion_matrix_path"],
+)
+def test_evaluate_rejects_non_path_outputs(argument_name: str) -> None:
+    evaluator = _evaluator(_probabilities([0.8]))
+    evaluate_kwargs = _evaluate_kwargs()
+    evaluate_kwargs[argument_name] = "output.file"
+
+    with pytest.raises(TypeError, match=rf"{argument_name} must be a pathlib\.Path"):
+        evaluator.evaluate(**evaluate_kwargs)
 
 
 def test_evaluate_rejects_empty_data() -> None:
