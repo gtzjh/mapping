@@ -256,17 +256,25 @@ def pipeline() -> None:
                             )
                             continue
 
-                        result = evaluator.evaluate(
-                            split_name=split_name,
-                            data=split_data,
-                            y_name=Y_NAME,
-                            decision_threshold=decision_threshold,
-                            prediction_csv_path=results_dir
+                        evaluation_kwargs: dict[str, object] = {
+                            "split_name": split_name,
+                            "data": split_data,
+                            "y_name": Y_NAME,
+                            "decision_threshold": decision_threshold,
+                            "prediction_csv_path": results_dir
                             / f"{split_name}_predictions.csv",
-                            pr_curve_path=results_dir / f"{split_name}_pr_curve.jpg",
-                            confusion_matrix_path=results_dir
-                            / f"{split_name}_confusion_matrix.jpg",
-                        )
+                            "pr_curve_path": results_dir / f"{split_name}_pr_curve.jpg",
+                        }
+                        if split_name not in {"train", "val"}:
+                            evaluation_kwargs.update(
+                                true_taxon=cleaned_dataset.loc[
+                                    split_data.index, TARGET_LEVEL
+                                ],
+                                confusion_table_path=results_dir
+                                / f"{split_name}_confusion.csv",
+                            )
+
+                        result = evaluator.evaluate(**evaluation_kwargs)
                         current_seed_metrics.append(
                             {
                                 "seed": seed,

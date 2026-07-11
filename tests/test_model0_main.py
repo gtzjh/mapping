@@ -31,17 +31,24 @@ def _target_taxa_for_level(
 def _load_main_module(monkeypatch: pytest.MonkeyPatch) -> types.ModuleType:
     """Load main.py with fake top-level dependencies."""
     train_data = pd.DataFrame(
-        {"feature": [1], "_spatial_fold": [0], "label": ["Target species"]}
+        {"feature": [1], "_spatial_fold": [0], "label": ["Target species"]},
+        index=[10],
     )
-    val_data = pd.DataFrame({"feature": [2], "label": ["Target species"]})
-    test_data = pd.DataFrame({"feature": [3], "label": ["background"]})
+    val_data = pd.DataFrame({"feature": [2], "label": ["Target species"]}, index=[20])
+    test_data = pd.DataFrame({"feature": [3], "label": ["background"]}, index=[30])
     events: list[tuple[str, object]] = []
     load_calls: list[dict[str, Any]] = []
     clean_calls: list[dict[str, Any]] = []
     run_calls: list[dict[str, Any]] = []
     evaluator_instances: list[Any] = []
     predictors: list[Any] = []
-    cleaned_dataset = pd.DataFrame({"cleaned": [1]})
+    cleaned_dataset = pd.DataFrame(
+        {
+            "cleaned": [1, 1, 1],
+            "species": ["Target species", "Target species", "Other species"],
+        },
+        index=[10, 20, 30],
+    )
 
     class FakePredictor:
         def __init__(self, seed: int) -> None:
@@ -104,7 +111,7 @@ def _load_main_module(monkeypatch: pytest.MonkeyPatch) -> types.ModuleType:
                 "pr_baseline": 1.0,
                 "prediction_csv_path": kwargs["prediction_csv_path"],
                 "pr_curve_path": kwargs["pr_curve_path"],
-                "confusion_matrix_path": kwargs["confusion_matrix_path"],
+                "confusion_table_path": kwargs.get("confusion_table_path"),
             }
 
     def fake_run_autogluon(**kwargs: Any) -> object:
@@ -252,28 +259,33 @@ def test_pipeline_trains_calibrates_threshold_evaluates_three_splits_and_cleans_
         results_dir / "val_pr_curve.jpg",
         results_dir / "test_full_pr_curve.jpg",
     ]
-    assert [call["confusion_matrix_path"].resolve() for call in split_calls] == [
-        results_dir / "train_confusion_matrix.jpg",
-        results_dir / "val_confusion_matrix.jpg",
-        results_dir / "test_full_confusion_matrix.jpg",
-    ]
+    train_call, val_call, test_call = split_calls
+    assert "true_taxon" not in train_call
+    assert "confusion_table_path" not in train_call
+    assert "true_taxon" not in val_call
+    assert "confusion_table_path" not in val_call
+    assert test_call["true_taxon"].equals(
+        cleaned_dataset.loc[test_data.index, main_module.TARGET_LEVEL]
+    )
+    assert test_call["confusion_table_path"].resolve() == (
+        results_dir / "test_full_confusion.csv"
+    )
+    assert all("confusion_matrix_path" not in call for call in split_calls)
     assert all(
         call["decision_threshold"] == pytest.approx(0.462) for call in split_calls
     )
     assert all("threshold_result" not in call for call in split_calls)
-    assert all(
-        set(call)
-        == {
-            "split_name",
-            "data",
-            "y_name",
-            "decision_threshold",
-            "prediction_csv_path",
-            "pr_curve_path",
-            "confusion_matrix_path",
-        }
-        for call in split_calls
-    )
+    common_keys = {
+        "split_name",
+        "data",
+        "y_name",
+        "decision_threshold",
+        "prediction_csv_path",
+        "pr_curve_path",
+    }
+    assert set(train_call) == common_keys
+    assert set(val_call) == common_keys
+    assert set(test_call) == common_keys | {"true_taxon", "confusion_table_path"}
 
     assert ("calibrate_decision_threshold", 42) in events
     assert events[-2:] == [
