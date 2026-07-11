@@ -16,9 +16,7 @@ import matplotlib.pyplot as plt
 import pandas as pd
 from imblearn.metrics import classification_report_imbalanced
 from sklearn.metrics import (
-    ConfusionMatrixDisplay,
     average_precision_score,
-    confusion_matrix,
     f1_score,
     precision_recall_curve,
     precision_score,
@@ -77,9 +75,10 @@ class Evaluator:
         decision_threshold: float,
         prediction_csv_path: Path,
         pr_curve_path: Path,
-        confusion_matrix_path: Path,
+        true_taxon: pd.Series | None = None,
+        confusion_table_path: Path | None = None,
     ) -> dict[str, Any]:
-        """Evaluate one split and save prediction CSV, PR curve, and matrix.
+        """Evaluate one split and optionally save a taxon confusion table.
 
         Args:
             split_name: Non-empty name used in logs and plot titles.
@@ -90,7 +89,8 @@ class Evaluator:
                 ``positive_probability > decision_threshold``.
             prediction_csv_path: Output path for per-sample predictions.
             pr_curve_path: Output path for the positive-class PR curve image.
-            confusion_matrix_path: Output path for the confusion matrix image.
+            true_taxon: Optional real taxon labels, indexed exactly like ``data``.
+            confusion_table_path: Optional output path for taxon confusion data.
 
         Returns:
             A dictionary with sample counts, metrics, and output paths.
@@ -117,14 +117,25 @@ class Evaluator:
         for name, path in (
             ("prediction_csv_path", prediction_csv_path),
             ("pr_curve_path", pr_curve_path),
-            ("confusion_matrix_path", confusion_matrix_path),
         ):
             if not isinstance(path, Path):
                 raise TypeError(f"{name} must be a pathlib.Path.")
+        if (true_taxon is None) != (confusion_table_path is None):
+            raise ValueError(
+                "true_taxon and confusion_table_path must be provided together."
+            )
+        if true_taxon is not None and not isinstance(true_taxon, pd.Series):
+            raise TypeError("true_taxon must be a pandas Series.")
+        if confusion_table_path is not None and not isinstance(
+            confusion_table_path, Path
+        ):
+            raise TypeError("confusion_table_path must be a pathlib.Path.")
         if data.empty:
             raise ValueError("data must not be empty.")
         if y_name not in data.columns:
             raise ValueError(f"data is missing label column: {y_name}")
+        if true_taxon is not None and not true_taxon.index.equals(data.index):
+            raise ValueError("true_taxon index must exactly match data.index.")
 
         probability_data = self._predict_proba(data)
         positive_scores = self._positive_scores(probability_data)
@@ -182,34 +193,33 @@ class Evaluator:
             zero_division=0,
         )
 
+        confusion_table_log = ""
+        if true_taxon is not None and confusion_table_path is not None:
+            self._save_taxon_confusion_table(
+                split_name=split_name,
+                true_taxon=true_taxon,
+                y_pred_binary=y_pred_binary,
+                output_path=confusion_table_path,
+            )
+            confusion_table_log = (
+                f"\nSaved taxon confusion table to {confusion_table_path}"
+            )
+
         # Log aggregate metrics only; per-sample outputs stay in the CSV.
         logger.info(
-            "=== %s Evaluation ===\n"
-            "Decision threshold: %.6f\n"
-            "Samples: %d\n"
-            "Positive samples: %d\n"
-            "Average precision: %.6f\n"
-            "PR baseline: %.6f\n"
-            "Precision: %.6f\n"
-            "Recall: %.6f\n"
-            "F1: %.6f\n\n"
-            "%s\n"
-            "Saved predictions to %s\n"
-            "Saved PR curve to %s\n"
-            "Saved confusion matrix to %s",
-            split_name,
-            decision_threshold,
-            len(data),
-            int(y_true_binary.sum()),
-            average_precision,
-            pr_baseline,
-            precision,
-            recall,
-            f1,
-            report,
-            prediction_csv_path,
-            pr_curve_path,
-            confusion_matrix_path,
+            f"=== {split_name} Evaluation ===\n"
+            f"Decision threshold: {decision_threshold:.6f}\n"
+            f"Samples: {len(data)}\n"
+            f"Positive samples: {int(y_true_binary.sum())}\n"
+            f"Average precision: {average_precision:.6f}\n"
+            f"PR baseline: {pr_baseline:.6f}\n"
+            f"Precision: {precision:.6f}\n"
+            f"Recall: {recall:.6f}\n"
+            f"F1: {f1:.6f}\n\n"
+            f"{report}\n"
+            f"Saved predictions to {prediction_csv_path}\n"
+            f"Saved PR curve to {pr_curve_path}"
+            f"{confusion_table_log}"
         )
 
         self._save_positive_pr_curve(
@@ -217,12 +227,6 @@ class Evaluator:
             positive_scores=positive_scores,
             decision_threshold=decision_threshold,
             output_path=pr_curve_path,
-            split_name=split_name,
-        )
-        self._save_confusion_matrix(
-            y_true_binary=y_true_binary,
-            y_pred_binary=y_pred_binary,
-            output_path=confusion_matrix_path,
             split_name=split_name,
         )
         return {
@@ -236,7 +240,7 @@ class Evaluator:
             "pr_baseline": pr_baseline,
             "prediction_csv_path": prediction_csv_path,
             "pr_curve_path": pr_curve_path,
-            "confusion_matrix_path": confusion_matrix_path,
+            "confusion_table_path": confusion_table_path,
         }
 
     def _predict_proba(self, data: pd.DataFrame) -> pd.DataFrame:
@@ -251,6 +255,51 @@ class Evaluator:
         if self.positive_class not in probability_data.columns:
             raise ValueError(f"probability column {self.positive_class!r} is missing.")
         return probability_data[self.positive_class]
+
+    def _save_taxon_confusion_table(
+        self,
+        *,
+        split_name: str,
+        true_taxon: pd.Series,
+        y_pred_binary: pd.Series,
+        output_path: Path,
+    ) -> None:
+        """Save positive-class confusion rates grouped by real non-target taxon."""
+        columns = [
+            "split_name",
+            "actual_taxon",
+            "predicted_taxon",
+            "evaluated_count",
+            "confused_count",
+            "confusion_rate",
+        ]
+        non_target = true_taxon.ne(self.positive_class) | true_taxon.isna()
+        rows = pd.DataFrame(
+            {
+                "actual_taxon": true_taxon[non_target],
+                "is_confused": y_pred_binary[non_target],
+            }
+        )
+        if rows.empty:
+            confusion_data = pd.DataFrame(columns=columns)
+        else:
+            confusion_data = (
+                rows.groupby("actual_taxon", dropna=False, sort=False)["is_confused"]
+                .agg(evaluated_count="size", confused_count="sum")
+                .reset_index()
+            )
+            confusion_data.insert(0, "split_name", split_name)
+            confusion_data.insert(2, "predicted_taxon", self.positive_class)
+            confusion_data["confusion_rate"] = (
+                confusion_data["confused_count"] / confusion_data["evaluated_count"]
+            )
+            confusion_data = confusion_data[columns].sort_values(
+                ["confusion_rate", "confused_count"],
+                ascending=False,
+                kind="stable",
+            )
+        output_path.parent.mkdir(parents=True, exist_ok=True)
+        confusion_data.to_csv(output_path, index=False)
 
     def _save_positive_pr_curve(
         self,
@@ -308,28 +357,6 @@ class Evaluator:
         axis.set_aspect("equal", adjustable="box")
         axis.grid(True, alpha=0.3)
         axis.legend(loc="best")
-        figure.tight_layout()
-        figure.savefig(output_path, dpi=300, bbox_inches="tight")
-        plt.close(figure)
-
-    def _save_confusion_matrix(
-        self,
-        *,
-        y_true_binary: pd.Series,
-        y_pred_binary: pd.Series,
-        output_path: Path,
-        split_name: str,
-    ) -> None:
-        """Save a binary confusion matrix for background and positive labels."""
-        output_path.parent.mkdir(parents=True, exist_ok=True)
-        matrix = confusion_matrix(y_true_binary, y_pred_binary, labels=[False, True])
-        display = ConfusionMatrixDisplay(
-            confusion_matrix=matrix,
-            display_labels=[str(self.background_label), str(self.positive_class)],
-        )
-        figure, axis = plt.subplots(figsize=(6, 6))
-        display.plot(ax=axis, colorbar=False)
-        axis.set_title(f"{split_name} Confusion Matrix")
         figure.tight_layout()
         figure.savefig(output_path, dpi=300, bbox_inches="tight")
         plt.close(figure)

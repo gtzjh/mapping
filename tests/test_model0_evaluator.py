@@ -15,6 +15,7 @@ class FakePredictor:
     def __init__(self, probability_data: pd.DataFrame) -> None:
         self.probability_data = probability_data
         self.call_count = 0
+        self.last_data: pd.DataFrame | None = None
 
     def predict_proba(
         self,
@@ -23,6 +24,7 @@ class FakePredictor:
         as_multiclass: bool,
     ) -> pd.DataFrame:
         self.call_count += 1
+        self.last_data = data
         assert as_multiclass is True
         return self.probability_data.loc[data.index]
 
@@ -62,7 +64,6 @@ def _evaluate_kwargs() -> dict[str, Any]:
         "decision_threshold": 0.5,
         "prediction_csv_path": Path("predictions.csv"),
         "pr_curve_path": Path("pr.jpg"),
-        "confusion_matrix_path": Path("matrix.jpg"),
     }
 
 
@@ -137,8 +138,61 @@ def test_evaluate_rejects_non_dataframe_data() -> None:
 
 
 @pytest.mark.parametrize(
+    ("extra_kwargs", "exception_type", "message"),
+    [
+        ({"true_taxon": pd.Series(["other"])}, ValueError, "must be provided together"),
+        (
+            {"confusion_table_path": Path("confusion.csv")},
+            ValueError,
+            "must be provided together",
+        ),
+        (
+            {"true_taxon": ["other"], "confusion_table_path": Path("confusion.csv")},
+            TypeError,
+            "true_taxon must be a pandas Series",
+        ),
+        (
+            {
+                "true_taxon": pd.Series(["other"]),
+                "confusion_table_path": "confusion.csv",
+            },
+            TypeError,
+            "confusion_table_path must be a pathlib.Path",
+        ),
+    ],
+)
+def test_evaluate_validates_confusion_table_arguments(
+    extra_kwargs: dict[str, object],
+    exception_type: type[Exception],
+    message: str,
+) -> None:
+    evaluator = _evaluator(_probabilities([0.8]))
+
+    with pytest.raises(exception_type, match=message):
+        evaluator.evaluate(**_evaluate_kwargs(), **extra_kwargs)
+
+
+def test_evaluate_rejects_misaligned_true_taxon_index() -> None:
+    data = _dataset(["background", "background"])
+    true_taxon = pd.Series(["species a", "species b"], index=[1, 0])
+    evaluator = _evaluator(_probabilities([0.8, 0.2]))
+
+    with pytest.raises(ValueError, match="index must exactly match data.index"):
+        evaluator.evaluate(
+            split_name="test_full",
+            data=data,
+            y_name="label",
+            decision_threshold=0.5,
+            prediction_csv_path=Path("predictions.csv"),
+            pr_curve_path=Path("pr.jpg"),
+            true_taxon=true_taxon,
+            confusion_table_path=Path("confusion.csv"),
+        )
+
+
+@pytest.mark.parametrize(
     "argument_name",
-    ["prediction_csv_path", "pr_curve_path", "confusion_matrix_path"],
+    ["prediction_csv_path", "pr_curve_path"],
 )
 def test_evaluate_rejects_non_path_outputs(argument_name: str) -> None:
     evaluator = _evaluator(_probabilities([0.8]))
@@ -160,7 +214,6 @@ def test_evaluate_rejects_empty_data() -> None:
             decision_threshold=0.5,
             prediction_csv_path=Path("predictions.csv"),
             pr_curve_path=Path("pr.jpg"),
-            confusion_matrix_path=Path("matrix.jpg"),
         )
 
 
@@ -175,7 +228,6 @@ def test_evaluate_rejects_missing_label_column() -> None:
             decision_threshold=0.5,
             prediction_csv_path=Path("predictions.csv"),
             pr_curve_path=Path("pr.jpg"),
-            confusion_matrix_path=Path("matrix.jpg"),
         )
 
 
@@ -190,7 +242,6 @@ def test_evaluate_rejects_integer_decision_threshold() -> None:
             decision_threshold=cast(Any, 1),
             prediction_csv_path=Path("predictions.csv"),
             pr_curve_path=Path("pr.jpg"),
-            confusion_matrix_path=Path("matrix.jpg"),
         )
 
 
@@ -205,7 +256,6 @@ def test_evaluate_rejects_out_of_range_decision_threshold() -> None:
             decision_threshold=1.1,
             prediction_csv_path=Path("predictions.csv"),
             pr_curve_path=Path("pr.jpg"),
-            confusion_matrix_path=Path("matrix.jpg"),
         )
 
 
@@ -221,7 +271,6 @@ def test_evaluate_saves_prediction_csv(tmp_path: Path) -> None:
         decision_threshold=0.5,
         prediction_csv_path=prediction_csv_path,
         pr_curve_path=tmp_path / "pr.jpg",
-        confusion_matrix_path=tmp_path / "matrix.jpg",
     )
 
     prediction_data = pd.read_csv(prediction_csv_path)
@@ -251,7 +300,6 @@ def test_evaluate_uses_autogluon_decision_threshold_semantics(
         decision_threshold=0.5,
         prediction_csv_path=tmp_path / "predictions.csv",
         pr_curve_path=tmp_path / "pr.jpg",
-        confusion_matrix_path=tmp_path / "matrix.jpg",
     )
 
     prediction_data = pd.read_csv(tmp_path / "predictions.csv")
@@ -273,7 +321,6 @@ def test_evaluate_marks_binary_outcomes(tmp_path: Path) -> None:
         decision_threshold=0.5,
         prediction_csv_path=tmp_path / "predictions.csv",
         pr_curve_path=tmp_path / "pr.jpg",
-        confusion_matrix_path=tmp_path / "matrix.jpg",
     )
 
     prediction_data = pd.read_csv(tmp_path / "predictions.csv")
@@ -296,7 +343,6 @@ def test_evaluate_writes_positive_and_background_probabilities(
         decision_threshold=0.5,
         prediction_csv_path=tmp_path / "predictions.csv",
         pr_curve_path=tmp_path / "pr.jpg",
-        confusion_matrix_path=tmp_path / "matrix.jpg",
     )
 
     prediction_data = pd.read_csv(tmp_path / "predictions.csv")
@@ -317,14 +363,13 @@ def test_evaluate_allows_missing_background_probability_column(
         decision_threshold=0.5,
         prediction_csv_path=tmp_path / "predictions.csv",
         pr_curve_path=tmp_path / "pr.jpg",
-        confusion_matrix_path=tmp_path / "matrix.jpg",
     )
 
     prediction_data = pd.read_csv(tmp_path / "predictions.csv")
     assert prediction_data["background_probability"].isna().all()
 
 
-def test_evaluate_saves_pr_curve_and_confusion_matrix(tmp_path: Path) -> None:
+def test_evaluate_saves_pr_curve(tmp_path: Path) -> None:
     data = _dataset(["target", "background"])
     evaluator = _evaluator(_probabilities([0.8, 0.2]))
 
@@ -335,11 +380,76 @@ def test_evaluate_saves_pr_curve_and_confusion_matrix(tmp_path: Path) -> None:
         decision_threshold=0.5,
         prediction_csv_path=tmp_path / "predictions.csv",
         pr_curve_path=tmp_path / "nested" / "pr.jpg",
-        confusion_matrix_path=tmp_path / "nested" / "matrix.jpg",
     )
 
     assert (tmp_path / "nested" / "pr.jpg").is_file()
-    assert (tmp_path / "nested" / "matrix.jpg").is_file()
+
+
+def test_evaluate_writes_ranked_taxon_confusion_table(tmp_path: Path) -> None:
+    data = _dataset(["target", "background", "background", "background", "background"])
+    true_taxon = pd.Series(
+        ["target", "species a", "species a", "species a", "species b"]
+    )
+    predictor = FakePredictor(_probabilities([0.9, 0.8, 0.7, 0.2, 0.1]))
+    evaluator = Evaluator(predictor=predictor, positive_class="target")
+    confusion_table_path = tmp_path / "nested" / "confusion.csv"
+
+    result = evaluator.evaluate(
+        split_name="test_full",
+        data=data,
+        y_name="label",
+        decision_threshold=0.5,
+        prediction_csv_path=tmp_path / "predictions.csv",
+        pr_curve_path=tmp_path / "pr.jpg",
+        true_taxon=true_taxon,
+        confusion_table_path=confusion_table_path,
+    )
+
+    confusion_data = pd.read_csv(confusion_table_path)
+    assert confusion_data.columns.tolist() == [
+        "split_name",
+        "actual_taxon",
+        "predicted_taxon",
+        "evaluated_count",
+        "confused_count",
+        "confusion_rate",
+    ]
+    assert confusion_data["split_name"].tolist() == ["test_full", "test_full"]
+    assert confusion_data["actual_taxon"].tolist() == ["species a", "species b"]
+    assert confusion_data["predicted_taxon"].tolist() == ["target", "target"]
+    assert confusion_data["evaluated_count"].tolist() == [3, 1]
+    assert confusion_data["confused_count"].tolist() == [2, 0]
+    assert confusion_data["confusion_rate"].tolist() == pytest.approx([2 / 3, 0.0])
+    assert result["confusion_table_path"] == confusion_table_path
+    assert predictor.last_data is data
+
+
+def test_evaluate_writes_empty_taxon_confusion_table(tmp_path: Path) -> None:
+    data = _dataset(["target", "target"])
+    evaluator = _evaluator(_probabilities([0.9, 0.8]))
+    confusion_table_path = tmp_path / "confusion.csv"
+
+    evaluator.evaluate(
+        split_name="test_full",
+        data=data,
+        y_name="label",
+        decision_threshold=0.5,
+        prediction_csv_path=tmp_path / "predictions.csv",
+        pr_curve_path=tmp_path / "pr.jpg",
+        true_taxon=pd.Series(["target", "target"]),
+        confusion_table_path=confusion_table_path,
+    )
+
+    confusion_data = pd.read_csv(confusion_table_path)
+    assert confusion_data.empty
+    assert confusion_data.columns.tolist() == [
+        "split_name",
+        "actual_taxon",
+        "predicted_taxon",
+        "evaluated_count",
+        "confused_count",
+        "confusion_rate",
+    ]
 
 
 def test_pr_curve_marker_uses_actual_selected_threshold_predictions(
@@ -374,7 +484,6 @@ def test_pr_curve_marker_uses_actual_selected_threshold_predictions(
         decision_threshold=0.84,
         prediction_csv_path=tmp_path / "predictions.csv",
         pr_curve_path=tmp_path / "pr.jpg",
-        confusion_matrix_path=tmp_path / "matrix.jpg",
     )
 
     assert scatter_coordinates == [([0.5], [1.0])]
@@ -391,7 +500,6 @@ def test_evaluate_returns_result_paths_and_metrics(tmp_path: Path) -> None:
         decision_threshold=0.75,
         prediction_csv_path=tmp_path / "predictions.csv",
         pr_curve_path=tmp_path / "pr.jpg",
-        confusion_matrix_path=tmp_path / "matrix.jpg",
     )
 
     assert set(result) == {
@@ -405,7 +513,7 @@ def test_evaluate_returns_result_paths_and_metrics(tmp_path: Path) -> None:
         "pr_baseline",
         "prediction_csv_path",
         "pr_curve_path",
-        "confusion_matrix_path",
+        "confusion_table_path",
     }
     assert result["split_name"] == "Test"
     assert result["sample_count"] == 3
@@ -417,7 +525,7 @@ def test_evaluate_returns_result_paths_and_metrics(tmp_path: Path) -> None:
     assert result["pr_baseline"] == pytest.approx(2 / 3)
     assert result["prediction_csv_path"] == tmp_path / "predictions.csv"
     assert result["pr_curve_path"] == tmp_path / "pr.jpg"
-    assert result["confusion_matrix_path"] == tmp_path / "matrix.jpg"
+    assert result["confusion_table_path"] is None
 
 
 def test_evaluate_logs_imbalanced_report_and_metrics(
@@ -435,7 +543,6 @@ def test_evaluate_logs_imbalanced_report_and_metrics(
             decision_threshold=0.5,
             prediction_csv_path=tmp_path / "predictions.csv",
             pr_curve_path=tmp_path / "pr.jpg",
-            confusion_matrix_path=tmp_path / "matrix.jpg",
         )
 
     records = [
@@ -457,4 +564,3 @@ def test_evaluate_logs_imbalanced_report_and_metrics(
     assert "avg / total" in log_text
     assert f"Saved predictions to {tmp_path / 'predictions.csv'}" in log_text
     assert f"Saved PR curve to {tmp_path / 'pr.jpg'}" in log_text
-    assert f"Saved confusion matrix to {tmp_path / 'matrix.jpg'}" in log_text
