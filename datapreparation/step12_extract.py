@@ -319,7 +319,6 @@ def raster_geometry_is_valid(dataset: rasterio.io.DatasetReader) -> bool:
     bounds = dataset.bounds
     bounds_values = (bounds.left, bounds.right, bounds.bottom, bounds.top)
     if not all(np.isfinite(value) for value in bounds_values):
-        logger.warning("Skipping %s: raster bounds contain non-finite values", dataset.name)
         return False
 
     x_min = min(bounds.left, bounds.right)
@@ -327,13 +326,11 @@ def raster_geometry_is_valid(dataset: rasterio.io.DatasetReader) -> bool:
     y_min = min(bounds.bottom, bounds.top)
     y_max = max(bounds.bottom, bounds.top)
     if x_min >= x_max or y_min >= y_max:
-        logger.warning("Skipping %s: raster bounds are invalid: %s", dataset.name, bounds)
         return False
 
     transform = dataset.transform
     determinant = (transform.a * transform.e) - (transform.b * transform.d)
     if not np.isfinite(determinant) or determinant == 0:
-        logger.warning("Skipping %s: raster transform is invalid: %s", dataset.name, transform)
         return False
 
     return True

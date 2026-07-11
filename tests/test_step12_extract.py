@@ -480,6 +480,34 @@ def test_finalize_year_removes_partial_temporary_output_on_write_failure(
     assert not step12.temporary_output_path(output_path).exists()
 
 
+def test_finalize_year_replace_failure_removes_temporary_and_preserves_public_output(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+) -> None:
+    tmp_dir = tmp_path / "_tmp_2024"
+    parts_dir = tmp_dir / "parts"
+    parts_dir.mkdir(parents=True)
+    output_path = tmp_path / "global_2024.parquet"
+    original_output = b"previous published output"
+    output_path.write_bytes(original_output)
+    pd.DataFrame(
+        [build_row("id-1", band_value=7, lulc_value=2)],
+        columns=step12.OUTPUT_COLUMNS,
+    ).to_parquet(parts_dir / "part_000000.parquet")
+
+    monkeypatch.setattr(
+        step12.os,
+        "replace",
+        lambda source, destination: (_ for _ in ()).throw(OSError("replace denied")),
+    )
+
+    with pytest.raises(OSError, match="replace denied"):
+        step12.finalize_year(tmp_dir, parts_dir, 2024, output_path)
+
+    assert output_path.read_bytes() == original_output
+    assert not step12.temporary_output_path(output_path).exists()
+
+
 def test_finalize_year_writes_stable_schema_from_mixed_raw_part_dtypes(
     tmp_path: Path,
 ) -> None:
@@ -896,6 +924,30 @@ def test_write_part_removes_partial_temporary_file_on_failure(
     assert not part_path.exists()
 
 
+def test_write_part_replace_failure_removes_temporary_and_preserves_existing_part(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+) -> None:
+    parts_dir = tmp_path / "parts"
+    parts_dir.mkdir()
+    part_df = pd.DataFrame([build_row("id-1")], columns=step12.OUTPUT_COLUMNS)
+    part_path = parts_dir / "part_000003.parquet"
+    temporary_path = step12.temporary_part_path(part_path)
+    original_part = b"previous part"
+    part_path.write_bytes(original_part)
+    monkeypatch.setattr(
+        step12.os,
+        "replace",
+        lambda source, destination: (_ for _ in ()).throw(OSError("replace denied")),
+    )
+
+    with pytest.raises(OSError, match="replace denied"):
+        step12.write_part(part_df, parts_dir, 3)
+
+    assert part_path.read_bytes() == original_part
+    assert not temporary_path.exists()
+
+
 def test_process_year_writes_parts_finalizes_and_removes_tmp(
     monkeypatch: pytest.MonkeyPatch,
     tmp_path: Path,
@@ -1089,6 +1141,36 @@ def test_process_year_deletes_old_output_then_fails_for_missing_input(
     assert not stale_tmp_dir.exists()
 
 
+def test_process_year_reset_cleanup_failure_stops_before_extraction(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    output_dir = tmp_path / "output"
+    monkeypatch.setattr(step12, "OUTPUT_DIR", output_dir)
+    monkeypatch.setattr(
+        step12,
+        "reset_year_run",
+        lambda year, tmp_dir, output_path: (_ for _ in ()).throw(
+            OSError("reset cleanup denied")
+        ),
+    )
+    monkeypatch.setattr(
+        step12,
+        "extract_raster_points",
+        lambda *args, **kwargs: pytest.fail("extraction must not start"),
+    )
+
+    with capture_step12_logs(caplog), caplog.at_level(logging.ERROR, logger=step12.logger.name):
+        with pytest.raises(step12.YearProcessingError) as error:
+            step12.process_year(2024)
+
+    assert error.value.failures == (
+        "CLEANUP_FAILED stage=reset: reset cleanup denied",
+    )
+    assert "CLEANUP_FAILED year=2024 stage=reset error=reset cleanup denied" in caplog.text
+
+
 def test_process_year_fails_when_only_temporary_tifs_exist(
     monkeypatch: pytest.MonkeyPatch,
     tmp_path: Path,
@@ -1156,6 +1238,72 @@ def test_process_year_continues_rasters_but_does_not_publish_after_failure(
     assert "RASTER_READ_FAILED" in caplog.text
     assert not (output_dir / "global_2024.parquet").exists()
     assert not (output_dir / "_tmp_2024").exists()
+
+
+@pytest.mark.parametrize("failure_kind", ["invalid_geometry", "bounds_transform"])
+def test_process_year_logs_invalid_raster_metadata_only_as_error(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+    caplog: pytest.LogCaptureFixture,
+    failure_kind: str,
+) -> None:
+    input_dir = tmp_path / "sync" / "step4_clean"
+    masked_dir = tmp_path / "masked"
+    output_dir = tmp_path / "output"
+    input_dir.mkdir(parents=True)
+    pd.DataFrame([build_point_row("id-1")], columns=step12.POINT_COLUMNS).to_parquet(
+        input_dir / "global_2024.parquet"
+    )
+    raster_path = masked_dir / "2024" / "a.tif"
+    write_test_raster(raster_path, masked_raster_data())
+    monkeypatch.setattr(step12, "INPUT_DIR", input_dir)
+    monkeypatch.setattr(step12, "MASKED_TIF_DIR", masked_dir)
+    monkeypatch.setattr(step12, "OUTPUT_DIR", output_dir)
+
+    if failure_kind == "invalid_geometry":
+        real_open = rasterio.open
+
+        class InvalidGeometryDataset:
+            def __init__(self, dataset: object) -> None:
+                self._dataset = dataset
+                self.transform = Affine(0.0, 0.0, 0.0, 0.0, 0.0, 0.0)
+
+            def __enter__(self) -> InvalidGeometryDataset:
+                self._dataset.__enter__()
+                return self
+
+            def __exit__(self, exc_type: object, exc: object, traceback: object) -> object:
+                return self._dataset.__exit__(exc_type, exc, traceback)
+
+            def __getattr__(self, name: str) -> object:
+                return getattr(self._dataset, name)
+
+        monkeypatch.setattr(
+            step12.rasterio,
+            "open",
+            lambda *args, **kwargs: InvalidGeometryDataset(real_open(*args, **kwargs)),
+        )
+    else:
+        monkeypatch.setattr(
+            step12,
+            "raster_wgs84_bounds",
+            lambda dataset: (_ for _ in ()).throw(
+                WarpOperationError("simulated bounds failure")
+            ),
+        )
+
+    with capture_step12_logs(caplog), caplog.at_level(
+        logging.WARNING,
+        logger=step12.logger.name,
+    ):
+        with pytest.raises(step12.YearProcessingError) as error:
+            step12.process_year(2024)
+
+    assert any("INVALID_RASTER_METADATA" in failure for failure in error.value.failures)
+    error_messages = [record.getMessage() for record in caplog.records if record.levelno >= logging.ERROR]
+    warning_messages = [record.getMessage() for record in caplog.records if record.levelno == logging.WARNING]
+    assert any("INVALID_RASTER_METADATA" in message for message in error_messages)
+    assert not any(message.startswith("Skipping ") for message in warning_messages)
 
 
 def test_process_year_cleanup_failure_is_a_year_failure(
@@ -1235,6 +1383,59 @@ def test_process_year_cleanup_failure_removes_published_output(
     assert any("CLEANUP_FAILED" in failure for failure in error.value.failures)
     assert "CLEANUP_FAILED" in caplog.text
     assert not (output_dir / "global_2024.parquet").exists()
+
+
+def test_process_year_preserves_failures_when_cleanup_output_retraction_fails(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    input_dir = tmp_path / "sync" / "step4_clean"
+    masked_dir = tmp_path / "masked"
+    output_dir = tmp_path / "output"
+    input_dir.mkdir(parents=True)
+    pd.DataFrame([build_point_row("id-1")], columns=step12.POINT_COLUMNS).to_parquet(
+        input_dir / "global_2024.parquet"
+    )
+    raster_path = masked_dir / "2024" / "a.tif"
+    raster_path.parent.mkdir(parents=True)
+    raster_path.touch()
+    output_path = output_dir / "global_2024.parquet"
+    monkeypatch.setattr(step12, "INPUT_DIR", input_dir)
+    monkeypatch.setattr(step12, "MASKED_TIF_DIR", masked_dir)
+    monkeypatch.setattr(step12, "OUTPUT_DIR", output_dir)
+    monkeypatch.setattr(
+        step12,
+        "extract_raster_points",
+        lambda raster_path, points, *, year: (_ for _ in ()).throw(
+            step12.RasterProcessingError(raster_path, "RASTER_READ_FAILED", "broken")
+        ),
+    )
+    monkeypatch.setattr(
+        step12,
+        "cleanup_year_artifacts",
+        lambda year, tmp_dir, output_path: (_ for _ in ()).throw(OSError("cleanup denied")),
+    )
+    real_unlink = Path.unlink
+
+    def fail_output_retraction(path: Path, *args: object, **kwargs: object) -> None:
+        if path == output_path:
+            raise OSError("retraction denied")
+        real_unlink(path, *args, **kwargs)
+
+    monkeypatch.setattr(Path, "unlink", fail_output_retraction)
+
+    with capture_step12_logs(caplog), caplog.at_level(logging.ERROR, logger=step12.logger.name):
+        with pytest.raises(step12.YearProcessingError) as error:
+            step12.process_year(2024)
+
+    assert [failure.split()[0] for failure in error.value.failures] == [
+        "RASTER_READ_FAILED",
+        "CLEANUP_FAILED",
+        "OUTPUT_REMOVAL_FAILED",
+    ]
+    assert "CLEANUP_FAILED" in caplog.text
+    assert "OUTPUT_REMOVAL_FAILED" in caplog.text
 
 
 def test_main_continues_all_years_and_raises_failed_year_summary(
