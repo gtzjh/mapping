@@ -348,7 +348,7 @@ def test_finalize_year_reads_parts_directory_deduplicates_normalizes_and_removes
     result = step12.finalize_year(tmp_dir, parts_dir, 2024, output_path)
 
     output = pd.read_parquet(output_path)
-    assert result == {"part_rows": 3, "final_rows": 2}
+    assert result == {"status": "success", "part_rows": 3, "final_rows": 2}
     assert output[step12.ID_COLUMN].tolist() == ["duplicate", "present"]
     assert output[step12.LULC_COLUMN].tolist() == [2, 11]
     np.testing.assert_allclose(
@@ -383,23 +383,101 @@ def test_finalize_year_reads_whole_parts_directory_once(
 
     result = step12.finalize_year(tmp_dir, parts_dir, 2024, output_path)
 
-    assert result == {"part_rows": 1, "final_rows": 1}
+    assert result == {"status": "success", "part_rows": 1, "final_rows": 1}
     assert recorded_read_paths.count(parts_dir) == 1
 
 
-def test_finalize_year_writes_empty_output_when_no_parts(tmp_path: Path) -> None:
+def test_finalize_year_returns_no_valid_rows_without_writing_empty_output(
+    tmp_path: Path,
+) -> None:
     tmp_dir = tmp_path / "_tmp_2024"
     parts_dir = tmp_dir / "parts"
     parts_dir.mkdir(parents=True)
-    output_path = tmp_path / "nested" / "global_2024.parquet"
+    output_path = tmp_path / "global_2024.parquet"
 
     result = step12.finalize_year(tmp_dir, parts_dir, 2024, output_path)
 
-    output = pd.read_parquet(output_path)
-    assert result == {"part_rows": 0, "final_rows": 0}
-    assert output.empty
-    assert output.columns.tolist() == list(step12.OUTPUT_COLUMNS)
+    assert result == {"status": "no_valid_rows", "part_rows": 0, "final_rows": 0}
+    assert not output_path.exists()
+    assert not step12.temporary_output_path(output_path).exists()
     assert not tmp_dir.exists()
+
+
+def test_finalize_year_does_not_publish_when_no_embedding_can_be_normalized(
+    tmp_path: Path,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    tmp_dir = tmp_path / "_tmp_2024"
+    parts_dir = tmp_dir / "parts"
+    parts_dir.mkdir(parents=True)
+    output_path = tmp_path / "global_2024.parquet"
+    pd.DataFrame(
+        [build_row("zero", band_value=0, lulc_value=2)],
+        columns=step12.OUTPUT_COLUMNS,
+    ).to_parquet(parts_dir / "part_000000.parquet")
+
+    with capture_step12_logs(caplog), caplog.at_level(
+        logging.WARNING,
+        logger=step12.logger.name,
+    ):
+        result = step12.finalize_year(tmp_dir, parts_dir, 2024, output_path)
+
+    assert result == {"status": "no_valid_rows", "part_rows": 1, "final_rows": 0}
+    assert "NO_NORMALIZABLE_ROWS" in caplog.text
+    assert not output_path.exists()
+    assert not tmp_dir.exists()
+
+
+def test_finalize_year_cleanup_failure_prevents_publication(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+) -> None:
+    tmp_dir = tmp_path / "_tmp_2024"
+    parts_dir = tmp_dir / "parts"
+    parts_dir.mkdir(parents=True)
+    output_path = tmp_path / "global_2024.parquet"
+    pd.DataFrame(
+        [build_row("id-1", band_value=7, lulc_value=2)],
+        columns=step12.OUTPUT_COLUMNS,
+    ).to_parquet(parts_dir / "part_000000.parquet")
+
+    monkeypatch.setattr(
+        step12.shutil,
+        "rmtree",
+        lambda path, *args, **kwargs: (_ for _ in ()).throw(OSError("cleanup denied")),
+    )
+
+    with pytest.raises(OSError, match="cleanup denied"):
+        step12.finalize_year(tmp_dir, parts_dir, 2024, output_path)
+
+    assert not output_path.exists()
+    assert not step12.temporary_output_path(output_path).exists()
+
+
+def test_finalize_year_removes_partial_temporary_output_on_write_failure(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+) -> None:
+    tmp_dir = tmp_path / "_tmp_2024"
+    parts_dir = tmp_dir / "parts"
+    parts_dir.mkdir(parents=True)
+    output_path = tmp_path / "global_2024.parquet"
+    pd.DataFrame(
+        [build_row("id-1", band_value=7, lulc_value=2)],
+        columns=step12.OUTPUT_COLUMNS,
+    ).to_parquet(parts_dir / "part_000000.parquet")
+
+    def fail_to_parquet(self: pd.DataFrame, path: Path, **kwargs: object) -> None:
+        Path(path).write_bytes(b"partial yearly parquet")
+        raise OSError("disk full")
+
+    monkeypatch.setattr(pd.DataFrame, "to_parquet", fail_to_parquet)
+
+    with pytest.raises(OSError, match="disk full"):
+        step12.finalize_year(tmp_dir, parts_dir, 2024, output_path)
+
+    assert not output_path.exists()
+    assert not step12.temporary_output_path(output_path).exists()
 
 
 def test_finalize_year_writes_stable_schema_from_mixed_raw_part_dtypes(
@@ -795,6 +873,29 @@ def test_write_part_writes_to_parts_directory(tmp_path: Path) -> None:
     assert output[step12.ID_COLUMN].tolist() == ["id-1"]
 
 
+def test_write_part_removes_partial_temporary_file_on_failure(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+) -> None:
+    parts_dir = tmp_path / "parts"
+    part_df = pd.DataFrame([build_row("id-1")], columns=step12.OUTPUT_COLUMNS)
+    part_path = parts_dir / "part_000003.parquet"
+    temporary_path = step12.temporary_part_path(part_path)
+
+    def fail_to_parquet(self: pd.DataFrame, path: Path, **kwargs: object) -> None:
+        Path(path).parent.mkdir(parents=True, exist_ok=True)
+        Path(path).write_bytes(b"partial parquet")
+        raise OSError("disk full")
+
+    monkeypatch.setattr(pd.DataFrame, "to_parquet", fail_to_parquet)
+
+    with pytest.raises(OSError, match="disk full"):
+        step12.write_part(part_df, parts_dir, 3)
+
+    assert not temporary_path.exists()
+    assert not part_path.exists()
+
+
 def test_process_year_writes_parts_finalizes_and_removes_tmp(
     monkeypatch: pytest.MonkeyPatch,
     tmp_path: Path,
@@ -911,7 +1012,7 @@ def test_process_year_warns_skips_and_cleans_up_when_part_write_fails(
     assert not (output_dir / "_tmp_2024").exists()
 
 
-def test_process_year_writes_empty_output_when_all_rasters_extract_no_rows(
+def test_process_year_writes_no_output_when_all_rasters_extract_no_rows(
     monkeypatch: pytest.MonkeyPatch,
     tmp_path: Path,
 ) -> None:
@@ -941,7 +1042,6 @@ def test_process_year_writes_empty_output_when_all_rasters_extract_no_rows(
     result = step12.process_year(2024)
 
     output_path = output_dir / "global_2024.parquet"
-    output = pd.read_parquet(output_path)
     assert result == {
         "skipped": False,
         "raster_count": 2,
@@ -949,9 +1049,7 @@ def test_process_year_writes_empty_output_when_all_rasters_extract_no_rows(
         "part_rows": 0,
         "final_rows": 0,
     }
-    assert output_path.is_file()
-    assert output.empty
-    assert output.columns.tolist() == list(step12.OUTPUT_COLUMNS)
+    assert not output_path.exists()
     assert not (output_dir / "_tmp_2024").exists()
 
 

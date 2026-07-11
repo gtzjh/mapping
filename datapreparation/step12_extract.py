@@ -6,7 +6,7 @@
   2. 遍历 LargeImages/masked/<year>/**/*.tif，检查 65 波段、CRS 和有效几何元数据。
   3. 先用栅格 WGS84 bbox 粗筛样点，再投影到栅格 CRS，按像元行列号筛选有效点。
   4. 对有效点只读取一次最小包围 window，抽取 A00-A63 和 LULC，移除 nodata 行后写入 part parquet。
-  5. 合并 parts 目录，按 id 保留首条记录，AEF 反量化并 L2 归一化后写出年度 parquet，并删除临时目录。
+  5. 合并 parts 目录，按 id 保留首条记录，AEF 反量化并 L2 归一化后原子发布有效年度 parquet，并删除临时目录。
 参考文档：
   docs/superpowers/specs/2026-07-08-step12-masked-tif-point-extraction-design.md。
 输入目录与命名：
@@ -20,12 +20,13 @@
 重要说明：
   不使用 dataset.sample()；忽略 masked 目录中的 *.tmp.tif 临时文件；LULC 保留原始整数类别；缺少年样点或 masked TIFF 时跳过且不写最终 parquet。
   单个 TIFF 正常无结果时记录稳定原因码并返回空表；栅格元数据、打开、坐标转换或读取等技术失败抛出带路径和原因码的异常。
-  当前年度流程仍会警告并跳过单个 TIFF 抽取或 part 写入失败，继续处理同一年其他 TIFF。
+  无有效行或可归一化行时删除临时目录且不写空年度 parquet；当前年度流程仍会警告并跳过单个 TIFF 抽取或 part 写入失败，继续处理同一年其他 TIFF。
 """
 
 from __future__ import annotations
 
 import logging
+import os
 from pathlib import Path
 import shutil
 
@@ -219,11 +220,27 @@ def prepare_aef_embeddings(df: pd.DataFrame) -> pd.DataFrame:
     return result.loc[:, OUTPUT_COLUMNS].reset_index(drop=True)
 
 
+def temporary_part_path(part_path: Path) -> Path:
+    """返回不会被 part glob 或 parquet dataset 读取的隐藏临时路径。"""
+    return part_path.with_name(f".{part_path.name}.tmp")
+
+
+def temporary_output_path(output_path: Path) -> Path:
+    """返回年度 parquet 的同目录临时发布路径。"""
+    return output_path.with_suffix(output_path.suffix + ".tmp")
+
+
 def write_part(part_df: pd.DataFrame, parts_dir: Path, part_index: int) -> Path:
-    """将单个栅格抽取结果写入年度 parts 目录。"""
+    """原子写入单个栅格抽取 part。"""
     part_path = parts_dir / f"part_{part_index:06d}.parquet"
+    temporary_path = temporary_part_path(part_path)
     part_path.parent.mkdir(parents=True, exist_ok=True)
-    part_df.loc[:, OUTPUT_COLUMNS].to_parquet(part_path, index=False)
+    temporary_path.unlink(missing_ok=True)
+    try:
+        part_df.loc[:, OUTPUT_COLUMNS].to_parquet(temporary_path, index=False)
+        os.replace(temporary_path, part_path)
+    finally:
+        temporary_path.unlink(missing_ok=True)
     return part_path
 
 
@@ -431,24 +448,35 @@ def extract_raster_points(
     return result.loc[:, OUTPUT_COLUMNS]
 
 
+def validate_year_output(output_path: Path) -> int:
+    """校验年度临时 parquet 的字段顺序和正行数。"""
+    parquet_file = pq.ParquetFile(output_path)
+    if tuple(parquet_file.schema_arrow.names) != OUTPUT_COLUMNS:
+        raise ValueError(
+            f"Unexpected Step12 output columns at {output_path}: "
+            f"{parquet_file.schema_arrow.names}"
+        )
+    row_count = parquet_file.metadata.num_rows
+    if row_count <= 0:
+        raise ValueError(f"Step12 output must contain rows: {output_path}")
+    return row_count
+
+
 def finalize_year(
     tmp_dir: Path,
     parts_dir: Path,
     year: int,
     output_path: Path,
-) -> dict[str, int]:
-    """合并并清理指定年份的 part parquet，写出最终年度结果。"""
+) -> dict[str, int | str]:
+    """合并 parts；仅原子发布包含有效行的年度 parquet。"""
     output_path.parent.mkdir(parents=True, exist_ok=True)
     part_paths = sorted(parts_dir.glob("part_*.parquet")) if parts_dir.is_dir() else []
-
     if not part_paths:
-        logger.warning("No Step12 part files found for year=%s in %s", year, parts_dir)
-        coerce_output_schema(empty_output_frame()).to_parquet(output_path, index=False)
-        shutil.rmtree(tmp_dir, ignore_errors=True)
-        return {"part_rows": 0, "final_rows": 0}
+        logger.warning("NO_VALID_ROWS year=%s parts_dir=%s", year, parts_dir)
+        shutil.rmtree(tmp_dir, ignore_errors=False)
+        return {"status": "no_valid_rows", "part_rows": 0, "final_rows": 0}
 
-    combined = pd.read_parquet(parts_dir)
-    combined = combined.loc[:, OUTPUT_COLUMNS].copy()
+    combined = pd.read_parquet(parts_dir).loc[:, OUTPUT_COLUMNS].copy()
     part_rows = len(combined)
     final = (
         drop_all_empty_band_rows(combined)
@@ -461,22 +489,35 @@ def finalize_year(
     invalid_norm_rows = pre_normalization_rows - len(final)
     if invalid_norm_rows:
         logger.warning(
-            "Dropped %s Step12 rows with non-normalizable embeddings for year=%s",
-            invalid_norm_rows,
+            "DROPPED_NON_NORMALIZABLE_ROWS year=%s rows=%s",
             year,
+            invalid_norm_rows,
         )
+    if final.empty:
+        logger.warning("NO_NORMALIZABLE_ROWS year=%s part_rows=%s", year, part_rows)
+        shutil.rmtree(tmp_dir, ignore_errors=False)
+        return {"status": "no_valid_rows", "part_rows": part_rows, "final_rows": 0}
 
     final = coerce_output_schema(final)
-    final.to_parquet(output_path, index=False)
-    shutil.rmtree(tmp_dir, ignore_errors=True)
+    temporary_path = temporary_output_path(output_path)
+    temporary_path.unlink(missing_ok=True)
+    try:
+        final.to_parquet(temporary_path, index=False)
+        final_rows = validate_year_output(temporary_path)
+        shutil.rmtree(tmp_dir, ignore_errors=False)
+        logger.info("CLEANUP_COMPLETE year=%s path=%s", year, tmp_dir)
+        os.replace(temporary_path, output_path)
+    finally:
+        temporary_path.unlink(missing_ok=True)
+
     logger.info(
         "Finalized Step12 year=%s from part_rows=%s to final_rows=%s at %s",
         year,
         part_rows,
-        len(final),
+        final_rows,
         output_path,
     )
-    return {"part_rows": part_rows, "final_rows": len(final)}
+    return {"status": "success", "part_rows": part_rows, "final_rows": final_rows}
 
 
 def process_year(year: int) -> dict[str, int | bool]:
