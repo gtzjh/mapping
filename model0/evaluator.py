@@ -78,7 +78,7 @@ class Evaluator:
         true_taxon: pd.Series | None = None,
         confusion_table_path: Path | None = None,
     ) -> dict[str, Any]:
-        """Evaluate one split and optionally save a taxon confusion table.
+        """Evaluate one split and optionally save taxon error tables.
 
         Args:
             split_name: Non-empty name used in logs and plot titles.
@@ -90,7 +90,8 @@ class Evaluator:
             prediction_csv_path: Output path for per-sample predictions.
             pr_curve_path: Output path for the positive-class PR curve image.
             true_taxon: Optional real taxon labels, indexed exactly like ``data``.
-            confusion_table_path: Optional output path for taxon confusion data.
+            confusion_table_path: Optional output directory containing taxon error
+                tables.
 
         Returns:
             A dictionary with sample counts, metrics, and output paths.
@@ -142,6 +143,10 @@ class Evaluator:
         y_true = data[y_name]
         y_true_binary = y_true.eq(cast(Any, self.positive_class))
         y_pred_binary = positive_scores > decision_threshold
+        if true_taxon is not None:
+            target_taxon = true_taxon.eq(cast(Any, self.positive_class)).fillna(False)
+            if not target_taxon.any():
+                raise ValueError("true_taxon must contain the positive class.")
 
         # Collapse all non-positive predictions to the configured background label.
         y_pred = pd.Series(
@@ -195,14 +200,21 @@ class Evaluator:
 
         confusion_table_log = ""
         if true_taxon is not None and confusion_table_path is not None:
-            self._save_taxon_confusion_table(
-                split_name=split_name,
+            confused_taxa_path = confusion_table_path / "confused_taxa.csv"
+            missed_taxa_path = confusion_table_path / "missed_taxa.csv"
+            self._save_confused_taxa_table(
                 true_taxon=true_taxon,
                 y_pred_binary=y_pred_binary,
-                output_path=confusion_table_path,
+                output_path=confused_taxa_path,
+            )
+            self._save_missed_taxa_table(
+                true_taxon=true_taxon,
+                y_pred_binary=y_pred_binary,
+                output_path=missed_taxa_path,
             )
             confusion_table_log = (
-                f"\nSaved taxon confusion table to {confusion_table_path}"
+                f"\nSaved confused taxa to {confused_taxa_path}"
+                f"\nSaved missed taxa to {missed_taxa_path}"
             )
 
         # Log aggregate metrics only; per-sample outputs stay in the CSV.
@@ -256,20 +268,17 @@ class Evaluator:
             raise ValueError(f"probability column {self.positive_class!r} is missing.")
         return probability_data[self.positive_class]
 
-    def _save_taxon_confusion_table(
+    def _save_confused_taxa_table(
         self,
         *,
-        split_name: str,
         true_taxon: pd.Series,
         y_pred_binary: pd.Series,
         output_path: Path,
     ) -> None:
-        """Save positive-class confusion rates grouped by real non-target taxon."""
+        """Save positive predictions grouped by real non-target taxon."""
         columns = [
-            "split_name",
             "actual_taxon",
-            "predicted_taxon",
-            "evaluated_count",
+            "sample_count",
             "confused_count",
             "confusion_rate",
         ]
@@ -281,27 +290,47 @@ class Evaluator:
             }
         )
         if rows.empty:
-            confusion_data = pd.DataFrame(columns=columns)
+            confused_taxa = pd.DataFrame(columns=columns)
         else:
-            confusion_data = (
+            confused_taxa = (
                 rows.groupby("actual_taxon", dropna=False, sort=False, observed=True)[
                     "is_confused"
                 ]
-                .agg(evaluated_count="size", confused_count="sum")
+                .agg(sample_count="size", confused_count="sum")
                 .reset_index()
             )
-            confusion_data.insert(0, "split_name", split_name)
-            confusion_data.insert(2, "predicted_taxon", self.positive_class)
-            confusion_data["confusion_rate"] = (
-                confusion_data["confused_count"] / confusion_data["evaluated_count"]
+            confused_taxa["confusion_rate"] = (
+                confused_taxa["confused_count"] / confused_taxa["sample_count"]
             )
-            confusion_data = confusion_data[columns].sort_values(
+            confused_taxa = confused_taxa[columns].sort_values(
                 ["confusion_rate", "confused_count"],
                 ascending=False,
                 kind="stable",
             )
         output_path.parent.mkdir(parents=True, exist_ok=True)
-        confusion_data.to_csv(output_path, index=False)
+        confused_taxa.to_csv(output_path, index=False)
+
+    def _save_missed_taxa_table(
+        self,
+        *,
+        true_taxon: pd.Series,
+        y_pred_binary: pd.Series,
+        output_path: Path,
+    ) -> None:
+        """Save missed predictions for the real target taxon."""
+        target_taxon = true_taxon.eq(cast(Any, self.positive_class)).fillna(False)
+        sample_count = int(target_taxon.sum())
+        missed_count = int((~y_pred_binary[target_taxon]).sum())
+        missed_taxa = pd.DataFrame(
+            {
+                "actual_taxon": [self.positive_class],
+                "sample_count": [sample_count],
+                "missed_count": [missed_count],
+                "miss_rate": [missed_count / sample_count],
+            }
+        )
+        output_path.parent.mkdir(parents=True, exist_ok=True)
+        missed_taxa.to_csv(output_path, index=False)
 
     def _save_positive_pr_curve(
         self,
