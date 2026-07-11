@@ -270,8 +270,7 @@ def pipeline() -> None:
                                 true_taxon=cleaned_dataset.loc[
                                     split_data.index, TARGET_LEVEL
                                 ],
-                                confusion_table_path=results_dir
-                                / f"{split_name}_confusion.csv",
+                                confusion_table_path=results_dir / split_name,
                             )
 
                         result = evaluator.evaluate(**evaluation_kwargs)

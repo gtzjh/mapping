@@ -269,9 +269,7 @@ def test_pipeline_trains_calibrates_threshold_evaluates_three_splits_and_cleans_
     assert test_call["true_taxon"].equals(
         cleaned_dataset.loc[test_data.index, main_module.TARGET_LEVEL]
     )
-    assert test_call["confusion_table_path"].resolve() == (
-        results_dir / "test_full_confusion.csv"
-    )
+    assert test_call["confusion_table_path"].resolve() == (results_dir / "test_full")
     assert all("confusion_matrix_path" not in call for call in split_calls)
     assert all(
         call["decision_threshold"] == pytest.approx(0.462) for call in split_calls
@@ -341,10 +339,17 @@ def test_pipeline_supplies_taxonomy_and_confusion_table_for_every_test_split(
         assert test_call["true_taxon"].equals(
             cleaned_dataset.loc[split_data.index, main_module.TARGET_LEVEL]
         )
-        assert test_call["confusion_table_path"].resolve() == (
-            results_dir / f"{split_name}_confusion.csv"
-        )
+        assert test_call["confusion_table_path"].resolve() == (results_dir / split_name)
         assert "confusion_matrix_path" not in test_call
+
+    test_confusion_paths = {
+        split_calls[split_name]["confusion_table_path"].resolve()
+        for split_name in test_datasets
+    }
+    assert test_confusion_paths == {
+        results_dir / "test_full",
+        results_dir / "test_regional",
+    }
 
     events = cast(list[tuple[str, object]], main_module._test_events)
     assert events[-1] == ("save_space", 42)
