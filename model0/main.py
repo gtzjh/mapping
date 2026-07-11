@@ -18,17 +18,19 @@ ROOT_DIR = Path("results/")
 ROOT_DIR.mkdir(parents=True, exist_ok=True)
 
 # Public variables
-RANDOM_STATES = (42,)                 # repeated spatial holdout 使用的随机种子。
-TARGET_LEVEL: Literal["species", "genus"] = "species"  # 目标分类级别："species" / "genus"
+RANDOM_STATES = (42,)  # repeated spatial holdout 使用的随机种子。
+TARGET_LEVEL: Literal["species", "genus"] = (
+    "species"  # 目标分类级别："species" / "genus"
+)
 
 # For data_clean
 DATASET_PATH = Path("sync/step7_after_GEE/")  # 训练数据目录，需包含 parquet 文件
-YEAR = (2024,)                                # 年份筛选，None 表示不限制
-CONTINENT = ("Europe",)                       # 大洲筛选，None 表示不限制
-NEGATIVE_SAMPLE_RATIO = 3                     # 不同属负样本被下采样到正样本的多少倍
-EXCLUDE_TARGET_GENUS = True                   # 是否保留目标物种同属的全部背景记录
-RECORD_THRESHOLD = 10                         # 删除记录数小于等于该值的稀疏 taxon
-BOUNDING_BOX: dict[str, float | None] = {     # 经纬度边界框筛选，None 表示不限制该方向
+YEAR = (2024,)  # 年份筛选，None 表示不限制
+CONTINENT = ("Europe",)  # 大洲筛选，None 表示不限制
+NEGATIVE_SAMPLE_RATIO = 3  # 不同属负样本被下采样到正样本的多少倍
+EXCLUDE_TARGET_GENUS = True  # 是否保留目标物种同属的全部背景记录
+RECORD_THRESHOLD = 10  # 删除记录数小于等于该值的稀疏 taxon
+BOUNDING_BOX: dict[str, float | None] = {  # 经纬度边界框筛选，None 表示不限制该方向
     "lon_min": -10.000,
     "lon_max": 50.000,
     "lat_min": 35.0000,
@@ -36,23 +38,23 @@ BOUNDING_BOX: dict[str, float | None] = {     # 经纬度边界框筛选，None 
 }
 
 # For data_loader
-Y_NAME = "label"                             # 标签列名
-SPATIAL_GRID_SIZE = 10_000                   # 空间划分投影网格边长（单位：米）
-SPATIAL_CRS = 3035                           # 空间划分投影坐标系
-SPATIAL_BUFFER_DISTANCE = 500                # 验证/测试 split 缓冲距离（单位：米）
-VALIDATION_SIZE = 0.25                       # 初始训练侧划为验证集的比例
-TRAIN_FOLD_COUNT = 10                        # AutoGluon 空间分组 bagging fold 数量
-TRAIN_GROUP_COL = "_spatial_fold"            # 训练集空间 fold 分组列
+Y_NAME = "label"  # 标签列名
+SPATIAL_GRID_SIZE = 10_000  # 空间划分投影网格边长（单位：米）
+SPATIAL_CRS = 3035  # 空间划分投影坐标系
+SPATIAL_BUFFER_DISTANCE = 500  # 验证/测试 split 缓冲距离（单位：米）
+VALIDATION_SIZE = 0.25  # 初始训练侧划为验证集的比例
+TRAIN_FOLD_COUNT = 10  # AutoGluon 空间分组 bagging fold 数量
+TRAIN_GROUP_COL = "_spatial_fold"  # 训练集空间 fold 分组列
 
 # For model training
-PROBLEM_TYPE = "binary"                      # AutoGluon 训练任务类型
-EVAL_METRIC = "average_precision"            # AutoGluon 调参与模型选择指标
-PRESETS = "best_quality_v150"                # AutoGluon 训练预设
-TIME_LIMIT = 3600 * 24                        # AutoGluon 最大训练时间（秒）
-NUM_CPUS = 100                               # AutoGluon 可使用的 CPU 数量
+PROBLEM_TYPE = "binary"  # AutoGluon 训练任务类型
+EVAL_METRIC = "average_precision"  # AutoGluon 调参与模型选择指标
+PRESETS = "best_quality_v150"  # AutoGluon 训练预设
+TIME_LIMIT = 3600 * 24  # AutoGluon 最大训练时间（秒）
+NUM_CPUS = 100  # AutoGluon 可使用的 CPU 数量
 
 # For threshold
-THRESHOLD_OPTIMIZED_METRIC = "f1"            # 用来做阈值调优的指标
+THRESHOLD_OPTIMIZED_METRIC = "f1"  # 用来做阈值调优的指标
 
 
 # 创建日志
@@ -60,7 +62,10 @@ _log_file = ROOT_DIR / "log"
 logging.basicConfig(
     level=logging.INFO,
     format="%(asctime)s %(levelname)s %(message)s",
-    handlers=[logging.FileHandler(_log_file, encoding="utf-8"), logging.StreamHandler()],
+    handlers=[
+        logging.FileHandler(_log_file, encoding="utf-8"),
+        logging.StreamHandler(),
+    ],
     force=True,
 )
 logger = logging.getLogger(__name__)
@@ -120,7 +125,9 @@ def iter_target_groups() -> tuple[tuple[str, tuple[str, ...]], ...]:
 def pipeline() -> None:
     # 按Tree shrub herb迭代
     for lifeform, target_taxa in iter_target_groups():
-        lifeform_results_dir = ROOT_DIR if lifeform is None else ROOT_DIR / str(lifeform)
+        lifeform_results_dir = (
+            ROOT_DIR if lifeform is None else ROOT_DIR / str(lifeform)
+        )
 
         # 数据清洗
         cleaned_dataset = data_clean(
@@ -254,9 +261,11 @@ def pipeline() -> None:
                             data=split_data,
                             y_name=Y_NAME,
                             decision_threshold=decision_threshold,
-                            prediction_csv_path=results_dir / f"{split_name}_predictions.csv",
+                            prediction_csv_path=results_dir
+                            / f"{split_name}_predictions.csv",
                             pr_curve_path=results_dir / f"{split_name}_pr_curve.jpg",
-                            confusion_matrix_path=results_dir / f"{split_name}_confusion_matrix.jpg",
+                            confusion_matrix_path=results_dir
+                            / f"{split_name}_confusion_matrix.jpg",
                         )
                         current_seed_metrics.append(
                             {

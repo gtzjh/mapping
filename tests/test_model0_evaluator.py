@@ -356,7 +356,9 @@ def test_pr_curve_marker_uses_actual_selected_threshold_predictions(
         figure, axis = original_subplots(*args, **kwargs)
         original_scatter = axis.scatter
 
-        def capturing_scatter(x_values: Any, y_values: Any, *args: Any, **kwargs: Any) -> Any:
+        def capturing_scatter(
+            x_values: Any, y_values: Any, *args: Any, **kwargs: Any
+        ) -> Any:
             scatter_coordinates.append((list(x_values), list(y_values)))
             return original_scatter(x_values, y_values, *args, **kwargs)
 
