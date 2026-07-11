@@ -3,10 +3,12 @@ from __future__ import annotations
 from collections.abc import Hashable
 from pathlib import Path
 from typing import Any, cast
+import warnings
 
 import pandas as pd
 import pytest
 import matplotlib.pyplot as plt
+from sklearn.exceptions import UndefinedMetricWarning
 
 from model0.evaluator import Evaluator
 
@@ -437,16 +439,18 @@ def test_evaluate_writes_empty_confused_taxa_table(tmp_path: Path) -> None:
     evaluator = _evaluator(_probabilities([0.9, 0.8]))
     confusion_table_path = tmp_path / "test_full"
 
-    evaluator.evaluate(
-        split_name="test_full",
-        data=data,
-        y_name="label",
-        decision_threshold=0.5,
-        prediction_csv_path=tmp_path / "predictions.csv",
-        pr_curve_path=tmp_path / "pr.jpg",
-        true_taxon=pd.Series(["target", "target"]),
-        confusion_table_path=confusion_table_path,
-    )
+    with warnings.catch_warnings():
+        warnings.simplefilter("ignore", UndefinedMetricWarning)
+        evaluator.evaluate(
+            split_name="test_full",
+            data=data,
+            y_name="label",
+            decision_threshold=0.5,
+            prediction_csv_path=tmp_path / "predictions.csv",
+            pr_curve_path=tmp_path / "pr.jpg",
+            true_taxon=pd.Series(["target", "target"]),
+            confusion_table_path=confusion_table_path,
+        )
 
     confused_taxa = pd.read_csv(confusion_table_path / "confused_taxa.csv")
     assert confused_taxa.empty
