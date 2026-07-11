@@ -10,20 +10,11 @@ from __future__ import annotations
 import logging
 from collections.abc import Hashable
 from pathlib import Path
-from typing import Any, Self, cast
+from typing import Any, cast
 
 import matplotlib.pyplot as plt
 import pandas as pd
 from imblearn.metrics import classification_report_imbalanced
-from pydantic import (
-    BaseModel,
-    ConfigDict,
-    Field,
-    InstanceOf,
-    StrictFloat,
-    field_validator,
-    model_validator,
-)
 from sklearn.metrics import (
     ConfusionMatrixDisplay,
     average_precision_score,
@@ -38,63 +29,6 @@ from sklearn.metrics import (
 logger = logging.getLogger(__name__)
 
 
-class _EvaluatorConfig(BaseModel):
-    model_config = ConfigDict(arbitrary_types_allowed=True, strict=True)
-
-    predictor: Any
-    positive_class: Hashable
-    background_label: Hashable = "background"
-
-    @model_validator(mode="after")
-    def _validate_predictor_contract(self) -> Self:
-        if not callable(getattr(self.predictor, "predict_proba", None)):
-            raise ValueError("predictor must provide a callable predict_proba method.")
-        return self
-
-
-class _EvaluateConfig(BaseModel):
-    model_config = ConfigDict(arbitrary_types_allowed=True, strict=True)
-
-    split_name: str = Field(pattern=r"\S")
-    data: InstanceOf[pd.DataFrame]
-    y_name: str = Field(pattern=r"\S")
-    decision_threshold: StrictFloat = Field(ge=0.0, le=1.0)
-    prediction_csv_path: Path
-    pr_curve_path: Path
-    confusion_matrix_path: Path
-
-    @field_validator("decision_threshold", mode="before")
-    @classmethod
-    def _validate_decision_threshold_type(cls, value: object) -> object:
-        if type(value) is not float:
-            raise ValueError("decision_threshold must be a float.")
-        return value
-
-    @model_validator(mode="after")
-    def _validate_split_contract(self) -> Self:
-        if self.data.empty:
-            raise ValueError("data must not be empty.")
-        if self.y_name not in self.data.columns:
-            raise ValueError(f"data is missing label column: {self.y_name}")
-        return self
-
-
-class _SplitEvaluationResult(BaseModel):
-    model_config = ConfigDict(frozen=True)
-
-    split_name: str
-    sample_count: int = Field(ge=0)
-    positive_count: int = Field(ge=0)
-    average_precision: float
-    precision: float = Field(ge=0, le=1)
-    recall: float = Field(ge=0, le=1)
-    f1: float = Field(ge=0, le=1)
-    pr_baseline: float = Field(ge=0, le=1)
-    prediction_csv_path: Path
-    pr_curve_path: Path
-    confusion_matrix_path: Path
-
-
 class Evaluator:
     """Evaluate a fitted predictor with caller-supplied decision thresholds.
 
@@ -107,8 +41,9 @@ class Evaluator:
             Defaults to ``"background"``.
 
     Raises:
-        pydantic.ValidationError: If constructor arguments do not satisfy the
-            evaluator contract.
+        TypeError: If either class label is not hashable.
+        ValueError: If ``predictor`` does not provide callable
+            ``predict_proba``.
     """
 
     def __init__(
@@ -118,16 +53,20 @@ class Evaluator:
         positive_class: Hashable,
         background_label: Hashable = "background",
     ) -> None:
-        config = _EvaluatorConfig.model_validate(
-            {
-                "predictor": predictor,
-                "positive_class": positive_class,
-                "background_label": background_label,
-            }
-        )
-        self.predictor = config.predictor
-        self.positive_class = config.positive_class
-        self.background_label = config.background_label
+        if not callable(getattr(predictor, "predict_proba", None)):
+            raise ValueError("predictor must provide a callable predict_proba method.")
+        for name, label in (
+            ("positive_class", positive_class),
+            ("background_label", background_label),
+        ):
+            try:
+                hash(label)
+            except TypeError as exc:
+                raise TypeError(f"{name} must be hashable.") from exc
+
+        self.predictor = predictor
+        self.positive_class = positive_class
+        self.background_label = background_label
 
     def evaluate(
         self,
@@ -139,7 +78,7 @@ class Evaluator:
         prediction_csv_path: Path,
         pr_curve_path: Path,
         confusion_matrix_path: Path,
-    ) -> _SplitEvaluationResult:
+    ) -> dict[str, Any]:
         """Evaluate one split and save prediction CSV, PR curve, and matrix.
 
         Args:
@@ -154,30 +93,44 @@ class Evaluator:
             confusion_matrix_path: Output path for the confusion matrix image.
 
         Returns:
-            A private split-evaluation result with sample counts, metrics, and
-            output paths.
+            A dictionary with sample counts, metrics, and output paths.
 
         Raises:
-            pydantic.ValidationError: If input arguments fail validation.
-            ValueError: If the predictor output lacks the positive-class
-                probability column.
+            TypeError: If an input has an invalid type.
+            ValueError: If an input has an invalid value or the predictor
+                output lacks the positive-class probability column.
         """
-        config = _EvaluateConfig.model_validate(
-            {
-                "split_name": split_name,
-                "data": data,
-                "y_name": y_name,
-                "decision_threshold": decision_threshold,
-                "prediction_csv_path": prediction_csv_path,
-                "pr_curve_path": pr_curve_path,
-                "confusion_matrix_path": confusion_matrix_path,
-            }
-        )
-        probability_data = self._predict_proba(config.data)
+        if not isinstance(split_name, str):
+            raise TypeError("split_name must be a string.")
+        if not split_name.strip():
+            raise ValueError("split_name must contain non-whitespace characters.")
+        if not isinstance(data, pd.DataFrame):
+            raise TypeError("data must be a pandas DataFrame.")
+        if not isinstance(y_name, str):
+            raise TypeError("y_name must be a string.")
+        if not y_name.strip():
+            raise ValueError("y_name must contain non-whitespace characters.")
+        if type(decision_threshold) is not float:
+            raise TypeError("decision_threshold must be a float.")
+        if not 0.0 <= decision_threshold <= 1.0:
+            raise ValueError("decision_threshold must be between 0.0 and 1.0.")
+        for name, path in (
+            ("prediction_csv_path", prediction_csv_path),
+            ("pr_curve_path", pr_curve_path),
+            ("confusion_matrix_path", confusion_matrix_path),
+        ):
+            if not isinstance(path, Path):
+                raise TypeError(f"{name} must be a pathlib.Path.")
+        if data.empty:
+            raise ValueError("data must not be empty.")
+        if y_name not in data.columns:
+            raise ValueError(f"data is missing label column: {y_name}")
+
+        probability_data = self._predict_proba(data)
         positive_scores = self._positive_scores(probability_data)
-        y_true = config.data[config.y_name]
+        y_true = data[y_name]
         y_true_binary = y_true.eq(cast(Any, self.positive_class))
-        y_pred_binary = positive_scores > config.decision_threshold
+        y_pred_binary = positive_scores > decision_threshold
 
         # Collapse all non-positive predictions to the configured background label.
         y_pred = pd.Series(
@@ -185,14 +138,14 @@ class Evaluator:
                 self.positive_class if is_positive else self.background_label
                 for is_positive in y_pred_binary
             ],
-            index=config.data.index,
+            index=data.index,
             name="predicted_label",
         )
 
         background_probability = (
             probability_data[self.background_label]
             if self.background_label in probability_data.columns
-            else pd.Series(pd.NA, index=config.data.index)
+            else pd.Series(pd.NA, index=data.index)
         )
 
         # Keep the CSV contract small and positive-class oriented.
@@ -202,15 +155,15 @@ class Evaluator:
                 "predicted_label": y_pred,
                 "positive_probability": positive_scores,
                 "background_probability": background_probability,
-                "decision_threshold": config.decision_threshold,
+                "decision_threshold": decision_threshold,
                 "TP": y_true_binary & y_pred_binary,
                 "FP": ~y_true_binary & y_pred_binary,
                 "FN": y_true_binary & ~y_pred_binary,
                 "TN": ~y_true_binary & ~y_pred_binary,
             }
         )
-        config.prediction_csv_path.parent.mkdir(parents=True, exist_ok=True)
-        prediction_data.to_csv(config.prediction_csv_path, index=False)
+        prediction_csv_path.parent.mkdir(parents=True, exist_ok=True)
+        prediction_data.to_csv(prediction_csv_path, index=False)
 
         average_precision = float(
             average_precision_score(y_true_binary, positive_scores)
@@ -230,46 +183,61 @@ class Evaluator:
         )
 
         # Log aggregate metrics only; per-sample outputs stay in the CSV.
-        logger.info(f"=== {config.split_name} Evaluation ===")
-        logger.info(f"Decision threshold: {config.decision_threshold:.6f}")
-        logger.info(f"Samples: {len(config.data)}")
-        logger.info(f"Positive samples: {int(y_true_binary.sum())}")
-        logger.info(f"Average precision: {average_precision:.6f}")
-        logger.info(f"PR baseline: {pr_baseline:.6f}")
-        logger.info(f"Precision: {precision:.6f}")
-        logger.info(f"Recall: {recall:.6f}")
-        logger.info(f"F1: {f1:.6f}")
-        logger.info(f"\n{report}")
-        logger.info(f"Saved predictions to {config.prediction_csv_path}")
-        logger.info(f"Saved PR curve to {config.pr_curve_path}")
-        logger.info(f"Saved confusion matrix to {config.confusion_matrix_path}")
+        logger.info(
+            "=== %s Evaluation ===\n"
+            "Decision threshold: %.6f\n"
+            "Samples: %d\n"
+            "Positive samples: %d\n"
+            "Average precision: %.6f\n"
+            "PR baseline: %.6f\n"
+            "Precision: %.6f\n"
+            "Recall: %.6f\n"
+            "F1: %.6f\n\n"
+            "%s\n"
+            "Saved predictions to %s\n"
+            "Saved PR curve to %s\n"
+            "Saved confusion matrix to %s",
+            split_name,
+            decision_threshold,
+            len(data),
+            int(y_true_binary.sum()),
+            average_precision,
+            pr_baseline,
+            precision,
+            recall,
+            f1,
+            report,
+            prediction_csv_path,
+            pr_curve_path,
+            confusion_matrix_path,
+        )
 
         self._save_positive_pr_curve(
             y_true_binary=y_true_binary,
             positive_scores=positive_scores,
-            decision_threshold=config.decision_threshold,
-            output_path=config.pr_curve_path,
-            split_name=config.split_name,
+            decision_threshold=decision_threshold,
+            output_path=pr_curve_path,
+            split_name=split_name,
         )
         self._save_confusion_matrix(
             y_true_binary=y_true_binary,
             y_pred_binary=y_pred_binary,
-            output_path=config.confusion_matrix_path,
-            split_name=config.split_name,
+            output_path=confusion_matrix_path,
+            split_name=split_name,
         )
-        return _SplitEvaluationResult(
-            split_name=config.split_name,
-            sample_count=len(config.data),
-            positive_count=int(y_true_binary.sum()),
-            average_precision=average_precision,
-            precision=precision,
-            recall=recall,
-            f1=f1,
-            pr_baseline=pr_baseline,
-            prediction_csv_path=config.prediction_csv_path,
-            pr_curve_path=config.pr_curve_path,
-            confusion_matrix_path=config.confusion_matrix_path,
-        )
+        return {
+            "split_name": split_name,
+            "sample_count": len(data),
+            "positive_count": int(y_true_binary.sum()),
+            "average_precision": average_precision,
+            "precision": precision,
+            "recall": recall,
+            "f1": f1,
+            "pr_baseline": pr_baseline,
+            "prediction_csv_path": prediction_csv_path,
+            "pr_curve_path": pr_curve_path,
+            "confusion_matrix_path": confusion_matrix_path,
+        }
 
     def _predict_proba(self, data: pd.DataFrame) -> pd.DataFrame:
         """Return predictor probabilities as a DataFrame indexed like data."""

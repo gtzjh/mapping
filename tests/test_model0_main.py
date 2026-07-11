@@ -7,7 +7,6 @@ import sys
 import types
 from collections.abc import Callable
 from pathlib import Path
-from types import SimpleNamespace
 from typing import Any, cast
 
 import pandas as pd
@@ -84,7 +83,7 @@ def _load_main_module(monkeypatch: pytest.MonkeyPatch) -> types.ModuleType:
             evaluator_instances.append(self)
             events.append(("evaluator_init", kwargs["predictor"]))
 
-        def evaluate(self, **kwargs: Any) -> object:
+        def evaluate(self, **kwargs: Any) -> dict[str, object]:
             self.evaluate_kwargs.append(kwargs)
             seed = self.init_kwargs["predictor"].seed
             split_name = kwargs["split_name"]
@@ -94,19 +93,19 @@ def _load_main_module(monkeypatch: pytest.MonkeyPatch) -> types.ModuleType:
                 "val": 0.2,
                 "test_full": 0.3,
             }
-            return SimpleNamespace(
-                split_name=split_name,
-                sample_count=len(kwargs["data"]),
-                positive_count=1,
-                average_precision=seed + split_offsets[split_name],
-                precision=seed + split_offsets[split_name] + 0.01,
-                recall=seed + split_offsets[split_name] + 0.02,
-                f1=seed + split_offsets[split_name] + 0.03,
-                pr_baseline=1.0,
-                prediction_csv_path=kwargs["prediction_csv_path"],
-                pr_curve_path=kwargs["pr_curve_path"],
-                confusion_matrix_path=kwargs["confusion_matrix_path"],
-            )
+            return {
+                "split_name": split_name,
+                "sample_count": len(kwargs["data"]),
+                "positive_count": 1,
+                "average_precision": seed + split_offsets[split_name],
+                "precision": seed + split_offsets[split_name] + 0.01,
+                "recall": seed + split_offsets[split_name] + 0.02,
+                "f1": seed + split_offsets[split_name] + 0.03,
+                "pr_baseline": 1.0,
+                "prediction_csv_path": kwargs["prediction_csv_path"],
+                "pr_curve_path": kwargs["pr_curve_path"],
+                "confusion_matrix_path": kwargs["confusion_matrix_path"],
+            }
 
     def fake_run_autogluon(**kwargs: Any) -> object:
         run_calls.append(dict(kwargs))
@@ -382,15 +381,15 @@ def test_pipeline_does_not_skip_empty_train_or_validation_splits(
         def __init__(self, **_kwargs: Any) -> None:
             pass
 
-        def evaluate(self, **kwargs: Any) -> object:
+        def evaluate(self, **kwargs: Any) -> dict[str, float]:
             if kwargs["data"].empty:
                 raise ValueError(f"empty split: {kwargs['split_name']}")
-            return SimpleNamespace(
-                f1=0.0,
-                precision=0.0,
-                recall=0.0,
-                average_precision=0.0,
-            )
+            return {
+                "f1": 0.0,
+                "precision": 0.0,
+                "recall": 0.0,
+                "average_precision": 0.0,
+            }
 
     setattr(main_module, "Evaluator", RejectEmptyEvaluator)
 

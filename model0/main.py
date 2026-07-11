@@ -262,10 +262,10 @@ def pipeline() -> None:
                             {
                                 "seed": seed,
                                 "split": split_name,
-                                "f1": result.f1,
-                                "precision": result.precision,
-                                "recall": result.recall,
-                                "average_precision": result.average_precision,
+                                "f1": result["f1"],
+                                "precision": result["precision"],
+                                "recall": result["recall"],
+                                "average_precision": result["average_precision"],
                             }
                         )
 

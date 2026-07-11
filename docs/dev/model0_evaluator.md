@@ -15,7 +15,7 @@
 - split 级指标写入日志；跨 seed 核心指标由 `model0/main.py` 汇总到
   `results/<taxon>/metrics_summary.csv`。
 - 使用 `imblearn.metrics.classification_report_imbalanced` 输出不平衡分类报告。
-- 使用 Pydantic v2 校验 evaluator 的构造参数和公开方法输入。
+- 使用普通 Python 判断直接校验 evaluator 的构造参数和公开方法输入。
 
 ## 2. 模块职责
 
@@ -124,7 +124,7 @@ def evaluate(
     prediction_csv_path: Path,
     pr_curve_path: Path,
     confusion_matrix_path: Path,
-) -> _SplitEvaluationResult:
+) -> dict[str, Any]:
     ...
 ```
 
@@ -139,10 +139,14 @@ def evaluate(
 输入要求：
 
 - `split_name` 必须是非空字符串。
+- `y_name` 必须是非空字符串。
 - `data` 必须是非空 `pandas.DataFrame`。
 - `data` 必须包含标签列 `y_name`。
 - `decision_threshold` 必须是严格的 `float`，范围为 `[0.0, 1.0]`。
 - 三个输出路径必须是 `Path`。
+
+类型不符合要求时抛出 `TypeError`；值为空、越界或不符合调用契约时抛出
+`ValueError`。这些校验由 `Evaluator` 方法直接执行，不依赖 Pydantic。
 
 预测规则：
 
@@ -151,7 +155,7 @@ def evaluate(
 
 返回值：
 
-`evaluate()` 返回私有结果对象 `_SplitEvaluationResult`。主要字段：
+`evaluate()` 返回 `dict[str, Any]`，键固定为：
 
 - `split_name`
 - `sample_count`
@@ -254,7 +258,7 @@ PR 曲线规则：
 
 ## 7. 日志内容
 
-`evaluate()` 会写入 split 级日志，包括：
+`evaluate()` 通过一条多行 INFO 记录写入 split 级汇总，包括：
 
 - split 名称。
 - 样本数和正样本数。
@@ -344,8 +348,9 @@ for seed in RANDOM_STATES:
 - 缺少背景概率列时的 CSV 行为。
 - PR 曲线图和混淆矩阵图保存。
 - PR 曲线阈值标记使用统一 decision threshold 下的实际 split prediction。
-- 返回结果中的路径、average precision，以及阈值后二分类 `precision`、`recall`、`f1`。
-- 日志中的不平衡分类报告和指标。
+- 字典返回结果的完整键集合、路径、average precision，以及阈值后二分类
+  `precision`、`recall`、`f1`。
+- 单条多行 INFO 日志中的不平衡分类报告、指标和三个输出路径。
 
 `tests/test_autogluon_models.py` 覆盖：
 
@@ -411,5 +416,4 @@ conda run -n mapping2 python -m py_compile model0/evaluator.py model0/models.py 
 - prediction CSV 不包含坐标和 taxon metadata。
 - `imbalanced-learn` 是运行 evaluator 所需依赖；本模块直接导入
   `classification_report_imbalanced`。
-- `evaluate()` 返回的 `_SplitEvaluationResult` 是私有类型；外部代码可以读取结果，
-  但不应把它当作长期稳定的公共类型。
+- `evaluate()` 返回普通字典；调用方通过固定键读取指标和输出路径。

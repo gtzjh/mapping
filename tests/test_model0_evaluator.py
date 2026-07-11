@@ -7,7 +7,6 @@ from typing import Any, cast
 import pandas as pd
 import pytest
 import matplotlib.pyplot as plt
-from pydantic import ValidationError
 
 from model0.evaluator import Evaluator
 
@@ -62,12 +61,12 @@ def test_evaluator_accepts_predictor_with_predict_proba() -> None:
 
 
 def test_evaluator_rejects_predictor_without_predict_proba() -> None:
-    with pytest.raises(ValidationError):
+    with pytest.raises(ValueError, match="callable predict_proba"):
         Evaluator(predictor=object(), positive_class="target")
 
 
 def test_evaluator_rejects_unhashable_positive_class() -> None:
-    with pytest.raises(ValidationError):
+    with pytest.raises(TypeError, match="positive_class must be hashable"):
         Evaluator(
             predictor=FakePredictor(_probabilities([0.8])),
             positive_class=["target"],
@@ -77,7 +76,7 @@ def test_evaluator_rejects_unhashable_positive_class() -> None:
 def test_evaluate_rejects_empty_data() -> None:
     evaluator = _evaluator(_probabilities([0.8]))
 
-    with pytest.raises(ValidationError):
+    with pytest.raises(ValueError, match="data must not be empty"):
         evaluator.evaluate(
             split_name="Test",
             data=pd.DataFrame({"label": []}),
@@ -92,7 +91,7 @@ def test_evaluate_rejects_empty_data() -> None:
 def test_evaluate_rejects_missing_label_column() -> None:
     evaluator = _evaluator(_probabilities([0.8]))
 
-    with pytest.raises(ValidationError):
+    with pytest.raises(ValueError, match="data is missing label column: label"):
         evaluator.evaluate(
             split_name="Test",
             data=pd.DataFrame({"feature": [1]}),
@@ -107,7 +106,7 @@ def test_evaluate_rejects_missing_label_column() -> None:
 def test_evaluate_rejects_integer_decision_threshold() -> None:
     evaluator = _evaluator(_probabilities([0.8]))
 
-    with pytest.raises(ValidationError):
+    with pytest.raises(TypeError, match="decision_threshold must be a float"):
         evaluator.evaluate(
             split_name="Test",
             data=_dataset(["target"]),
@@ -122,7 +121,7 @@ def test_evaluate_rejects_integer_decision_threshold() -> None:
 def test_evaluate_rejects_out_of_range_decision_threshold() -> None:
     evaluator = _evaluator(_probabilities([0.8]))
 
-    with pytest.raises(ValidationError):
+    with pytest.raises(ValueError, match="decision_threshold must be between"):
         evaluator.evaluate(
             split_name="Test",
             data=_dataset(["target"]),
@@ -317,17 +316,30 @@ def test_evaluate_returns_result_paths_and_metrics(tmp_path: Path) -> None:
         confusion_matrix_path=tmp_path / "matrix.jpg",
     )
 
-    assert result.split_name == "Test"
-    assert result.sample_count == 3
-    assert result.positive_count == 2
-    assert result.average_precision == pytest.approx(5 / 6)
-    assert result.precision == pytest.approx(0.5)
-    assert result.recall == pytest.approx(0.5)
-    assert result.f1 == pytest.approx(0.5)
-    assert result.pr_baseline == pytest.approx(2 / 3)
-    assert result.prediction_csv_path == tmp_path / "predictions.csv"
-    assert result.pr_curve_path == tmp_path / "pr.jpg"
-    assert result.confusion_matrix_path == tmp_path / "matrix.jpg"
+    assert set(result) == {
+        "split_name",
+        "sample_count",
+        "positive_count",
+        "average_precision",
+        "precision",
+        "recall",
+        "f1",
+        "pr_baseline",
+        "prediction_csv_path",
+        "pr_curve_path",
+        "confusion_matrix_path",
+    }
+    assert result["split_name"] == "Test"
+    assert result["sample_count"] == 3
+    assert result["positive_count"] == 2
+    assert result["average_precision"] == pytest.approx(5 / 6)
+    assert result["precision"] == pytest.approx(0.5)
+    assert result["recall"] == pytest.approx(0.5)
+    assert result["f1"] == pytest.approx(0.5)
+    assert result["pr_baseline"] == pytest.approx(2 / 3)
+    assert result["prediction_csv_path"] == tmp_path / "predictions.csv"
+    assert result["pr_curve_path"] == tmp_path / "pr.jpg"
+    assert result["confusion_matrix_path"] == tmp_path / "matrix.jpg"
 
 
 def test_evaluate_logs_imbalanced_report_and_metrics(
@@ -348,9 +360,23 @@ def test_evaluate_logs_imbalanced_report_and_metrics(
             confusion_matrix_path=tmp_path / "matrix.jpg",
         )
 
-    log_text = caplog.text
+    records = [
+        record
+        for record in caplog.records
+        if record.name == "model0.evaluator" and record.levelname == "INFO"
+    ]
+    assert len(records) == 1
+    log_text = records[0].getMessage()
     assert "=== Test Evaluation ===" in log_text
     assert "Decision threshold:" in log_text
+    assert "Samples:" in log_text
+    assert "Positive samples:" in log_text
     assert "Average precision:" in log_text
     assert "PR baseline:" in log_text
+    assert "Precision:" in log_text
+    assert "Recall:" in log_text
+    assert "F1:" in log_text
     assert "avg / total" in log_text
+    assert f"Saved predictions to {tmp_path / 'predictions.csv'}" in log_text
+    assert f"Saved PR curve to {tmp_path / 'pr.jpg'}" in log_text
+    assert f"Saved confusion matrix to {tmp_path / 'matrix.jpg'}" in log_text
