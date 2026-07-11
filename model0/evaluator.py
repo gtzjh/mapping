@@ -75,10 +75,10 @@ class Evaluator:
         decision_threshold: float,
         prediction_csv_path: Path,
         pr_curve_path: Path,
-        true_taxon: pd.Series | None = None,
+        actual_species: pd.Series | None = None,
         confusion_table_path: Path | None = None,
     ) -> dict[str, Any]:
-        """Evaluate one split and optionally save taxon error tables.
+        """Evaluate one split and optionally save species error tables.
 
         Args:
             split_name: Non-empty name used in logs and plot titles.
@@ -89,7 +89,8 @@ class Evaluator:
                 ``positive_probability > decision_threshold``.
             prediction_csv_path: Output path for per-sample predictions.
             pr_curve_path: Output path for the positive-class PR curve image.
-            true_taxon: Optional real taxon labels, indexed exactly like ``data``.
+            actual_species: Optional real species labels, indexed exactly like
+                ``data``. Used only to group test errors.
             confusion_table_path: Optional output directory containing taxon error
                 tables.
 
@@ -121,12 +122,12 @@ class Evaluator:
         ):
             if not isinstance(path, Path):
                 raise TypeError(f"{name} must be a pathlib.Path.")
-        if (true_taxon is None) != (confusion_table_path is None):
+        if (actual_species is None) != (confusion_table_path is None):
             raise ValueError(
-                "true_taxon and confusion_table_path must be provided together."
+                "actual_species and confusion_table_path must be provided together."
             )
-        if true_taxon is not None and not isinstance(true_taxon, pd.Series):
-            raise TypeError("true_taxon must be a pandas Series.")
+        if actual_species is not None and not isinstance(actual_species, pd.Series):
+            raise TypeError("actual_species must be a pandas Series.")
         if confusion_table_path is not None and not isinstance(
             confusion_table_path, Path
         ):
@@ -135,19 +136,14 @@ class Evaluator:
             raise ValueError("data must not be empty.")
         if y_name not in data.columns:
             raise ValueError(f"data is missing label column: {y_name}")
-        if true_taxon is not None and not true_taxon.index.equals(data.index):
-            raise ValueError("true_taxon index must exactly match data.index.")
+        if actual_species is not None and not actual_species.index.equals(data.index):
+            raise ValueError("actual_species index must exactly match data.index.")
 
         probability_data = self._predict_proba(data)
         positive_scores = self._positive_scores(probability_data)
         y_true = data[y_name]
         y_true_binary = y_true.eq(cast(Any, self.positive_class))
         y_pred_binary = positive_scores > decision_threshold
-        if true_taxon is not None:
-            target_taxon = true_taxon.eq(cast(Any, self.positive_class)).fillna(False)
-            if not target_taxon.any():
-                raise ValueError("true_taxon must contain the positive class.")
-
         # Collapse all non-positive predictions to the configured background label.
         y_pred = pd.Series(
             [
@@ -199,16 +195,18 @@ class Evaluator:
         )
 
         confusion_table_log = ""
-        if true_taxon is not None and confusion_table_path is not None:
+        if actual_species is not None and confusion_table_path is not None:
             confused_taxa_path = confusion_table_path / "confused_taxa.csv"
             missed_taxa_path = confusion_table_path / "missed_taxa.csv"
-            self._save_confused_taxa_table(
-                true_taxon=true_taxon,
+            self._save_confused_species_table(
+                actual_species=actual_species,
+                y_true_binary=y_true_binary,
                 y_pred_binary=y_pred_binary,
                 output_path=confused_taxa_path,
             )
-            self._save_missed_taxa_table(
-                true_taxon=true_taxon,
+            self._save_missed_species_table(
+                actual_species=actual_species,
+                y_true_binary=y_true_binary,
                 y_pred_binary=y_pred_binary,
                 output_path=missed_taxa_path,
             )
@@ -268,24 +266,25 @@ class Evaluator:
             raise ValueError(f"probability column {self.positive_class!r} is missing.")
         return probability_data[self.positive_class]
 
-    def _save_confused_taxa_table(
+    def _save_confused_species_table(
         self,
         *,
-        true_taxon: pd.Series,
+        actual_species: pd.Series,
+        y_true_binary: pd.Series,
         y_pred_binary: pd.Series,
         output_path: Path,
     ) -> None:
-        """Save positive predictions grouped by real non-target taxon."""
+        """Save false positives grouped by the records' real species."""
         columns = [
-            "actual_taxon",
+            "actual_species",
             "sample_count",
             "confused_count",
             "confusion_rate",
         ]
-        non_target = true_taxon.ne(self.positive_class) | true_taxon.isna()
+        non_target = ~y_true_binary
         rows = pd.DataFrame(
             {
-                "actual_taxon": true_taxon[non_target],
+                "actual_species": actual_species[non_target],
                 "is_confused": y_pred_binary[non_target],
             }
         )
@@ -293,12 +292,18 @@ class Evaluator:
             confused_taxa = pd.DataFrame(columns=columns)
         else:
             confused_taxa = (
-                rows.groupby("actual_taxon", dropna=False, sort=False, observed=True)[
-                    "is_confused"
-                ]
+                rows.groupby(
+                    "actual_species",
+                    dropna=False,
+                    sort=False,
+                    observed=True,
+                )["is_confused"]
                 .agg(sample_count="size", confused_count="sum")
                 .reset_index()
             )
+            confused_taxa = confused_taxa.loc[
+                confused_taxa["confused_count"] > 0
+            ].copy()
             confused_taxa["confusion_rate"] = (
                 confused_taxa["confused_count"] / confused_taxa["sample_count"]
             )
@@ -310,25 +315,49 @@ class Evaluator:
         output_path.parent.mkdir(parents=True, exist_ok=True)
         confused_taxa.to_csv(output_path, index=False)
 
-    def _save_missed_taxa_table(
+    def _save_missed_species_table(
         self,
         *,
-        true_taxon: pd.Series,
+        actual_species: pd.Series,
+        y_true_binary: pd.Series,
         y_pred_binary: pd.Series,
         output_path: Path,
     ) -> None:
-        """Save missed predictions for the real target taxon."""
-        target_taxon = true_taxon.eq(cast(Any, self.positive_class)).fillna(False)
-        sample_count = int(target_taxon.sum())
-        missed_count = int((~y_pred_binary[target_taxon]).sum())
-        missed_taxa = pd.DataFrame(
+        """Save false negatives grouped by the records' real species."""
+        columns = [
+            "actual_species",
+            "sample_count",
+            "missed_count",
+            "miss_rate",
+        ]
+        rows = pd.DataFrame(
             {
-                "actual_taxon": [self.positive_class],
-                "sample_count": [sample_count],
-                "missed_count": [missed_count],
-                "miss_rate": [missed_count / sample_count],
+                "actual_species": actual_species[y_true_binary],
+                "is_missed": ~y_pred_binary[y_true_binary],
             }
         )
+        if rows.empty:
+            missed_taxa = pd.DataFrame(columns=columns)
+        else:
+            missed_taxa = (
+                rows.groupby(
+                    "actual_species",
+                    dropna=False,
+                    sort=False,
+                    observed=True,
+                )["is_missed"]
+                .agg(sample_count="size", missed_count="sum")
+                .reset_index()
+            )
+            missed_taxa = missed_taxa.loc[missed_taxa["missed_count"] > 0].copy()
+            missed_taxa["miss_rate"] = (
+                missed_taxa["missed_count"] / missed_taxa["sample_count"]
+            )
+            missed_taxa = missed_taxa[columns].sort_values(
+                ["miss_rate", "missed_count"],
+                ascending=False,
+                kind="stable",
+            )
         output_path.parent.mkdir(parents=True, exist_ok=True)
         missed_taxa.to_csv(output_path, index=False)
 
