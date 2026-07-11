@@ -11,6 +11,7 @@ import pandas as pd
 import pytest
 import rasterio
 from affine import Affine
+from rasterio.errors import RasterioIOError, TransformError, WarpOperationError
 from rasterio.transform import from_origin
 
 
@@ -231,39 +232,46 @@ def test_find_year_masked_tifs_returns_formal_tifs_and_logs_ignored_temporary_ti
     assert str(temporary) in caplog.text
 
 
-def test_checked_raster_wgs84_bounds_requires_65_bands(
-    tmp_path: Path,
-    caplog: pytest.LogCaptureFixture,
-) -> None:
+def test_checked_raster_wgs84_bounds_raises_for_invalid_metadata(tmp_path: Path) -> None:
     raster_path = tmp_path / "bad_count.tif"
-    write_test_raster(
-        raster_path,
-        np.zeros((64, 2, 2), dtype=np.int8),
-        nodata=step12.AEF_NODATA,
-    )
+    write_test_raster(raster_path, np.zeros((64, 2, 2), dtype=np.int8))
 
     with rasterio.open(raster_path) as dataset:
-        with capture_step12_logs(caplog), caplog.at_level(
-            logging.WARNING,
-            logger=step12.logger.name,
-        ):
-            result = step12.checked_raster_wgs84_bounds(dataset)
+        with pytest.raises(step12.RasterProcessingError) as error:
+            step12.checked_raster_wgs84_bounds(dataset)
 
-    assert result is None
-    assert "expected 65 bands" in caplog.text
+    assert error.value.reason == "INVALID_RASTER_METADATA"
 
 
-def test_checked_raster_wgs84_bounds_requires_crs(tmp_path: Path) -> None:
+def test_checked_raster_wgs84_bounds_raises_for_missing_crs(tmp_path: Path) -> None:
     raster_path = tmp_path / "missing_crs.tif"
-    write_test_raster(
-        raster_path,
-        masked_raster_data(),
-        crs=None,
-        nodata=step12.AEF_NODATA,
-    )
+    write_test_raster(raster_path, masked_raster_data(), crs=None)
 
     with rasterio.open(raster_path) as dataset:
-        assert step12.checked_raster_wgs84_bounds(dataset) is None
+        with pytest.raises(step12.RasterProcessingError) as error:
+            step12.checked_raster_wgs84_bounds(dataset)
+
+    assert error.value.reason == "INVALID_RASTER_METADATA"
+
+
+def test_checked_raster_wgs84_bounds_wraps_rasterio_transform_failure(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+) -> None:
+    raster_path = tmp_path / "masked.tif"
+    write_test_raster(raster_path, masked_raster_data())
+
+    def fail_bounds(*args: object, **kwargs: object) -> tuple[float, float, float, float]:
+        raise WarpOperationError("simulated bounds failure")
+
+    monkeypatch.setattr(step12, "raster_wgs84_bounds", fail_bounds)
+    with rasterio.open(raster_path) as dataset:
+        with pytest.raises(step12.RasterProcessingError) as error:
+            step12.checked_raster_wgs84_bounds(dataset)
+
+    assert error.value.raster_path == raster_path
+    assert error.value.reason == "INVALID_RASTER_METADATA"
+    assert error.value.detail == "bounds transform failed: simulated bounds failure"
 
 
 def test_empty_output_frame_includes_lulc_column() -> None:
@@ -560,6 +568,220 @@ def test_extract_raster_points_reprojects_wgs84_points_to_raster_crs(
     assert result[step12.ID_COLUMN].tolist() == ["inside"]
     assert result.loc[0, "A00"] == 3
     assert result.loc[0, step12.LULC_COLUMN] == 2
+
+
+def test_extract_raster_points_logs_no_bbox_candidates(
+    tmp_path: Path,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    raster_path = tmp_path / "masked.tif"
+    write_test_raster(raster_path, masked_raster_data())
+    points = pd.DataFrame(
+        [build_point_row("outside", lat=20.0, lon=20.0)],
+        columns=step12.POINT_COLUMNS,
+    )
+
+    with capture_step12_logs(caplog), caplog.at_level(
+        logging.WARNING,
+        logger=step12.logger.name,
+    ):
+        result = step12.extract_raster_points(raster_path, points, year=2024)
+
+    assert result.empty
+    assert "NO_BBOX_CANDIDATES" in caplog.text
+    assert "year=2024" in caplog.text
+    assert str(raster_path) in caplog.text
+
+
+def test_extract_raster_points_logs_all_nodata(
+    tmp_path: Path,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    raster_path = tmp_path / "masked.tif"
+    data = np.full((65, 2, 2), step12.AEF_NODATA, dtype=np.int8)
+    write_test_raster(raster_path, data, nodata=step12.AEF_NODATA)
+    points = pd.DataFrame(
+        [build_point_row("nodata", lat=1.5, lon=0.5)],
+        columns=step12.POINT_COLUMNS,
+    )
+
+    with capture_step12_logs(caplog), caplog.at_level(
+        logging.WARNING,
+        logger=step12.logger.name,
+    ):
+        result = step12.extract_raster_points(raster_path, points, year=2024)
+
+    assert result.empty
+    assert "ALL_NODATA" in caplog.text
+    assert "year=2024" in caplog.text
+    assert str(raster_path) in caplog.text
+
+
+def test_extract_raster_points_logs_no_in_bounds_points(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    raster_path = tmp_path / "masked.tif"
+    write_test_raster(raster_path, masked_raster_data())
+    points = pd.DataFrame([build_point_row("id-1")], columns=step12.POINT_COLUMNS)
+    monkeypatch.setattr(
+        step12,
+        "transform_coordinates",
+        lambda source_crs, target_crs, xs, ys: ([100.0], [100.0]),
+    )
+
+    with capture_step12_logs(caplog), caplog.at_level(
+        logging.WARNING,
+        logger=step12.logger.name,
+    ):
+        result = step12.extract_raster_points(raster_path, points, year=2024)
+
+    assert result.empty
+    assert "NO_IN_BOUNDS_POINTS" in caplog.text
+    assert "year=2024" in caplog.text
+    assert str(raster_path) in caplog.text
+
+
+def test_extract_raster_points_logs_no_valid_pixels(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    raster_path = tmp_path / "masked.tif"
+    write_test_raster(raster_path, masked_raster_data())
+    points = pd.DataFrame([build_point_row("id-1")], columns=step12.POINT_COLUMNS)
+    monkeypatch.setattr(
+        step12.rasterio.transform,
+        "rowcol",
+        lambda *args, **kwargs: ([99], [99]),
+    )
+
+    with capture_step12_logs(caplog), caplog.at_level(
+        logging.WARNING,
+        logger=step12.logger.name,
+    ):
+        result = step12.extract_raster_points(raster_path, points, year=2024)
+
+    assert result.empty
+    assert "NO_VALID_PIXELS" in caplog.text
+    assert "year=2024" in caplog.text
+    assert str(raster_path) in caplog.text
+
+
+def test_extract_raster_points_raises_for_open_failure(tmp_path: Path) -> None:
+    raster_path = tmp_path / "corrupt.tif"
+    raster_path.write_bytes(b"not a tif")
+    points = pd.DataFrame([build_point_row("id-1")], columns=step12.POINT_COLUMNS)
+
+    with pytest.raises(step12.RasterProcessingError) as error:
+        step12.extract_raster_points(raster_path, points, year=2024)
+
+    assert error.value.raster_path == raster_path
+    assert error.value.reason == "RASTER_OPEN_FAILED"
+    assert error.value.detail
+    assert str(error.value) == (
+        f"RASTER_OPEN_FAILED raster={raster_path} detail={error.value.detail}"
+    )
+
+
+def test_extract_raster_points_raises_for_coordinate_transform_failure(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+) -> None:
+    raster_path = tmp_path / "masked.tif"
+    write_test_raster(raster_path, masked_raster_data())
+    points = pd.DataFrame([build_point_row("id-1")], columns=step12.POINT_COLUMNS)
+
+    def fail_transform(*args: object, **kwargs: object) -> tuple[list[float], list[float]]:
+        raise RuntimeError("projection unavailable")
+
+    monkeypatch.setattr(step12, "transform_coordinates", fail_transform)
+    with pytest.raises(step12.RasterProcessingError) as error:
+        step12.extract_raster_points(raster_path, points, year=2024)
+
+    assert error.value.reason == "COORDINATE_TRANSFORM_FAILED"
+
+
+def test_extract_raster_points_wraps_rasterio_coordinate_transform_failure(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+) -> None:
+    raster_path = tmp_path / "masked.tif"
+    write_test_raster(raster_path, masked_raster_data())
+    points = pd.DataFrame([build_point_row("id-1")], columns=step12.POINT_COLUMNS)
+
+    def fail_transform(*args: object, **kwargs: object) -> tuple[list[float], list[float]]:
+        raise TransformError("simulated coordinate failure")
+
+    monkeypatch.setattr(step12, "transform_coordinates", fail_transform)
+    with pytest.raises(step12.RasterProcessingError) as error:
+        step12.extract_raster_points(raster_path, points, year=2024)
+
+    assert error.value.raster_path == raster_path
+    assert error.value.reason == "COORDINATE_TRANSFORM_FAILED"
+    assert error.value.detail == "simulated coordinate failure"
+
+
+def test_extract_raster_points_wraps_rasterio_pixel_index_failure(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+) -> None:
+    raster_path = tmp_path / "masked.tif"
+    write_test_raster(raster_path, masked_raster_data())
+    points = pd.DataFrame([build_point_row("id-1")], columns=step12.POINT_COLUMNS)
+
+    def fail_rowcol(*args: object, **kwargs: object) -> tuple[list[int], list[int]]:
+        raise TransformError("simulated pixel index failure")
+
+    monkeypatch.setattr(step12.rasterio.transform, "rowcol", fail_rowcol)
+    with pytest.raises(step12.RasterProcessingError) as error:
+        step12.extract_raster_points(raster_path, points, year=2024)
+
+    assert error.value.raster_path == raster_path
+    assert error.value.reason == "COORDINATE_TRANSFORM_FAILED"
+    assert error.value.detail == "pixel index conversion failed: simulated pixel index failure"
+
+
+def test_extract_raster_points_raises_for_raster_read_failure(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+) -> None:
+    raster_path = tmp_path / "masked.tif"
+    write_test_raster(raster_path, masked_raster_data())
+    points = pd.DataFrame(
+        [build_point_row("id-1", lat=1.5, lon=0.5)],
+        columns=step12.POINT_COLUMNS,
+    )
+    real_open = rasterio.open
+
+    class FailingReadDataset:
+        def __init__(self, dataset: object) -> None:
+            self._dataset = dataset
+
+        def __enter__(self) -> FailingReadDataset:
+            self._dataset.__enter__()
+            return self
+
+        def __exit__(self, exc_type: object, exc: object, traceback: object) -> object:
+            return self._dataset.__exit__(exc_type, exc, traceback)
+
+        def __getattr__(self, name: str) -> object:
+            return getattr(self._dataset, name)
+
+        def read(self, *args: object, **kwargs: object) -> np.ndarray:
+            raise RasterioIOError("simulated read failure")
+
+    monkeypatch.setattr(
+        step12.rasterio,
+        "open",
+        lambda *args, **kwargs: FailingReadDataset(real_open(*args, **kwargs)),
+    )
+
+    with pytest.raises(step12.RasterProcessingError) as error:
+        step12.extract_raster_points(raster_path, points, year=2024)
+
+    assert error.value.reason == "RASTER_READ_FAILED"
 
 
 def test_write_part_writes_to_parts_directory(tmp_path: Path) -> None:
