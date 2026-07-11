@@ -6,7 +6,7 @@
   2. 遍历 LargeImages/masked/<year>/**/*.tif，检查 65 波段、CRS 和有效几何元数据。
   3. 先用栅格 WGS84 bbox 粗筛样点，再投影到栅格 CRS，按像元行列号筛选有效点。
   4. 对有效点只读取一次最小包围 window，抽取 A00-A63 和 LULC，移除 nodata 行后写入 part parquet。
-  5. 合并 parts 目录，按 id 保留首条记录，AEF 反量化并 L2 归一化后原子发布有效年度 parquet，并删除临时目录。
+  5. 运行前清除旧年度输出和临时产物；无技术失败时合并 parts、去重、归一化并原子发布有效年度 parquet。
 参考文档：
   docs/superpowers/specs/2026-07-08-step12-masked-tif-point-extraction-design.md。
 输入目录与命名：
@@ -18,9 +18,10 @@
 可配置参数：
   YEARS、INPUT_DIR、MASKED_TIF_DIR、OUTPUT_DIR、LOG_FILE、字段常量、nodata、反量化缩放和 bbox 缓冲。
 重要说明：
-  不使用 dataset.sample()；忽略 masked 目录中的 *.tmp.tif 临时文件；LULC 保留原始整数类别；缺少年样点或 masked TIFF 时跳过且不写最终 parquet。
+  不使用 dataset.sample()；忽略 masked 目录中的 *.tmp.tif 临时文件；LULC 保留原始整数类别；缺少年样点或正式 masked TIFF 属于年度技术失败。
   单个 TIFF 正常无结果时记录稳定原因码并返回空表；栅格元数据、打开、坐标转换或读取等技术失败抛出带路径和原因码的异常。
-  无有效行或可归一化行时删除临时目录且不写空年度 parquet；当前年度流程仍会警告并跳过单个 TIFF 抽取或 part 写入失败，继续处理同一年其他 TIFF。
+  任一抽取、part 写入、合并或清理技术失败均阻止年度发布；仍继续检查同年后续 TIFF，并始终清理本次运行临时产物。
+  全部 TIFF 正常无有效行或无可归一化行时返回 no_valid_rows，且不写空年度 parquet。
 """
 
 from __future__ import annotations
@@ -97,6 +98,15 @@ class RasterProcessingError(RuntimeError):
         self.reason = reason
         self.detail = detail
         super().__init__(f"{reason} raster={raster_path} detail={detail}")
+
+
+class YearProcessingError(RuntimeError):
+    """汇总单年度全部技术失败。"""
+
+    def __init__(self, year: int, failures: list[str] | tuple[str, ...]) -> None:
+        self.year = year
+        self.failures = tuple(failures)
+        super().__init__(f"Step12 year={year} failed: {'; '.join(self.failures)}")
 
 
 def log_no_raster_rows(reason: str, raster_path: Path, year: int | None) -> pd.DataFrame:
@@ -228,6 +238,41 @@ def temporary_part_path(part_path: Path) -> Path:
 def temporary_output_path(output_path: Path) -> Path:
     """返回年度 parquet 的同目录临时发布路径。"""
     return output_path.with_suffix(output_path.suffix + ".tmp")
+
+
+def reset_year_run(year: int, tmp_dir: Path, output_path: Path) -> None:
+    """在读取输入前删除旧正式输出和旧运行产物。"""
+    for path, reason in (
+        (output_path, "RESET_REMOVED_OUTPUT"),
+        (temporary_output_path(output_path), "RESET_REMOVED_TEMP_OUTPUT"),
+    ):
+        if path.exists():
+            path.unlink()
+            logger.info("%s year=%s path=%s", reason, year, path)
+    if tmp_dir.exists():
+        shutil.rmtree(tmp_dir)
+        logger.info("RESET_REMOVED_TMP_DIR year=%s path=%s", year, tmp_dir)
+
+
+def cleanup_year_artifacts(year: int, tmp_dir: Path, output_path: Path) -> None:
+    """清理本次运行临时文件；无法清理时抛出错误。"""
+    failures: list[str] = []
+    temporary_path = temporary_output_path(output_path)
+    try:
+        if temporary_path.exists():
+            temporary_path.unlink()
+            logger.info("CLEANUP_REMOVED_TEMP_OUTPUT year=%s path=%s", year, temporary_path)
+    except OSError as exc:
+        failures.append(f"temporary output {temporary_path}: {exc}")
+    try:
+        if tmp_dir.exists():
+            shutil.rmtree(tmp_dir)
+            logger.info("CLEANUP_REMOVED_TMP_DIR year=%s path=%s", year, tmp_dir)
+    except OSError as exc:
+        failures.append(f"temporary directory {tmp_dir}: {exc}")
+    if failures:
+        raise OSError("; ".join(failures))
+    logger.info("CLEANUP_COMPLETE year=%s", year)
 
 
 def write_part(part_df: pd.DataFrame, parts_dir: Path, part_index: int) -> Path:
@@ -520,81 +565,128 @@ def finalize_year(
     return {"status": "success", "part_rows": part_rows, "final_rows": final_rows}
 
 
-def process_year(year: int) -> dict[str, int | bool]:
-    """处理单个年份：抽取 masked TIFF，写出 part，并合并为年度结果。"""
+def process_year(year: int) -> dict[str, int | str]:
+    """处理单年；技术失败不发布结果，正常无结果不写空 parquet。"""
     paths = year_paths(year)
     tmp_dir = paths["tmp_dir"]
     parts_dir = paths["parts_dir"]
-    if tmp_dir.exists():
-        shutil.rmtree(tmp_dir)
+    output_path = paths["output_path"]
+    result: dict[str, int | str] | None = None
+    run_error: YearProcessingError | None = None
 
-    input_path = paths["input_path"]
-    if not input_path.is_file():
-        logger.warning("Missing yearly point input for year=%s at %s; skipping", year, input_path)
-        return {
-            "skipped": True,
-            "raster_count": 0,
-            "skipped_rasters": 0,
-            "part_rows": 0,
-            "final_rows": 0,
-        }
-
-    raster_paths = find_year_masked_tifs(year)
-    if not raster_paths:
-        logger.warning(
-            "No masked TIFF files found for year=%s in %s; skipping",
-            year,
-            MASKED_TIF_DIR / str(year),
-        )
-        return {
-            "skipped": True,
-            "raster_count": 0,
-            "skipped_rasters": 0,
-            "part_rows": 0,
-            "final_rows": 0,
-        }
-
-    points = read_year_points(input_path, year)
-    parts_dir.mkdir(parents=True, exist_ok=True)
-    logger.info(
-        "Starting Step12 year=%s with point_rows=%s raster_count=%s",
-        year,
-        len(points),
-        len(raster_paths),
-    )
-
-    skipped_rasters = 0
-    for raster_index, raster_path in enumerate(raster_paths):
+    try:
         try:
-            part_df = extract_raster_points(raster_path, points)
+            reset_year_run(year, tmp_dir, output_path)
+        except OSError as exc:
+            logger.error("CLEANUP_FAILED year=%s stage=reset error=%s", year, exc)
+            raise YearProcessingError(year, [f"CLEANUP_FAILED stage=reset: {exc}"]) from exc
 
-            if part_df.empty:
-                skipped_rasters += 1
-                logger.warning("No Step12 rows extracted for year=%s raster=%s", year, raster_path)
+        input_path = paths["input_path"]
+        if not input_path.is_file():
+            logger.error("INPUT_MISSING year=%s path=%s", year, input_path)
+            raise YearProcessingError(year, [f"INPUT_MISSING path={input_path}"])
+
+        raster_paths = find_year_masked_tifs(year)
+        if not raster_paths:
+            raster_dir = MASKED_TIF_DIR / str(year)
+            logger.error("NO_MASKED_TIFS year=%s path=%s", year, raster_dir)
+            raise YearProcessingError(year, [f"NO_MASKED_TIFS path={raster_dir}"])
+
+        points = read_year_points(input_path, year)
+        parts_dir.mkdir(parents=True, exist_ok=True)
+        logger.info(
+            "Starting Step12 year=%s with point_rows=%s raster_count=%s",
+            year,
+            len(points),
+            len(raster_paths),
+        )
+
+        raster_failures: list[str] = []
+        no_result_rasters = 0
+        for raster_index, raster_path in enumerate(raster_paths):
+            try:
+                part_df = extract_raster_points(raster_path, points, year=year)
+            except RasterProcessingError as exc:
+                failure = f"{exc.reason} raster={raster_path}: {exc.detail}"
+                raster_failures.append(failure)
+                logger.error(
+                    "%s year=%s raster=%s stage=extract error=%s",
+                    exc.reason,
+                    year,
+                    raster_path,
+                    exc.detail,
+                )
+                continue
+            except Exception as exc:
+                failure = f"RASTER_PROCESSING_FAILED raster={raster_path}: {exc}"
+                raster_failures.append(failure)
+                logger.error(
+                    "RASTER_PROCESSING_FAILED year=%s raster=%s stage=extract error=%s",
+                    year,
+                    raster_path,
+                    exc,
+                )
                 continue
 
-            part_path = write_part(part_df, parts_dir, raster_index)
+            if part_df.empty:
+                no_result_rasters += 1
+                continue
+
+            try:
+                part_path = write_part(part_df, parts_dir, raster_index)
+            except Exception as exc:
+                failure = f"PART_WRITE_FAILED raster={raster_path}: {exc}"
+                raster_failures.append(failure)
+                logger.error(
+                    "PART_WRITE_FAILED year=%s raster=%s stage=part_write error=%s",
+                    year,
+                    raster_path,
+                    exc,
+                )
+                continue
+
+            logger.info(
+                "Wrote Step12 part for year=%s raster=%s rows=%s path=%s",
+                year,
+                raster_path,
+                len(part_df),
+                part_path,
+            )
+
+        if raster_failures:
+            raise YearProcessingError(year, raster_failures)
+
+        try:
+            finalize_result = finalize_year(tmp_dir, parts_dir, year, output_path)
         except Exception as exc:
-            skipped_rasters += 1
-            logger.warning("Skipping raster after extraction error: %s; error=%s", raster_path, exc)
-            continue
+            logger.error("FINALIZE_FAILED year=%s stage=finalize error=%s", year, exc)
+            raise YearProcessingError(year, [f"FINALIZE_FAILED: {exc}"]) from exc
 
-        logger.info(
-            "Wrote Step12 part for year=%s raster=%s rows=%s path=%s",
-            year,
-            raster_path,
-            len(part_df),
-            part_path,
-        )
+        result = {
+            "status": finalize_result["status"],
+            "raster_count": len(raster_paths),
+            "no_result_rasters": no_result_rasters,
+            "part_rows": finalize_result["part_rows"],
+            "final_rows": finalize_result["final_rows"],
+        }
+    except YearProcessingError as exc:
+        run_error = exc
+    except Exception as exc:
+        logger.error("YEAR_PROCESSING_FAILED year=%s error=%s", year, exc)
+        run_error = YearProcessingError(year, [f"YEAR_PROCESSING_FAILED: {exc}"])
+    finally:
+        try:
+            cleanup_year_artifacts(year, tmp_dir, output_path)
+        except OSError as exc:
+            logger.error("CLEANUP_FAILED year=%s stage=final error=%s", year, exc)
+            cleanup_failure = f"CLEANUP_FAILED stage=final: {exc}"
+            prior_failures = () if run_error is None else run_error.failures
+            run_error = YearProcessingError(year, [*prior_failures, cleanup_failure])
 
-    finalize_result = finalize_year(tmp_dir, parts_dir, year, paths["output_path"])
-    return {
-        "skipped": False,
-        "raster_count": len(raster_paths),
-        "skipped_rasters": skipped_rasters,
-        "part_rows": finalize_result["part_rows"],
-        "final_rows": finalize_result["final_rows"],
-    }
+    if run_error is not None:
+        raise run_error
+    assert result is not None, "successful Step12 year must produce a result summary"
+    return result
 
 
 def main() -> None:
