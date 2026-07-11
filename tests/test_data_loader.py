@@ -33,7 +33,7 @@ from data_loader import (  # noqa: E402
     LABEL_COLUMN,
     SPECIES_COLUMN,
 )
-from data_clean import URBAN_COLUMN, sparse_by_stratified_target  # noqa: E402
+from data_clean import sparse_by_stratified_target  # noqa: E402
 
 DATASETKEY_COLUMN = "datasetKey"
 PRIMARY_DATASET_KEY = "primary-dataset-key"
@@ -245,16 +245,6 @@ def test_load_dataset_returns_train_validation_and_merged_test_splits(
             *["Other species"] * 2,
         ],
         DATASETKEY_COLUMN: [PRIMARY_DATASET_KEY] * 8,
-        URBAN_COLUMN: [
-            False,
-            False,
-            False,
-            False,
-            False,
-            True,
-            False,
-            True,
-        ],
     }
     for feature_column in FEATURE_COLUMNS:
         base_columns[feature_column] = [0.0] * 8
@@ -266,7 +256,9 @@ def test_load_dataset_returns_train_validation_and_merged_test_splits(
     )
     sampled_df = labeled_source_df.loc[[0, 1, 2, 3, 5, 6, 7]].copy()
 
-    def with_rows(indexes: list[int], *, dataset_key: str = PRIMARY_DATASET_KEY) -> pd.DataFrame:
+    def with_rows(
+        indexes: list[int], *, dataset_key: str = PRIMARY_DATASET_KEY
+    ) -> pd.DataFrame:
         frame = labeled_source_df.loc[indexes].copy()
         frame.loc[:, DATASETKEY_COLUMN] = dataset_key
         return frame
@@ -371,12 +363,12 @@ def test_load_dataset_returns_train_validation_and_merged_test_splits(
         dataset=sampled_df,
         target_level="species",
         target_taxon=("Target species",),
+        validation_size=0.125,
         random_state=123,
     )
     train_data = dataset_bundle["train"]
     val_data = dataset_bundle["val"]
     test_full = dataset_bundle["test"]["test_full"]
-    test_urban = dataset_bundle["test"]["test_urban"]
 
     expected_eval_output_columns = [*FEATURE_COLUMNS, LABEL_COLUMN]
     expected_train_output_columns = [*FEATURE_COLUMNS, LABEL_COLUMN]
@@ -410,16 +402,14 @@ def test_load_dataset_returns_train_validation_and_merged_test_splits(
         },
     ]
     assert set(dataset_bundle) == {"train", "val", "test"}
-    assert set(dataset_bundle["test"]) == {"test_full", "test_urban"}
+    assert set(dataset_bundle["test"]) == {"test_full"}
     assert assign_folds_calls == []
     assert train_data.index.tolist() == [0, 1]
     assert val_data.index.tolist() == [3, 2]
     assert test_full.index.tolist() == [5, 6, 7]
-    assert test_urban.index.tolist() == [5, 7]
     assert list(train_data.columns) == expected_train_output_columns
     assert list(val_data.columns) == expected_eval_output_columns
     assert list(test_full.columns) == expected_eval_output_columns
-    assert list(test_urban.columns) == expected_eval_output_columns
 
 
 def test_load_dataset_materializes_requested_train_group_series(
@@ -434,8 +424,12 @@ def test_load_dataset_materializes_requested_train_group_series(
         "decimalLongitude": [20.0] * 4,
         "family": ["Target family", "Other family", "Other family", "Other family"],
         "genus": ["Target genus", "Other genus", "Other genus", "Other genus"],
-        "species": ["Target species", "Other species 1", "Other species 2", "Other species 3"],
-        URBAN_COLUMN: [False] * 4,
+        "species": [
+            "Target species",
+            "Other species 1",
+            "Other species 2",
+            "Other species 3",
+        ],
     }
     for feature_column in FEATURE_COLUMNS:
         base_columns[feature_column] = [0.0] * 4
@@ -564,7 +558,6 @@ def test_load_dataset_rejects_invalid_train_group_assignment(
             "Other species 2",
             "Other species 3",
         ],
-        URBAN_COLUMN: [False] * 4,
     }
     for feature_column in FEATURE_COLUMNS:
         base_columns[feature_column] = [0.0] * 4
@@ -650,7 +643,6 @@ def test_load_dataset_rejects_existing_train_group_column(
             "Other species 2",
             "Other species 3",
         ],
-        URBAN_COLUMN: [False] * 4,
     }
     for feature_column in FEATURE_COLUMNS:
         base_columns[feature_column] = [0.0] * 4
@@ -707,91 +699,4 @@ def test_load_dataset_rejects_existing_train_group_column(
             target_taxon=("Target species",),
             train_group_col=TRAIN_GROUP_COL,
             train_fold_count=2,
-        )
-
-
-@pytest.mark.parametrize(
-    ("urban_values", "match"),
-    [
-        ([1, 0, 1, 0], "must be boolean"),
-        ([True, False, False, None], "must not contain missing values"),
-    ],
-)
-def test_load_dataset_rejects_invalid_urban_column(
-    monkeypatch: pytest.MonkeyPatch,
-    urban_values: list[object],
-    match: str,
-) -> None:
-    """The urban test subset requires an explicit boolean URBAN column."""
-    base_columns: dict[str, list[Any]] = {
-        "id": list(range(4)),
-        "year": [2024] * 4,
-        "continent": ["Europe"] * 4,
-        "decimalLatitude": [10.0] * 4,
-        "decimalLongitude": [20.0] * 4,
-        "family": ["Target family", "Other family", "Other family", "Other family"],
-        "genus": ["Target genus", "Other genus", "Other genus", "Other genus"],
-        "species": [
-            "Target species",
-            "Other species 1",
-            "Other species 2",
-            "Other species 3",
-        ],
-        URBAN_COLUMN: urban_values,
-    }
-    for feature_column in FEATURE_COLUMNS:
-        base_columns[feature_column] = [0.0] * 4
-    source_df = pd.DataFrame(base_columns).set_index("id")
-    labeled_source_df = data_loader.create_y_label(
-        source_df,
-        "species",
-        ("Target species",),
-    )
-
-    class FakeSpatialSplitter:
-        def __init__(
-            self,
-            *,
-            grid_size: float,
-            crs: int,
-            region_path: str,
-            region_col: str,
-        ) -> None:
-            pass
-
-        def split(
-            self,
-            df: pd.DataFrame,
-            lon_col: str,
-            lat_col: str,
-            *,
-            test_size: float,
-            random_state: int,
-            label_col: str,
-            buffer_distance: float,
-        ) -> tuple[pd.DataFrame, pd.DataFrame]:
-            if len(df) == 4:
-                return (
-                    labeled_source_df.loc[[0, 1, 2]].copy(),
-                    labeled_source_df.loc[[3]].copy(),
-                )
-            return (
-                labeled_source_df.loc[[0, 1]].copy(),
-                labeled_source_df.loc[[2]].copy(),
-            )
-
-        def assign_folds(self, *args: object, **kwargs: object) -> pd.Series:
-            raise AssertionError("assign_folds should not run")
-
-    monkeypatch.setattr(
-        data_loader,
-        "SpatialSplitter",
-        FakeSpatialSplitter,
-    )
-
-    with pytest.raises(ValueError, match=match):
-        data_loader.load_dataset(
-            dataset=labeled_source_df,
-            target_level="species",
-            target_taxon=("Target species",),
         )

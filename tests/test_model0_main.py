@@ -36,7 +36,6 @@ def _load_main_module(monkeypatch: pytest.MonkeyPatch) -> types.ModuleType:
     )
     val_data = pd.DataFrame({"feature": [2], "label": ["Target species"]})
     test_data = pd.DataFrame({"feature": [3], "label": ["background"]})
-    test_urban_data = pd.DataFrame({"feature": [4], "label": ["Target species"]})
     events: list[tuple[str, object]] = []
     load_calls: list[dict[str, Any]] = []
     clean_calls: list[dict[str, Any]] = []
@@ -71,7 +70,6 @@ def _load_main_module(monkeypatch: pytest.MonkeyPatch) -> types.ModuleType:
             "val": val_data,
             "test": {
                 "test_full": test_data,
-                "test_urban": test_urban_data,
             },
         }
 
@@ -95,7 +93,6 @@ def _load_main_module(monkeypatch: pytest.MonkeyPatch) -> types.ModuleType:
                 "train": 0.1,
                 "val": 0.2,
                 "test_full": 0.3,
-                "test_urban": 0.4,
             }
             return SimpleNamespace(
                 split_name=split_name,
@@ -178,7 +175,6 @@ def test_pipeline_trains_calibrates_threshold_evaluates_three_splits_and_cleans_
     val_data = cast(pd.DataFrame, dataframes["val"])
     test_datasets = cast(dict[str, pd.DataFrame], dataframes["test"])
     test_data = test_datasets["test_full"]
-    test_urban_data = test_datasets["test_urban"]
     load_calls = cast(list[dict[str, Any]], main_module._test_load_calls)
     assert len(load_calls) == 1
     assert len(run_calls) == 1
@@ -241,36 +237,34 @@ def test_pipeline_trains_calibrates_threshold_evaluates_three_splits_and_cleans_
         "train",
         "val",
         "test_full",
-        "test_urban",
     ]
     assert [call["data"] for call in split_calls] == [
         train_data,
         val_data,
         test_data,
-        test_urban_data,
     ]
     assert [call["prediction_csv_path"].resolve() for call in split_calls] == [
         results_dir / "train_predictions.csv",
         results_dir / "val_predictions.csv",
         results_dir / "test_full_predictions.csv",
-        results_dir / "test_urban_predictions.csv",
     ]
     assert [call["pr_curve_path"].resolve() for call in split_calls] == [
         results_dir / "train_pr_curve.jpg",
         results_dir / "val_pr_curve.jpg",
         results_dir / "test_full_pr_curve.jpg",
-        results_dir / "test_urban_pr_curve.jpg",
     ]
     assert [call["confusion_matrix_path"].resolve() for call in split_calls] == [
         results_dir / "train_confusion_matrix.jpg",
         results_dir / "val_confusion_matrix.jpg",
         results_dir / "test_full_confusion_matrix.jpg",
-        results_dir / "test_urban_confusion_matrix.jpg",
     ]
-    assert all(call["decision_threshold"] == pytest.approx(0.462) for call in split_calls)
+    assert all(
+        call["decision_threshold"] == pytest.approx(0.462) for call in split_calls
+    )
     assert all("threshold_result" not in call for call in split_calls)
     assert all(
-        set(call) == {
+        set(call)
+        == {
             "split_name",
             "data",
             "y_name",
@@ -284,7 +278,7 @@ def test_pipeline_trains_calibrates_threshold_evaluates_three_splits_and_cleans_
 
     assert ("calibrate_decision_threshold", 42) in events
     assert events[-2:] == [
-        ("evaluate", (42, "test_urban")),
+        ("evaluate", (42, "test_full")),
         ("save_space", 42),
     ]
 
@@ -317,7 +311,7 @@ def test_pipeline_runs_configured_random_states_and_writes_summary(
     summary = pd.read_csv(taxon_dir / "metrics_summary.csv")
     expected_metric_columns = [
         f"{split}_{metric}_{stat}"
-        for split in ("train", "val", "test_full", "test_urban")
+        for split in ("train", "val", "test_full")
         for metric in ("f1", "precision", "recall", "average_precision")
         for stat in ("mean", "std")
     ]
@@ -340,8 +334,6 @@ def test_pipeline_runs_configured_random_states_and_writes_summary(
     assert row["test_full_precision_mean"] == pytest.approx((1.31 + 100.31) / 2)
     assert row["test_full_recall_mean"] == pytest.approx((1.32 + 100.32) / 2)
     assert row["test_full_average_precision_mean"] == pytest.approx((1.3 + 100.3) / 2)
-    assert row["test_urban_f1_mean"] == pytest.approx((1.43 + 100.43) / 2)
-    assert row["test_urban_f1_std"] == pytest.approx(pd.Series([1.43, 100.43]).std())
 
 
 def test_pipeline_skips_empty_evaluation_splits(
@@ -355,9 +347,10 @@ def test_pipeline_skips_empty_evaluation_splits(
         "load_target_taxon",
         _target_taxa_for_level("species", {"tree": ("Target species",)}),
     )
+    main_module.RANDOM_STATES = (42,)
     dataframes = cast(dict[str, object], main_module._test_dataframes)
     test_datasets = cast(dict[str, pd.DataFrame], dataframes["test"])
-    test_datasets["test_urban"] = test_datasets["test_urban"].iloc[0:0].copy()
+    test_datasets["test_full"] = test_datasets["test_full"].iloc[0:0].copy()
     setattr(main_module, "load_dataset", lambda **_kwargs: dataframes)
 
     main_module.pipeline()
@@ -366,7 +359,6 @@ def test_pipeline_skips_empty_evaluation_splits(
     assert [call["split_name"] for call in evaluator.evaluate_kwargs] == [
         "train",
         "val",
-        "test_full",
     ]
 
 
@@ -381,6 +373,7 @@ def test_pipeline_does_not_skip_empty_train_or_validation_splits(
         "load_target_taxon",
         _target_taxa_for_level("species", {"tree": ("Target species",)}),
     )
+    main_module.RANDOM_STATES = (42,)
     dataframes = cast(dict[str, object], main_module._test_dataframes)
     dataframes["val"] = cast(pd.DataFrame, dataframes["val"]).iloc[0:0].copy()
     setattr(main_module, "load_dataset", lambda **_kwargs: dataframes)

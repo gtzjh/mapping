@@ -48,9 +48,8 @@ FAMILY_COLUMN = "family"
 LABEL_COLUMN = "label"
 LATITUDE_COLUMN = "decimalLatitude"
 LONGITUDE_COLUMN = "decimalLongitude"
-URBAN_COLUMN = "URBAN"
 FEATURE_COLUMNS = tuple(f"A{i:02d}" for i in range(64))
-ECOREGION_DIR = Path("sync/step9_tag_ecoregion")
+ECOREGION_DIR = Path("sync/step9_tag_ecoregion_for_old_step7")
 ECOREGION_FILE_PATTERN = "global_*.parquet"
 ECO_NAME_COLUMN = "ECO_NAME"
 BIOME_NAME_COLUMN = "BIOME_NAME"
@@ -60,9 +59,7 @@ ECOREGION_COLUMNS = (
     BIOME_NAME_COLUMN,
     REALM_COLUMN,
 )
-CANDIDATE_SPECIES_PATH = Path(
-    "sync/step1_3_combine_species/candidate_species.parquet"
-)
+CANDIDATE_SPECIES_PATH = Path("sync/step1_3_combine_species/candidate_species.parquet")
 LIFEFORM_COLUMN = "lifeform"
 CANDIDATE_SPECIES_COLUMNS = (
     SPECIES_COLUMN,
@@ -77,10 +74,9 @@ TARGET_LEVEL_FAMILY = FAMILY_COLUMN
 
 
 BACKGROUND_LABEL = "background"  # 负样本统一标签
-RECORD_THRESHOLD = 3             # 保留物种的最低记录数量
-NEGATIVE_SAMPLE_RATIO = 5        # 下采样比例
-RANDOM_STATE = 0                 # 默认随机种子，用来控制下采样
-
+RECORD_THRESHOLD = 3  # 保留物种的最低记录数量
+NEGATIVE_SAMPLE_RATIO = 5  # 下采样比例
+RANDOM_STATE = 0  # 默认随机种子，用来控制下采样
 
 
 def _matches_year_suffix(parquet_file: Path, year: list[int] | tuple[int, ...]) -> bool:
@@ -107,14 +103,15 @@ def _select_parquet_input_by_year(
     )
 
 
-def read_parquet_files(dataset_path: Path | str, year: list[int] | tuple[int, ...] | None = None) -> pd.DataFrame:
+def read_parquet_files(
+    dataset_path: Path | str, year: list[int] | tuple[int, ...] | None = None
+) -> pd.DataFrame:
     """从 parquet 文件或目录读取 model0 清理阶段需要的字段。"""
 
     required_input_columns = (
         INDEX_COLUMN,
         YEAR_COLUMN,
         CONTINENT_COLUMN,
-        URBAN_COLUMN,
         LATITUDE_COLUMN,
         LONGITUDE_COLUMN,
         FAMILY_COLUMN,
@@ -351,7 +348,9 @@ def join_lifeform_columns(
 
     candidate_path = Path(candidate_species_path)
     if not candidate_path.exists():
-        raise FileNotFoundError(f"Candidate species parquet not found: {candidate_path}")
+        raise FileNotFoundError(
+            f"Candidate species parquet not found: {candidate_path}"
+        )
 
     candidate_dataset = ds.dataset(candidate_path, format="parquet")
     missing_columns = sorted(
@@ -359,14 +358,11 @@ def join_lifeform_columns(
     )
     if missing_columns:
         raise ValueError(
-            "Candidate species parquet missing required columns: "
-            f"{missing_columns}"
+            f"Candidate species parquet missing required columns: {missing_columns}"
         )
 
     if sampled_dataset.empty:
-        return sampled_dataset.assign(
-            **{LIFEFORM_COLUMN: pd.Series(dtype="string")}
-        )
+        return sampled_dataset.assign(**{LIFEFORM_COLUMN: pd.Series(dtype="string")})
 
     lifeform_lookup = candidate_dataset.to_table(
         columns=list(CANDIDATE_SPECIES_COLUMNS),
@@ -533,46 +529,3 @@ def data_clean(
         )
 
     return sampled_dataset.drop(columns=[LABEL_COLUMN])
-
-
-if __name__ == "__main__":
-    from taxon_config import load_target_taxon
-
-    dataset_path = Path("sync/step7_after_GEE/")
-    year = (2024,)
-    continent = ("Europe",)
-    target_level: Literal["species", "genus"] = "genus"
-    negative_sample_ratio = None
-    exclude_target_genus = False
-    record_threshold = 100
-    bounding_box: dict[str, float | None] = {
-        "lon_min": -10.000,
-        "lon_max": 50.000,
-        "lat_min": 35.0000,
-        "lat_max": 70.000,
-    }
-
-    for lifeform, target_taxa in load_target_taxon(target_level).items():
-
-        cleaned_dataset = data_clean(
-            dataset_path=dataset_path,
-            year=year,
-            continent=continent,
-            bounding_box=bounding_box,
-            target_level=target_level,
-            target_taxon=target_taxa,
-            lifeform=lifeform,
-            negative_sample_ratio=negative_sample_ratio,
-            exclude_target_genus=exclude_target_genus,
-            record_threshold=record_threshold,
-        )
-
-        genus_counts = (
-            cleaned_dataset[GENUS_COLUMN]
-            .value_counts()
-            .rename_axis(GENUS_COLUMN)
-            .reset_index(name="count")
-        )
-        output_path = Path(f"{lifeform}.csv")
-        genus_counts.to_csv(output_path, index=False)
-        print(f"Wrote {output_path} with {len(genus_counts)} genus rows.")

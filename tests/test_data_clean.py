@@ -28,7 +28,6 @@ from data_clean import (  # noqa: E402
     LONGITUDE_COLUMN,
     REALM_COLUMN,
     SPECIES_COLUMN,
-    URBAN_COLUMN,
     YEAR_COLUMN,
 )
 
@@ -76,7 +75,6 @@ def raw_dataset() -> pd.DataFrame:
             "Other species 4",
             "Other species 5",
         ],
-        URBAN_COLUMN: [False] * 7,
     }
     for feature_column in FEATURE_COLUMNS:
         columns[feature_column] = [0.0] * 7
@@ -402,7 +400,6 @@ def test_read_parquet_files_filters_year_during_read(tmp_path: Path) -> None:
             "id": [1, 2, 3],
             YEAR_COLUMN: [2023, 2024, 2025],
             CONTINENT_COLUMN: ["Europe", "Europe", "Europe"],
-            URBAN_COLUMN: [False, False, False],
             LATITUDE_COLUMN: [45.0, 46.0, 47.0],
             LONGITUDE_COLUMN: [10.0, 11.0, 12.0],
             FAMILY_COLUMN: ["family", "family", "family"],
@@ -427,7 +424,6 @@ def test_read_parquet_files_filters_directory_parquet_files_by_year(
     dataset_dir.mkdir()
     base_columns = {
         CONTINENT_COLUMN: ["Europe"],
-        URBAN_COLUMN: [False],
         LATITUDE_COLUMN: [45.0],
         LONGITUDE_COLUMN: [10.0],
         FAMILY_COLUMN: ["family"],
@@ -659,7 +655,6 @@ def test_data_clean_drops_sparse_taxa_before_negative_sampling(
             "id": [1, 2, 3, 4, 5, 6, 7, 8],
             YEAR_COLUMN: [2024] * 8,
             CONTINENT_COLUMN: ["Europe"] * 8,
-            URBAN_COLUMN: [False] * 8,
             LATITUDE_COLUMN: [45.0, 45.1, 45.2, 45.3, 45.4, 45.5, 45.6, 45.7],
             LONGITUDE_COLUMN: [10.0, 10.1, 10.2, 10.3, 10.4, 10.5, 10.6, 10.7],
             FAMILY_COLUMN: [
@@ -782,7 +777,6 @@ def test_data_clean_can_preserve_same_genus_background_records(
             "id": [1, 2, 3],
             YEAR_COLUMN: [2024, 2024, 2024],
             CONTINENT_COLUMN: ["Europe", "Europe", "Europe"],
-            URBAN_COLUMN: [False, False, False],
             LATITUDE_COLUMN: [45.0, 46.0, 47.0],
             LONGITUDE_COLUMN: [10.0, 11.0, 12.0],
             FAMILY_COLUMN: ["Target family", "Target family", "Other family"],
@@ -864,7 +858,6 @@ def test_data_clean_filters_lifeform_before_negative_sampling(
             "id": [1, 2, 3, 4],
             YEAR_COLUMN: [2024, 2024, 2024, 2024],
             CONTINENT_COLUMN: ["Europe", "Europe", "Europe", "Europe"],
-            URBAN_COLUMN: [False, False, False, False],
             LATITUDE_COLUMN: [45.0, 46.0, 47.0, 48.0],
             LONGITUDE_COLUMN: [10.0, 11.0, 12.0, 13.0],
             FAMILY_COLUMN: [

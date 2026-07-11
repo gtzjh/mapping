@@ -25,7 +25,7 @@ TARGET_LEVEL: Literal["species", "genus"] = "species"  # 目标分类级别："s
 DATASET_PATH = Path("sync/step7_after_GEE/")  # 训练数据目录，需包含 parquet 文件
 YEAR = (2024,)                                # 年份筛选，None 表示不限制
 CONTINENT = ("Europe",)                       # 大洲筛选，None 表示不限制
-NEGATIVE_SAMPLE_RATIO = 5                     # 不同属负样本被下采样到正样本的多少倍
+NEGATIVE_SAMPLE_RATIO = 3                     # 不同属负样本被下采样到正样本的多少倍
 EXCLUDE_TARGET_GENUS = True                   # 是否保留目标物种同属的全部背景记录
 RECORD_THRESHOLD = 10                         # 删除记录数小于等于该值的稀疏 taxon
 BOUNDING_BOX: dict[str, float | None] = {     # 经纬度边界框筛选，None 表示不限制该方向
@@ -48,7 +48,7 @@ TRAIN_GROUP_COL = "_spatial_fold"            # 训练集空间 fold 分组列
 PROBLEM_TYPE = "binary"                      # AutoGluon 训练任务类型
 EVAL_METRIC = "average_precision"            # AutoGluon 调参与模型选择指标
 PRESETS = "best_quality_v150"                # AutoGluon 训练预设
-TIME_LIMIT = 3300                            # AutoGluon 最大训练时间（秒）
+TIME_LIMIT = 3600 * 24                        # AutoGluon 最大训练时间（秒）
 NUM_CPUS = 100                               # AutoGluon 可使用的 CPU 数量
 
 # For threshold
@@ -121,43 +121,43 @@ def pipeline() -> None:
     # 按Tree shrub herb迭代
     for lifeform, target_taxa in iter_target_groups():
         lifeform_results_dir = ROOT_DIR if lifeform is None else ROOT_DIR / str(lifeform)
-        
+
+        # 数据清洗
+        cleaned_dataset = data_clean(
+            dataset_path=DATASET_PATH,
+            year=YEAR,
+            continent=CONTINENT,
+            bounding_box=BOUNDING_BOX,
+            target_level=TARGET_LEVEL,
+            target_taxon=target_taxa,
+            # target_taxon=i,
+            lifeform=lifeform,
+            negative_sample_ratio=NEGATIVE_SAMPLE_RATIO,
+            exclude_target_genus=EXCLUDE_TARGET_GENUS,
+            record_threshold=RECORD_THRESHOLD,
+        )
+        logger.info(
+            "\n".join(
+                (
+                    "Cleaning config:",
+                    f"  Target level:      {TARGET_LEVEL}",
+                    f"  Target taxa:       {target_taxa}",
+                    # f"  Target taxa:       {i}",
+                    f"  Lifeform:          {lifeform}",
+                    f"  Year:              {YEAR}",
+                    f"  Continent:         {CONTINENT}",
+                    f"  Boundary:          {BOUNDING_BOX}",
+                    f"  Negative_ratio:    {NEGATIVE_SAMPLE_RATIO}",
+                    f"  Record_threshold:  {RECORD_THRESHOLD}",
+                )
+            )
+        )
+
         # 逐物种迭代
         for i in target_taxa:
             taxon_results_dir = lifeform_results_dir / str(i.replace(" ", "_"))
             seed_metrics: list[dict[str, object]] = []
             failed_seeds: list[int] = []
-
-            # 数据清洗
-            cleaned_dataset = data_clean(
-                dataset_path=DATASET_PATH,
-                year=YEAR,
-                continent=CONTINENT,
-                bounding_box=BOUNDING_BOX,
-                target_level=TARGET_LEVEL,
-                # target_taxon=target_taxa,
-                target_taxon=i,
-                lifeform=lifeform,
-                negative_sample_ratio=NEGATIVE_SAMPLE_RATIO,
-                exclude_target_genus=EXCLUDE_TARGET_GENUS,
-                record_threshold=RECORD_THRESHOLD,
-            )
-            logger.info(
-                "\n".join(
-                    (
-                        "Cleaning config:",
-                        f"  Target level:      {TARGET_LEVEL}",
-                        # f"  Target taxa:       {target_taxa}",
-                        f"  Target taxa:       {i}",
-                        f"  Lifeform:          {lifeform}",
-                        f"  Year:              {YEAR}",
-                        f"  Continent:         {CONTINENT}",
-                        f"  Boundary:          {BOUNDING_BOX}",
-                        f"  Negative_ratio:    {NEGATIVE_SAMPLE_RATIO}",
-                        f"  Record_threshold:  {RECORD_THRESHOLD}",
-                    )
-                )
-            )
 
             # 方便以后做不同随机种子的分析
             for seed in RANDOM_STATES:
