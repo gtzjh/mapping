@@ -56,7 +56,7 @@ target_species:
     # - Quercus acutissima
     # - Chamaecyparis obtusa
     # - Cryptomeria japonica
-    - Cupressus sempervirens
+    # - Cupressus sempervirens
     # - Prunus persica
   shrub:
     # - Corylus avellana
@@ -67,7 +67,7 @@ target_species:
     # - Syringa vulgaris
   herb:
     - Parietaria judaica
-    - Ambrosia trifida
+    # - Ambrosia trifida
     - Ambrosia artemisiifolia
     # - Artemisia gmelinii
     # - Artemisia desertorum

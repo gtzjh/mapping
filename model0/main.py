@@ -27,8 +27,8 @@ TARGET_LEVEL: Literal["species", "genus"] = (
 DATASET_PATH = Path("sync/step7_after_GEE/")  # 训练数据目录，需包含 parquet 文件
 YEAR = (2024,)  # 年份筛选，None 表示不限制
 CONTINENT = ("Europe",)  # 大洲筛选，None 表示不限制
-NEGATIVE_SAMPLE_RATIO = 3  # 不同属负样本被下采样到正样本的多少倍
-EXCLUDE_TARGET_GENUS = True  # 是否保留目标物种同属的全部背景记录
+NEGATIVE_SAMPLE_RATIO = None  # 不同属负样本被下采样到正样本的多少倍
+EXCLUDE_TARGET_GENUS = False  # 是否保留目标物种同属的全部背景记录
 RECORD_THRESHOLD = 10  # 删除记录数小于等于该值的稀疏 taxon
 BOUNDING_BOX: dict[str, float | None] = {  # 经纬度边界框筛选，None 表示不限制该方向
     "lon_min": -10.000,
@@ -50,7 +50,8 @@ TRAIN_GROUP_COL = "_spatial_fold"  # 训练集空间 fold 分组列
 PROBLEM_TYPE = "binary"  # AutoGluon 训练任务类型
 EVAL_METRIC = "average_precision"  # AutoGluon 调参与模型选择指标
 PRESETS = "best_quality_v150"  # AutoGluon 训练预设
-TIME_LIMIT = 3600 * 24  # AutoGluon 最大训练时间（秒）
+# TIME_LIMIT = 3600 * 24  # AutoGluon 最大训练时间（秒）
+TIME_LIMIT = 600
 NUM_CPUS = 100  # AutoGluon 可使用的 CPU 数量
 
 # For threshold
