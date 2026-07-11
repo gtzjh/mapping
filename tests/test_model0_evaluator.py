@@ -7,6 +7,7 @@ from typing import Any, cast
 import pandas as pd
 import pytest
 import matplotlib.pyplot as plt
+from sklearn.exceptions import UndefinedMetricWarning
 
 from model0.evaluator import Evaluator
 
@@ -429,18 +430,29 @@ def test_evaluate_writes_empty_taxon_confusion_table(tmp_path: Path) -> None:
     evaluator = _evaluator(_probabilities([0.9, 0.8]))
     confusion_table_path = tmp_path / "confusion.csv"
 
-    evaluator.evaluate(
-        split_name="test_full",
-        data=data,
-        y_name="label",
-        decision_threshold=0.5,
-        prediction_csv_path=tmp_path / "predictions.csv",
-        pr_curve_path=tmp_path / "pr.jpg",
-        true_taxon=pd.Series(["target", "target"]),
-        confusion_table_path=confusion_table_path,
-    )
+    with pytest.warns(UndefinedMetricWarning) as warning_records:
+        evaluator.evaluate(
+            split_name="test_full",
+            data=data,
+            y_name="label",
+            decision_threshold=0.5,
+            prediction_csv_path=tmp_path / "predictions.csv",
+            pr_curve_path=tmp_path / "pr.jpg",
+            true_taxon=pd.Series(["target", "target"]),
+            confusion_table_path=confusion_table_path,
+        )
 
     confusion_data = pd.read_csv(confusion_table_path)
+    warning_messages = [str(record.message) for record in warning_records]
+    assert len(warning_records) == 5
+    assert (
+        sum("Specificity is ill-defined" in message for message in warning_messages)
+        == 4
+    )
+    assert (
+        sum("Sensitivity is ill-defined" in message for message in warning_messages)
+        == 1
+    )
     assert confusion_data.empty
     assert confusion_data.columns.tolist() == [
         "split_name",
@@ -450,6 +462,76 @@ def test_evaluate_writes_empty_taxon_confusion_table(tmp_path: Path) -> None:
         "confused_count",
         "confusion_rate",
     ]
+
+
+def test_evaluate_sorts_equal_rates_by_confused_count_descending(
+    tmp_path: Path,
+) -> None:
+    data = _dataset(
+        [
+            "target",
+            "background",
+            "background",
+            "background",
+            "background",
+            "background",
+            "background",
+        ]
+    )
+    true_taxon = pd.Series(
+        [
+            "target",
+            "species b",
+            "species b",
+            "species a",
+            "species a",
+            "species a",
+            "species a",
+        ]
+    )
+    evaluator = _evaluator(_probabilities([0.9, 0.8, 0.2, 0.9, 0.8, 0.2, 0.1]))
+    confusion_table_path = tmp_path / "confusion.csv"
+
+    evaluator.evaluate(
+        split_name="test_full",
+        data=data,
+        y_name="label",
+        decision_threshold=0.5,
+        prediction_csv_path=tmp_path / "predictions.csv",
+        pr_curve_path=tmp_path / "pr.jpg",
+        true_taxon=true_taxon,
+        confusion_table_path=confusion_table_path,
+    )
+
+    confusion_data = pd.read_csv(confusion_table_path)
+    assert confusion_data["actual_taxon"].tolist() == ["species a", "species b"]
+    assert confusion_data["confused_count"].tolist() == [2, 1]
+    assert confusion_data["confusion_rate"].tolist() == pytest.approx([0.5, 0.5])
+
+
+def test_evaluate_retains_missing_actual_taxon_group(tmp_path: Path) -> None:
+    data = _dataset(["target", "background", "background"])
+    true_taxon = pd.Series(["target", pd.NA, pd.NA], dtype="string")
+    evaluator = _evaluator(_probabilities([0.9, 0.8, 0.2]))
+    confusion_table_path = tmp_path / "confusion.csv"
+
+    evaluator.evaluate(
+        split_name="test_full",
+        data=data,
+        y_name="label",
+        decision_threshold=0.5,
+        prediction_csv_path=tmp_path / "predictions.csv",
+        pr_curve_path=tmp_path / "pr.jpg",
+        true_taxon=true_taxon,
+        confusion_table_path=confusion_table_path,
+    )
+
+    confusion_data = pd.read_csv(confusion_table_path)
+    assert len(confusion_data) == 1
+    assert confusion_data["actual_taxon"].isna().tolist() == [True]
+    assert confusion_data["evaluated_count"].tolist() == [2]
+    assert confusion_data["confused_count"].tolist() == [1]
+    assert confusion_data["confusion_rate"].tolist() == pytest.approx([0.5])
 
 
 def test_pr_curve_marker_uses_actual_selected_threshold_predictions(
