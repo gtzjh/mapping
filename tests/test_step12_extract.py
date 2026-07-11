@@ -1243,16 +1243,16 @@ def test_main_continues_all_years_and_raises_failed_year_summary(
     tmp_path: Path,
 ) -> None:
     processed: list[int] = []
-    monkeypatch.setattr(step12, "YEARS", (2022, 2023, 2024))
+    monkeypatch.setattr(step12, "YEARS", (2024, 2023, 2021, 2022))
     monkeypatch.setattr(step12, "LOG_FILE", tmp_path / "step12.log")
     monkeypatch.setattr(step12, "configure_file_logging", lambda log_file: None)
 
     def fake_process_year(year: int) -> dict[str, int | str]:
         processed.append(year)
-        if year == 2023:
+        if year in (2022, 2023):
             raise step12.YearProcessingError(
                 year,
-                ["RASTER_READ_FAILED raster=broken.tif"],
+                [f"RASTER_READ_FAILED raster=broken-{year}.tif"],
             )
         status = "no_valid_rows" if year == 2024 else "success"
         final_rows = 0 if year == 2024 else 1
@@ -1270,17 +1270,21 @@ def test_main_continues_all_years_and_raises_failed_year_summary(
         logging.INFO,
         logger=step12.logger.name,
     ):
-        with pytest.raises(RuntimeError, match="failed years: 2023"):
+        with pytest.raises(RuntimeError, match="failed years: 2022, 2023"):
             step12.main()
 
-    assert processed == [2022, 2023, 2024]
+    assert processed == [2024, 2023, 2021, 2022]
+    assert "YEAR_FAILED year=2022" in caplog.text
     assert "YEAR_FAILED year=2023" in caplog.text
-    assert "STEP12_SUMMARY" in caplog.text
-    assert "failed_years=[2023]" in caplog.text
+    assert (
+        "STEP12_SUMMARY successful_years=[2021] no_result_years=[2024] "
+        "failed_years=[2022, 2023]"
+    ) in caplog.text
 
 
 def test_main_exits_normally_for_success_and_no_valid_rows(
     monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
     tmp_path: Path,
 ) -> None:
     monkeypatch.setattr(step12, "YEARS", (2023, 2024))
@@ -1298,4 +1302,13 @@ def test_main_exits_normally_for_success_and_no_valid_rows(
         },
     )
 
-    step12.main()
+    with capture_step12_logs(caplog), caplog.at_level(
+        logging.INFO,
+        logger=step12.logger.name,
+    ):
+        step12.main()
+
+    assert (
+        "STEP12_SUMMARY successful_years=[2023] no_result_years=[2024] "
+        "failed_years=[]"
+    ) in caplog.text
