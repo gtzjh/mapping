@@ -2,7 +2,7 @@
 用途：
   从 Step11 生成的 masked 65 波段 TIFF 中，为年度样点抽取 64 个 AEF 波段和 LULC 类别。
 核心流程：
-  1. 按 YEARS 逐年读取 sync/step_clean/global_<year>.parquet 中的点位字段。
+  1. 按 YEARS 逐年读取 sync/step4_clean/global_<year>.parquet 中的点位字段。
   2. 遍历 LargeImages/masked/<year>/**/*.tif，检查 65 波段、CRS 和有效几何元数据。
   3. 先用栅格 WGS84 bbox 粗筛样点，再投影到栅格 CRS，按像元行列号筛选有效点。
   4. 对有效点只读取一次最小包围 window，抽取 A00-A63 和 LULC，移除 nodata 行后写入 part parquet。
@@ -18,7 +18,7 @@
 可配置参数：
   YEARS、INPUT_DIR、MASKED_TIF_DIR、OUTPUT_DIR、LOG_FILE、字段常量、nodata、反量化缩放和 bbox 缓冲。
 重要说明：
-  不使用 dataset.sample()；LULC 保留原始整数类别；缺少年样点或 masked TIFF 时跳过且不写最终 parquet。
+  不使用 dataset.sample()；忽略 masked 目录中的 *.tmp.tif 临时文件；LULC 保留原始整数类别；缺少年样点或 masked TIFF 时跳过且不写最终 parquet。
   单个 TIFF 抽取或 part 写入失败时仅警告并跳过该 TIFF，继续处理同一年其他 TIFF。
 """
 
@@ -117,11 +117,18 @@ def year_paths(year: int) -> dict[str, Path]:
 
 
 def find_year_masked_tifs(year: int) -> list[Path]:
-    """返回指定年份 masked TIFF，按路径排序。"""
+    """返回指定年份正式 masked TIFF，忽略并记录 Step11 临时 TIFF。"""
     year_dir = MASKED_TIF_DIR / str(year)
     if not year_dir.is_dir():
         return []
-    return sorted(year_dir.rglob("*.tif"))
+
+    formal_paths: list[Path] = []
+    for raster_path in sorted(year_dir.rglob("*.tif")):
+        if raster_path.name.endswith(".tmp.tif"):
+            logger.warning("IGNORED_TEMP_TIF year=%s raster=%s", year, raster_path)
+            continue
+        formal_paths.append(raster_path)
+    return formal_paths
 
 
 def read_year_points(input_path: Path, year: int) -> pd.DataFrame:

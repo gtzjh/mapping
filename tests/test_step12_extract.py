@@ -117,14 +117,15 @@ def test_constants_and_path_helpers_use_configured_paths(
     monkeypatch: pytest.MonkeyPatch,
     tmp_path: Path,
 ) -> None:
-    monkeypatch.setattr(step12, "INPUT_DIR", tmp_path / "sync" / "step7_after_GEE")
+    assert step12.INPUT_DIR == step12.PROJECT_ROOT / "sync" / "step4_clean"
+    monkeypatch.setattr(step12, "INPUT_DIR", tmp_path / "sync" / "step4_clean")
     monkeypatch.setattr(step12, "MASKED_TIF_DIR", tmp_path / "LargeImages" / "masked")
     monkeypatch.setattr(step12, "OUTPUT_DIR", tmp_path / "sync" / "step12_extract")
 
     assert step12.YEARS == (2024,)
     assert step12.MASKED_TIF_DIR == tmp_path / "LargeImages" / "masked"
     assert step12.year_paths(2024) == {
-        "input_path": tmp_path / "sync" / "step7_after_GEE" / "global_2024.parquet",
+        "input_path": tmp_path / "sync" / "step4_clean" / "global_2024.parquet",
         "output_path": tmp_path / "sync" / "step12_extract" / "global_2024.parquet",
         "tmp_dir": tmp_path / "sync" / "step12_extract" / "_tmp_2024",
         "parts_dir": tmp_path / "sync" / "step12_extract" / "_tmp_2024" / "parts",
@@ -201,25 +202,33 @@ def test_read_year_points_reports_missing_required_columns(tmp_path: Path) -> No
         step12.read_year_points(input_path, 2024)
 
 
-def test_find_year_masked_tifs_returns_sorted_tifs(
+def test_find_year_masked_tifs_returns_formal_tifs_and_logs_ignored_temporary_tifs(
     monkeypatch: pytest.MonkeyPatch,
     tmp_path: Path,
+    caplog: pytest.LogCaptureFixture,
 ) -> None:
     masked_dir = tmp_path / "LargeImages" / "masked"
+    formal_a = masked_dir / "2024" / "30N" / "a.tif"
+    formal_b = masked_dir / "2024" / "30N" / "b.tif"
+    temporary = masked_dir / "2024" / "30N" / "b.tmp.tif"
     for path in (
-        masked_dir / "2024" / "30N" / "b.tif",
-        masked_dir / "2024" / "30N" / "a.tif",
-        masked_dir / "2024" / "30N" / "ignore.tiff",
-        masked_dir / "2023" / "30N" / "old.tif",
+        formal_b,
+        formal_a,
+        temporary,
     ):
         path.parent.mkdir(parents=True, exist_ok=True)
         path.touch()
     monkeypatch.setattr(step12, "MASKED_TIF_DIR", masked_dir)
 
-    assert step12.find_year_masked_tifs(2024) == [
-        masked_dir / "2024" / "30N" / "a.tif",
-        masked_dir / "2024" / "30N" / "b.tif",
-    ]
+    with capture_step12_logs(caplog), caplog.at_level(
+        logging.WARNING,
+        logger=step12.logger.name,
+    ):
+        result = step12.find_year_masked_tifs(2024)
+
+    assert result == [formal_a, formal_b]
+    assert "IGNORED_TEMP_TIF" in caplog.text
+    assert str(temporary) in caplog.text
 
 
 def test_checked_raster_wgs84_bounds_requires_65_bands(
@@ -568,7 +577,7 @@ def test_process_year_writes_parts_finalizes_and_removes_tmp(
     monkeypatch: pytest.MonkeyPatch,
     tmp_path: Path,
 ) -> None:
-    input_dir = tmp_path / "sync" / "step7_after_GEE"
+    input_dir = tmp_path / "sync" / "step4_clean"
     masked_dir = tmp_path / "LargeImages" / "masked"
     output_dir = tmp_path / "sync" / "step12_extract"
     input_dir.mkdir(parents=True)
@@ -625,7 +634,7 @@ def test_process_year_warns_skips_and_cleans_up_when_part_write_fails(
     tmp_path: Path,
     caplog: pytest.LogCaptureFixture,
 ) -> None:
-    input_dir = tmp_path / "sync" / "step7_after_GEE"
+    input_dir = tmp_path / "sync" / "step4_clean"
     masked_dir = tmp_path / "LargeImages" / "masked"
     output_dir = tmp_path / "sync" / "step12_extract"
     input_dir.mkdir(parents=True)
@@ -684,7 +693,7 @@ def test_process_year_writes_empty_output_when_all_rasters_extract_no_rows(
     monkeypatch: pytest.MonkeyPatch,
     tmp_path: Path,
 ) -> None:
-    input_dir = tmp_path / "sync" / "step7_after_GEE"
+    input_dir = tmp_path / "sync" / "step4_clean"
     masked_dir = tmp_path / "LargeImages" / "masked"
     output_dir = tmp_path / "sync" / "step12_extract"
     input_dir.mkdir(parents=True)
