@@ -5,10 +5,11 @@
   1. 按 YEARS 逐年读取 sync/step4_clean/global_<year>.parquet 中的点位字段。
   2. 遍历 LargeImages/masked/<year>/**/*.tif，检查 65 波段、CRS 和有效几何元数据。
   3. 先用栅格 WGS84 bbox 粗筛样点，再投影到栅格 CRS，按像元行列号筛选有效点。
-  4. 对有效点只读取一次最小包围 window，抽取 A00-A63 和 LULC，移除 nodata 行后写入 part parquet。
-  5. 运行前清除旧年度输出和临时产物；无技术失败时合并 parts、去重、归一化并原子发布有效年度 parquet。
+  4. 对有效点读取最小包围 window，抽取 A00-A63 和 LULC，移除 nodata 行后原子发布 part parquet。
+  5. 运行前清除旧年度输出和临时产物；无技术失败时合并、去重、归一化并原子发布有效年度 parquet。
+  6. 单年失败后继续后续配置年份，全部处理完成后汇总并抛出失败年份。
 参考文档：
-  docs/superpowers/specs/2026-07-08-step12-masked-tif-point-extraction-design.md。
+  docs/superpowers/specs/2026-07-11-step12-reliable-output-design.md。
 输入目录与命名：
   sync/step4_clean/global_<year>.parquet；
   LargeImages/masked/<year>/**/*.tif。
@@ -18,10 +19,10 @@
 可配置参数：
   YEARS、INPUT_DIR、MASKED_TIF_DIR、OUTPUT_DIR、LOG_FILE、字段常量、nodata、反量化缩放和 bbox 缓冲。
 重要说明：
-  不使用 dataset.sample()；忽略 masked 目录中的 *.tmp.tif 临时文件；LULC 保留原始整数类别；缺少年样点或正式 masked TIFF 属于年度技术失败。
+  不使用 dataset.sample()；忽略 masked 目录中的 *.tmp.tif；LULC 保留整数类别；缺少年样点或正式 masked TIFF 属于年度技术失败。
   单个 TIFF 正常无结果时记录稳定原因码并返回空表；栅格元数据、打开、坐标转换或读取等技术失败抛出带路径和原因码的异常。
-  任一抽取、part 写入、合并或清理技术失败均阻止年度发布；仍继续检查同年后续 TIFF，并始终清理本次运行临时产物。
-  全部 TIFF 正常无有效行或无可归一化行时返回 no_valid_rows，且不写空年度 parquet。
+  任一抽取、part 写入、合并或清理失败均阻止年度发布；仍检查同年后续 TIFF，并无条件清理 _tmp_<year> 和年度临时输出。
+  全部 TIFF 正常无有效行或无可归一化行时返回 no_valid_rows，不写空年度 parquet；part 和年度输出均同目录原子替换。
 """
 
 from __future__ import annotations
@@ -704,11 +705,35 @@ def process_year(year: int) -> dict[str, int | str]:
 
 
 def main() -> None:
-    """运行 Step12 masked TIFF 点位抽取入口。"""
+    """处理全部配置年份，并在末尾汇总技术失败。"""
     configure_file_logging(LOG_FILE)
     logger.info("Starting Step12 masked TIFF point extraction for years=%s", YEARS)
+    successful_years: list[int] = []
+    no_result_years: list[int] = []
+    failed_years: dict[int, tuple[str, ...]] = {}
+
     for year in YEARS:
-        process_year(year)
+        try:
+            result = process_year(year)
+        except YearProcessingError as exc:
+            failed_years[year] = exc.failures
+            logger.error("YEAR_FAILED year=%s reasons=%s", year, exc.failures)
+            continue
+        if result["status"] == "no_valid_rows":
+            no_result_years.append(year)
+        else:
+            successful_years.append(year)
+
+    logger.info(
+        "STEP12_SUMMARY successful_years=%s no_result_years=%s failed_years=%s",
+        successful_years,
+        no_result_years,
+        sorted(failed_years),
+    )
+    if failed_years:
+        failed_label = ", ".join(map(str, sorted(failed_years)))
+        logger.error("STEP12_FAILED_YEARS years=%s", failed_label)
+        raise RuntimeError(f"Step12 failed years: {failed_label}")
 
 
 if __name__ == "__main__":

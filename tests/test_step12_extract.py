@@ -1235,3 +1235,67 @@ def test_process_year_cleanup_failure_removes_published_output(
     assert any("CLEANUP_FAILED" in failure for failure in error.value.failures)
     assert "CLEANUP_FAILED" in caplog.text
     assert not (output_dir / "global_2024.parquet").exists()
+
+
+def test_main_continues_all_years_and_raises_failed_year_summary(
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
+    tmp_path: Path,
+) -> None:
+    processed: list[int] = []
+    monkeypatch.setattr(step12, "YEARS", (2022, 2023, 2024))
+    monkeypatch.setattr(step12, "LOG_FILE", tmp_path / "step12.log")
+    monkeypatch.setattr(step12, "configure_file_logging", lambda log_file: None)
+
+    def fake_process_year(year: int) -> dict[str, int | str]:
+        processed.append(year)
+        if year == 2023:
+            raise step12.YearProcessingError(
+                year,
+                ["RASTER_READ_FAILED raster=broken.tif"],
+            )
+        status = "no_valid_rows" if year == 2024 else "success"
+        final_rows = 0 if year == 2024 else 1
+        return {
+            "status": status,
+            "raster_count": 1,
+            "no_result_rasters": int(year == 2024),
+            "part_rows": final_rows,
+            "final_rows": final_rows,
+        }
+
+    monkeypatch.setattr(step12, "process_year", fake_process_year)
+
+    with capture_step12_logs(caplog), caplog.at_level(
+        logging.INFO,
+        logger=step12.logger.name,
+    ):
+        with pytest.raises(RuntimeError, match="failed years: 2023"):
+            step12.main()
+
+    assert processed == [2022, 2023, 2024]
+    assert "YEAR_FAILED year=2023" in caplog.text
+    assert "STEP12_SUMMARY" in caplog.text
+    assert "failed_years=[2023]" in caplog.text
+
+
+def test_main_exits_normally_for_success_and_no_valid_rows(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+) -> None:
+    monkeypatch.setattr(step12, "YEARS", (2023, 2024))
+    monkeypatch.setattr(step12, "LOG_FILE", tmp_path / "step12.log")
+    monkeypatch.setattr(step12, "configure_file_logging", lambda log_file: None)
+    monkeypatch.setattr(
+        step12,
+        "process_year",
+        lambda year: {
+            "status": "success" if year == 2023 else "no_valid_rows",
+            "raster_count": 1,
+            "no_result_rasters": int(year == 2024),
+            "part_rows": int(year == 2023),
+            "final_rows": int(year == 2023),
+        },
+    )
+
+    step12.main()
