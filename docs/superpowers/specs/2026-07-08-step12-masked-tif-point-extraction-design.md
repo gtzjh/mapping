@@ -2,6 +2,10 @@
 
 Date: 2026-07-08
 
+Revision note: the input source and reliability semantics were revised on 2026-07-11. The newer
+design in `docs/superpowers/specs/2026-07-11-step12-reliable-output-design.md` supersedes this
+document's run cleanup, empty-output, error-handling, and publication behavior.
+
 ## Goal
 
 Migrate the old point-extraction module `datapreparation/step11_extract_from_AEF_LULC.py` into a new pipeline step, `datapreparation/step12_extract.py`.
@@ -18,7 +22,7 @@ For each year, it filters yearly sample points by each TIFF extent, extracts 64 
 
 - Rename and migrate the old module to `datapreparation/step12_extract.py`.
 - Delete the old `datapreparation/step11_extract_from_AEF_LULC.py` entry point instead of keeping a compatibility wrapper.
-- Read yearly sample points from `sync/step7_after_GEE/global_<year>.parquet`.
+- Read yearly sample points from `sync/step4_clean/global_<year>.parquet`.
 - Use only `id`, `year`, `decimalLatitude`, and `decimalLongitude` from the sample input.
 - Do not trust or reuse any existing `A00-A63` columns in the sample input.
 - Iterate over sorted masked TIFFs from `LargeImages/masked/<year>/**/*.tif`.
@@ -44,7 +48,7 @@ For each year, it filters yearly sample points by each TIFF extent, extracts 64 
 The new module keeps user-adjustable constants at the top of the file:
 
 - `YEARS = (2024,)`
-- `INPUT_DIR = PROJECT_ROOT / "sync" / "step7_after_GEE"`
+- `INPUT_DIR = PROJECT_ROOT / "sync" / "step4_clean"`
 - `MASKED_TIF_DIR = Path("LargeImages/masked")`
 - `OUTPUT_DIR = PROJECT_ROOT / "sync" / "step12_extract"`
 - `LOG_FILE = OUTPUT_DIR / "step12.log"`
@@ -73,7 +77,7 @@ The implementation must follow repository `datapreparation/` rules:
 The sample input is a yearly parquet:
 
 ```text
-sync/step7_after_GEE/global_<year>.parquet
+sync/step4_clean/global_<year>.parquet
 ```
 
 Required sample columns:
@@ -122,11 +126,11 @@ Final `A00-A63` values are floating-point dequantized and L2-normalized values. 
 For each configured year:
 
 1. Remove stale `sync/step12_extract/_tmp_<year>`.
-2. Check whether `sync/step7_after_GEE/global_<year>.parquet` exists.
-3. If the sample input is missing, log a warning and skip the year without writing a final parquet.
+2. Check whether `sync/step4_clean/global_<year>.parquet` exists.
+3. If the sample input is missing, log an error and fail the year without writing a final parquet.
 4. Read `id`, `year`, `decimalLatitude`, and `decimalLongitude`.
 5. Find sorted masked TIFF paths under `LargeImages/masked/<year>/**/*.tif`.
-6. If no TIFF exists, log a warning and skip the year without writing a final parquet.
+6. If no formal TIFF exists, log an error and fail the year without writing a final parquet.
 7. For each TIFF, run the point extraction flow below.
 8. Write one temporary part parquet for each TIFF that produces at least one valid extracted row.
 9. After all TIFFs finish, finalize the year from the parts directory.
@@ -149,7 +153,8 @@ This keeps the old module's efficient windowed extraction strategy while switchi
 
 ## Finalization Semantics
 
-If no part parquet files exist after processing a year with valid inputs and TIFFs, Step12 writes an empty final parquet with the fixed schema and deletes `_tmp_<year>`.
+If no part parquet files exist after every formal TIFF completed successfully, Step12 logs
+`NO_VALID_ROWS`, leaves the final parquet absent, and deletes `_tmp_<year>`.
 
 If parts exist:
 
@@ -170,13 +175,16 @@ If parts exist:
 
 ## Error Handling
 
-Single-TIFF failures are isolated. If one TIFF cannot be opened, validated, transformed, extracted, or written, Step12 logs a warning and continues with the next TIFF.
+Single-TIFF failures are collected. If one TIFF cannot be opened, validated, transformed,
+extracted, or written, Step12 logs an error and continues inspecting the remaining TIFFs. Any such
+failure prevents yearly publication and causes the year to fail after all TIFFs are inspected.
 
 Year-level missing input behavior:
 
-- Missing yearly sample input: skip the year, do not write a final parquet.
-- No masked TIFFs for the year: skip the year, do not write a final parquet.
-- Valid sample input and TIFF list, but no valid extracted rows: write an empty final parquet with fixed columns and dtypes.
+- Missing yearly sample input: fail the year and do not write a final parquet.
+- No formal masked TIFFs for the year: fail the year and do not write a final parquet.
+- Valid sample input and TIFF list, but no valid extracted rows: log `NO_VALID_ROWS` and do not write
+  a final parquet.
 
 Logs include:
 
@@ -209,9 +217,9 @@ Coverage should include:
 - duplicate `id` handling with first record kept;
 - AEF dequantization and L2 normalization;
 - `LULC` preservation as an integer class column;
-- missing yearly sample input skip behavior;
-- no masked TIFF skip behavior;
-- no valid parts writes an empty final parquet;
+- missing yearly sample input failure behavior;
+- no formal masked TIFF failure behavior;
+- no valid parts logs `NO_VALID_ROWS` and leaves the final parquet absent;
 - `process_year()` removes stale temporary directories and deletes the temp directory after finalization.
 
 ## Verification
