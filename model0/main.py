@@ -268,8 +268,8 @@ def pipeline() -> None:
                         }
                         if split_name not in {"train", "val"}:
                             evaluation_kwargs.update(
-                                true_taxon=cleaned_dataset.loc[
-                                    split_data.index, TARGET_LEVEL
+                                actual_species=cleaned_dataset.loc[
+                                    split_data.index, "species"
                                 ],
                                 confusion_table_path=results_dir / split_name,
                             )

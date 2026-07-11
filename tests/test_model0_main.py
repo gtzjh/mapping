@@ -262,12 +262,12 @@ def test_pipeline_trains_calibrates_threshold_evaluates_three_splits_and_cleans_
         results_dir / "test_full_pr_curve.jpg",
     ]
     train_call, val_call, test_call = split_calls
-    assert "true_taxon" not in train_call
+    assert "actual_species" not in train_call
     assert "confusion_table_path" not in train_call
-    assert "true_taxon" not in val_call
+    assert "actual_species" not in val_call
     assert "confusion_table_path" not in val_call
-    assert test_call["true_taxon"].equals(
-        cleaned_dataset.loc[test_data.index, main_module.TARGET_LEVEL]
+    assert test_call["actual_species"].equals(
+        cleaned_dataset.loc[test_data.index, "species"]
     )
     assert test_call["confusion_table_path"].resolve() == (results_dir / "test_full")
     assert all("confusion_matrix_path" not in call for call in split_calls)
@@ -285,7 +285,7 @@ def test_pipeline_trains_calibrates_threshold_evaluates_three_splits_and_cleans_
     }
     assert set(train_call) == common_keys
     assert set(val_call) == common_keys
-    assert set(test_call) == common_keys | {"true_taxon", "confusion_table_path"}
+    assert set(test_call) == common_keys | {"actual_species", "confusion_table_path"}
 
     assert ("calibrate_decision_threshold", 42) in events
     assert events[-2:] == [
@@ -294,7 +294,7 @@ def test_pipeline_trains_calibrates_threshold_evaluates_three_splits_and_cleans_
     ]
 
 
-def test_pipeline_supplies_taxonomy_and_confusion_table_for_every_test_split(
+def test_pipeline_supplies_actual_species_for_every_test_split(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
@@ -330,14 +330,14 @@ def test_pipeline_supplies_taxonomy_and_confusion_table_for_every_test_split(
     split_calls = {call["split_name"]: call for call in evaluator.evaluate_kwargs}
     assert list(split_calls) == ["train", "val", "test_full", "test_regional"]
     for split_name in ("train", "val"):
-        assert "true_taxon" not in split_calls[split_name]
+        assert "actual_species" not in split_calls[split_name]
         assert "confusion_table_path" not in split_calls[split_name]
 
     results_dir = tmp_path / "results" / "tree" / "Target_species" / "seed_42"
     for split_name, split_data in test_datasets.items():
         test_call = split_calls[split_name]
-        assert test_call["true_taxon"].equals(
-            cleaned_dataset.loc[split_data.index, main_module.TARGET_LEVEL]
+        assert test_call["actual_species"].equals(
+            cleaned_dataset.loc[split_data.index, "species"]
         )
         assert test_call["confusion_table_path"].resolve() == (results_dir / split_name)
         assert "confusion_matrix_path" not in test_call
@@ -599,6 +599,18 @@ def test_pipeline_groups_genus_by_lifeform_and_reuses_dataframe(
         [call["split_name"] for call in evaluator.evaluate_kwargs]
         for evaluator in evaluators
     ] == [["train", "val", "test_full"]] * 4
+    test_data = cast(
+        pd.DataFrame,
+        cast(dict[str, Any], main_module._test_dataframes)["test"]["test_full"],
+    )
+    expected_species = cleaned_dataset.loc[test_data.index, "species"]
+    for evaluator in evaluators:
+        test_call = next(
+            call
+            for call in evaluator.evaluate_kwargs
+            if call["split_name"] == "test_full"
+        )
+        assert test_call["actual_species"].equals(expected_species)
     assert [event for event in events if event[0] == "save_space"] == [
         ("save_space", 1),
         ("save_space", 2),
