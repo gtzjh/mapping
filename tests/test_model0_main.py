@@ -46,6 +46,7 @@ def _load_main_module(monkeypatch: pytest.MonkeyPatch) -> types.ModuleType:
         {
             "cleaned": [1, 1, 1],
             "species": ["Target species", "Target species", "Other species"],
+            "genus": ["Acer", "Acer", "Other genus"],
         },
         index=[10, 20, 30],
     )
@@ -99,6 +100,7 @@ def _load_main_module(monkeypatch: pytest.MonkeyPatch) -> types.ModuleType:
                 "train": 0.1,
                 "val": 0.2,
                 "test_full": 0.3,
+                "test_regional": 0.4,
             }
             return {
                 "split_name": split_name,
@@ -292,6 +294,60 @@ def test_pipeline_trains_calibrates_threshold_evaluates_three_splits_and_cleans_
         ("evaluate", (42, "test_full")),
         ("save_space", 42),
     ]
+
+
+def test_pipeline_supplies_taxonomy_and_confusion_table_for_every_test_split(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.chdir(tmp_path)
+    main_module = _load_main_module(monkeypatch)
+    setattr(
+        main_module,
+        "load_target_taxon",
+        _target_taxa_for_level("species", {"tree": ("Target species",)}),
+    )
+    main_module.RANDOM_STATES = (42,)
+    dataframes = cast(dict[str, Any], main_module._test_dataframes)
+    test_datasets = cast(dict[str, pd.DataFrame], dataframes["test"])
+    test_regional = pd.DataFrame(
+        {
+            "feature": [4, 5],
+            "label": ["background", "Target species"],
+        },
+        index=[40, 10],
+    )
+    test_datasets["test_regional"] = test_regional
+    cleaned_dataset = cast(pd.DataFrame, main_module._test_cleaned_dataset)
+    cleaned_dataset.loc[40] = {
+        "cleaned": 1,
+        "species": "Regional species",
+        "genus": "Regional genus",
+    }
+    setattr(main_module, "load_dataset", lambda **_kwargs: dataframes)
+
+    main_module.pipeline()
+
+    evaluator = cast(list[Any], main_module._test_evaluator_instances)[0]
+    split_calls = {call["split_name"]: call for call in evaluator.evaluate_kwargs}
+    assert list(split_calls) == ["train", "val", "test_full", "test_regional"]
+    for split_name in ("train", "val"):
+        assert "true_taxon" not in split_calls[split_name]
+        assert "confusion_table_path" not in split_calls[split_name]
+
+    results_dir = tmp_path / "results" / "tree" / "Target_species" / "seed_42"
+    for split_name, split_data in test_datasets.items():
+        test_call = split_calls[split_name]
+        assert test_call["true_taxon"].equals(
+            cleaned_dataset.loc[split_data.index, main_module.TARGET_LEVEL]
+        )
+        assert test_call["confusion_table_path"].resolve() == (
+            results_dir / f"{split_name}_confusion.csv"
+        )
+        assert "confusion_matrix_path" not in test_call
+
+    events = cast(list[tuple[str, object]], main_module._test_events)
+    assert events[-1] == ("save_space", 42)
 
 
 def test_pipeline_runs_configured_random_states_and_writes_summary(
@@ -513,6 +569,8 @@ def test_pipeline_groups_genus_by_lifeform_and_reuses_dataframe(
     clean_calls = cast(list[dict[str, Any]], main_module._test_clean_calls)
     cleaned_dataset = cast(pd.DataFrame, main_module._test_cleaned_dataset)
     load_calls = cast(list[dict[str, Any]], main_module._test_load_calls)
+    evaluators = cast(list[Any], main_module._test_evaluator_instances)
+    events = cast(list[tuple[str, object]], main_module._test_events)
 
     assert len(clean_calls) == 1
     assert clean_calls[0]["target_level"] == "genus"
@@ -532,6 +590,22 @@ def test_pipeline_groups_genus_by_lifeform_and_reuses_dataframe(
     ]
     assert [call["random_state"] for call in load_calls] == [1, 2, 1, 2]
     assert all(call["dataset"] is cleaned_dataset for call in load_calls)
+    assert [
+        [call["split_name"] for call in evaluator.evaluate_kwargs]
+        for evaluator in evaluators
+    ] == [["train", "val", "test_full"]] * 4
+    assert [event for event in events if event[0] == "save_space"] == [
+        ("save_space", 1),
+        ("save_space", 2),
+        ("save_space", 1),
+        ("save_space", 2),
+    ]
+    for taxon in ("Acer", "Quercus"):
+        summary = pd.read_csv(
+            tmp_path / "results" / "tree" / taxon / "metrics_summary.csv"
+        )
+        assert summary.loc[0, "n_success"] == 2
+        assert summary.loc[0, "n_failed"] == 0
 
 
 def test_pipeline_records_failed_seed_and_continues(
