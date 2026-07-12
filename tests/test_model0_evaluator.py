@@ -1,14 +1,13 @@
 from __future__ import annotations
 
 from collections.abc import Hashable
+import inspect
 from pathlib import Path
 from typing import Any, cast
-import warnings
 
+import matplotlib.pyplot as plt
 import pandas as pd
 import pytest
-import matplotlib.pyplot as plt
-from sklearn.exceptions import UndefinedMetricWarning
 
 from model0.evaluator import Evaluator
 
@@ -139,64 +138,11 @@ def test_evaluate_rejects_non_dataframe_data() -> None:
         evaluator.evaluate(**evaluate_kwargs)
 
 
-@pytest.mark.parametrize(
-    ("extra_kwargs", "exception_type", "message"),
-    [
-        (
-            {"actual_species": pd.Series(["species a"])},
-            ValueError,
-            "must be provided together",
-        ),
-        (
-            {"confusion_table_path": Path("confusion.csv")},
-            ValueError,
-            "must be provided together",
-        ),
-        (
-            {
-                "actual_species": ["species a"],
-                "confusion_table_path": Path("confusion"),
-            },
-            TypeError,
-            "actual_species must be a pandas Series",
-        ),
-        (
-            {
-                "actual_species": pd.Series(["species a"]),
-                "confusion_table_path": "confusion",
-            },
-            TypeError,
-            "confusion_table_path must be a pathlib.Path",
-        ),
-    ],
-)
-def test_evaluate_validates_confusion_table_arguments(
-    extra_kwargs: dict[str, object],
-    exception_type: type[Exception],
-    message: str,
-) -> None:
-    evaluator = _evaluator(_probabilities([0.8]))
+def test_evaluate_has_no_species_table_arguments() -> None:
+    parameters = inspect.signature(Evaluator.evaluate).parameters
 
-    with pytest.raises(exception_type, match=message):
-        evaluator.evaluate(**_evaluate_kwargs(), **extra_kwargs)
-
-
-def test_evaluate_rejects_misaligned_actual_species_index() -> None:
-    data = _dataset(["background", "background"])
-    actual_species = pd.Series(["species a", "species b"], index=[1, 0])
-    evaluator = _evaluator(_probabilities([0.8, 0.2]))
-
-    with pytest.raises(ValueError, match="index must exactly match data.index"):
-        evaluator.evaluate(
-            split_name="test_full",
-            data=data,
-            y_name="label",
-            decision_threshold=0.5,
-            prediction_csv_path=Path("predictions.csv"),
-            pr_curve_path=Path("pr.jpg"),
-            actual_species=actual_species,
-            confusion_table_path=Path("confusion"),
-        )
+    assert "actual_species" not in parameters
+    assert "confusion_table_path" not in parameters
 
 
 @pytest.mark.parametrize(
@@ -394,255 +340,6 @@ def test_evaluate_saves_pr_curve(tmp_path: Path) -> None:
     assert (tmp_path / "nested" / "pr.jpg").is_file()
 
 
-def test_evaluate_groups_binary_errors_by_actual_species(tmp_path: Path) -> None:
-    data = _dataset(
-        [
-            "target genus",
-            "target genus",
-            "target genus",
-            "background",
-            "background",
-            "background",
-            "background",
-        ]
-    )
-    actual_species = pd.Series(
-        [
-            "species a",
-            "species a",
-            "species b",
-            "species c",
-            "species c",
-            "species d",
-            "species e",
-        ]
-    )
-    probabilities = _probabilities(
-        [0.5, 0.8, 0.4, 0.9, 0.2, 0.7, 0.1],
-        positive_class="target genus",
-    )
-    predictor = FakePredictor(probabilities)
-    evaluator = Evaluator(predictor=predictor, positive_class="target genus")
-    confusion_table_path = tmp_path / "test_full"
-
-    result = evaluator.evaluate(
-        split_name="test_full",
-        data=data,
-        y_name="label",
-        decision_threshold=0.5,
-        prediction_csv_path=tmp_path / "predictions.csv",
-        pr_curve_path=tmp_path / "pr.jpg",
-        actual_species=actual_species,
-        confusion_table_path=confusion_table_path,
-    )
-
-    missed_taxa = pd.read_csv(confusion_table_path / "missed_taxa.csv")
-    assert missed_taxa.columns.tolist() == [
-        "actual_species",
-        "sample_count",
-        "missed_count",
-        "miss_rate",
-    ]
-    assert missed_taxa["actual_species"].tolist() == ["species b", "species a"]
-    assert missed_taxa["sample_count"].tolist() == [1, 2]
-    assert missed_taxa["missed_count"].tolist() == [1, 1]
-    assert missed_taxa["miss_rate"].tolist() == pytest.approx([1.0, 0.5])
-
-    confused_taxa = pd.read_csv(confusion_table_path / "confused_taxa.csv")
-    assert confused_taxa.columns.tolist() == [
-        "actual_species",
-        "sample_count",
-        "confused_count",
-        "confusion_rate",
-    ]
-    assert confused_taxa["actual_species"].tolist() == ["species d", "species c"]
-    assert confused_taxa["sample_count"].tolist() == [1, 2]
-    assert confused_taxa["confused_count"].tolist() == [1, 1]
-    assert confused_taxa["confusion_rate"].tolist() == pytest.approx([1.0, 0.5])
-    assert "species e" not in confused_taxa["actual_species"].tolist()
-    assert result["confusion_table_path"] == confusion_table_path
-    assert predictor.last_data is data
-
-
-def test_evaluate_writes_empty_species_error_tables_when_no_errors(
-    tmp_path: Path,
-) -> None:
-    data = _dataset(["target", "background"])
-    evaluator = _evaluator(_probabilities([0.9, 0.1]))
-    confusion_table_path = tmp_path / "test_full"
-
-    evaluator.evaluate(
-        split_name="test_full",
-        data=data,
-        y_name="label",
-        decision_threshold=0.5,
-        prediction_csv_path=tmp_path / "predictions.csv",
-        pr_curve_path=tmp_path / "pr.jpg",
-        actual_species=pd.Series(["target species", "other species"]),
-        confusion_table_path=confusion_table_path,
-    )
-
-    missed_taxa = pd.read_csv(confusion_table_path / "missed_taxa.csv")
-    assert missed_taxa.empty
-    assert missed_taxa.columns.tolist() == [
-        "actual_species",
-        "sample_count",
-        "missed_count",
-        "miss_rate",
-    ]
-
-    confused_taxa = pd.read_csv(confusion_table_path / "confused_taxa.csv")
-    assert confused_taxa.empty
-    assert confused_taxa.columns.tolist() == [
-        "actual_species",
-        "sample_count",
-        "confused_count",
-        "confusion_rate",
-    ]
-
-
-def test_evaluate_omits_unobserved_categorical_species(
-    tmp_path: Path,
-) -> None:
-    data = _dataset(["target", "background", "background", "background"])
-    actual_species = pd.Series(
-        pd.Categorical(
-            ["target species", "species a", "species a", pd.NA],
-            categories=["target species", "species a", "species unused"],
-        )
-    )
-    evaluator = _evaluator(_probabilities([0.9, 0.8, 0.2, 0.9]))
-    confusion_table_path = tmp_path / "test_full"
-
-    evaluator.evaluate(
-        split_name="test_full",
-        data=data,
-        y_name="label",
-        decision_threshold=0.5,
-        prediction_csv_path=tmp_path / "predictions.csv",
-        pr_curve_path=tmp_path / "pr.jpg",
-        actual_species=actual_species,
-        confusion_table_path=confusion_table_path,
-    )
-
-    confused_taxa = pd.read_csv(confusion_table_path / "confused_taxa.csv")
-    assert len(confused_taxa) == 2
-    assert confused_taxa["actual_species"].isna().tolist() == [True, False]
-    assert confused_taxa["actual_species"].iloc[1] == "species a"
-    assert confused_taxa["sample_count"].tolist() == [1, 2]
-    assert confused_taxa["confused_count"].tolist() == [1, 1]
-    assert confused_taxa["confusion_rate"].tolist() == pytest.approx([1.0, 0.5])
-
-
-def test_evaluate_sorts_equal_species_rates_by_confused_count_descending(
-    tmp_path: Path,
-) -> None:
-    data = _dataset(
-        [
-            "target",
-            "background",
-            "background",
-            "background",
-            "background",
-            "background",
-            "background",
-        ]
-    )
-    actual_species = pd.Series(
-        [
-            "target species",
-            "species b",
-            "species b",
-            "species a",
-            "species a",
-            "species a",
-            "species a",
-        ]
-    )
-    evaluator = _evaluator(_probabilities([0.9, 0.8, 0.2, 0.9, 0.8, 0.2, 0.1]))
-    confusion_table_path = tmp_path / "test_full"
-
-    evaluator.evaluate(
-        split_name="test_full",
-        data=data,
-        y_name="label",
-        decision_threshold=0.5,
-        prediction_csv_path=tmp_path / "predictions.csv",
-        pr_curve_path=tmp_path / "pr.jpg",
-        actual_species=actual_species,
-        confusion_table_path=confusion_table_path,
-    )
-
-    confused_taxa = pd.read_csv(confusion_table_path / "confused_taxa.csv")
-    assert confused_taxa["actual_species"].tolist() == ["species a", "species b"]
-    assert confused_taxa["confused_count"].tolist() == [2, 1]
-    assert confused_taxa["confusion_rate"].tolist() == pytest.approx([0.5, 0.5])
-
-
-def test_evaluate_retains_missing_species_errors(tmp_path: Path) -> None:
-    data = _dataset(["target", "background"])
-    evaluator = _evaluator(_probabilities([0.1, 0.9]))
-    confusion_table_path = tmp_path / "test_full"
-
-    evaluator.evaluate(
-        split_name="test_full",
-        data=data,
-        y_name="label",
-        decision_threshold=0.5,
-        prediction_csv_path=tmp_path / "predictions.csv",
-        pr_curve_path=tmp_path / "pr.jpg",
-        actual_species=pd.Series([pd.NA, pd.NA], dtype="string"),
-        confusion_table_path=confusion_table_path,
-    )
-
-    missed_taxa = pd.read_csv(confusion_table_path / "missed_taxa.csv")
-    assert missed_taxa["actual_species"].isna().tolist() == [True]
-    assert missed_taxa["sample_count"].tolist() == [1]
-    assert missed_taxa["missed_count"].tolist() == [1]
-    assert missed_taxa["miss_rate"].tolist() == pytest.approx([1.0])
-
-    confused_taxa = pd.read_csv(confusion_table_path / "confused_taxa.csv")
-    assert confused_taxa["actual_species"].isna().tolist() == [True]
-
-
-def test_evaluate_allows_species_tables_without_target_samples(tmp_path: Path) -> None:
-    data = _dataset(["background", "background"])
-    evaluator = _evaluator(_probabilities([0.8, 0.2]))
-    confusion_table_path = tmp_path / "test_full"
-
-    with warnings.catch_warnings():
-        warnings.simplefilter("ignore", UndefinedMetricWarning)
-        evaluator.evaluate(
-            split_name="test_full",
-            data=data,
-            y_name="label",
-            decision_threshold=0.5,
-            prediction_csv_path=tmp_path / "predictions.csv",
-            pr_curve_path=tmp_path / "pr.jpg",
-            actual_species=pd.Series(["species a", "species b"]),
-            confusion_table_path=confusion_table_path,
-        )
-
-    missed_taxa = pd.read_csv(confusion_table_path / "missed_taxa.csv")
-    assert missed_taxa.empty
-    assert missed_taxa.columns.tolist() == [
-        "actual_species",
-        "sample_count",
-        "missed_count",
-        "miss_rate",
-    ]
-
-    confused_taxa = pd.read_csv(confusion_table_path / "confused_taxa.csv")
-    assert confused_taxa.to_dict(orient="records") == [
-        {
-            "actual_species": "species a",
-            "sample_count": 1,
-            "confused_count": 1,
-            "confusion_rate": 1.0,
-        }
-    ]
-
-
 def test_pr_curve_marker_uses_actual_selected_threshold_predictions(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
@@ -704,7 +401,6 @@ def test_evaluate_returns_result_paths_and_metrics(tmp_path: Path) -> None:
         "pr_baseline",
         "prediction_csv_path",
         "pr_curve_path",
-        "confusion_table_path",
     }
     assert result["split_name"] == "Test"
     assert result["sample_count"] == 3
@@ -716,7 +412,6 @@ def test_evaluate_returns_result_paths_and_metrics(tmp_path: Path) -> None:
     assert result["pr_baseline"] == pytest.approx(2 / 3)
     assert result["prediction_csv_path"] == tmp_path / "predictions.csv"
     assert result["pr_curve_path"] == tmp_path / "pr.jpg"
-    assert result["confusion_table_path"] is None
 
 
 def test_evaluate_logs_imbalanced_report_and_metrics(
@@ -725,10 +420,6 @@ def test_evaluate_logs_imbalanced_report_and_metrics(
 ) -> None:
     data = _dataset(["target", "background", "target", "background"])
     evaluator = _evaluator(_probabilities([0.9, 0.8, 0.7, 0.1]))
-    confusion_table_path = tmp_path / "test_full"
-    actual_species = pd.Series(
-        ["target species", "species a", "target species", "species b"]
-    )
 
     with caplog.at_level("INFO", logger="model0.evaluator"):
         evaluator.evaluate(
@@ -738,8 +429,6 @@ def test_evaluate_logs_imbalanced_report_and_metrics(
             decision_threshold=0.5,
             prediction_csv_path=tmp_path / "predictions.csv",
             pr_curve_path=tmp_path / "pr.jpg",
-            actual_species=actual_species,
-            confusion_table_path=confusion_table_path,
         )
 
     records = [
@@ -761,10 +450,3 @@ def test_evaluate_logs_imbalanced_report_and_metrics(
     assert "avg / total" in log_text
     assert f"Saved predictions to {tmp_path / 'predictions.csv'}" in log_text
     assert f"Saved PR curve to {tmp_path / 'pr.jpg'}" in log_text
-    assert (
-        f"Saved confused taxa to {confusion_table_path / 'confused_taxa.csv'}"
-        in log_text
-    )
-    assert (
-        f"Saved missed taxa to {confusion_table_path / 'missed_taxa.csv'}" in log_text
-    )

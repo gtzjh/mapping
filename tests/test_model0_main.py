@@ -113,7 +113,6 @@ def _load_main_module(monkeypatch: pytest.MonkeyPatch) -> types.ModuleType:
                 "pr_baseline": 1.0,
                 "prediction_csv_path": kwargs["prediction_csv_path"],
                 "pr_curve_path": kwargs["pr_curve_path"],
-                "confusion_table_path": kwargs.get("confusion_table_path"),
             }
 
     def fake_run_autogluon(**kwargs: Any) -> object:
@@ -262,14 +261,6 @@ def test_pipeline_trains_calibrates_threshold_evaluates_three_splits_and_cleans_
         results_dir / "test_full_pr_curve.jpg",
     ]
     train_call, val_call, test_call = split_calls
-    assert "actual_species" not in train_call
-    assert "confusion_table_path" not in train_call
-    assert "actual_species" not in val_call
-    assert "confusion_table_path" not in val_call
-    assert test_call["actual_species"].equals(
-        cleaned_dataset.loc[test_data.index, "species"]
-    )
-    assert test_call["confusion_table_path"].resolve() == (results_dir / "test_full")
     assert all("confusion_matrix_path" not in call for call in split_calls)
     assert all(
         call["decision_threshold"] == pytest.approx(0.462) for call in split_calls
@@ -285,74 +276,13 @@ def test_pipeline_trains_calibrates_threshold_evaluates_three_splits_and_cleans_
     }
     assert set(train_call) == common_keys
     assert set(val_call) == common_keys
-    assert set(test_call) == common_keys | {"actual_species", "confusion_table_path"}
+    assert set(test_call) == common_keys
 
     assert ("calibrate_decision_threshold", 42) in events
     assert events[-2:] == [
         ("evaluate", (42, "test_full")),
         ("save_space", 42),
     ]
-
-
-def test_pipeline_supplies_actual_species_for_every_test_split(
-    tmp_path: Path,
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    monkeypatch.chdir(tmp_path)
-    main_module = _load_main_module(monkeypatch)
-    setattr(
-        main_module,
-        "load_target_taxon",
-        _target_taxa_for_level("species", {"tree": ("Target species",)}),
-    )
-    main_module.RANDOM_STATES = (42,)
-    dataframes = cast(dict[str, Any], main_module._test_dataframes)
-    test_datasets = cast(dict[str, pd.DataFrame], dataframes["test"])
-    test_regional = pd.DataFrame(
-        {
-            "feature": [4, 5],
-            "label": ["background", "Target species"],
-        },
-        index=[40, 10],
-    )
-    test_datasets["test_regional"] = test_regional
-    cleaned_dataset = cast(pd.DataFrame, main_module._test_cleaned_dataset)
-    cleaned_dataset.loc[40] = {
-        "cleaned": 1,
-        "species": "Regional species",
-        "genus": "Regional genus",
-    }
-    setattr(main_module, "load_dataset", lambda **_kwargs: dataframes)
-
-    main_module.pipeline()
-
-    evaluator = cast(list[Any], main_module._test_evaluator_instances)[0]
-    split_calls = {call["split_name"]: call for call in evaluator.evaluate_kwargs}
-    assert list(split_calls) == ["train", "val", "test_full", "test_regional"]
-    for split_name in ("train", "val"):
-        assert "actual_species" not in split_calls[split_name]
-        assert "confusion_table_path" not in split_calls[split_name]
-
-    results_dir = tmp_path / "results" / "tree" / "Target_species" / "seed_42"
-    for split_name, split_data in test_datasets.items():
-        test_call = split_calls[split_name]
-        assert test_call["actual_species"].equals(
-            cleaned_dataset.loc[split_data.index, "species"]
-        )
-        assert test_call["confusion_table_path"].resolve() == (results_dir / split_name)
-        assert "confusion_matrix_path" not in test_call
-
-    test_confusion_paths = {
-        split_calls[split_name]["confusion_table_path"].resolve()
-        for split_name in test_datasets
-    }
-    assert test_confusion_paths == {
-        results_dir / "test_full",
-        results_dir / "test_regional",
-    }
-
-    events = cast(list[tuple[str, object]], main_module._test_events)
-    assert events[-1] == ("save_space", 42)
 
 
 def test_pipeline_runs_configured_random_states_and_writes_summary(
@@ -599,18 +529,20 @@ def test_pipeline_groups_genus_by_lifeform_and_reuses_dataframe(
         [call["split_name"] for call in evaluator.evaluate_kwargs]
         for evaluator in evaluators
     ] == [["train", "val", "test_full"]] * 4
-    test_data = cast(
-        pd.DataFrame,
-        cast(dict[str, Any], main_module._test_dataframes)["test"]["test_full"],
-    )
-    expected_species = cleaned_dataset.loc[test_data.index, "species"]
     for evaluator in evaluators:
         test_call = next(
             call
             for call in evaluator.evaluate_kwargs
             if call["split_name"] == "test_full"
         )
-        assert test_call["actual_species"].equals(expected_species)
+        assert set(test_call) == {
+            "split_name",
+            "data",
+            "y_name",
+            "decision_threshold",
+            "prediction_csv_path",
+            "pr_curve_path",
+        }
     assert [event for event in events if event[0] == "save_space"] == [
         ("save_space", 1),
         ("save_space", 2),
