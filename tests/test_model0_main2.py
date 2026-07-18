@@ -1,6 +1,8 @@
 from __future__ import annotations
 
 import importlib.util
+import io
+import logging
 import sys
 import types
 from pathlib import Path
@@ -221,3 +223,68 @@ def test_pipeline_uses_one_cleaner_per_lifeform_and_reuses_group_sample(
     assert [call["random_state"] for call in load_calls] == [1, 2, 1, 2, 1, 2]
     assert all(call["dataset"] is sampled_frame for call in load_calls)
     assert len(run_calls) == 6
+
+
+def _run_pipeline_with_log_capture(main_module: types.ModuleType) -> str:
+    log_stream = io.StringIO()
+    log_handler = logging.StreamHandler(log_stream)
+    log_handler.setFormatter(logging.Formatter("%(levelname)s %(message)s"))
+    main_module.logger.addHandler(log_handler)
+    try:
+        main_module.pipeline()
+    finally:
+        main_module.logger.removeHandler(log_handler)
+    return log_stream.getvalue()
+
+
+def test_pipeline_skips_lifeform_when_clean_returns_empty(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.chdir(tmp_path)
+    main_module = _load_main2_module(
+        monkeypatch,
+        clean_result=pd.DataFrame(),
+        target_groups={"tree": ("Tree species",)},
+    )
+    main_module.RANDOM_STATES = (0,)
+
+    log_text = _run_pipeline_with_log_capture(main_module)
+
+    sparse_calls = cast(
+        list[tuple[int, dict[str, object]]], main_module._test_sparse_calls
+    )
+    load_calls = cast(list[dict[str, object]], main_module._test_load_calls)
+    run_calls = cast(list[dict[str, object]], main_module._test_run_calls)
+    assert sparse_calls == []
+    assert load_calls == []
+    assert run_calls == []
+    assert (
+        "WARNING Skipping empty cleaned dataset: target_level=species, lifeform=tree"
+    ) in log_text
+
+
+def test_pipeline_skips_lifeform_when_sparse_returns_empty(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.chdir(tmp_path)
+    main_module = _load_main2_module(
+        monkeypatch,
+        sparse_result=pd.DataFrame(),
+        target_groups={"tree": ("Tree species",)},
+    )
+    main_module.RANDOM_STATES = (0,)
+
+    log_text = _run_pipeline_with_log_capture(main_module)
+
+    sparse_calls = cast(
+        list[tuple[int, dict[str, object]]], main_module._test_sparse_calls
+    )
+    load_calls = cast(list[dict[str, object]], main_module._test_load_calls)
+    run_calls = cast(list[dict[str, object]], main_module._test_run_calls)
+    assert len(sparse_calls) == 1
+    assert load_calls == []
+    assert run_calls == []
+    assert "WARNING Skipping empty sparse dataset: lifeform=tree" in log_text
+    assert "target_taxa=('Tree species',)" in log_text

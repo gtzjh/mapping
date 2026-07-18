@@ -141,11 +141,25 @@ def pipeline() -> None:
             max_coordinate_uncertainty_in_meters=(MAX_COORDINATE_UNCERTAINTY_IN_METERS),
             minimum_records=MINIMUM_RECORDS,
         )
+        if cleaned_dataset.empty:
+            logger.warning(
+                "Skipping empty cleaned dataset: target_level=%s, lifeform=%s",
+                TARGET_LEVEL,
+                lifeform,
+            )
+            continue
         cleaned_dataset = cleaner.sparse(
             target_taxon=target_taxa,
             negative_sample_ratio=NEGATIVE_SAMPLE_RATIO,
             exclude_target_genus=EXCLUDE_TARGET_GENUS,
         )
+        if cleaned_dataset.empty:
+            logger.warning(
+                "Skipping empty sparse dataset: lifeform=%s, target_taxa=%s",
+                lifeform,
+                target_taxa,
+            )
+            continue
         logger.info(
             "\n".join(
                 (
