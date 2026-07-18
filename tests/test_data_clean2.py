@@ -36,7 +36,9 @@ def write_parquet(path: Path, rows: list[dict[str, object]]) -> None:
     pd.DataFrame(rows).to_parquet(path, index=False)
 
 
-def patch_input_dirs(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> dict[str, Path]:
+def patch_input_dirs(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> dict[str, Path]:
     paths = {
         "step4": tmp_path / "sync" / "step4_clean",
         "step9": tmp_path / "sync" / "step9_tag_ecoregion",
@@ -151,7 +153,9 @@ def test_path_constants_use_pipeline_directories() -> None:
 
 
 @pytest.mark.parametrize("target_level", ["species", "genus", "family"])
-def test_cleaner_accepts_supported_target_levels(target_level: data_clean2.TargetLevel) -> None:
+def test_cleaner_accepts_supported_target_levels(
+    target_level: data_clean2.TargetLevel,
+) -> None:
     cleaner = data_clean2.Cleaner(target_level=target_level)
 
     assert cleaner.target_level == target_level
@@ -177,7 +181,7 @@ def test_clean_public_signature_matches_scaffold_spec() -> None:
     assert signature.parameters["bounding_box"].default is None
     assert signature.parameters["lifeform"].default is None
     assert signature.parameters["max_coordinate_uncertainty_in_meters"].default == 10
-    assert signature.parameters["minimum_records"].default == 10
+    assert signature.parameters["minimum_records"].default == 3
     assert all(
         parameter.kind is inspect.Parameter.KEYWORD_ONLY
         for name, parameter in signature.parameters.items()
@@ -223,6 +227,38 @@ def test_clean_rejects_changed_parameters_after_cache() -> None:
         cleaner.clean(year=(2023,))
 
 
+def test_clean_retries_after_initial_read_failure(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    paths = patch_input_dirs(monkeypatch, tmp_path)
+    write_complete_sources(
+        paths,
+        step4_rows=[step4_row("target", species="Target species")],
+        step9_rows=[step9_row("target")],
+        step12_rows=[step12_row("target")],
+    )
+    original_read_dataset = data_clean2._read_dataset
+    should_fail = True
+
+    def fail_once(*args: object, **kwargs: object) -> pd.DataFrame:
+        nonlocal should_fail
+        if should_fail:
+            should_fail = False
+            raise OSError("transient read failure")
+        return original_read_dataset(*args, **kwargs)
+
+    monkeypatch.setattr(data_clean2, "_read_dataset", fail_once)
+    cleaner = data_clean2.Cleaner(target_level="species")
+
+    with pytest.raises(OSError, match="transient read failure"):
+        cleaner.clean(year=(2024,), minimum_records=1)
+
+    cleaned = cleaner.clean(year=(2024,), minimum_records=1)
+
+    assert cleaned.index.tolist() == ["target"]
+
+
 @pytest.mark.parametrize(
     ("kwargs", "message"),
     [
@@ -232,11 +268,26 @@ def test_clean_rejects_changed_parameters_after_cache() -> None:
         ({"minimum_records": 0}, "minimum_records"),
         ({"minimum_records": True}, "minimum_records"),
         ({"minimum_records": 1.5}, "minimum_records"),
-        ({"max_coordinate_uncertainty_in_meters": -1}, "max_coordinate_uncertainty_in_meters"),
-        ({"max_coordinate_uncertainty_in_meters": True}, "max_coordinate_uncertainty_in_meters"),
-        ({"max_coordinate_uncertainty_in_meters": float("nan")}, "max_coordinate_uncertainty_in_meters"),
-        ({"max_coordinate_uncertainty_in_meters": float("inf")}, "max_coordinate_uncertainty_in_meters"),
-        ({"max_coordinate_uncertainty_in_meters": float("-inf")}, "max_coordinate_uncertainty_in_meters"),
+        (
+            {"max_coordinate_uncertainty_in_meters": -1},
+            "max_coordinate_uncertainty_in_meters",
+        ),
+        (
+            {"max_coordinate_uncertainty_in_meters": True},
+            "max_coordinate_uncertainty_in_meters",
+        ),
+        (
+            {"max_coordinate_uncertainty_in_meters": float("nan")},
+            "max_coordinate_uncertainty_in_meters",
+        ),
+        (
+            {"max_coordinate_uncertainty_in_meters": float("inf")},
+            "max_coordinate_uncertainty_in_meters",
+        ),
+        (
+            {"max_coordinate_uncertainty_in_meters": float("-inf")},
+            "max_coordinate_uncertainty_in_meters",
+        ),
         ({"bounding_box": {"region": 1}}, "unsupported"),
         ({"bounding_box": {"lat_min": "north"}}, "numeric"),
         ({"bounding_box": {"lat_min": -91.0}}, "latitude"),
@@ -247,7 +298,9 @@ def test_clean_rejects_changed_parameters_after_cache() -> None:
         ({"bounding_box": {"lon_min": 20.0, "lon_max": 0.0}}, "min.*max"),
     ],
 )
-def test_clean_validates_public_parameters(kwargs: dict[str, object], message: str) -> None:
+def test_clean_validates_public_parameters(
+    kwargs: dict[str, object], message: str
+) -> None:
     cleaner = data_clean2.Cleaner(target_level="species")
 
     with pytest.raises(ValueError, match=message):
@@ -267,8 +320,14 @@ def test_sparse_public_signature_matches_scaffold_spec() -> None:
     ]
     assert signature.parameters["target_taxon"].default is inspect.Parameter.empty
     assert signature.parameters["negative_sample_ratio"].default is None
-    assert signature.parameters["negative_sample_ratio"].annotation == "dict[str, int] | None"
-    assert signature.parameters["negative_stratified_col"].default == data_clean2.SPECIES_COLUMN
+    assert (
+        signature.parameters["negative_sample_ratio"].annotation
+        == "dict[str, int] | None"
+    )
+    assert (
+        signature.parameters["negative_stratified_col"].default
+        == data_clean2.SPECIES_COLUMN
+    )
     assert signature.parameters["exclude_target_genus"].default is False
     assert signature.parameters["random_state"].default == 0
     assert all(
@@ -298,14 +357,28 @@ def test_sparse_public_signature_matches_scaffold_spec() -> None:
             {"negative_sample_ratio": {"tree": 1, "shrub": 1, "herb": 1, "grass": 1}},
             "negative_sample_ratio",
         ),
-        ({"negative_sample_ratio": {"tree": 0, "shrub": 1, "herb": 1}}, "negative_sample_ratio"),
-        ({"negative_sample_ratio": {"tree": -1, "shrub": 1, "herb": 1}}, "negative_sample_ratio"),
-        ({"negative_sample_ratio": {"tree": 1.5, "shrub": 1, "herb": 1}}, "negative_sample_ratio"),
-        ({"negative_sample_ratio": {"tree": True, "shrub": 1, "herb": 1}}, "negative_sample_ratio"),
+        (
+            {"negative_sample_ratio": {"tree": 0, "shrub": 1, "herb": 1}},
+            "negative_sample_ratio",
+        ),
+        (
+            {"negative_sample_ratio": {"tree": -1, "shrub": 1, "herb": 1}},
+            "negative_sample_ratio",
+        ),
+        (
+            {"negative_sample_ratio": {"tree": 1.5, "shrub": 1, "herb": 1}},
+            "negative_sample_ratio",
+        ),
+        (
+            {"negative_sample_ratio": {"tree": True, "shrub": 1, "herb": 1}},
+            "negative_sample_ratio",
+        ),
         ({"negative_stratified_col": "realm"}, "negative_stratified_col"),
     ],
 )
-def test_sparse_validates_public_parameters(kwargs: dict[str, object], message: str) -> None:
+def test_sparse_validates_public_parameters(
+    kwargs: dict[str, object], message: str
+) -> None:
     cleaner = data_clean2.Cleaner(target_level="species")
     cleaner.clean()
 
@@ -354,7 +427,9 @@ def test_sparse_strips_target_taxon_values_for_validation() -> None:
 def test_sparse_before_clean_raises_runtime_error() -> None:
     cleaner = data_clean2.Cleaner(target_level="species")
 
-    with pytest.raises(RuntimeError, match="clean\\(\\) must be called before sparse\\(\\)"):
+    with pytest.raises(
+        RuntimeError, match="clean\\(\\) must be called before sparse\\(\\)"
+    ):
         cleaner.sparse(target_taxon="Target species")
 
 
@@ -443,7 +518,9 @@ def test_sparse_target_taxon_can_equal_background_label(
             sampler_call["dataset"] = dataset.copy()
             sampler_call["random_state"] = random_state
 
-        def stratified_subsample(self, target_num: int, stratified_col: str) -> pd.DataFrame:
+        def stratified_subsample(
+            self, target_num: int, stratified_col: str
+        ) -> pd.DataFrame:
             dataset = sampler_call["dataset"]
             assert isinstance(dataset, pd.DataFrame)
             sampler_call["target_num"] = target_num
@@ -481,16 +558,76 @@ def test_sparse_downsamples_by_lifeform_with_lightweight_view_and_full_rows(
     write_complete_sources(
         paths,
         step4_rows=[
-            step4_row("target-tree-1", family="Fam", genus="Target", species="Target species", lifeform="tree"),
-            step4_row("target-tree-2", family="Fam", genus="Target", species="Target species", lifeform="tree"),
-            step4_row("target-shrub-1", family="Fam", genus="Target", species="Target species", lifeform="shrub"),
-            step4_row("target-herb-1", family="Fam", genus="Target", species="Target species", lifeform="herb"),
-            step4_row("negative-tree-1", family="Fam", genus="Other", species="Tree negative 1", lifeform="tree"),
-            step4_row("negative-tree-2", family="Fam", genus="Another", species="Tree negative 2", lifeform="tree"),
-            step4_row("negative-shrub-1", family="Fam", genus="Other", species="Shrub negative 1", lifeform="shrub"),
-            step4_row("negative-shrub-2", family="Fam", genus="Another", species="Shrub negative 2", lifeform="shrub"),
-            step4_row("negative-herb-1", family="Fam", genus="Other", species="Herb negative 1", lifeform="herb"),
-            step4_row("negative-herb-2", family="Fam", genus="Another", species="Herb negative 2", lifeform="herb"),
+            step4_row(
+                "target-tree-1",
+                family="Fam",
+                genus="Target",
+                species="Target species",
+                lifeform="tree",
+            ),
+            step4_row(
+                "target-tree-2",
+                family="Fam",
+                genus="Target",
+                species="Target species",
+                lifeform="tree",
+            ),
+            step4_row(
+                "target-shrub-1",
+                family="Fam",
+                genus="Target",
+                species="Target species",
+                lifeform="shrub",
+            ),
+            step4_row(
+                "target-herb-1",
+                family="Fam",
+                genus="Target",
+                species="Target species",
+                lifeform="herb",
+            ),
+            step4_row(
+                "negative-tree-1",
+                family="Fam",
+                genus="Other",
+                species="Tree negative 1",
+                lifeform="tree",
+            ),
+            step4_row(
+                "negative-tree-2",
+                family="Fam",
+                genus="Another",
+                species="Tree negative 2",
+                lifeform="tree",
+            ),
+            step4_row(
+                "negative-shrub-1",
+                family="Fam",
+                genus="Other",
+                species="Shrub negative 1",
+                lifeform="shrub",
+            ),
+            step4_row(
+                "negative-shrub-2",
+                family="Fam",
+                genus="Another",
+                species="Shrub negative 2",
+                lifeform="shrub",
+            ),
+            step4_row(
+                "negative-herb-1",
+                family="Fam",
+                genus="Other",
+                species="Herb negative 1",
+                lifeform="herb",
+            ),
+            step4_row(
+                "negative-herb-2",
+                family="Fam",
+                genus="Another",
+                species="Herb negative 2",
+                lifeform="herb",
+            ),
         ],
         step9_rows=[
             step9_row("target-tree-1"),
@@ -528,7 +665,9 @@ def test_sparse_downsamples_by_lifeform_with_lightweight_view_and_full_rows(
             }
             sampler_calls.append(self.call)
 
-        def stratified_subsample(self, target_num: int, stratified_col: str) -> pd.DataFrame:
+        def stratified_subsample(
+            self, target_num: int, stratified_col: str
+        ) -> pd.DataFrame:
             self.call["target_num"] = target_num
             self.call["stratified_col"] = stratified_col
             return self.dataset.iloc[[0]].copy()
@@ -544,7 +683,10 @@ def test_sparse_downsamples_by_lifeform_with_lightweight_view_and_full_rows(
         random_state=99,
     )
 
-    assert [call["dataset"][data_clean2.LIFEFORM_COLUMN].unique().item() for call in sampler_calls] == [
+    assert [
+        call["dataset"][data_clean2.LIFEFORM_COLUMN].unique().item()
+        for call in sampler_calls
+    ] == [
         "tree",
         "shrub",
         "herb",
@@ -600,9 +742,27 @@ def test_sparse_warns_for_zero_positive_lifeform_with_background_candidates(
     write_complete_sources(
         paths,
         step4_rows=[
-            step4_row("target-tree", family="Fam", genus="Target", species="Target species", lifeform="tree"),
-            step4_row("negative-tree", family="Fam", genus="Other", species="Tree negative", lifeform="tree"),
-            step4_row("negative-shrub", family="Fam", genus="Other", species="Shrub negative", lifeform="shrub"),
+            step4_row(
+                "target-tree",
+                family="Fam",
+                genus="Target",
+                species="Target species",
+                lifeform="tree",
+            ),
+            step4_row(
+                "negative-tree",
+                family="Fam",
+                genus="Other",
+                species="Tree negative",
+                lifeform="tree",
+            ),
+            step4_row(
+                "negative-shrub",
+                family="Fam",
+                genus="Other",
+                species="Shrub negative",
+                lifeform="shrub",
+            ),
         ],
         step9_rows=[
             step9_row("target-tree"),
@@ -638,8 +798,20 @@ def test_sparse_does_not_warn_for_zero_positive_lifeform_without_candidates(
     write_complete_sources(
         paths,
         step4_rows=[
-            step4_row("target-tree", family="Fam", genus="Target", species="Target species", lifeform="tree"),
-            step4_row("negative-tree", family="Fam", genus="Other", species="Tree negative", lifeform="tree"),
+            step4_row(
+                "target-tree",
+                family="Fam",
+                genus="Target",
+                species="Target species",
+                lifeform="tree",
+            ),
+            step4_row(
+                "negative-tree",
+                family="Fam",
+                genus="Other",
+                species="Tree negative",
+                lifeform="tree",
+            ),
         ],
         step9_rows=[
             step9_row("target-tree"),
@@ -672,7 +844,13 @@ def test_sparse_preserves_same_genus_background_without_reducing_lifeform_quota(
     write_complete_sources(
         paths,
         step4_rows=[
-            step4_row("target-tree", family="Fam", genus="Target", species="Target species", lifeform="tree"),
+            step4_row(
+                "target-tree",
+                family="Fam",
+                genus="Target",
+                species="Target species",
+                lifeform="tree",
+            ),
             step4_row(
                 "same-genus-tree",
                 family="Fam",
@@ -694,7 +872,13 @@ def test_sparse_preserves_same_genus_background_without_reducing_lifeform_quota(
                 species="Other target herb",
                 lifeform="herb",
             ),
-            step4_row("other-tree", family="Fam", genus="Other", species="Other tree", lifeform="tree"),
+            step4_row(
+                "other-tree",
+                family="Fam",
+                genus="Other",
+                species="Other tree",
+                lifeform="tree",
+            ),
         ],
         step9_rows=[
             step9_row("target-tree"),
@@ -722,7 +906,9 @@ def test_sparse_preserves_same_genus_background_without_reducing_lifeform_quota(
             }
             sampler_calls.append(self.call)
 
-        def stratified_subsample(self, target_num: int, stratified_col: str) -> pd.DataFrame:
+        def stratified_subsample(
+            self, target_num: int, stratified_col: str
+        ) -> pd.DataFrame:
             self.call["target_num"] = target_num
             self.call["stratified_col"] = stratified_col
             return self.dataset.copy()
@@ -783,8 +969,22 @@ def test_clean_reads_three_sources_and_uses_step4_coordinates(
             step4_row("step4-only", lat=47.0, lon=12.0, species="Target species"),
         ],
         step9_rows=[
-            step9_row("shared-a", lat=44.0, lon=9.0, eco="eco-a", biome="biome-a", realm="realm-a"),
-            step9_row("shared-b", lat=44.5, lon=9.5, eco="eco-b", biome="biome-b", realm="realm-b"),
+            step9_row(
+                "shared-a",
+                lat=44.0,
+                lon=9.0,
+                eco="eco-a",
+                biome="biome-a",
+                realm="realm-a",
+            ),
+            step9_row(
+                "shared-b",
+                lat=44.5,
+                lon=9.5,
+                eco="eco-b",
+                biome="biome-b",
+                realm="realm-b",
+            ),
             step9_row("step9-only", eco="eco-c"),
         ],
         step12_rows=[
@@ -827,7 +1027,9 @@ def test_clean_filters_by_global_year_filename_rows_and_bounding_box(
         paths,
         step4_rows=[
             step4_row("kept", species="Kept species"),
-            step4_row("step4-row-year-filtered", year=2023, species="Old step4 species"),
+            step4_row(
+                "step4-row-year-filtered", year=2023, species="Old step4 species"
+            ),
             step4_row("step9-outside-bbox", species="Outside step9 species"),
             step4_row("step12-row-year-filtered", species="Old step12 species"),
             step4_row("step9-wrong-filename", species="Wrong filename species"),
@@ -848,9 +1050,15 @@ def test_clean_filters_by_global_year_filename_rows_and_bounding_box(
     )
     nonmatching_rows = [step4_row("ignored-nonmatching", species="Ignored species")]
     write_parquet(paths["step4"] / "other_2024.parquet", nonmatching_rows)
-    write_parquet(paths["step9"] / "other_2024.parquet", [step9_row("ignored-nonmatching")])
-    write_parquet(paths["step12"] / "other_2024.parquet", [step12_row("ignored-nonmatching")])
-    write_parquet(paths["step9"] / "global_2023.parquet", [step9_row("step9-wrong-filename")])
+    write_parquet(
+        paths["step9"] / "other_2024.parquet", [step9_row("ignored-nonmatching")]
+    )
+    write_parquet(
+        paths["step12"] / "other_2024.parquet", [step12_row("ignored-nonmatching")]
+    )
+    write_parquet(
+        paths["step9"] / "global_2023.parquet", [step9_row("step9-wrong-filename")]
+    )
 
     cleaned = data_clean2.Cleaner(target_level="species").clean(
         year=(2024,),
@@ -972,9 +1180,15 @@ def test_clean_applies_uncertainty_lulc_lifeform_and_minimum_records(
             lifeform="shrub",
             uncertainty="5",
         ),
-        step4_row("tree-wrong-lulc", species="Wrong lulc", lifeform="tree", uncertainty="5"),
-        step4_row("tree-missing-uncertainty", species="Missing uncertainty", uncertainty=None),
-        step4_row("tree-text-uncertainty", species="Text uncertainty", uncertainty="unknown"),
+        step4_row(
+            "tree-wrong-lulc", species="Wrong lulc", lifeform="tree", uncertainty="5"
+        ),
+        step4_row(
+            "tree-missing-uncertainty", species="Missing uncertainty", uncertainty=None
+        ),
+        step4_row(
+            "tree-text-uncertainty", species="Text uncertainty", uncertainty="unknown"
+        ),
     ]
     row_ids = [row[data_clean2.INDEX_COLUMN] for row in step4_rows]
     step12_lulc = {
@@ -1025,7 +1239,12 @@ def test_clean_applies_uncertainty_lulc_lifeform_and_minimum_records(
         "Kept tree",
         "Kept tree",
     ]
-    assert cleaned[data_clean2.LIFEFORM_COLUMN].tolist() == ["herb", "herb", "tree", "tree"]
+    assert cleaned[data_clean2.LIFEFORM_COLUMN].tolist() == [
+        "herb",
+        "herb",
+        "tree",
+        "tree",
+    ]
     assert cleaned[data_clean2.FEATURE_COLUMNS[0]].tolist() == [3.0, 4.0, 1.0, 2.0]
     assert data_clean2.LULC_COLUMN not in cleaned.columns
     assert data_clean2.COORDINATE_UNCERTAINTY_COLUMN not in cleaned.columns
@@ -1124,10 +1343,34 @@ def test_clean_lifeform_parameter_prefilters_step4(
     write_complete_sources(
         paths,
         step4_rows=[
-            step4_row("herb-a", species="Kept herb", family="Poaceae", genus="Poa", lifeform="herb"),
-            step4_row("herb-b", species="Kept herb", family="Poaceae", genus="Poa", lifeform="herb"),
-            step4_row("tree-a", species="Kept tree", family="Fagaceae", genus="Quercus", lifeform="tree"),
-            step4_row("tree-b", species="Kept tree", family="Fagaceae", genus="Quercus", lifeform="tree"),
+            step4_row(
+                "herb-a",
+                species="Kept herb",
+                family="Poaceae",
+                genus="Poa",
+                lifeform="herb",
+            ),
+            step4_row(
+                "herb-b",
+                species="Kept herb",
+                family="Poaceae",
+                genus="Poa",
+                lifeform="herb",
+            ),
+            step4_row(
+                "tree-a",
+                species="Kept tree",
+                family="Fagaceae",
+                genus="Quercus",
+                lifeform="tree",
+            ),
+            step4_row(
+                "tree-b",
+                species="Kept tree",
+                family="Fagaceae",
+                genus="Quercus",
+                lifeform="tree",
+            ),
         ],
         step9_rows=[
             step9_row("herb-a"),

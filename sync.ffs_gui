@@ -84,7 +84,6 @@
             <Item>*.pot</Item>
             <Item/>
             <Item># Django stuff:</Item>
-            <Item>*.log</Item>
             <Item>local_settings.py</Item>
             <Item>db.sqlite3</Item>
             <Item>db.sqlite3-journal</Item>

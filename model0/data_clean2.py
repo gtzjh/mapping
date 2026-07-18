@@ -431,7 +431,9 @@ def _filter_minimum_records(
     dropped_records = int((~keep_mask).sum())
     dropped_taxa = int((taxon_counts < minimum_records).sum())
     record_percentage = dropped_records / len(dataset) * 100 if len(dataset) else 0.0
-    taxon_percentage = dropped_taxa / len(taxon_counts) * 100 if len(taxon_counts) else 0.0
+    taxon_percentage = (
+        dropped_taxa / len(taxon_counts) * 100 if len(taxon_counts) else 0.0
+    )
     logger.info(
         "minimum records for %s dropped %s taxa and %s records "
         "(%.2f%% of %s taxa, %.2f%% of %s records).",
@@ -495,10 +497,14 @@ def _sparse_by_stratified_target(
             )
         )
 
-    return pd.concat(
-        [target_records, preserved_negatives, *sampled_parts],
-        axis=0,
-    ).sort_index().copy()
+    return (
+        pd.concat(
+            [target_records, preserved_negatives, *sampled_parts],
+            axis=0,
+        )
+        .sort_index()
+        .copy()
+    )
 
 
 class Cleaner:
@@ -516,7 +522,7 @@ class Cleaner:
         bounding_box: BoundingBox | None = None,
         lifeform: str | None = None,
         max_coordinate_uncertainty_in_meters: float = 10,
-        minimum_records: int = 10,
+        minimum_records: int = 3,
     ) -> pd.DataFrame:
         """Validate global cleaning parameters and return the cleaned dataset."""
 
@@ -530,7 +536,7 @@ class Cleaner:
 
         if self._clean_config == config and self._cleaned_dataset is not None:
             return self._cleaned_dataset.copy()
-        if self._clean_config is not None:
+        if self._clean_config is not None and self._cleaned_dataset is not None:
             msg = "clean() has already been called with a different config"
             raise RuntimeError(msg)
 
@@ -708,3 +714,34 @@ class Cleaner:
             len(self._cleaned_dataset),
         )
         return sparse_dataset
+
+
+if __name__ == "__main__":
+    from taxon_config import load_target_taxon
+
+    target_taxa_by_lifeform = load_target_taxon("species")
+    for lifeform in ("tree", "herb"):
+        target_taxa = target_taxa_by_lifeform[lifeform]
+        cleaner = Cleaner(target_level="species")
+        cleaner.clean(
+            year=(2024,),
+            bounding_box={
+                "lon_min": -10.000,
+                "lon_max": 40.000,
+                "lat_min": 35.0000,
+                "lat_max": 70.000,
+            },
+            lifeform=lifeform,
+            max_coordinate_uncertainty_in_meters=10,
+        )
+        sparse_dataset = cleaner.sparse(
+            target_taxon=target_taxa,
+            negative_sample_ratio={"tree": 3, "shrub": 3, "herb": 3},
+            exclude_target_genus=True,
+        )
+        target_record_count = sparse_dataset[SPECIES_COLUMN].isin(target_taxa).sum()
+        non_target_record_count = len(sparse_dataset) - target_record_count
+        print(
+            f"{lifeform}: target records={target_record_count}, "
+            f"non-target records={non_target_record_count}"
+        )
