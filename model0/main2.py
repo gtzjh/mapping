@@ -18,10 +18,8 @@ ROOT_DIR = Path("results/")
 ROOT_DIR.mkdir(parents=True, exist_ok=True)
 
 # Public variables
-RANDOM_STATES = (0, 42, 2026)  # repeated spatial holdout 使用的随机种子。
-TARGET_LEVEL: Literal["species", "genus"] = (
-    "species"  # 目标分类级别："species" / "genus"
-)
+RANDOM_STATES = (42,)  # repeated spatial holdout 使用的随机种子。
+TARGET_LEVEL: Literal["species", "genus"] = "species"  # 目标分类级别
 
 # For data_clean2
 YEAR = (2024,)  # 年份筛选，None 表示不限制
@@ -32,13 +30,9 @@ BOUNDING_BOX: dict[str, float | None] = {  # 经纬度边界框筛选，None 表
     "lat_max": 70.000,
 }
 MAX_COORDINATE_UNCERTAINTY_IN_METERS = 10  # 最大坐标不确定度（米）
-MINIMUM_RECORDS = 11  # 保留记录数大于等于该值的 taxon
-NEGATIVE_SAMPLE_RATIO = {  # 各生活型负样本数与正样本数的比例
-    "tree": 3,
-    "shrub": 3,
-    "herb": 3,
-}
-EXCLUDE_TARGET_GENUS = True  # 是否保留目标物种同属的全部背景记录
+MINIMUM_RECORDS = 5  # 保留记录数大于等于该值的 taxon
+NEGATIVE_SAMPLE_RATIO = None  # 不进行负样本下采样
+EXCLUDE_TARGET_GENUS = False  # 是否保留目标物种同属的全部背景记录
 
 # For data_loader
 Y_NAME = "label"  # 标签列名
@@ -53,7 +47,7 @@ TRAIN_GROUP_COL = "_spatial_fold"  # 训练集空间 fold 分组列
 PROBLEM_TYPE = "binary"  # AutoGluon 训练任务类型
 EVAL_METRIC = "average_precision"  # AutoGluon 调参与模型选择指标
 PRESETS = "best_quality_v150"  # AutoGluon 训练预设
-TIME_LIMIT = 3600 * 8  # AutoGluon 最大训练时间（秒）
+TIME_LIMIT = 3600 * 1  # AutoGluon 最大训练时间（秒）
 NUM_CPUS = 100  # AutoGluon 可使用的 CPU 数量
 
 # For threshold
@@ -143,41 +137,40 @@ def pipeline() -> None:
         )
         if cleaned_dataset.empty:
             logger.warning(
-                "Skipping empty cleaned dataset: target_level=%s, lifeform=%s",
-                TARGET_LEVEL,
-                lifeform,
+                f"Skipping empty cleaned dataset: target_level={TARGET_LEVEL}, "
+                f"lifeform={lifeform}"
             )
             continue
-        cleaned_dataset = cleaner.sparse(
-            target_taxon=target_taxa,
-            negative_sample_ratio=NEGATIVE_SAMPLE_RATIO,
-            exclude_target_genus=EXCLUDE_TARGET_GENUS,
-        )
-        if cleaned_dataset.empty:
-            logger.warning(
-                "Skipping empty sparse dataset: lifeform=%s, target_taxa=%s",
-                lifeform,
-                target_taxa,
-            )
-            continue
-        logger.info(
-            "\n".join(
-                (
-                    "Cleaning config:",
-                    f"  Target level:      {TARGET_LEVEL}",
-                    f"  Target taxa:       {target_taxa}",
-                    f"  Lifeform:          {lifeform}",
-                    f"  Year:              {YEAR}",
-                    f"  Boundary:          {BOUNDING_BOX}",
-                    f"  Max uncertainty:   {MAX_COORDINATE_UNCERTAINTY_IN_METERS}m",
-                    f"  Minimum records:   {MINIMUM_RECORDS}",
-                    f"  Negative ratios:   {NEGATIVE_SAMPLE_RATIO}",
-                )
-            )
-        )
 
         # 逐物种迭代
         for i in target_taxa:
+            target_dataset = cleaner.sparse(
+                target_taxon=i,
+                negative_sample_ratio=NEGATIVE_SAMPLE_RATIO,
+                exclude_target_genus=EXCLUDE_TARGET_GENUS,
+            )
+            if target_dataset.empty:
+                logger.warning(
+                    f"Skipping empty sparse dataset: lifeform={lifeform}, "
+                    f"target_taxon={i}"
+                )
+                continue
+            logger.info(
+                "\n".join(
+                    (
+                        "Cleaning config:",
+                        f"  Target level:      {TARGET_LEVEL}",
+                        f"  Target taxon:      {i}",
+                        f"  Lifeform:          {lifeform}",
+                        f"  Year:              {YEAR}",
+                        f"  Boundary:          {BOUNDING_BOX}",
+                        f"  Max uncertainty:   {MAX_COORDINATE_UNCERTAINTY_IN_METERS}m",
+                        f"  Minimum records:   {MINIMUM_RECORDS}",
+                        f"  Negative ratios:   {NEGATIVE_SAMPLE_RATIO}",
+                    )
+                )
+            )
+
             taxon_results_dir = lifeform_results_dir / str(i.replace(" ", "_"))
             seed_metrics: list[dict[str, object]] = []
             failed_seeds: list[int] = []
@@ -191,7 +184,7 @@ def pipeline() -> None:
                 try:
                     # 数据划分
                     dataset_bundle = load_dataset(
-                        dataset=cleaned_dataset,
+                        dataset=target_dataset,
                         target_level=TARGET_LEVEL,
                         target_taxon=i,
                         spatial_grid_size=SPATIAL_GRID_SIZE,

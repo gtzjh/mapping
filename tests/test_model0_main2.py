@@ -135,7 +135,7 @@ def _load_main2_module(
     return main_module
 
 
-def test_pipeline_uses_one_cleaner_per_lifeform_and_reuses_group_sample(
+def test_pipeline_cleans_once_per_lifeform_and_checks_each_target(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
@@ -161,13 +161,9 @@ def test_pipeline_uses_one_cleaner_per_lifeform_and_reuses_group_sample(
     assert not hasattr(main_module, "DATASET_PATH")
     assert not hasattr(main_module, "CONTINENT")
     assert not hasattr(main_module, "RECORD_THRESHOLD")
-    assert main_module.MINIMUM_RECORDS == 11
+    assert main_module.MINIMUM_RECORDS == 5
     assert main_module.MAX_COORDINATE_UNCERTAINTY_IN_METERS == 10
-    assert main_module.NEGATIVE_SAMPLE_RATIO == {
-        "tree": 3,
-        "shrub": 3,
-        "herb": 3,
-    }
+    assert main_module.NEGATIVE_SAMPLE_RATIO is None
     assert cleaner_init_calls == [
         {"target_level": "species"},
         {"target_level": "species"},
@@ -180,7 +176,7 @@ def test_pipeline_uses_one_cleaner_per_lifeform_and_reuses_group_sample(
                 "bounding_box": main_module.BOUNDING_BOX,
                 "lifeform": "tree",
                 "max_coordinate_uncertainty_in_meters": 10,
-                "minimum_records": 11,
+                "minimum_records": 5,
             },
         ),
         (
@@ -190,7 +186,7 @@ def test_pipeline_uses_one_cleaner_per_lifeform_and_reuses_group_sample(
                 "bounding_box": main_module.BOUNDING_BOX,
                 "lifeform": "herb",
                 "max_coordinate_uncertainty_in_meters": 10,
-                "minimum_records": 11,
+                "minimum_records": 5,
             },
         ),
     ]
@@ -198,17 +194,25 @@ def test_pipeline_uses_one_cleaner_per_lifeform_and_reuses_group_sample(
         (
             0,
             {
-                "target_taxon": ("Tree species one", "Tree species two"),
-                "negative_sample_ratio": main_module.NEGATIVE_SAMPLE_RATIO,
-                "exclude_target_genus": True,
+                "target_taxon": "Tree species one",
+                "negative_sample_ratio": None,
+                "exclude_target_genus": False,
+            },
+        ),
+        (
+            0,
+            {
+                "target_taxon": "Tree species two",
+                "negative_sample_ratio": None,
+                "exclude_target_genus": False,
             },
         ),
         (
             1,
             {
-                "target_taxon": ("Herb species",),
-                "negative_sample_ratio": main_module.NEGATIVE_SAMPLE_RATIO,
-                "exclude_target_genus": True,
+                "target_taxon": "Herb species",
+                "negative_sample_ratio": None,
+                "exclude_target_genus": False,
             },
         ),
     ]
@@ -287,4 +291,4 @@ def test_pipeline_skips_lifeform_when_sparse_returns_empty(
     assert load_calls == []
     assert run_calls == []
     assert "WARNING Skipping empty sparse dataset: lifeform=tree" in log_text
-    assert "target_taxa=('Tree species',)" in log_text
+    assert "target_taxon=Tree species" in log_text

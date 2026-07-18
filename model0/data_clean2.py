@@ -727,7 +727,7 @@ if __name__ == "__main__":
             year=(2024,),
             bounding_box={
                 "lon_min": -10.000,
-                "lon_max": 40.000,
+                "lon_max": 50.000,
                 "lat_min": 35.0000,
                 "lat_max": 70.000,
             },
