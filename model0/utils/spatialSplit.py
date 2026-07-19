@@ -186,16 +186,17 @@ def _validate_dataframe_contract(
         (lon_col, "longitude", -180, 180),
         (lat_col, "latitude", -90, 90),
     ):
-        values = pd.to_numeric(df[column], errors="coerce")
+        source_values = df.loc[checked_rows, column]
+        values = pd.to_numeric(source_values, errors="coerce")
         values_by_column[column] = values
-        non_numeric = checked_rows & values.isna() & df[column].notna()
+        non_numeric = values.isna() & source_values.notna()
         if non_numeric.any():
             raise ValueError(f"Column {column!r} contains non-numeric values.")
-        invalid = checked_rows & ~values.between(lower, upper, inclusive="both")
+        invalid = ~values.between(lower, upper, inclusive="both")
         if invalid.any():
             raise ValueError(
                 f"Invalid {label} values: {int(invalid.sum())} rows outside "
-                f"[{lower}, {upper}]; sample indices: {list(df.index[invalid][:5])}."
+                f"[{lower}, {upper}]; sample indices: {list(values.index[invalid][:5])}."
             )
     return values_by_column[lon_col], values_by_column[lat_col]
 

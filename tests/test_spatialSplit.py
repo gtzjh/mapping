@@ -1025,6 +1025,26 @@ def test_missing_label_rows_are_removed_before_coordinate_validation(
     assert 0 not in set(combined.index)
 
 
+def test_missing_label_coordinate_rows_do_not_widen_surviving_coordinate_dtype() -> (
+    None
+):
+    """Exclude missing-label coordinates before numeric dtype inference."""
+    df = pd.DataFrame(
+        {
+            "lon": [0, 1, 2, 3, "18446744073709551615"],
+            "lat": [0, 0, 0, 0, 0],
+            "species": ["known", "known", "known", "known", None],
+        }
+    )
+
+    with pytest.warns(UserWarning, match="missing labels"):
+        train_df, test_df = _split(df, label_col="species")
+
+    combined = _combined(train_df, test_df)
+    assert combined.index.tolist() == [0, 1, 2, 3]
+    assert combined["lon"].dtype == "int64"
+
+
 def test_assign_folds_spreads_multiclass_labels_when_possible() -> None:
     """Use label_col generically and cover all classes in every fold when possible."""
     df = pd.DataFrame(
