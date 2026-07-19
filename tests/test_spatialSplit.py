@@ -171,11 +171,20 @@ def _prepare_region_helper_data(
         region_path=region_path,
         region_col=region_col,
     )
+    coordinate_values = split_module._validate_dataframe_contract(
+        df,
+        lon_col=lon_col,
+        lat_col=lat_col,
+        label_col=None,
+        keep_grid_id=False,
+        drop_na_coords=True,
+    )
     data = split_module._prepare_input_dataframe(
         df,
         lon_col=lon_col,
         lat_col=lat_col,
         label_col=None,
+        coordinate_values=coordinate_values,
     )
     return splitter, data
 

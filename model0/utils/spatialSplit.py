@@ -33,6 +33,7 @@ _GRID_MIN_Y_COL = "_spatialsplit_grid_min_y"
 _GRID_MAX_X_COL = "_spatialsplit_grid_max_x"
 _GRID_MAX_Y_COL = "_spatialsplit_grid_max_y"
 _PROJECTED_ORDER_COL = "_spatialsplit_projection_order"
+CoordinateValues = tuple[pd.Series, pd.Series]
 _INTERNAL_RESERVED_COLUMNS = frozenset(
     {
         _INTERNAL_ID_COL,
@@ -142,7 +143,7 @@ def _validate_dataframe_contract(
     label_col: str | None,
     keep_grid_id: bool,
     drop_na_coords: bool,
-) -> pd.DataFrame:
+) -> CoordinateValues:
     """Validate DataFrame columns, reserved names, and row identity."""
     if not isinstance(df, pd.DataFrame):
         raise TypeError("df must be a pandas DataFrame.")
@@ -180,11 +181,13 @@ def _validate_dataframe_contract(
             f"Found {int(missing_coords.sum())} rows with missing lon/lat coordinates."
         )
     checked_rows = rows_kept_for_label & ~missing_coords
+    values_by_column: dict[str, pd.Series] = {}
     for column, label, lower, upper in (
         (lon_col, "longitude", -180, 180),
         (lat_col, "latitude", -90, 90),
     ):
         values = pd.to_numeric(df[column], errors="coerce")
+        values_by_column[column] = values
         non_numeric = checked_rows & values.isna() & df[column].notna()
         if non_numeric.any():
             raise ValueError(f"Column {column!r} contains non-numeric values.")
@@ -194,7 +197,7 @@ def _validate_dataframe_contract(
                 f"Invalid {label} values: {int(invalid.sum())} rows outside "
                 f"[{lower}, {upper}]; sample indices: {list(df.index[invalid][:5])}."
             )
-    return df
+    return values_by_column[lon_col], values_by_column[lat_col]
 
 
 class SpatialSplitter:
@@ -243,7 +246,7 @@ class SpatialSplitter:
             if buffer_distance is None
             else _validate_positive_finite_real(buffer_distance, "buffer_distance")
         )
-        _validate_dataframe_contract(
+        coordinate_values = _validate_dataframe_contract(
             df,
             lon_col=lon_col,
             lat_col=lat_col,
@@ -252,7 +255,11 @@ class SpatialSplitter:
             drop_na_coords=drop_na_coords,
         )
         data = _prepare_input_dataframe(
-            df, lon_col=lon_col, lat_col=lat_col, label_col=label_col
+            df,
+            lon_col=lon_col,
+            lat_col=lat_col,
+            label_col=label_col,
+            coordinate_values=coordinate_values,
         )
         data = _generate_grid(
             data,
@@ -299,7 +306,7 @@ class SpatialSplitter:
         if isinstance(random_state, bool) or not isinstance(random_state, int):
             raise TypeError("random_state must be an integer.")
         drop_na_coords = _validate_boolean(drop_na_coords, "drop_na_coords")
-        _validate_dataframe_contract(
+        coordinate_values = _validate_dataframe_contract(
             df,
             lon_col=lon_col,
             lat_col=lat_col,
@@ -308,7 +315,11 @@ class SpatialSplitter:
             drop_na_coords=drop_na_coords,
         )
         data = _prepare_input_dataframe(
-            df, lon_col=lon_col, lat_col=lat_col, label_col=label_col
+            df,
+            lon_col=lon_col,
+            lat_col=lat_col,
+            label_col=label_col,
+            coordinate_values=coordinate_values,
         )
         data = _generate_grid(
             data,
@@ -343,6 +354,7 @@ def _prepare_input_dataframe(
     lon_col: str,
     lat_col: str,
     label_col: str | None,
+    coordinate_values: CoordinateValues,
 ) -> Any:
     """Prepare input rows for spatial grouping."""
     # Work on a copy to avoid mutating caller-owned input data.
@@ -377,9 +389,10 @@ def _prepare_input_dataframe(
         )
         data = data.loc[~missing_mask].copy()
 
-    # Convert coordinate columns to numeric dtypes for downstream grid logic.
-    data[lon_col] = pd.to_numeric(data[lon_col], errors="coerce")
-    data[lat_col] = pd.to_numeric(data[lat_col], errors="coerce")
+    # Assign prevalidated numeric coordinates after rows have been filtered.
+    lon_values, lat_values = coordinate_values
+    data[lon_col] = lon_values.loc[data.index]
+    data[lat_col] = lat_values.loc[data.index]
     return data
 
 
