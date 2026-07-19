@@ -34,7 +34,7 @@ _GRID_MAX_X_COL = "_spatialsplit_grid_max_x"
 _GRID_MAX_Y_COL = "_spatialsplit_grid_max_y"
 _PROJECTED_ORDER_COL = "_spatialsplit_projection_order"
 CoordinateValues = tuple[pd.Series, pd.Series]
-_INTERNAL_RESERVED_COLUMNS = frozenset(
+_ACTIVE_RESERVED_COLUMNS = frozenset(
     {
         _INTERNAL_ID_COL,
         _X_COORD_COL,
@@ -43,15 +43,20 @@ _INTERNAL_RESERVED_COLUMNS = frozenset(
         _Y_BIN_COL,
         _GROUP_COL,
         _ASSIGNED_REGION_COL,
+        _PROJECTED_ORDER_COL,
+    }
+)
+_LEGACY_RESERVED_COLUMNS = frozenset(
+    {
         _CENTER_X_COL,
         _CENTER_Y_COL,
         _GRID_MIN_X_COL,
         _GRID_MIN_Y_COL,
         _GRID_MAX_X_COL,
         _GRID_MAX_Y_COL,
-        _PROJECTED_ORDER_COL,
     }
 )
+_INTERNAL_RESERVED_COLUMNS = _ACTIVE_RESERVED_COLUMNS | _LEGACY_RESERVED_COLUMNS
 
 
 def _validate_positive_finite_real(value: object, parameter_name: str) -> float:

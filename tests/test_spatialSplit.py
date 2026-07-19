@@ -711,6 +711,10 @@ def test_rejects_input_columns_that_use_internal_reserved_names(
     reserved_name: str,
 ) -> None:
     """Raise a value error when user columns collide with internal names."""
+    assert (
+        split_module._ACTIVE_RESERVED_COLUMNS | split_module._LEGACY_RESERVED_COLUMNS
+        == split_module._INTERNAL_RESERVED_COLUMNS
+    )
     df = many_grid_df.assign(**{reserved_name: "existing"})
     with pytest.raises(ValueError, match=reserved_name):
         _split(df)
