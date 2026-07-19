@@ -405,6 +405,31 @@ def test_assign_folds_validates_assignment_series_before_return(
         )
 
 
+def test_fold_grid_metadata_does_not_store_row_ids() -> None:
+    """Keep fold metadata limited to assignment inputs."""
+    data = pd.DataFrame(
+        {
+            "_spatialsplit_group": ["g0", "g1"],
+            "_spatialsplit_region": [None, None],
+            "_spatialsplit_internal_id": [10, 11],
+            "label": ["a", "b"],
+        }
+    )
+
+    metadata = split_module._build_fold_grid_metadata(
+        data,
+        label_col="label",
+        n_splits=2,
+        has_regions=False,
+    )
+
+    assert set(metadata.columns) == {
+        "_spatialsplit_group",
+        "_spatialsplit_region",
+        "labels",
+    }
+
+
 def test_assign_folds_keeps_each_grid_in_one_fold_and_balances_grid_counts() -> None:
     """Assign each grid atomically and balance fold grid counts."""
     df = pd.DataFrame(
@@ -482,6 +507,24 @@ def test_rejects_missing_coordinate_columns(
     df = many_grid_df.drop(columns=[missing_col])
     with pytest.raises(ValueError, match=missing_col):
         _split(df)
+
+
+def test_split_coerces_each_coordinate_column_once(
+    many_grid_df: pd.DataFrame,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Validate and prepare each coordinate column with one numeric coercion."""
+    original = split_module.pd.to_numeric
+    calls: list[str | None] = []
+
+    def counting_to_numeric(value: object, *args: object, **kwargs: object) -> object:
+        calls.append(getattr(value, "name", None))
+        return original(value, *args, **kwargs)
+
+    monkeypatch.setattr(split_module.pd, "to_numeric", counting_to_numeric)
+    _split(many_grid_df)
+
+    assert calls == ["lon", "lat"]
 
 
 def test_rejects_missing_label_column(
@@ -1456,6 +1499,26 @@ def test_rejects_empty_final_train_or_test() -> None:
             lat_col="lat",
             test_size=1,
         )
+
+
+def test_generate_grid_skips_group_counts_when_singleton_warning_is_disabled(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Do not scan group sizes when the singleton warning is disabled."""
+    data = pd.DataFrame({"lon": [0.2, 1.2, 2.2], "lat": [1.2, 1.2, 1.2]})
+    splitter = SpatialSplitter(grid_size=1.0)
+
+    def fail_value_counts(*args: object, **kwargs: object) -> object:
+        raise AssertionError("value_counts should not run for fold preparation")
+
+    monkeypatch.setattr(pd.Series, "value_counts", fail_value_counts)
+    split_module._generate_grid(
+        data,
+        splitter=splitter,
+        lon_col="lon",
+        lat_col="lat",
+        warn_singleton_groups=False,
+    )
 
 
 def test_assigns_grid_to_largest_overlap_region(tmp_path: Path) -> None:
