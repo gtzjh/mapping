@@ -45,7 +45,7 @@ MAX_COORDINATE_UNCERTAINTY_IN_METERS = 10  # 最大坐标不确定度（米）
 MINIMUM_RECORDS = 5  # 保留记录数大于等于该值的 taxon
 MINIMUM_TARGET_RECORDS = 100  # 启动单个目标分类群训练所需的最少正样本数
 # 是否用物种lifeform与地类对照，注意这可能导致50%以上的样本被丢掉
-STRICT_LIFEFORM_FILTER = False
+STRICT_LIFEFORM_FILTER = True
 
 # 数据清洗2
 NEGATIVE_SAMPLE_RATIO = None  # 不进行负样本下采样
