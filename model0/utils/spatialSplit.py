@@ -6,14 +6,13 @@ import json
 import math
 import warnings
 from collections.abc import Sequence
+from numbers import Real
 from pathlib import Path
-from typing import Annotated, Any, Self
+from typing import Any
 
 import duckdb
 import numpy as np
 import pandas as pd
-from pydantic import BaseModel, ConfigDict, Field, FilePath, InstanceOf
-from pydantic import model_validator
 from sklearn.model_selection import GroupShuffleSplit
 
 
@@ -52,192 +51,150 @@ _INTERNAL_RESERVED_COLUMNS = frozenset(
         _PROJECTED_ORDER_COL,
     }
 )
-_COORDINATE_BOUNDS = (
-    ("lon_col", "longitude", -180, 180),
-    ("lat_col", "latitude", -90, 90),
-)
 
 
-class _SpatialSplitterConfig(BaseModel):
-    """Validated reusable grid and optional region configuration."""
-
-    model_config = ConfigDict(strict=True)
-
-    grid_size: float = Field(gt=0, allow_inf_nan=False)
-    crs: Annotated[int, Field(ge=1)] | None = None
-    region_path: FilePath | None = Field(default=None, strict=False)
-    region_col: str | None = Field(default=None, pattern=r"\S")
-
-    @model_validator(mode="after")
-    def _validate_region_contract(self) -> Self:
-        """Require region path and attribute name as a pair."""
-        if (self.region_path is None) != (self.region_col is None):
-            raise ValueError("region_path and region_col must be provided together.")
-        return self
+def _validate_positive_finite_real(value: object, parameter_name: str) -> float:
+    """Return a positive finite real value as a float."""
+    if isinstance(value, bool) or not isinstance(value, Real):
+        raise TypeError(f"{parameter_name} must be a real number.")
+    try:
+        normalized = float(value)
+    except OverflowError as error:
+        raise ValueError(
+            f"{parameter_name} must be a positive finite number."
+        ) from error
+    if not math.isfinite(normalized) or normalized <= 0:
+        raise ValueError(f"{parameter_name} must be a positive finite number.")
+    return normalized
 
 
-class _SpatialSplitConfig(BaseModel):
-    """Validated configuration for spatial train/test splitting."""
+def _validate_positive_int(value: object, parameter_name: str) -> int:
+    """Return an integer value of at least one."""
+    if isinstance(value, bool) or not isinstance(value, int):
+        raise TypeError(f"{parameter_name} must be an integer.")
+    if value < 1:
+        raise ValueError(f"{parameter_name} must be at least 1.")
+    return value
 
-    model_config = ConfigDict(strict=True)
 
-    df: InstanceOf[pd.DataFrame]
-    lon_col: str = Field(pattern=r"\S")
-    lat_col: str = Field(pattern=r"\S")
-    buffer_distance: float | None = Field(
-        default=None,
-        gt=0,
-        allow_inf_nan=False,
+def _validate_required_string(value: object, parameter_name: str) -> str:
+    """Return a non-blank string value."""
+    if not isinstance(value, str):
+        raise TypeError(f"{parameter_name} must be a string.")
+    if not value.strip():
+        raise ValueError(f"{parameter_name} must not be blank.")
+    return value
+
+
+def _validate_optional_string(value: object, parameter_name: str) -> str | None:
+    """Return None or a non-blank string value."""
+    if value is None:
+        return None
+    return _validate_required_string(value, parameter_name)
+
+
+def _validate_boolean(value: object, parameter_name: str) -> bool:
+    """Return a boolean value."""
+    if not isinstance(value, bool):
+        raise TypeError(f"{parameter_name} must be a boolean.")
+    return value
+
+
+def _validate_test_size(value: object) -> int | float:
+    """Return a valid group-count or group-fraction test size."""
+    if isinstance(value, bool):
+        raise TypeError("test_size must be an integer or real number.")
+    if isinstance(value, int):
+        return _validate_positive_int(value, "test_size")
+    if not isinstance(value, Real):
+        raise TypeError("test_size must be an integer or real number.")
+    try:
+        normalized = float(value)
+    except OverflowError as error:
+        raise ValueError("test_size must be a finite float in (0, 1).") from error
+    if not math.isfinite(normalized) or not 0 < normalized < 1:
+        raise ValueError("test_size must be a finite float in (0, 1).")
+    return normalized
+
+
+def _validate_region_config(
+    region_path: object,
+    region_col: object,
+) -> tuple[Path | None, str | None]:
+    """Validate an optional region path and required region attribute pair."""
+    if region_path is None and region_col is None:
+        return None, None
+    if region_path is None or region_col is None:
+        raise ValueError("region_path and region_col must be provided together.")
+    if not isinstance(region_path, (str, Path)):
+        raise TypeError("region_path must be a string or Path.")
+    normalized_path = Path(region_path)
+    if not normalized_path.is_file():
+        raise ValueError("region_path must refer to an existing file.")
+    return normalized_path, _validate_required_string(region_col, "region_col")
+
+
+def _validate_dataframe_contract(
+    df: object,
+    *,
+    lon_col: str,
+    lat_col: str,
+    label_col: str | None,
+    keep_grid_id: bool,
+    drop_na_coords: bool,
+) -> pd.DataFrame:
+    """Validate DataFrame columns, reserved names, and row identity."""
+    if not isinstance(df, pd.DataFrame):
+        raise TypeError("df must be a pandas DataFrame.")
+    if lon_col == lat_col:
+        raise ValueError("lon_col and lat_col must refer to different columns.")
+
+    required_columns = [lon_col, lat_col]
+    if label_col is not None:
+        required_columns.append(label_col)
+    missing = pd.Index(required_columns).difference(df.columns)
+    collisions = _INTERNAL_RESERVED_COLUMNS.intersection(df.columns)
+    if not missing.empty:
+        raise ValueError(
+            f"Required column is missing: {', '.join(missing.astype(str))}"
+        )
+    if collisions:
+        raise ValueError(
+            "Input DataFrame already contains reserved internal columns: "
+            f"{', '.join(sorted(collisions))}"
+        )
+    if keep_grid_id and _PUBLIC_GRID_ID_COL in df.columns:
+        raise ValueError(
+            "Input DataFrame already contains the public grid ID output column "
+            f"{_PUBLIC_GRID_ID_COL!r}."
+        )
+    if not df.index.is_unique:
+        raise ValueError("df.index must be unique.")
+
+    rows_kept_for_label = (
+        pd.Series(True, index=df.index) if label_col is None else ~df[label_col].isna()
     )
-    grid_size: float = Field(gt=0, allow_inf_nan=False)
-    crs: Annotated[int, Field(ge=1)] | None = None
-    x_origin: float = Field(allow_inf_nan=False)
-    y_origin: float = Field(allow_inf_nan=False)
-    test_size: (
-        Annotated[int, Field(ge=1)]
-        | Annotated[float, Field(gt=0, lt=1, allow_inf_nan=False)]
-    ) = 0.2
-    random_state: int = 42
-    label_col: str | None = Field(default=None, pattern=r"\S")
-    keep_grid_id: bool = False
-    drop_na_coords: bool = True
-    region_path: FilePath | None = Field(default=None, strict=False)
-    region_col: str | None = Field(default=None, pattern=r"\S")
-    warn_singleton_groups: bool = True
-
-    @model_validator(mode="after")
-    def _validate_dataframe_contract(self) -> Self:
-        """Validate DataFrame columns, reserved names, and row identity."""
-        if self.lon_col == self.lat_col:
-            raise ValueError("lon_col and lat_col must refer to different columns.")
-
-        required_columns = [self.lon_col, self.lat_col]
-        if self.label_col is not None:
-            required_columns.append(self.label_col)
-        required = pd.Index(required_columns)
-        missing = required.difference(self.df.columns)
-        collisions = _INTERNAL_RESERVED_COLUMNS.intersection(self.df.columns)
-
-        if not missing.empty:
-            raise ValueError(
-                f"Required column is missing: {', '.join(missing.astype(str))}"
-            )
-        if collisions:
-            raise ValueError(
-                "Input DataFrame already contains reserved internal columns: "
-                f"{', '.join(sorted(collisions))}"
-            )
-        if self.keep_grid_id and _PUBLIC_GRID_ID_COL in self.df.columns:
-            raise ValueError(
-                "Input DataFrame already contains the public grid ID output column "
-                f"{_PUBLIC_GRID_ID_COL!r}."
-            )
-        if not self.df.index.is_unique:
-            raise ValueError("df.index must be unique.")
-
-        if self.label_col is None:
-            rows_kept_for_label = pd.Series(True, index=self.df.index)
-        else:
-            rows_kept_for_label = ~self.df[self.label_col].isna()
-
-        missing_coords = (
-            self.df[[self.lon_col, self.lat_col]].isna().any(axis=1)
-            & rows_kept_for_label
+    missing_coords = df[[lon_col, lat_col]].isna().any(axis=1) & rows_kept_for_label
+    if missing_coords.any() and not drop_na_coords:
+        raise ValueError(
+            f"Found {int(missing_coords.sum())} rows with missing lon/lat coordinates."
         )
-        if missing_coords.any() and not self.drop_na_coords:
+    checked_rows = rows_kept_for_label & ~missing_coords
+    for column, label, lower, upper in (
+        (lon_col, "longitude", -180, 180),
+        (lat_col, "latitude", -90, 90),
+    ):
+        values = pd.to_numeric(df[column], errors="coerce")
+        non_numeric = checked_rows & values.isna() & df[column].notna()
+        if non_numeric.any():
+            raise ValueError(f"Column {column!r} contains non-numeric values.")
+        invalid = checked_rows & ~values.between(lower, upper, inclusive="both")
+        if invalid.any():
             raise ValueError(
-                f"Found {int(missing_coords.sum())} rows with missing lon/lat "
-                "coordinates."
+                f"Invalid {label} values: {int(invalid.sum())} rows outside "
+                f"[{lower}, {upper}]; sample indices: {list(df.index[invalid][:5])}."
             )
-        checked_rows = rows_kept_for_label & ~missing_coords
-        for attr, label, lower, upper in _COORDINATE_BOUNDS:
-            column = getattr(self, attr)
-            values = pd.to_numeric(self.df[column], errors="coerce")
-            non_numeric = checked_rows & values.isna() & self.df[column].notna()
-            if non_numeric.any():
-                raise ValueError(f"Column {column!r} contains non-numeric values.")
-
-            invalid = checked_rows & ~values.between(lower, upper, inclusive="both")
-            if invalid.any():
-                raise ValueError(
-                    f"Invalid {label} values: "
-                    f"{int(invalid.sum())} rows outside [{lower}, {upper}]; "
-                    f"sample indices: {list(self.df.index[invalid][:5])}."
-                )
-        return self
-
-
-class _SpatialFoldConfig(BaseModel):
-    """Validated configuration for spatial fold group assignment."""
-
-    model_config = ConfigDict(strict=True)
-
-    df: InstanceOf[pd.DataFrame]
-    lon_col: str = Field(pattern=r"\S")
-    lat_col: str = Field(pattern=r"\S")
-    n_splits: Annotated[int, Field(ge=2)]
-    label_col: str = Field(pattern=r"\S")
-    random_state: int = 42
-    drop_na_coords: bool = True
-    region_path: FilePath | None = Field(default=None, strict=False)
-    region_col: str | None = Field(default=None, pattern=r"\S")
-    grid_size: float = Field(gt=0, allow_inf_nan=False)
-    crs: Annotated[int, Field(ge=1)] | None = None
-    x_origin: float = Field(allow_inf_nan=False)
-    y_origin: float = Field(allow_inf_nan=False)
-    warn_singleton_groups: bool = False
-
-    @model_validator(mode="after")
-    def _validate_dataframe_contract(self) -> Self:
-        """Validate DataFrame columns, reserved names, and row identity."""
-        if self.lon_col == self.lat_col:
-            raise ValueError("lon_col and lat_col must refer to different columns.")
-
-        required = pd.Index([self.lon_col, self.lat_col, self.label_col])
-        missing = required.difference(self.df.columns)
-        collisions = _INTERNAL_RESERVED_COLUMNS.intersection(self.df.columns)
-
-        if not missing.empty:
-            raise ValueError(
-                f"Required column is missing: {', '.join(missing.astype(str))}"
-            )
-        if collisions:
-            raise ValueError(
-                "Input DataFrame already contains reserved internal columns: "
-                f"{', '.join(sorted(collisions))}"
-            )
-        if not self.df.index.is_unique:
-            raise ValueError("df.index must be unique.")
-        if (self.region_path is None) != (self.region_col is None):
-            raise ValueError("region_path and region_col must be provided together.")
-
-        rows_kept_for_label = ~self.df[self.label_col].isna()
-        missing_coords = (
-            self.df[[self.lon_col, self.lat_col]].isna().any(axis=1)
-            & rows_kept_for_label
-        )
-        if missing_coords.any() and not self.drop_na_coords:
-            raise ValueError(
-                f"Found {int(missing_coords.sum())} rows with missing lon/lat "
-                "coordinates."
-            )
-
-        checked_rows = rows_kept_for_label & ~missing_coords
-        for attr, label, lower, upper in _COORDINATE_BOUNDS:
-            column = getattr(self, attr)
-            values = pd.to_numeric(self.df[column], errors="coerce")
-            non_numeric = checked_rows & values.isna() & self.df[column].notna()
-            if non_numeric.any():
-                raise ValueError(f"Column {column!r} contains non-numeric values.")
-
-            invalid = checked_rows & ~values.between(lower, upper, inclusive="both")
-            if invalid.any():
-                raise ValueError(
-                    f"Invalid {label} values: "
-                    f"{int(invalid.sum())} rows outside [{lower}, {upper}]; "
-                    f"sample indices: {list(self.df.index[invalid][:5])}."
-                )
-        return self
+    return df
 
 
 class SpatialSplitter:
@@ -250,16 +207,12 @@ class SpatialSplitter:
         region_path: str | Path | None = None,
         region_col: str | None = None,
     ) -> None:
-        config = _SpatialSplitterConfig(
-            grid_size=grid_size,
-            crs=crs,
-            region_path=region_path,
-            region_col=region_col,
+        self.grid_size = _validate_positive_finite_real(grid_size, "grid_size")
+        self.crs = None if crs is None else _validate_positive_int(crs, "crs")
+        self.region_path, self.region_col = _validate_region_config(
+            region_path,
+            region_col,
         )
-        self.grid_size = config.grid_size
-        self.crs = config.crs
-        self.region_path = config.region_path
-        self.region_col = config.region_col
         self.x_origin = _LON_ORIGIN if self.crs is None else 0.0
         self.y_origin = _LAT_ORIGIN if self.crs is None else 0.0
 
@@ -277,28 +230,53 @@ class SpatialSplitter:
         buffer_distance: float | None = None,
     ) -> tuple[Any, Any]:
         """Split a DataFrame into train/test sets by reusable spatial grids."""
-        config = _SpatialSplitConfig(
-            df=df,
+        lon_col = _validate_required_string(lon_col, "lon_col")
+        lat_col = _validate_required_string(lat_col, "lat_col")
+        label_col = _validate_optional_string(label_col, "label_col")
+        test_size = _validate_test_size(test_size)
+        if isinstance(random_state, bool) or not isinstance(random_state, int):
+            raise TypeError("random_state must be an integer.")
+        keep_grid_id = _validate_boolean(keep_grid_id, "keep_grid_id")
+        drop_na_coords = _validate_boolean(drop_na_coords, "drop_na_coords")
+        buffer_distance = (
+            None
+            if buffer_distance is None
+            else _validate_positive_finite_real(buffer_distance, "buffer_distance")
+        )
+        _validate_dataframe_contract(
+            df,
             lon_col=lon_col,
             lat_col=lat_col,
-            grid_size=self.grid_size,
-            crs=self.crs,
-            x_origin=self.x_origin,
-            y_origin=self.y_origin,
-            test_size=test_size,
-            random_state=random_state,
             label_col=label_col,
             keep_grid_id=keep_grid_id,
             drop_na_coords=drop_na_coords,
-            buffer_distance=buffer_distance,
-            region_path=self.region_path,
-            region_col=self.region_col,
         )
-        data = _prepare_input_dataframe(config.df, config)
-        data = _generate_grid(data, config)
-        data = _add_region_assignments_if_configured(data, config)
-        train_ids, test_ids = _split_by_group_pool(data, config)
-        return _finalize_output(data, train_ids, test_ids, config)
+        data = _prepare_input_dataframe(
+            df, lon_col=lon_col, lat_col=lat_col, label_col=label_col
+        )
+        data = _generate_grid(
+            data,
+            splitter=self,
+            lon_col=lon_col,
+            lat_col=lat_col,
+            warn_singleton_groups=True,
+        )
+        data = _add_region_assignments_if_configured(data, self)
+        train_ids, test_ids = _split_by_group_pool(
+            data,
+            test_size=test_size,
+            random_state=random_state,
+            has_regions=self.region_path is not None,
+        )
+        return _finalize_output(
+            data,
+            train_ids,
+            test_ids,
+            splitter=self,
+            keep_grid_id=keep_grid_id,
+            label_col=label_col,
+            buffer_distance=buffer_distance,
+        )
 
     def assign_folds(
         self,
@@ -312,27 +290,48 @@ class SpatialSplitter:
         drop_na_coords: bool = True,
     ) -> Any:
         """Return row-indexed spatial fold assignments by reusable grids."""
-        config = _SpatialFoldConfig(
-            df=df,
+        lon_col = _validate_required_string(lon_col, "lon_col")
+        lat_col = _validate_required_string(lat_col, "lat_col")
+        label_col = _validate_required_string(label_col, "label_col")
+        n_splits = _validate_positive_int(n_splits, "n_splits")
+        if n_splits < 2:
+            raise ValueError("n_splits must be at least 2.")
+        if isinstance(random_state, bool) or not isinstance(random_state, int):
+            raise TypeError("random_state must be an integer.")
+        drop_na_coords = _validate_boolean(drop_na_coords, "drop_na_coords")
+        _validate_dataframe_contract(
+            df,
             lon_col=lon_col,
             lat_col=lat_col,
-            n_splits=n_splits,
             label_col=label_col,
-            random_state=random_state,
+            keep_grid_id=False,
             drop_na_coords=drop_na_coords,
-            region_path=self.region_path,
-            region_col=self.region_col,
-            grid_size=self.grid_size,
-            crs=self.crs,
-            x_origin=self.x_origin,
-            y_origin=self.y_origin,
         )
-        data = _prepare_input_dataframe(config.df, config)
-        data = _generate_grid(data, config)
-        data = _add_region_assignments_if_configured(data, config)
-        grid_metadata = _build_fold_grid_metadata(data, config)
-        grid_folds = _assign_spatial_fold_groups(grid_metadata, config)
-        _warn_about_fold_class_coverage(grid_metadata, grid_folds, config)
+        data = _prepare_input_dataframe(
+            df, lon_col=lon_col, lat_col=lat_col, label_col=label_col
+        )
+        data = _generate_grid(
+            data,
+            splitter=self,
+            lon_col=lon_col,
+            lat_col=lat_col,
+            warn_singleton_groups=False,
+        )
+        data = _add_region_assignments_if_configured(data, self)
+        has_regions = self.region_path is not None
+        grid_metadata = _build_fold_grid_metadata(
+            data,
+            label_col=label_col,
+            n_splits=n_splits,
+            has_regions=has_regions,
+        )
+        grid_folds = _assign_spatial_fold_groups(
+            grid_metadata,
+            n_splits=n_splits,
+            random_state=random_state,
+            has_regions=has_regions,
+        )
+        _warn_about_fold_class_coverage(grid_metadata, grid_folds, n_splits=n_splits)
         folds = _expand_fold_assignments(data, grid_folds)
         _validate_fold_assignment_contract(folds)
         return folds
@@ -340,7 +339,10 @@ class SpatialSplitter:
 
 def _prepare_input_dataframe(
     df: Any,
-    config: Any,
+    *,
+    lon_col: str,
+    lat_col: str,
+    label_col: str | None,
 ) -> Any:
     """Prepare input rows for spatial grouping."""
     # Work on a copy to avoid mutating caller-owned input data.
@@ -350,23 +352,23 @@ def _prepare_input_dataframe(
     data[_INTERNAL_ID_COL] = data.index.to_numpy()
 
     # Drop rows with missing labels before any coordinate-based filtering.
-    if config.label_col is not None:
-        missing_label_mask = data[config.label_col].isna()
+    if label_col is not None:
+        missing_label_mask = data[label_col].isna()
         if missing_label_count := int(missing_label_mask.sum()):
             warnings.warn(
                 f"Dropped {missing_label_count} rows with missing labels in "
-                f"{config.label_col!r}.",
+                f"{label_col!r}.",
                 UserWarning,
                 stacklevel=2,
             )
             data = data.loc[~missing_label_mask].copy()
         if data.empty:
             raise ValueError(
-                f"All rows were removed due to missing labels in {config.label_col!r}."
+                f"All rows were removed due to missing labels in {label_col!r}."
             )
 
     # Drop rows with missing coordinates and emit an explicit warning count.
-    missing_mask = data[[config.lon_col, config.lat_col]].isna().any(axis=1)
+    missing_mask = data[[lon_col, lat_col]].isna().any(axis=1)
     if missing_count := int(missing_mask.sum()):
         warnings.warn(
             f"Dropped {missing_count} rows with missing lon/lat coordinates.",
@@ -376,34 +378,40 @@ def _prepare_input_dataframe(
         data = data.loc[~missing_mask].copy()
 
     # Convert coordinate columns to numeric dtypes for downstream grid logic.
-    data[config.lon_col] = pd.to_numeric(data[config.lon_col], errors="coerce")
-    data[config.lat_col] = pd.to_numeric(data[config.lat_col], errors="coerce")
+    data[lon_col] = pd.to_numeric(data[lon_col], errors="coerce")
+    data[lat_col] = pd.to_numeric(data[lat_col], errors="coerce")
     return data
 
 
 def _generate_grid(
     data: Any,
-    config: Any,
+    *,
+    splitter: SpatialSplitter,
+    lon_col: str,
+    lat_col: str,
+    warn_singleton_groups: bool,
 ) -> Any:
     """Add internal grid coordinates, bins, and spatial group column."""
-    result = _add_grid_coordinates(data, config)
+    result = _add_grid_coordinates(
+        data, splitter=splitter, lon_col=lon_col, lat_col=lat_col
+    )
     result[_X_BIN_COL] = _compute_grid_bin(
         result[_X_COORD_COL],
-        origin=config.x_origin,
-        grid_size=config.grid_size,
+        origin=splitter.x_origin,
+        grid_size=splitter.grid_size,
     )
     result[_Y_BIN_COL] = _compute_grid_bin(
         result[_Y_COORD_COL],
-        origin=config.y_origin,
-        grid_size=config.grid_size,
+        origin=splitter.y_origin,
+        grid_size=splitter.grid_size,
     )
 
-    if config.crs is None:
+    if splitter.crs is None:
         result.loc[np.isclose(result[_X_COORD_COL], 180), _X_BIN_COL] = int(
-            math.ceil((180 - config.x_origin) / config.grid_size) - 1
+            math.ceil((180 - splitter.x_origin) / splitter.grid_size) - 1
         )
         result.loc[np.isclose(result[_Y_COORD_COL], 90), _Y_BIN_COL] = int(
-            math.ceil((90 - config.y_origin) / config.grid_size) - 1
+            math.ceil((90 - splitter.y_origin) / splitter.grid_size) - 1
         )
 
     result[_GROUP_COL] = (
@@ -411,11 +419,7 @@ def _generate_grid(
     )
 
     group_sizes = result[_GROUP_COL].value_counts()
-    if (
-        config.warn_singleton_groups
-        and (group_sizes == 1).any()
-        and (group_sizes > 1).any()
-    ):
+    if warn_singleton_groups and (group_sizes == 1).any() and (group_sizes > 1).any():
         warnings.warn(
             "One or more spatial groups contain a single sample.",
             UserWarning,
@@ -424,27 +428,38 @@ def _generate_grid(
     return result
 
 
-def _add_grid_coordinates(data: Any, config: Any) -> Any:
+def _add_grid_coordinates(
+    data: Any,
+    *,
+    splitter: SpatialSplitter,
+    lon_col: str,
+    lat_col: str,
+) -> Any:
     """Add x/y grid coordinate columns in the active grid CRS."""
     result = data.copy()
-    if config.crs is None:
-        result[_X_COORD_COL] = result[config.lon_col]
-        result[_Y_COORD_COL] = result[config.lat_col]
+    if splitter.crs is None:
+        result[_X_COORD_COL] = result[lon_col]
+        result[_Y_COORD_COL] = result[lat_col]
         return result
-    return _add_projected_grid_coordinates_duckdb(result, config)
+    return _add_projected_grid_coordinates_duckdb(
+        result, splitter=splitter, lon_col=lon_col, lat_col=lat_col
+    )
 
 
 def _add_projected_grid_coordinates_duckdb(
     data: Any,
-    config: Any,
+    *,
+    splitter: SpatialSplitter,
+    lon_col: str,
+    lat_col: str,
 ) -> Any:
     """Project lon/lat point coordinates to the active grid CRS."""
-    q_lon = _quote_ident(config.lon_col)
-    q_lat = _quote_ident(config.lat_col)
+    q_lon = _quote_ident(lon_col)
+    q_lat = _quote_ident(lat_col)
     q_x = _quote_ident(_X_COORD_COL)
     q_y = _quote_ident(_Y_COORD_COL)
     q_order = _quote_ident(_PROJECTED_ORDER_COL)
-    target_crs = _target_crs_name(config)
+    target_crs = _target_crs_name(splitter.crs)
     ordered_data = data.copy()
     ordered_data[_PROJECTED_ORDER_COL] = np.arange(len(ordered_data))
 
@@ -485,9 +500,9 @@ def _add_projected_grid_coordinates_duckdb(
     return projected
 
 
-def _target_crs_name(config: Any) -> str:
+def _target_crs_name(crs: int | None) -> str:
     """Return the active grid CRS name used by DuckDB spatial."""
-    return "EPSG:4326" if config.crs is None else f"EPSG:{config.crs}"
+    return "EPSG:4326" if crs is None else f"EPSG:{crs}"
 
 
 def _geojson_has_top_level_crs(path: Path) -> bool:
@@ -523,27 +538,27 @@ def _compute_grid_bin(
 
 def _build_grid_polygon_table(
     data: Any,
-    config: Any,
+    splitter: SpatialSplitter,
 ) -> Any:
     """Return one grid polygon bounds row per unique spatial group."""
     # Deduplicate by group and internal x/y bins.
     grid_table = data[[_GROUP_COL, _X_BIN_COL, _Y_BIN_COL]].drop_duplicates()
     grid_table = grid_table.copy()
 
-    grid_table[_GRID_MIN_X_COL] = config.x_origin + (
-        grid_table[_X_BIN_COL] * config.grid_size
+    grid_table[_GRID_MIN_X_COL] = splitter.x_origin + (
+        grid_table[_X_BIN_COL] * splitter.grid_size
     )
-    grid_table[_GRID_MIN_Y_COL] = config.y_origin + (
-        grid_table[_Y_BIN_COL] * config.grid_size
+    grid_table[_GRID_MIN_Y_COL] = splitter.y_origin + (
+        grid_table[_Y_BIN_COL] * splitter.grid_size
     )
-    grid_table[_GRID_MAX_X_COL] = config.x_origin + (
-        (grid_table[_X_BIN_COL] + 1) * config.grid_size
+    grid_table[_GRID_MAX_X_COL] = splitter.x_origin + (
+        (grid_table[_X_BIN_COL] + 1) * splitter.grid_size
     )
-    grid_table[_GRID_MAX_Y_COL] = config.y_origin + (
-        (grid_table[_Y_BIN_COL] + 1) * config.grid_size
+    grid_table[_GRID_MAX_Y_COL] = splitter.y_origin + (
+        (grid_table[_Y_BIN_COL] + 1) * splitter.grid_size
     )
 
-    if config.crs is None:
+    if splitter.crs is None:
         grid_table[_GRID_MIN_X_COL] = grid_table[_GRID_MIN_X_COL].clip(
             lower=-180,
             upper=180,
@@ -573,7 +588,7 @@ def _build_grid_polygon_table(
 
 def _assign_region_by_grid_area_duckdb(
     grid_table: Any,
-    config: Any,
+    splitter: SpatialSplitter,
 ) -> Any:
     """Read regions with DuckDB and assign each grid to its largest overlap."""
     # Pre-quote dynamic identifiers for SQL safety and compatibility.
@@ -582,9 +597,13 @@ def _assign_region_by_grid_area_duckdb(
     q_min_y = _quote_ident(_GRID_MIN_Y_COL)
     q_max_x = _quote_ident(_GRID_MAX_X_COL)
     q_max_y = _quote_ident(_GRID_MAX_Y_COL)
-    q_region = _quote_ident(config.region_col)
-    path = str(config.region_path)
-    target_crs = _target_crs_name(config)
+    if splitter.region_path is None or splitter.region_col is None:
+        raise ValueError(
+            "Region assignment requires a configured region path and column."
+        )
+    q_region = _quote_ident(splitter.region_col)
+    path = str(splitter.region_path)
+    target_crs = _target_crs_name(splitter.crs)
 
     # Run region assignment in an isolated in-memory DuckDB connection.
     con = duckdb.connect(database=":memory:")
@@ -605,7 +624,7 @@ def _assign_region_by_grid_area_duckdb(
                 )
             FROM ST_Read_Meta(?)
             """,
-            [config.region_col, path],
+            [splitter.region_col, path],
         ).fetchone()
         if metadata_row is None:
             raise ValueError("Region file metadata could not be read.")
@@ -614,18 +633,18 @@ def _assign_region_by_grid_area_duckdb(
         # Validate required region attributes and explicit CRS availability.
         if not has_region_col:
             raise ValueError(
-                f"region_col {config.region_col!r} not found in region file."
+                f"region_col {splitter.region_col!r} not found in region file."
             )
         if not geom_col:
             raise ValueError("Region file must contain a geometry column.")
         if not source_crs:
             raise ValueError("Region file must define an explicit CRS.")
-        has_geojson_crs = config.region_path.suffix.lower() not in (
+        has_geojson_crs = splitter.region_path.suffix.lower() not in (
             ".geojson",
             ".json",
         )
         if not has_geojson_crs:
-            has_geojson_crs = _geojson_has_top_level_crs(config.region_path)
+            has_geojson_crs = _geojson_has_top_level_crs(splitter.region_path)
         if not has_geojson_crs:
             raise ValueError("Region file must define an explicit CRS.")
 
@@ -717,7 +736,7 @@ def _assign_region_by_grid_area_duckdb(
         warnings.warn(
             "Found largest-area region ties for "
             f"{int(largest_area_ties.sum())} spatial grids; selected the first "
-            f"region after sorting by {config.region_col!r}. "
+            f"region after sorting by {splitter.region_col!r}. "
             f"Sample groups: {sample_groups}.",
             UserWarning,
             stacklevel=2,
@@ -725,14 +744,14 @@ def _assign_region_by_grid_area_duckdb(
     return grid_region[[_GROUP_COL, _ASSIGNED_REGION_COL]]
 
 
-def _add_region_assignments_if_configured(data: Any, config: Any) -> Any:
+def _add_region_assignments_if_configured(data: Any, splitter: SpatialSplitter) -> Any:
     """Attach configured region assignments to generated spatial grids."""
-    if config.region_path is None:
+    if splitter.region_path is None:
         return data
 
-    grid_table = _build_grid_polygon_table(data, config)
-    grid_region = _assign_region_by_grid_area_duckdb(grid_table, config)
-    return _merge_region_assignments(data, grid_region, config)
+    grid_table = _build_grid_polygon_table(data, splitter)
+    grid_region = _assign_region_by_grid_area_duckdb(grid_table, splitter)
+    return _merge_region_assignments(data, grid_region)
 
 
 def _quote_ident(name: str) -> str:
@@ -744,7 +763,6 @@ def _quote_ident(name: str) -> str:
 def _merge_region_assignments(
     data: Any,
     grid_region: Any,
-    config: Any,
 ) -> Any:
     """Attach assigned regions to samples and drop unmatched grids with warnings."""
     # Merge grid-level region assignments back to sample rows.
@@ -772,21 +790,24 @@ def _merge_region_assignments(
 
 def _split_by_group_pool(
     data: Any,
-    config: _SpatialSplitConfig,
+    *,
+    test_size: int | float,
+    random_state: int,
+    has_regions: bool,
 ) -> tuple[list[Any], list[Any]]:
     """Split internal row IDs by spatial grid within global or region pools."""
-    rng = np.random.default_rng(config.random_state)
+    rng = np.random.default_rng(random_state)
     train_ids: list[Any] = []
     test_ids: list[Any] = []
 
-    if config.region_path is None:
+    if not has_regions:
         pools = [(None, data)]
     else:
         pools = list(data.groupby(_ASSIGNED_REGION_COL, sort=True))
 
     for pool_value, pool_data in pools:
         n_pool_groups = int(pool_data[_GROUP_COL].nunique())
-        is_region_pool = config.region_path is not None
+        is_region_pool = has_regions
 
         if n_pool_groups == 1:
             if is_region_pool:
@@ -807,11 +828,11 @@ def _split_by_group_pool(
             test_ids.extend(pool_data[_INTERNAL_ID_COL].tolist())
             continue
 
-        if _pool_test_size_leaves_empty(n_pool_groups, config.test_size):
+        if _pool_test_size_leaves_empty(n_pool_groups, test_size):
             if is_region_pool:
                 warnings.warn(
                     f"Region {pool_value!r} has {n_pool_groups} spatial grids; "
-                    f"test_size={config.test_size} would leave an empty split, "
+                    f"test_size={test_size} would leave an empty split, "
                     "so all rows for that region were assigned to test.",
                     UserWarning,
                     stacklevel=2,
@@ -822,13 +843,13 @@ def _split_by_group_pool(
             _validate_group_pool_test_size(
                 group_value=pool_value,
                 n_group_pool_groups=n_pool_groups,
-                test_size=config.test_size,
+                test_size=test_size,
             )
 
         pool_seed = int(rng.integers(0, 2**32 - 1))
         splitter = GroupShuffleSplit(
             n_splits=1,
-            test_size=config.test_size,
+            test_size=test_size,
             random_state=pool_seed,
         )
         train_pos, test_pos = next(
@@ -881,7 +902,11 @@ def _finalize_output(
     data: Any,
     train_ids: Sequence[Any],
     test_ids: Sequence[Any],
-    config: _SpatialSplitConfig,
+    *,
+    splitter: SpatialSplitter,
+    keep_grid_id: bool,
+    label_col: str | None,
+    buffer_distance: float | None,
 ) -> tuple[Any, Any]:
     """Build final train/test DataFrames and remove internal columns."""
     # Select rows by the internal ID column.
@@ -889,7 +914,9 @@ def _finalize_output(
     test_mask = data[_INTERNAL_ID_COL].isin(test_ids)
     train_df = data.loc[train_mask].copy()
     test_df = data.loc[test_mask].copy()
-    test_df = _filter_test_grid_edges(test_df, config)
+    test_df = _filter_test_grid_edges(
+        test_df, splitter=splitter, buffer_distance=buffer_distance
+    )
 
     if train_df.empty or test_df.empty:
         raise ValueError(
@@ -899,10 +926,10 @@ def _finalize_output(
 
     # Verify train/test index and spatial group isolation invariants before
     # removing split bookkeeping columns from the public outputs.
-    _validate_split_invariants(train_df, test_df, config)
-    _warn_if_test_has_unseen_labels(train_df, test_df, config)
+    _validate_split_invariants(train_df, test_df)
+    _warn_if_test_has_unseen_labels(train_df, test_df, label_col=label_col)
 
-    if config.keep_grid_id:
+    if keep_grid_id:
         train_df[_PUBLIC_GRID_ID_COL] = train_df[_GROUP_COL]
         test_df[_PUBLIC_GRID_ID_COL] = test_df[_GROUP_COL]
 
@@ -914,22 +941,28 @@ def _finalize_output(
     return train_df, test_df
 
 
-def _build_fold_grid_metadata(data: Any, config: _SpatialFoldConfig) -> Any:
+def _build_fold_grid_metadata(
+    data: Any,
+    *,
+    label_col: str,
+    n_splits: int,
+    has_regions: bool,
+) -> Any:
     """Build one row per spatial grid for fold assignment."""
     rows = []
     group_columns = [_GROUP_COL]
-    if config.region_path is not None:
+    if has_regions:
         group_columns.append(_ASSIGNED_REGION_COL)
 
     groupby_columns: str | list[str]
     groupby_columns = group_columns[0] if len(group_columns) == 1 else group_columns
     for group_key, group_data in data.groupby(groupby_columns, sort=True):
-        if config.region_path is None:
+        if not has_regions:
             grid_id = group_key
             region_value = None
         else:
             grid_id, region_value = group_key
-        labels = frozenset(group_data[config.label_col].dropna().unique())
+        labels = frozenset(group_data[label_col].dropna().unique())
         rows.append(
             {
                 _GROUP_COL: grid_id,
@@ -942,45 +975,47 @@ def _build_fold_grid_metadata(data: Any, config: _SpatialFoldConfig) -> Any:
     metadata = pd.DataFrame(rows)
     if metadata.empty:
         raise ValueError("No spatial grids remain after filtering.")
-    if len(metadata) < config.n_splits:
+    if len(metadata) < n_splits:
         raise ValueError(
-            f"Found {len(metadata)} spatial grids, fewer than "
-            f"n_splits={config.n_splits}."
+            f"Found {len(metadata)} spatial grids, fewer than n_splits={n_splits}."
         )
     return metadata
 
 
 def _assign_spatial_fold_groups(
     grid_metadata: Any,
-    config: _SpatialFoldConfig,
+    *,
+    n_splits: int,
+    random_state: int,
+    has_regions: bool,
 ) -> dict[str, int]:
     """Assign grid IDs to fold IDs with class-aware balanced greediness."""
-    rng = np.random.default_rng(config.random_state)
-    fold_labels = [set() for _ in range(config.n_splits)]
-    fold_counts = [0 for _ in range(config.n_splits)]
+    rng = np.random.default_rng(random_state)
+    fold_labels = [set() for _ in range(n_splits)]
+    fold_counts = [0 for _ in range(n_splits)]
     assignments: dict[str, int] = {}
 
-    if config.region_path is None:
+    if not has_regions:
         pools = [(None, grid_metadata)]
     else:
         pools = list(grid_metadata.groupby(_ASSIGNED_REGION_COL, sort=True))
 
     for region_value, pool in pools:
-        if len(pool) < config.n_splits:
+        if len(pool) < n_splits:
             warnings.warn(
                 f"Region {region_value!r} has {len(pool)} spatial grids, fewer "
-                f"than n_splits={config.n_splits}; some folds will not receive "
+                f"than n_splits={n_splits}; some folds will not receive "
                 "a grid from this region.",
                 UserWarning,
                 stacklevel=2,
             )
         capacities = _regional_fold_capacities(
             n_grids=len(pool),
-            n_splits=config.n_splits,
+            n_splits=n_splits,
             fold_counts=fold_counts,
             rng=rng,
         )
-        assigned_in_pool = [0 for _ in range(config.n_splits)]
+        assigned_in_pool = [0 for _ in range(n_splits)]
         pool_indices = _ordered_grid_metadata_indices(pool, rng)
         for row_index in pool_indices:
             row = pool.loc[row_index]
@@ -1076,7 +1111,8 @@ def _choose_fold_for_grid(
 def _warn_about_fold_class_coverage(
     grid_metadata: Any,
     grid_folds: dict[str, int],
-    config: _SpatialFoldConfig,
+    *,
+    n_splits: int,
 ) -> None:
     """Warn when classes cannot or do not appear in every fold."""
     all_labels: set[Any] = set().union(*grid_metadata["labels"].tolist())
@@ -1088,7 +1124,7 @@ def _warn_about_fold_class_coverage(
         [
             label
             for label, grid_count in class_grid_counts.items()
-            if grid_count < config.n_splits
+            if grid_count < n_splits
         ],
         key=str,
     )
@@ -1100,7 +1136,7 @@ def _warn_about_fold_class_coverage(
             stacklevel=2,
         )
 
-    labels_by_fold = [set() for _ in range(config.n_splits)]
+    labels_by_fold = [set() for _ in range(n_splits)]
     for _, row in grid_metadata.iterrows():
         labels_by_fold[grid_folds[row[_GROUP_COL]]].update(row["labels"])
     missing_by_fold = {
@@ -1110,8 +1146,7 @@ def _warn_about_fold_class_coverage(
     }
     if missing_by_fold:
         warnings.warn(
-            "Some spatial folds do not contain every class: "
-            f"{missing_by_fold}.",
+            f"Some spatial folds do not contain every class: {missing_by_fold}.",
             UserWarning,
             stacklevel=2,
         )
@@ -1146,13 +1181,15 @@ def _validate_fold_assignment_contract(fold_assignment: Any) -> None:
 
 def _filter_test_grid_edges(
     test_df: Any,
-    config: _SpatialSplitConfig,
+    *,
+    splitter: SpatialSplitter,
+    buffer_distance: float | None,
 ) -> Any:
     """Remove test rows that fall inside the configured grid-edge buffer."""
-    if config.buffer_distance is None:
+    if buffer_distance is None:
         return test_df
 
-    if config.buffer_distance >= config.grid_size / 2:
+    if buffer_distance >= splitter.grid_size / 2:
         warnings.warn(
             "buffer_distance is greater than or equal to half the grid size; "
             "test-set edge filtering may remove all test rows.",
@@ -1160,10 +1197,10 @@ def _filter_test_grid_edges(
             stacklevel=2,
         )
 
-    left = config.x_origin + test_df[_X_BIN_COL] * config.grid_size
-    right = left + config.grid_size
-    bottom = config.y_origin + test_df[_Y_BIN_COL] * config.grid_size
-    top = bottom + config.grid_size
+    left = splitter.x_origin + test_df[_X_BIN_COL] * splitter.grid_size
+    right = left + splitter.grid_size
+    bottom = splitter.y_origin + test_df[_Y_BIN_COL] * splitter.grid_size
+    top = bottom + splitter.grid_size
     edge_distance = pd.concat(
         [
             test_df[_X_COORD_COL] - left,
@@ -1173,7 +1210,7 @@ def _filter_test_grid_edges(
         ],
         axis=1,
     ).min(axis=1)
-    edge_mask = edge_distance < config.buffer_distance
+    edge_mask = edge_distance < buffer_distance
     dropped_count = int(edge_mask.sum())
     if dropped_count:
         warnings.warn(
@@ -1188,14 +1225,15 @@ def _filter_test_grid_edges(
 def _warn_if_test_has_unseen_labels(
     train_df: Any,
     test_df: Any,
-    config: _SpatialSplitConfig,
+    *,
+    label_col: str | None,
 ) -> None:
     """Warn when test labels contain values absent from train labels."""
-    if config.label_col is None:
+    if label_col is None:
         return
 
-    train_labels = set(train_df[config.label_col].dropna().unique())
-    test_labels = set(test_df[config.label_col].dropna().unique())
+    train_labels = set(train_df[label_col].dropna().unique())
+    test_labels = set(test_df[label_col].dropna().unique())
     unseen_labels = sorted(test_labels.difference(train_labels), key=str)
     if unseen_labels:
         sample_labels = unseen_labels[:5]
@@ -1210,7 +1248,6 @@ def _warn_if_test_has_unseen_labels(
 def _validate_split_invariants(
     train_df: Any,
     test_df: Any,
-    config: _SpatialSplitConfig,
 ) -> None:
     """Verify that train/test rows and spatial groups do not overlap."""
     # Raise an internal error if train/test indices overlap.
