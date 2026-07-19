@@ -721,10 +721,7 @@ def _assign_region_by_grid_area_duckdb(
                     ) AS rn,
                     COUNT(*) OVER (
                         PARTITION BY spatial_group_value, overlap_area
-                    ) AS n_area_ties,
-                    MAX(overlap_area) OVER (
-                        PARTITION BY spatial_group_value
-                    ) AS max_overlap_area
+                    ) AS n_area_ties
                 FROM positive_overlaps
             )
             SELECT
@@ -733,7 +730,6 @@ def _assign_region_by_grid_area_duckdb(
                 n_area_ties
             FROM ranked
             WHERE rn = 1
-                AND overlap_area = max_overlap_area
         """
         grid_region = con.execute(sql, sql_params).fetchdf()
     finally:
