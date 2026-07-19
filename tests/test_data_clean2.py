@@ -176,12 +176,14 @@ def test_clean_public_signature_matches_scaffold_spec() -> None:
         "lifeform",
         "max_coordinate_uncertainty_in_meters",
         "minimum_records",
+        "strict_lifeform_filter",
     ]
     assert signature.parameters["year"].default is None
     assert signature.parameters["bounding_box"].default is None
     assert signature.parameters["lifeform"].default is None
     assert signature.parameters["max_coordinate_uncertainty_in_meters"].default == 10
     assert signature.parameters["minimum_records"].default == 3
+    assert signature.parameters["strict_lifeform_filter"].default is False
     assert all(
         parameter.kind is inspect.Parameter.KEYWORD_ONLY
         for name, parameter in signature.parameters.items()
@@ -197,6 +199,7 @@ def test_clean_normalizes_public_config_and_caches_same_parameters() -> None:
         lifeform="tree",
         max_coordinate_uncertainty_in_meters=5,
         minimum_records=3,
+        strict_lifeform_filter=True,
     )
 
     assert cleaner._clean_config == data_clean2.CleanConfig(
@@ -205,6 +208,7 @@ def test_clean_normalizes_public_config_and_caches_same_parameters() -> None:
         lifeform="tree",
         max_coordinate_uncertainty_in_meters=5.0,
         minimum_records=3,
+        strict_lifeform_filter=True,
     )
 
     first.loc["synthetic", data_clean2.YEAR_COLUMN] = 2024
@@ -214,6 +218,7 @@ def test_clean_normalizes_public_config_and_caches_same_parameters() -> None:
         lifeform="tree",
         max_coordinate_uncertainty_in_meters=5,
         minimum_records=3,
+        strict_lifeform_filter=True,
     )
 
     assert second.empty
@@ -268,6 +273,7 @@ def test_clean_retries_after_initial_read_failure(
         ({"minimum_records": 0}, "minimum_records"),
         ({"minimum_records": True}, "minimum_records"),
         ({"minimum_records": 1.5}, "minimum_records"),
+        ({"strict_lifeform_filter": 1}, "strict_lifeform_filter"),
         (
             {"max_coordinate_uncertainty_in_meters": -1},
             "max_coordinate_uncertainty_in_meters",
@@ -1133,7 +1139,7 @@ def test_clean_missing_requested_source_file_returns_empty_and_warns(
     assert "step12=0" in caplog.text
 
 
-def test_clean_applies_uncertainty_lulc_lifeform_and_minimum_records(
+def test_clean_applies_uncertainty_lulc_and_minimum_records(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
     caplog: pytest.LogCaptureFixture,
@@ -1181,7 +1187,13 @@ def test_clean_applies_uncertainty_lulc_lifeform_and_minimum_records(
             uncertainty="5",
         ),
         step4_row(
-            "tree-wrong-lulc", species="Wrong lulc", lifeform="tree", uncertainty="5"
+            "tree-lulc-11", species="Kept tree", lifeform="tree", uncertainty="5"
+        ),
+        step4_row(
+            "tree-nonretained-lulc",
+            species="Kept tree",
+            lifeform="tree",
+            uncertainty="5",
         ),
         step4_row(
             "tree-missing-uncertainty", species="Missing uncertainty", uncertainty=None
@@ -1197,7 +1209,8 @@ def test_clean_applies_uncertainty_lulc_lifeform_and_minimum_records(
         "herb-a": 11,
         "herb-b": 11,
         "shrub-a": 11,
-        "tree-wrong-lulc": 11,
+        "tree-lulc-11": 11,
+        "tree-nonretained-lulc": 1,
         "tree-missing-uncertainty": 2,
         "tree-text-uncertainty": 2,
     }
@@ -1207,7 +1220,8 @@ def test_clean_applies_uncertainty_lulc_lifeform_and_minimum_records(
         "herb-a": 3.0,
         "herb-b": 4.0,
         "shrub-a": 5.0,
-        "tree-wrong-lulc": 6.0,
+        "tree-lulc-11": 6.0,
+        "tree-nonretained-lulc": 9.0,
         "tree-missing-uncertainty": 7.0,
         "tree-text-uncertainty": 8.0,
     }
@@ -1232,10 +1246,17 @@ def test_clean_applies_uncertainty_lulc_lifeform_and_minimum_records(
             minimum_records=2,
         )
 
-    assert cleaned.index.tolist() == ["herb-a", "herb-b", "tree-a", "tree-b"]
+    assert cleaned.index.tolist() == [
+        "herb-a",
+        "herb-b",
+        "tree-a",
+        "tree-b",
+        "tree-lulc-11",
+    ]
     assert cleaned[data_clean2.SPECIES_COLUMN].tolist() == [
         "Kept herb",
         "Kept herb",
+        "Kept tree",
         "Kept tree",
         "Kept tree",
     ]
@@ -1244,13 +1265,52 @@ def test_clean_applies_uncertainty_lulc_lifeform_and_minimum_records(
         "herb",
         "tree",
         "tree",
+        "tree",
     ]
-    assert cleaned[data_clean2.FEATURE_COLUMNS[0]].tolist() == [3.0, 4.0, 1.0, 2.0]
+    assert cleaned[data_clean2.FEATURE_COLUMNS[0]].tolist() == [3.0, 4.0, 1.0, 2.0, 6.0]
     assert data_clean2.LULC_COLUMN not in cleaned.columns
     assert data_clean2.COORDINATE_UNCERTAINTY_COLUMN not in cleaned.columns
     assert "coordinate uncertainty dropped 2 records" in caplog.text
-    assert "lifeform/LULC dropped 1 records" in caplog.text
+    assert "LULC classes dropped 1 records" in caplog.text
     assert "minimum records for species dropped 1 taxa and 1 records" in caplog.text
+
+
+def test_clean_strict_lifeform_filter_requires_matching_lulc(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    paths = patch_input_dirs(monkeypatch, tmp_path)
+    step4_rows = [
+        step4_row("tree-2", species="Tree species", lifeform="tree"),
+        step4_row("tree-11", species="Tree species", lifeform="tree"),
+        step4_row("shrub-2", species="Shrub species", lifeform="shrub"),
+        step4_row("shrub-11", species="Shrub species", lifeform="shrub"),
+        step4_row("herb-2", species="Herb species", lifeform="herb"),
+        step4_row("herb-11", species="Herb species", lifeform="herb"),
+    ]
+    row_ids = [row[data_clean2.INDEX_COLUMN] for row in step4_rows]
+    lulc_by_id = {
+        "tree-2": 2,
+        "tree-11": 11,
+        "shrub-2": 2,
+        "shrub-11": 11,
+        "herb-2": 2,
+        "herb-11": 11,
+    }
+    write_complete_sources(
+        paths,
+        step4_rows=step4_rows,
+        step9_rows=[step9_row(row_id) for row_id in row_ids],
+        step12_rows=[step12_row(row_id, lulc=lulc_by_id[row_id]) for row_id in row_ids],
+    )
+
+    cleaned = data_clean2.Cleaner(target_level="species").clean(
+        year=(2024,),
+        minimum_records=1,
+        strict_lifeform_filter=True,
+    )
+
+    assert cleaned.index.tolist() == ["herb-11", "shrub-11", "tree-2"]
 
 
 @pytest.mark.parametrize(

@@ -59,19 +59,20 @@ target_species:
     - Cupressus sempervirens
     - Prunus persica
     - Corylus avellana
-    - Prosopis juliflora
+    - Neltuma juliflora
     - Vachellia farnesiana
     - Coffea arabica
-    - Ligustrum vulgare
     - Syringa vulgaris
+  shrub:
+    - Artemisia gmelinii
+    - Artemisia capillaris
+    - Ligustrum vulgare
   herb:
     - Parietaria judaica       # 效果好
     - Ambrosia artemisiifolia  # 效果好
     - Ambrosia trifida
-    - Artemisia gmelinii
     - Artemisia desertorum
     - Artemisia argyi
-    - Artemisia capillaris
     - Artemisia vulgaris
     - Artemisia sieversiana
     - Artemisia annua

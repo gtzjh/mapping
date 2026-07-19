@@ -115,6 +115,7 @@ class CleanConfig:
     lifeform: str | None
     max_coordinate_uncertainty_in_meters: float
     minimum_records: int
+    strict_lifeform_filter: bool
 
 
 def empty_output_frame() -> pd.DataFrame:
@@ -142,6 +143,13 @@ def _validate_minimum_records(minimum_records: int) -> int:
         msg = "minimum_records must be >= 1"
         raise ValueError(msg)
     return minimum_records
+
+
+def _validate_strict_lifeform_filter(value: bool) -> bool:
+    if not isinstance(value, bool):
+        msg = "strict_lifeform_filter must be a boolean"
+        raise ValueError(msg)
+    return value
 
 
 def _normalize_year(year: list[int] | tuple[int, ...] | None) -> tuple[int, ...] | None:
@@ -223,6 +231,7 @@ def _build_clean_config(
     lifeform: str | None,
     minimum_records: int,
     max_coordinate_uncertainty_in_meters: float,
+    strict_lifeform_filter: bool,
 ) -> CleanConfig:
     return CleanConfig(
         year=_normalize_year(year),
@@ -232,6 +241,7 @@ def _build_clean_config(
         max_coordinate_uncertainty_in_meters=_validate_coordinate_uncertainty(
             max_coordinate_uncertainty_in_meters
         ),
+        strict_lifeform_filter=_validate_strict_lifeform_filter(strict_lifeform_filter),
     )
 
 
@@ -396,20 +406,42 @@ def _log_drop(stage: str, dropped_records: int, total_records: int) -> None:
     )
 
 
-def _filter_lifeform_lulc(dataset: pd.DataFrame) -> pd.DataFrame:
-    """Keep records whose joined lifeform and LULC class agree."""
+def _filter_lulc_classes(
+    dataset: pd.DataFrame,
+    *,
+    strict_lifeform_filter: bool,
+) -> pd.DataFrame:
+    """Keep S2TSLULC Tree and Rangeland records, optionally by lifeform.
+
+    S2TSLULC defines LULC class 2 as Tree and class 11 as Rangeland:
+    https://gee-community-catalog.org/projects/S2TSLULC/
+    """
 
     if dataset.empty:
-        logger.info("lifeform/LULC filter received an empty dataset.")
+        logger.info("LULC class filter received an empty dataset.")
         return dataset.copy()
 
-    tree_mask = (dataset[LIFEFORM_COLUMN] == "tree") & (dataset[LULC_COLUMN] == 2)
-    low_plant_mask = dataset[LIFEFORM_COLUMN].isin({"shrub", "herb"}) & (
-        dataset[LULC_COLUMN] == 11
+    # Retain S2TSLULC class 2 (Tree) and class 11 (Rangeland).
+    keep_mask = dataset[LULC_COLUMN].isin({2, 11})
+    _log_drop("LULC classes", int((~keep_mask).sum()), len(dataset))
+    filtered_dataset = dataset.loc[keep_mask].copy()
+
+    if not strict_lifeform_filter:
+        return filtered_dataset
+
+    strict_keep_mask = (
+        (filtered_dataset[LIFEFORM_COLUMN] == "tree")
+        & (filtered_dataset[LULC_COLUMN] == 2)
+    ) | (
+        filtered_dataset[LIFEFORM_COLUMN].isin({"shrub", "herb"})
+        & (filtered_dataset[LULC_COLUMN] == 11)
     )
-    keep_mask = tree_mask | low_plant_mask
-    _log_drop("lifeform/LULC", int((~keep_mask).sum()), len(dataset))
-    return dataset.loc[keep_mask].copy()
+    _log_drop(
+        "strict lifeform/LULC",
+        int((~strict_keep_mask).sum()),
+        len(filtered_dataset),
+    )
+    return filtered_dataset.loc[strict_keep_mask].copy()
 
 
 def _filter_minimum_records(
@@ -523,6 +555,7 @@ class Cleaner:
         lifeform: str | None = None,
         max_coordinate_uncertainty_in_meters: float = 10,
         minimum_records: int = 3,
+        strict_lifeform_filter: bool = False,
     ) -> pd.DataFrame:
         """Validate global cleaning parameters and return the cleaned dataset."""
 
@@ -532,6 +565,7 @@ class Cleaner:
             lifeform=lifeform,
             minimum_records=minimum_records,
             max_coordinate_uncertainty_in_meters=max_coordinate_uncertainty_in_meters,
+            strict_lifeform_filter=strict_lifeform_filter,
         )
 
         if self._clean_config == config and self._cleaned_dataset is not None:
@@ -637,7 +671,10 @@ class Cleaner:
             self._cleaned_dataset = empty_output_frame()
             return self._cleaned_dataset.copy()
 
-        joined = _filter_lifeform_lulc(joined)
+        joined = _filter_lulc_classes(
+            joined,
+            strict_lifeform_filter=config.strict_lifeform_filter,
+        )
         joined = _filter_minimum_records(
             joined,
             target_level=self.target_level,
@@ -727,16 +764,18 @@ if __name__ == "__main__":
             year=(2024,),
             bounding_box={
                 "lon_min": -10.000,
-                "lon_max": 50.000,
+                "lon_max": 40.000,
                 "lat_min": 35.0000,
                 "lat_max": 70.000,
             },
             lifeform=lifeform,
             max_coordinate_uncertainty_in_meters=10,
+            strict_lifeform_filter=False
         )
         sparse_dataset = cleaner.sparse(
             target_taxon=target_taxa,
-            negative_sample_ratio={"tree": 3, "shrub": 3, "herb": 3},
+            # negative_sample_ratio={"tree": 3, "shrub": 3, "herb": 3},
+            negative_sample_ratio=None,
             exclude_target_genus=True,
         )
         target_record_count = sparse_dataset[SPECIES_COLUMN].isin(target_taxa).sum()
