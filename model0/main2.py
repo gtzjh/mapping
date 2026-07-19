@@ -31,7 +31,7 @@ ROOT_DIR.mkdir(parents=True, exist_ok=True)
 
 # Public variables
 RANDOM_STATES = (42,)  # repeated spatial holdout 使用的随机种子。
-TARGET_LEVEL: Literal["species", "genus"] = "species"  # 目标分类级别
+TARGET_LEVEL: Literal["species", "genus"] = "genus"  # 目标分类级别
 
 # 数据清洗
 YEAR = (2024,)  # 年份筛选，None 表示不限制
@@ -43,6 +43,7 @@ BOUNDING_BOX: dict[str, float | None] = {  # 经纬度边界框筛选，None 表
 }
 MAX_COORDINATE_UNCERTAINTY_IN_METERS = 10  # 最大坐标不确定度（米）
 MINIMUM_RECORDS = 5  # 保留记录数大于等于该值的 taxon
+MINIMUM_TARGET_RECORDS = 100  # 启动单个目标分类群训练所需的最少正样本数
 # 是否用物种lifeform与地类对照，注意这可能导致50%以上的样本被丢掉
 STRICT_LIFEFORM_FILTER = False
 
@@ -148,7 +149,7 @@ def pipeline() -> None:
 
         # 数据清洗
         cleaner = Cleaner(target_level=TARGET_LEVEL)
-        cleaner.clean(
+        cleaned_dataset = cleaner.clean(
             year=YEAR,
             bounding_box=BOUNDING_BOX,
             lifeform=lifeform,
@@ -159,6 +160,18 @@ def pipeline() -> None:
 
         # 逐物种迭代
         for i in target_taxa:
+            # 正样本过少时不执行负样本抽样和后续模型训练。
+            target_record_count = int((cleaned_dataset[TARGET_LEVEL] == i).sum())
+            if target_record_count < MINIMUM_TARGET_RECORDS:
+                logger.warning(
+                    "Skipping target taxon with insufficient records: "
+                    f"target_level={TARGET_LEVEL}, target_taxon={i}, "
+                    f"records={target_record_count}, "
+                    f"minimum_records={MINIMUM_TARGET_RECORDS}"
+                )
+                continue
+
+            # 对负样本下采样
             target_dataset = cleaner.sparse(
                 target_taxon=i,
                 negative_sample_ratio=NEGATIVE_SAMPLE_RATIO,
