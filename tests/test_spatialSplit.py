@@ -5,12 +5,10 @@ import json
 import math
 import warnings
 from pathlib import Path
-from typing import cast
 
 import duckdb
 import pandas as pd
 import pytest
-from pydantic import ValidationError
 
 import model0.utils.spatialSplit as split_module
 from model0.utils.spatialSplit import (
@@ -156,7 +154,7 @@ def _assign_folds(
     ).assign_folds(df, **kwargs)
 
 
-def _fold_config(
+def _prepare_region_helper_data(
     df: pd.DataFrame,
     region_path: Path,
     *,
@@ -165,27 +163,21 @@ def _fold_config(
     lon_col: str = "lon",
     lat_col: str = "lat",
     region_col: str = "region",
-) -> split_module._SpatialFoldConfig:
-    """Build a validated fold config for region helper tests."""
+) -> tuple[SpatialSplitter, pd.DataFrame]:
+    """Build a splitter and prepared data for region helper tests."""
     splitter = SpatialSplitter(
         grid_size=grid_size,
         crs=crs,
         region_path=region_path,
         region_col=region_col,
     )
-    return split_module._SpatialFoldConfig(
-        df=df.assign(label="label"),
+    data = split_module._prepare_input_dataframe(
+        df,
         lon_col=lon_col,
         lat_col=lat_col,
-        n_splits=2,
-        label_col="label",
-        region_col=splitter.region_col,
-        region_path=splitter.region_path,
-        grid_size=splitter.grid_size,
-        crs=splitter.crs,
-        x_origin=splitter.x_origin,
-        y_origin=splitter.y_origin,
+        label_col=None,
     )
+    return splitter, data
 
 
 def _combined(train_df: pd.DataFrame, test_df: pd.DataFrame) -> pd.DataFrame:
@@ -476,9 +468,9 @@ def test_rejects_hidden_configuration_keywords(
 
 
 def test_rejects_non_dataframe() -> None:
-    """Raise a validation error when the input is not a DataFrame."""
-    with pytest.raises(ValidationError, match="DataFrame"):
-        _split(cast(pd.DataFrame, []))
+    """Raise a type error when the input is not a DataFrame."""
+    with pytest.raises(TypeError, match="DataFrame"):
+        _split([])  # type: ignore[arg-type]
 
 
 @pytest.mark.parametrize("missing_col", ["lon", "lat"])
@@ -486,17 +478,17 @@ def test_rejects_missing_coordinate_columns(
     many_grid_df: pd.DataFrame,
     missing_col: str,
 ) -> None:
-    """Raise a validation error when lon or lat columns are missing."""
+    """Raise a value error when lon or lat columns are missing."""
     df = many_grid_df.drop(columns=[missing_col])
-    with pytest.raises(ValidationError, match=missing_col):
+    with pytest.raises(ValueError, match=missing_col):
         _split(df)
 
 
 def test_rejects_missing_label_column(
     many_grid_df: pd.DataFrame,
 ) -> None:
-    """Raise a validation error when label_col is requested but missing."""
-    with pytest.raises(ValidationError, match="species_missing"):
+    """Raise a value error when label_col is requested but missing."""
+    with pytest.raises(ValueError, match="species_missing"):
         _split(many_grid_df, label_col="species_missing")
 
 
@@ -505,8 +497,8 @@ def test_rejects_blank_label_col(
     many_grid_df: pd.DataFrame,
     label_col: str,
 ) -> None:
-    """Raise a validation error when label_col is blank."""
-    with pytest.raises(ValidationError, match="label_col"):
+    """Raise a value error when label_col is blank."""
+    with pytest.raises(ValueError, match="label_col"):
         _split(many_grid_df, label_col=label_col)
 
 
@@ -638,9 +630,9 @@ def test_preserves_user_grid_id_column_when_grid_id_output_disabled(
 def test_rejects_user_grid_id_column_when_grid_id_output_enabled(
     many_grid_df: pd.DataFrame,
 ) -> None:
-    """Raise a validation error instead of overwriting a user-owned grid_id column."""
+    """Raise a value error instead of overwriting a user-owned grid_id column."""
     df = many_grid_df.assign(grid_id="user-owned-grid")
-    with pytest.raises(ValidationError, match="grid_id"):
+    with pytest.raises(ValueError, match="grid_id"):
         _split(df, keep_grid_id=True)
 
 
@@ -666,19 +658,33 @@ def test_rejects_input_columns_that_use_internal_reserved_names(
     many_grid_df: pd.DataFrame,
     reserved_name: str,
 ) -> None:
-    """Raise a validation error when user columns collide with internal names."""
+    """Raise a value error when user columns collide with internal names."""
     df = many_grid_df.assign(**{reserved_name: "existing"})
-    with pytest.raises(ValidationError, match=reserved_name):
+    with pytest.raises(ValueError, match=reserved_name):
         _split(df)
 
 
-@pytest.mark.parametrize("test_size", [0, -1, 1.0, 0.0, "0.2", True])
+@pytest.mark.parametrize(
+    ("test_size", "exception_type"),
+    [
+        (0, ValueError),
+        (-1, ValueError),
+        (1.0, ValueError),
+        (0.0, ValueError),
+        (math.nan, ValueError),
+        (math.inf, ValueError),
+        (-math.inf, ValueError),
+        ("0.2", TypeError),
+        (True, TypeError),
+    ],
+)
 def test_rejects_invalid_test_size(
     many_grid_df: pd.DataFrame,
     test_size: object,
+    exception_type: type[Exception],
 ) -> None:
-    """Raise a validation error for invalid test_size values."""
-    with pytest.raises(ValidationError, match="test_size"):
+    """Reject invalid test_size values with native exceptions."""
+    with pytest.raises(exception_type, match="test_size"):
         _split(many_grid_df, test_size=test_size)
 
 
@@ -696,8 +702,20 @@ def test_assign_folds_rejects_grid_count_smaller_than_n_splits() -> None:
         _assign_folds(df, n_splits=4)
 
 
-@pytest.mark.parametrize("n_splits", [0, 1, "5", True])
-def test_assign_folds_rejects_invalid_n_splits(n_splits: object) -> None:
+@pytest.mark.parametrize(
+    ("n_splits", "exception_type"),
+    [
+        (0, ValueError),
+        (1, ValueError),
+        (2.0, TypeError),
+        ("5", TypeError),
+        (True, TypeError),
+    ],
+)
+def test_assign_folds_rejects_invalid_n_splits(
+    n_splits: object,
+    exception_type: type[Exception],
+) -> None:
     """Require an integer fold count of at least two."""
     df = pd.DataFrame(
         {
@@ -707,45 +725,77 @@ def test_assign_folds_rejects_invalid_n_splits(n_splits: object) -> None:
         }
     )
 
-    with pytest.raises(ValidationError, match="n_splits"):
-        _assign_folds(df, n_splits=cast(int, n_splits))
+    with pytest.raises(exception_type, match="n_splits"):
+        _assign_folds(df, n_splits=n_splits)  # type: ignore[arg-type]
 
 
 @pytest.mark.parametrize(
-    "buffer_distance",
-    [0, -1, math.nan, math.inf, -math.inf, "10", True],
+    ("buffer_distance", "exception_type"),
+    [
+        (0, ValueError),
+        (-1, ValueError),
+        (math.nan, ValueError),
+        (math.inf, ValueError),
+        (-math.inf, ValueError),
+        ("10", TypeError),
+        (True, TypeError),
+    ],
 )
 def test_rejects_invalid_buffer_distance(
     many_grid_df: pd.DataFrame,
     buffer_distance: object,
+    exception_type: type[Exception],
 ) -> None:
-    """Raise a validation error when buffer_distance is invalid."""
-    with pytest.raises(ValidationError, match="buffer_distance"):
+    """Reject invalid buffer_distance values with native exceptions."""
+    with pytest.raises(exception_type, match="buffer_distance"):
         _split(
             many_grid_df,
-            buffer_distance=cast(float, buffer_distance),
+            buffer_distance=buffer_distance,
         )
 
 
-@pytest.mark.parametrize("grid_size", [0, -1, math.nan, math.inf, "1.0", True])
-def test_rejects_invalid_grid_size(grid_size: object) -> None:
-    """Raise a validation error when grid_size is invalid."""
-    with pytest.raises(ValidationError, match="grid_size"):
-        SpatialSplitter(grid_size=cast(float, grid_size))
+@pytest.mark.parametrize(
+    ("grid_size", "exception_type"),
+    [
+        (0, ValueError),
+        (-1, ValueError),
+        (math.nan, ValueError),
+        (math.inf, ValueError),
+        (-math.inf, ValueError),
+        ("1.0", TypeError),
+        (True, TypeError),
+    ],
+)
+def test_rejects_invalid_grid_size(
+    grid_size: object,
+    exception_type: type[Exception],
+) -> None:
+    """Reject invalid grid_size values with native exceptions."""
+    with pytest.raises(exception_type, match="grid_size"):
+        SpatialSplitter(grid_size=grid_size)  # type: ignore[arg-type]
 
 
-@pytest.mark.parametrize("crs", ["EPSG:3035", 3035.0, True, 0, -1])
-def test_rejects_invalid_crs(crs: object) -> None:
+@pytest.mark.parametrize(
+    ("crs", "exception_type"),
+    [
+        ("EPSG:3035", TypeError),
+        (3035.0, TypeError),
+        (True, TypeError),
+        (0, ValueError),
+        (-1, ValueError),
+    ],
+)
+def test_rejects_invalid_crs(crs: object, exception_type: type[Exception]) -> None:
     """Accept only positive integer WKID CRS values or None."""
-    with pytest.raises(ValidationError, match="crs"):
-        SpatialSplitter(grid_size=1.0, crs=cast(int, crs))
+    with pytest.raises(exception_type, match="crs"):
+        SpatialSplitter(grid_size=1.0, crs=crs)  # type: ignore[arg-type]
 
 
 def test_constructor_requires_region_arguments_together(two_region_path: Path) -> None:
     """Require constructor-level region_path and region_col as a pair."""
-    with pytest.raises(ValidationError, match="provided together"):
+    with pytest.raises(ValueError, match="provided together"):
         SpatialSplitter(grid_size=1.0, region_path=two_region_path)
-    with pytest.raises(ValidationError, match="provided together"):
+    with pytest.raises(ValueError, match="provided together"):
         SpatialSplitter(grid_size=1.0, region_col="region")
 
 
@@ -755,7 +805,7 @@ def test_constructor_rejects_blank_region_col(
     region_col: str,
 ) -> None:
     """Reject blank region attribute names at construction time."""
-    with pytest.raises(ValidationError, match="region_col"):
+    with pytest.raises(ValueError, match="region_col"):
         SpatialSplitter(
             grid_size=1.0,
             region_path=two_region_path,
@@ -819,10 +869,10 @@ def test_uses_dataframe_index_without_dropping_original_column(
 def test_rejects_non_unique_dataframe_index(
     many_grid_df: pd.DataFrame,
 ) -> None:
-    """Raise a validation error when default DataFrame index is not unique."""
+    """Raise a value error when default DataFrame index is not unique."""
     df = many_grid_df.copy()
     df.index = [0] * len(df)
-    with pytest.raises(ValidationError, match="index"):
+    with pytest.raises(ValueError, match="index"):
         _split(df)
 
 
@@ -840,10 +890,10 @@ def test_drops_missing_coordinates_with_warning(
 def test_rejects_missing_coordinates_when_requested(
     many_grid_df: pd.DataFrame,
 ) -> None:
-    """Raise a validation error for missing coordinates when dropping is disabled."""
+    """Raise a value error for missing coordinates when dropping is disabled."""
     df = many_grid_df.copy()
     df.loc[0, "lat"] = None
-    with pytest.raises(ValidationError, match="missing"):
+    with pytest.raises(ValueError, match="missing"):
         _split(df, drop_na_coords=False)
 
 
@@ -1011,12 +1061,16 @@ def test_assign_folds_region_aware_balances_each_region_across_global_folds(
     matched_region = combined["lon"].map(
         lambda lon: "Region_A" if lon < 10 else "Region_B"
     )
-    regions_by_fold = combined.assign(matched_region=matched_region).groupby(
-        "fold"
-    )["matched_region"].agg(set)
+    regions_by_fold = (
+        combined.assign(matched_region=matched_region)
+        .groupby("fold")["matched_region"]
+        .agg(set)
+    )
 
     assert set(assignment) == {0, 1, 2}
-    assert regions_by_fold.map(lambda regions: regions == {"Region_A", "Region_B"}).all()
+    assert regions_by_fold.map(
+        lambda regions: regions == {"Region_A", "Region_B"}
+    ).all()
 
 
 def test_assign_folds_region_aware_warns_when_region_has_too_few_grids(
@@ -1174,29 +1228,29 @@ def test_rejects_out_of_range_coordinates(
     value: float,
     expected_message: str,
 ) -> None:
-    """Raise a validation error for coordinates outside legal lon/lat ranges."""
+    """Raise a value error for coordinates outside legal lon/lat ranges."""
     df = many_grid_df.copy()
     df.loc[0, column] = value
-    with pytest.raises(ValidationError, match=expected_message):
+    with pytest.raises(ValueError, match=expected_message):
         _split(df)
 
 
 def test_rejects_non_numeric_coordinates(
     many_grid_df: pd.DataFrame,
 ) -> None:
-    """Raise a validation error when coordinate columns contain non-numeric data."""
+    """Raise a value error when coordinate columns contain non-numeric data."""
     df = many_grid_df.copy()
     df["lon"] = df["lon"].astype(object)
     df.loc[0, "lon"] = "abc"
-    with pytest.raises(ValidationError, match="lon"):
+    with pytest.raises(ValueError, match="lon"):
         _split(df)
 
 
 def test_rejects_same_lon_and_lat_column(
     many_grid_df: pd.DataFrame,
 ) -> None:
-    """Raise a validation error when lon_col and lat_col refer to one column."""
-    with pytest.raises(ValidationError, match="lon_col"):
+    """Raise a value error when lon_col and lat_col refer to one column."""
+    with pytest.raises(ValueError, match="lon_col"):
         _split(many_grid_df, lat_col="lon")
 
 
@@ -1314,8 +1368,7 @@ def test_buffer_distance_warns_when_at_least_half_grid_size() -> None:
     assert set(test_df["lon"]) == {1.50}
 
 
-def test_buffer_distance_raises_when_all_test_rows_are_filtered(
-) -> None:
+def test_buffer_distance_raises_when_all_test_rows_are_filtered() -> None:
     """Raise the final empty-test error if edge filtering removes every test row."""
     df = pd.DataFrame(
         {
@@ -1415,16 +1468,19 @@ def test_assigns_grid_to_largest_overlap_region(tmp_path: Path) -> None:
         ],
     )
     df = pd.DataFrame({"lon": [0.2], "lat": [0.2]})
-    config = _fold_config(df, region_path)
+    splitter, data = _prepare_region_helper_data(df, region_path)
     data = split_module._generate_grid(
-        split_module._prepare_input_dataframe(config.df, config),
-        config,
+        data,
+        splitter=splitter,
+        lon_col="lon",
+        lat_col="lat",
+        warn_singleton_groups=False,
     )
-    grid_table = _build_grid_polygon_table(data, config)
+    grid_table = _build_grid_polygon_table(data, splitter)
 
     grid_region = _assign_region_by_grid_area_duckdb(
         grid_table,
-        config,
+        splitter,
     ).set_index("_spatialsplit_group")
     assert grid_region.loc["180_90", "_spatialsplit_region"] == "Region_B"
 
@@ -1439,15 +1495,18 @@ def test_largest_area_ties_warn_and_choose_sorted_first(tmp_path: Path) -> None:
         ],
     )
     df = pd.DataFrame({"lon": [0.2], "lat": [0.2]})
-    config = _fold_config(df, region_path)
+    splitter, data = _prepare_region_helper_data(df, region_path)
     data = split_module._generate_grid(
-        split_module._prepare_input_dataframe(config.df, config),
-        config,
+        data,
+        splitter=splitter,
+        lon_col="lon",
+        lat_col="lat",
+        warn_singleton_groups=False,
     )
-    grid_table = _build_grid_polygon_table(data, config)
+    grid_table = _build_grid_polygon_table(data, splitter)
 
     with pytest.warns(UserWarning, match="largest-area"):
-        grid_region = _assign_region_by_grid_area_duckdb(grid_table, config)
+        grid_region = _assign_region_by_grid_area_duckdb(grid_table, splitter)
     assert grid_region.loc[0, "_spatialsplit_region"] == "Region_A"
 
 
@@ -1535,8 +1594,7 @@ def test_assign_folds_projected_crs_uses_projected_grid_coordinates() -> None:
     assert fold_counts_per_grid.max() == 1
 
 
-def test_projected_coordinate_helper_preserves_non_default_index_alignment(
-) -> None:
+def test_projected_coordinate_helper_preserves_non_default_index_alignment() -> None:
     """Restore projected coordinates to their original non-default row indexes."""
     df = pd.DataFrame(
         {
@@ -1546,16 +1604,12 @@ def test_projected_coordinate_helper_preserves_non_default_index_alignment(
         index=[30, 10, 40, 20],
     )
     splitter = SpatialSplitter(grid_size=100_000, crs=3857)
-    config = split_module._SpatialSplitConfig(
-        df=df,
+    projected = _add_projected_grid_coordinates_duckdb(
+        df,
+        splitter=splitter,
         lon_col="lon",
         lat_col="lat",
-        grid_size=splitter.grid_size,
-        crs=splitter.crs,
-        x_origin=splitter.x_origin,
-        y_origin=splitter.y_origin,
     )
-    projected = _add_projected_grid_coordinates_duckdb(df, config)
     expected = _project_points(df[["lon", "lat"]], crs=3857)
     expected.index = df.index
 
