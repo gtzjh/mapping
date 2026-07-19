@@ -62,7 +62,7 @@ Apply the same distinction to `n_splits`, `grid_size`, `buffer_distance`, and `c
 Run:
 
 ```bash
-conda run -n mapping2 pytest tests/test_spatialSplit.py -q
+conda run -n mapping2 python -m pytest tests/test_spatialSplit.py -q
 ```
 
 Expected: FAIL because Pydantic still raises `ValidationError` and private helper calls still expect removed configuration-model APIs.
@@ -199,7 +199,7 @@ Adapt projection, region, grid-edge, unseen-label, and invariant helpers to take
 Run:
 
 ```bash
-conda run -n mapping2 pytest tests/test_spatialSplit.py -q
+conda run -n mapping2 python -m pytest tests/test_spatialSplit.py -q
 ```
 
 Expected: PASS with all spatial splitter tests collected and no Pydantic import from `model0/utils/spatialSplit.py` or `tests/test_spatialSplit.py`.
