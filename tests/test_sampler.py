@@ -1,11 +1,13 @@
 from __future__ import annotations
 
+from decimal import Decimal
+from fractions import Fraction
 import importlib
 
+import numpy as np
 import pandas as pd
 import pandas.testing as pdt
 import pytest
-from pydantic import ValidationError
 
 
 sampler_module = importlib.import_module("model0.utils.sampler")
@@ -70,6 +72,17 @@ def test_stratified_subsample_accepts_coercible_random_state(
     ).stratified_subsample(target_num=8, stratified_col="species")
 
     pdt.assert_frame_equal(sampled_from_string, sampled_from_int)
+
+
+@pytest.mark.parametrize(
+    "random_state",
+    [1.5, float("inf"), np.float32(1.5), Decimal("1.5"), Fraction(3, 2)],
+)
+def test_sampler_rejects_invalid_float_random_state(random_state: object) -> None:
+    dataset = pd.DataFrame({"species": ["oak"], "record_id": ["oak-0"]})
+
+    with pytest.raises(ValueError, match="random_state"):
+        Sampler(dataset=dataset, random_state=random_state)
 
 
 def test_stratified_subsample_keeps_missing_value_strata() -> None:
@@ -182,27 +195,39 @@ def test_drop_sparse_subsample_returns_sorted_copy_by_original_index() -> None:
     assert dataset.loc[0, "record_id"] == "pine-0"
 
 
-@pytest.mark.parametrize("min_records", [0, -1, 1.5, True])
-def test_drop_sparse_subsample_rejects_invalid_min_records(min_records: object) -> None:
+@pytest.mark.parametrize(
+    ("min_records", "exception_type"),
+    [(0, ValueError), (-1, ValueError), (1.5, TypeError), (True, TypeError)],
+)
+def test_drop_sparse_subsample_rejects_invalid_min_records(
+    min_records: object,
+    exception_type: type[Exception],
+) -> None:
     dataset = pd.DataFrame({"species": ["oak"], "record_id": ["oak-0"]})
     sampler = Sampler(
         dataset=dataset,
         random_state=42,
     )
 
-    with pytest.raises(ValidationError, match="min_records"):
+    with pytest.raises(exception_type, match="min_records"):
         sampler.drop_sparse_subsample(min_records=min_records, stratified_col="species")
 
 
-@pytest.mark.parametrize("target_num", [-1, 1.5, True])
-def test_stratified_subsample_rejects_invalid_target_num(target_num: object) -> None:
+@pytest.mark.parametrize(
+    ("target_num", "exception_type"),
+    [(-1, ValueError), (1.5, TypeError), (True, TypeError)],
+)
+def test_stratified_subsample_rejects_invalid_target_num(
+    target_num: object,
+    exception_type: type[Exception],
+) -> None:
     dataset = pd.DataFrame({"species": ["oak"], "record_id": ["oak-0"]})
     sampler = Sampler(
         dataset=dataset,
         random_state=42,
     )
 
-    with pytest.raises(ValidationError, match="target_num"):
+    with pytest.raises(exception_type, match="target_num"):
         sampler.stratified_subsample(target_num=target_num, stratified_col="species")
 
 
@@ -216,7 +241,7 @@ def test_stratified_subsample_rejects_invalid_stratified_col(
         random_state=42,
     )
 
-    with pytest.raises(ValidationError, match="stratified_col"):
+    with pytest.raises(ValueError, match="stratified_col"):
         sampler.stratified_subsample(target_num=1, stratified_col=stratified_col)
 
 
@@ -230,7 +255,7 @@ def test_drop_sparse_subsample_rejects_invalid_stratified_col(
         random_state=42,
     )
 
-    with pytest.raises(ValidationError, match="stratified_col"):
+    with pytest.raises(ValueError, match="stratified_col"):
         sampler.drop_sparse_subsample(min_records=1, stratified_col=stratified_col)
 
 
@@ -371,12 +396,18 @@ def test_sparse_by_group_returns_empty_dataframe_with_same_columns() -> None:
     assert sampled.columns.tolist() == dataset.columns.tolist()
 
 
-@pytest.mark.parametrize("keep_records", [0, -1, 1.5, True])
-def test_sparse_by_group_rejects_invalid_keep_records(keep_records: object) -> None:
+@pytest.mark.parametrize(
+    ("keep_records", "exception_type"),
+    [(0, ValueError), (-1, ValueError), (1.5, TypeError), (True, TypeError)],
+)
+def test_sparse_by_group_rejects_invalid_keep_records(
+    keep_records: object,
+    exception_type: type[Exception],
+) -> None:
     dataset = pd.DataFrame({"grid_id": ["a"], "record_id": ["a-0"]})
     sampler = Sampler(dataset=dataset, random_state=42)
 
-    with pytest.raises(ValidationError, match="keep_records"):
+    with pytest.raises(exception_type, match="keep_records"):
         sampler.sparse_by_group(keep_records=keep_records, group_id_col="grid_id")
 
 
@@ -385,7 +416,7 @@ def test_sparse_by_group_rejects_invalid_group_id_col(group_id_col: str) -> None
     dataset = pd.DataFrame({"grid_id": ["a"], "record_id": ["a-0"]})
     sampler = Sampler(dataset=dataset, random_state=42)
 
-    with pytest.raises(ValidationError, match="group_id_col"):
+    with pytest.raises(ValueError, match="group_id_col"):
         sampler.sparse_by_group(keep_records=1, group_id_col=group_id_col)
 
 
@@ -399,5 +430,5 @@ def test_sparse_by_group_rejects_duplicate_index() -> None:
     )
     sampler = Sampler(dataset=dataset, random_state=42)
 
-    with pytest.raises(ValidationError, match="index"):
+    with pytest.raises(ValueError, match="index"):
         sampler.sparse_by_group(keep_records=1, group_id_col="grid_id")

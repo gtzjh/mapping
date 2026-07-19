@@ -2,12 +2,12 @@
 
 from __future__ import annotations
 
+from decimal import Decimal
 import logging
-from typing import Annotated, Self, cast
+from numbers import Real
+from typing import cast
 
 import pandas as pd
-from pydantic import BaseModel, ConfigDict, Field, StringConstraints
-from pydantic import model_validator
 
 
 logger = logging.getLogger(__name__)
@@ -15,72 +15,63 @@ logger = logging.getLogger(__name__)
 __all__ = ["Sampler"]
 
 
-class _SamplerConfig(BaseModel):
-    """采样器的构造参数校验模型。"""
-
-    model_config = ConfigDict(arbitrary_types_allowed=True)
-
-    dataset: pd.DataFrame
-    random_state: int = 42
+def _validate_dataset(dataset: pd.DataFrame) -> pd.DataFrame:
+    if not isinstance(dataset, pd.DataFrame):
+        raise TypeError("dataset must be a pandas.DataFrame")
+    return dataset
 
 
-class _SampleRecordsConfig(BaseModel):
-    """固定数量分层下采样的方法参数校验模型。"""
+def _validate_random_state(random_state: int) -> int:
+    try:
+        converted_random_state = int(random_state)
+    except TypeError as error:
+        raise TypeError("random_state must be convertible to an integer") from error
+    except (ValueError, OverflowError) as error:
+        raise ValueError("random_state must be convertible to an integer") from error
 
-    model_config = ConfigDict(strict=True, arbitrary_types_allowed=True)
+    if (
+        isinstance(random_state, (Real, Decimal))
+        and random_state != converted_random_state
+    ):
+        raise ValueError("random_state must be an integer")
 
-    dataset: pd.DataFrame
-    target_num: Annotated[int, Field(strict=True, ge=0)]
-    stratified_col: Annotated[
-        str,
-        StringConstraints(strip_whitespace=True, min_length=1),
-    ]
-
-    @model_validator(mode="after")
-    def _validate_stratified_column_exists(self) -> Self:
-        if self.stratified_col not in self.dataset.columns:
-            raise ValueError(f"stratified_col not found in dataset: {self.stratified_col}")
-        return self
+    return converted_random_state
 
 
-class _SparseStrataConfig(BaseModel):
-    """稀疏类别过滤的方法参数校验模型。"""
-
-    model_config = ConfigDict(strict=True, arbitrary_types_allowed=True)
-
-    dataset: pd.DataFrame
-    min_records: Annotated[int, Field(strict=True, ge=1)]
-    stratified_col: Annotated[
-        str,
-        StringConstraints(strip_whitespace=True, min_length=1),
-    ]
-
-    @model_validator(mode="after")
-    def _validate_stratified_column_exists(self) -> Self:
-        if self.stratified_col not in self.dataset.columns:
-            raise ValueError(f"stratified_col not found in dataset: {self.stratified_col}")
-        return self
+def _validate_nonnegative_integer(value: int, parameter_name: str) -> int:
+    if isinstance(value, bool) or not isinstance(value, int):
+        raise TypeError(f"{parameter_name} must be an integer")
+    if value < 0:
+        raise ValueError(f"{parameter_name} must be greater than or equal to 0")
+    return value
 
 
-class _SparseByGroupConfig(BaseModel):
-    """固定分组内记录数重采样的方法参数校验模型。"""
+def _validate_positive_integer(value: int, parameter_name: str) -> int:
+    if isinstance(value, bool) or not isinstance(value, int):
+        raise TypeError(f"{parameter_name} must be an integer")
+    if value < 1:
+        raise ValueError(f"{parameter_name} must be greater than or equal to 1")
+    return value
 
-    model_config = ConfigDict(strict=True, arbitrary_types_allowed=True)
 
-    dataset: pd.DataFrame
-    keep_records: Annotated[int, Field(strict=True, ge=1)]
-    group_id_col: Annotated[
-        str,
-        StringConstraints(strip_whitespace=True, min_length=1),
-    ]
+def _validate_column_name(
+    dataset: pd.DataFrame,
+    column_name: str,
+    parameter_name: str,
+) -> str:
+    if not isinstance(column_name, str):
+        raise TypeError(f"{parameter_name} must be a string")
+    normalized_name = column_name.strip()
+    if not normalized_name:
+        raise ValueError(f"{parameter_name} must be a non-empty string")
+    if normalized_name not in dataset.columns:
+        raise ValueError(f"{parameter_name} not found in dataset: {normalized_name}")
+    return normalized_name
 
-    @model_validator(mode="after")
-    def _validate_group_column_and_index(self) -> Self:
-        if self.group_id_col not in self.dataset.columns:
-            raise ValueError(f"group_id_col not found in dataset: {self.group_id_col}")
-        if not self.dataset.index.is_unique:
-            raise ValueError("dataset index must be unique for sparse_by_group")
-        return self
+
+def _validate_unique_index(dataset: pd.DataFrame) -> None:
+    if not dataset.index.is_unique:
+        raise ValueError("dataset index must be unique for sparse_by_group")
 
 
 class Sampler:
@@ -93,7 +84,8 @@ class Sampler:
     参数:
         dataset: 待处理的数据框。
         random_state: 传给 ``pandas.DataFrame.sample`` 的随机种子，
-            默认值为 ``42``。
+            默认值为 ``42``。必须可转换为整数；无效类型会抛出
+            ``TypeError``，无效数值会抛出 ``ValueError``。
 
     示例:
         >>> import pandas as pd
@@ -115,14 +107,12 @@ class Sampler:
         dataset: pd.DataFrame,
         random_state: int = 42,
     ) -> None:
-        config = _SamplerConfig(
-            dataset=dataset,
-            random_state=random_state,
-        )
-        self._dataset = config.dataset
-        self._random_state = config.random_state
+        self._dataset = _validate_dataset(dataset)
+        self._random_state = _validate_random_state(random_state)
 
-    def stratified_subsample(self, target_num: int, stratified_col: str) -> pd.DataFrame:
+    def stratified_subsample(
+        self, target_num: int, stratified_col: str
+    ) -> pd.DataFrame:
         """按指定分层列，将记录下采样到最多 ``target_num`` 行。
 
         该方法会尽量保持各类别在原始数据中的比例。若某些类别因为目标数量
@@ -139,8 +129,8 @@ class Sampler:
             下采样后的数据框副本，按原始索引排序。
 
         异常:
-            pydantic.ValidationError: 当 ``target_num`` 或 ``stratified_col``
-                不合法时抛出。
+            TypeError: 当参数类型不合法时抛出。
+            ValueError: 当数量范围、列名或列存在性不满足要求时抛出。
 
         示例:
             >>> import pandas as pd
@@ -156,25 +146,25 @@ class Sampler:
             >>> sampled["species"].value_counts().sort_index().to_dict()
             {'oak': 2, 'pine': 1}
         """
-        # 校验本次下采样目标数量。
-        config = _SampleRecordsConfig(
-            dataset=self._dataset,
-            target_num=target_num,
-            stratified_col=stratified_col,
+        target_num = _validate_nonnegative_integer(target_num, "target_num")
+        stratified_col = _validate_column_name(
+            self._dataset,
+            stratified_col,
+            "stratified_col",
         )
 
         # 已经小于目标数量的数据无需抽样。
-        if self._dataset.empty or len(self._dataset) <= config.target_num:
+        if self._dataset.empty or len(self._dataset) <= target_num:
             return self._dataset.copy()
 
-        if config.target_num == 0:
+        if target_num == 0:
             return self._dataset.iloc[0:0].copy()
 
         # 按分层比例分配每个类别的精确抽样数量。
-        strata, stratum_values = self._factorize_strata(config.stratified_col)
+        strata, stratum_values = self._factorize_strata(stratified_col)
         sampling_strategy = self._allocate_stratified_sample_counts(
             stratum_counts=strata.value_counts(sort=False),
-            target_count=config.target_num,
+            target_count=target_num,
         )
         resample_mask = strata.isin(sampling_strategy)
         resample_records = self._dataset.loc[resample_mask]
@@ -191,14 +181,16 @@ class Sampler:
         if deleted_strata_count:
             logger.warning(
                 "Undersampling removed all records for "
-                f"{deleted_strata_count} strata in {config.stratified_col!r}. "
+                f"{deleted_strata_count} strata in {stratified_col!r}. "
                 f"Original strata: {len(stratum_values)}, "
                 f"kept strata: {len(sampling_strategy)}."
             )
 
         return sampled_records.sort_index()
 
-    def drop_sparse_subsample(self, min_records: int, stratified_col: str) -> pd.DataFrame:
+    def drop_sparse_subsample(
+        self, min_records: int, stratified_col: str
+    ) -> pd.DataFrame:
         """删除记录数少于 ``min_records`` 的分层类别。
 
         该方法先统计指定分层列中每个类别的记录数，再删除记录数
@@ -214,8 +206,8 @@ class Sampler:
             过滤后的数据框副本，按原始索引排序。
 
         异常:
-            pydantic.ValidationError: 当 ``min_records`` 或 ``stratified_col``
-                不合法时抛出。
+            TypeError: 当参数类型不合法时抛出。
+            ValueError: 当数量范围、列名或列存在性不满足要求时抛出。
 
         示例:
             >>> import pandas as pd
@@ -236,16 +228,19 @@ class Sampler:
             >>> result
             (4, 2, 2)
         """
-        config = _SparseStrataConfig(
-            dataset=self._dataset,
-            min_records=min_records,
-            stratified_col=stratified_col,
+        min_records = _validate_positive_integer(min_records, "min_records")
+        stratified_col = _validate_column_name(
+            self._dataset,
+            stratified_col,
+            "stratified_col",
         )
 
-        strata, _ = self._factorize_strata(config.stratified_col)
-        kept_strata = strata.value_counts(sort=False).loc[
-            lambda counts: counts >= config.min_records
-        ].index
+        strata, _ = self._factorize_strata(stratified_col)
+        kept_strata = (
+            strata.value_counts(sort=False)
+            .loc[lambda counts: counts >= min_records]
+            .index
+        )
         return self._dataset.loc[strata.isin(kept_strata)].copy().sort_index()
 
     def sparse_by_group(self, keep_records: int, group_id_col: str) -> pd.DataFrame:
@@ -263,15 +258,16 @@ class Sampler:
             重采样后的数据框副本，按原始索引排序。
 
         异常:
-            pydantic.ValidationError: 当参数不合法、分组列不存在，或输入
-                数据索引不唯一时抛出。
+            TypeError: 当参数类型不合法时抛出。
+            ValueError: 当数量范围、列名、列存在性或数据索引不满足要求时抛出。
         """
-        # 校验分组列、每组保留数量和索引唯一性。
-        config = _SparseByGroupConfig(
-            dataset=self._dataset,
-            keep_records=keep_records,
-            group_id_col=group_id_col,
+        keep_records = _validate_positive_integer(keep_records, "keep_records")
+        group_id_col = _validate_column_name(
+            self._dataset,
+            group_id_col,
+            "group_id_col",
         )
+        _validate_unique_index(self._dataset)
 
         # 空数据框没有可抽样分组，直接保留列结构返回副本。
         if self._dataset.empty:
@@ -279,11 +275,11 @@ class Sampler:
 
         # 只对超过阈值的组抽样，小组完整保留。
         sampled_parts = [
-            group.sample(n=config.keep_records, random_state=self._random_state)
-            if len(group) > config.keep_records
+            group.sample(n=keep_records, random_state=self._random_state)
+            if len(group) > keep_records
             else group
             for _, group in self._dataset.groupby(
-                config.group_id_col,
+                group_id_col,
                 dropna=False,
                 sort=False,
             )
