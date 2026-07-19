@@ -432,13 +432,14 @@ def _generate_grid(
         result[_X_BIN_COL].astype(str) + "_" + result[_Y_BIN_COL].astype(str)
     )
 
-    group_sizes = result[_GROUP_COL].value_counts()
-    if warn_singleton_groups and (group_sizes == 1).any() and (group_sizes > 1).any():
-        warnings.warn(
-            "One or more spatial groups contain a single sample.",
-            UserWarning,
-            stacklevel=2,
-        )
+    if warn_singleton_groups:
+        group_sizes = result[_GROUP_COL].value_counts()
+        if (group_sizes == 1).any() and (group_sizes > 1).any():
+            warnings.warn(
+                "One or more spatial groups contain a single sample.",
+                UserWarning,
+                stacklevel=2,
+            )
     return result
 
 
@@ -450,13 +451,13 @@ def _add_grid_coordinates(
     lat_col: str,
 ) -> Any:
     """Add x/y grid coordinate columns in the active grid CRS."""
-    result = data.copy()
     if splitter.crs is None:
+        result = data.copy()
         result[_X_COORD_COL] = result[lon_col]
         result[_Y_COORD_COL] = result[lat_col]
         return result
     return _add_projected_grid_coordinates_duckdb(
-        result, splitter=splitter, lon_col=lon_col, lat_col=lat_col
+        data, splitter=splitter, lon_col=lon_col, lat_col=lat_col
     )
 
 
@@ -982,7 +983,6 @@ def _build_fold_grid_metadata(
                 _GROUP_COL: grid_id,
                 _ASSIGNED_REGION_COL: region_value,
                 "labels": labels,
-                "row_ids": tuple(group_data[_INTERNAL_ID_COL].tolist()),
             }
         )
 
