@@ -21,24 +21,27 @@ ROOT_DIR.mkdir(parents=True, exist_ok=True)
 RANDOM_STATES = (42,)  # repeated spatial holdout 使用的随机种子。
 TARGET_LEVEL: Literal["species", "genus"] = "species"  # 目标分类级别
 
-# For data_clean2
+# 数据清洗
 YEAR = (2024,)  # 年份筛选，None 表示不限制
 BOUNDING_BOX: dict[str, float | None] = {  # 经纬度边界框筛选，None 表示不限制该方向
     "lon_min": -10.000,
-    "lon_max": 50.000,
+    "lon_max": 40.000,
     "lat_min": 35.0000,
     "lat_max": 70.000,
 }
 MAX_COORDINATE_UNCERTAINTY_IN_METERS = 10  # 最大坐标不确定度（米）
 MINIMUM_RECORDS = 5  # 保留记录数大于等于该值的 taxon
+STRICT_LIFEFORM_FILTER = False  # 是否用物种lifeform与地类对照，注意这可能导致50%以上的样本被丢掉
+
+# 数据清洗2
 NEGATIVE_SAMPLE_RATIO = None  # 不进行负样本下采样
 EXCLUDE_TARGET_GENUS = False  # 是否保留目标物种同属的全部背景记录
 
-# For data_loader
+# 数据加载
 Y_NAME = "label"  # 标签列名
 SPATIAL_GRID_SIZE = 10_000  # 空间划分投影网格边长（单位：米）
 SPATIAL_CRS = 3035  # 空间划分投影坐标系
-SPATIAL_BUFFER_DISTANCE = 500  # 验证/测试 split 缓冲距离（单位：米）
+SPATIAL_BUFFER_DISTANCE = 100  # 验证/测试 split 缓冲距离（单位：米）
 VALIDATION_SIZE = 0.25  # 初始训练侧划为验证集的比例
 TRAIN_FOLD_COUNT = 10  # AutoGluon 空间分组 bagging fold 数量
 TRAIN_GROUP_COL = "_spatial_fold"  # 训练集空间 fold 分组列
@@ -107,20 +110,33 @@ def write_metrics_summary(
 
 
 def iter_target_groups() -> tuple[tuple[str, tuple[str, ...]], ...]:
-    """Return target species or genus grouped by lifeform."""
+    """Return tree and rangeland target groups from lifeform configuration."""
 
-    target_groups = []
-    for lifeform, target_taxa in load_target_taxon(TARGET_LEVEL).items():
+    target_taxa_by_lifeform = load_target_taxon(TARGET_LEVEL)
+    target_groups = (
+        ("tree", target_taxa_by_lifeform.get("tree", ())),
+        (
+            "rangeland",
+            tuple(
+                dict.fromkeys(
+                    target_taxa_by_lifeform.get("shrub", ())
+                    + target_taxa_by_lifeform.get("herb", ())
+                )
+            ),
+        ),
+    )
+    non_empty_groups = []
+    for lifeform, target_taxa in target_groups:
         if not target_taxa:
             logger.info(f"Skipping empty target group: lifeform={lifeform}")
             continue
-        target_groups.append((lifeform, target_taxa))
+        non_empty_groups.append((lifeform, target_taxa))
 
-    return tuple(target_groups)
+    return tuple(non_empty_groups)
 
 
 def pipeline() -> None:
-    # 按Tree shrub herb迭代
+    # 按 tree 和 rangeland（shrub + herb）迭代。
     for lifeform, target_taxa in iter_target_groups():
         lifeform_results_dir = (
             ROOT_DIR if lifeform is None else ROOT_DIR / str(lifeform)
@@ -134,6 +150,7 @@ def pipeline() -> None:
             lifeform=lifeform,
             max_coordinate_uncertainty_in_meters=(MAX_COORDINATE_UNCERTAINTY_IN_METERS),
             minimum_records=MINIMUM_RECORDS,
+            strict_lifeform_filter=STRICT_LIFEFORM_FILTER,
         )
         if cleaned_dataset.empty:
             logger.warning(

@@ -326,10 +326,7 @@ def test_sparse_public_signature_matches_scaffold_spec() -> None:
     ]
     assert signature.parameters["target_taxon"].default is inspect.Parameter.empty
     assert signature.parameters["negative_sample_ratio"].default is None
-    assert (
-        signature.parameters["negative_sample_ratio"].annotation
-        == "dict[str, int] | None"
-    )
+    assert signature.parameters["negative_sample_ratio"].annotation == "int | None"
     assert (
         signature.parameters["negative_stratified_col"].default
         == data_clean2.SPECIES_COLUMN
@@ -355,7 +352,7 @@ def test_sparse_public_signature_matches_scaffold_spec() -> None:
         ({"negative_sample_ratio": -0.1}, "negative_sample_ratio"),
         ({"negative_sample_ratio": True}, "negative_sample_ratio"),
         ({"negative_sample_ratio": 0}, "negative_sample_ratio"),
-        ({"negative_sample_ratio": 2}, "negative_sample_ratio"),
+        ({"negative_sample_ratio": -2}, "negative_sample_ratio"),
         ({"negative_sample_ratio": 0.5}, "negative_sample_ratio"),
         ({"negative_sample_ratio": [1, 1, 1]}, "negative_sample_ratio"),
         ({"negative_sample_ratio": {"tree": 1, "shrub": 1}}, "negative_sample_ratio"),
@@ -398,7 +395,10 @@ def test_sparse_validates_negative_sample_ratio_before_clean() -> None:
     cleaner = data_clean2.Cleaner(target_level="species")
 
     with pytest.raises(ValueError, match="negative_sample_ratio"):
-        cleaner.sparse(target_taxon="Target species", negative_sample_ratio=2)
+        cleaner.sparse(
+            target_taxon="Target species",
+            negative_sample_ratio={"tree": 1, "shrub": 1, "herb": 1},
+        )
 
 
 @pytest.mark.parametrize(
@@ -413,7 +413,7 @@ def test_sparse_accepts_target_taxon_forms_and_public_options(
 
     sparse = cleaner.sparse(
         target_taxon=target_taxon,
-        negative_sample_ratio={"tree": 1, "shrub": 1, "herb": 1},
+        negative_sample_ratio=1,
         exclude_target_genus=True,
         random_state=42,
     )
@@ -538,7 +538,7 @@ def test_sparse_target_taxon_can_equal_background_label(
     with caplog.at_level("WARNING", logger=data_clean2.__name__):
         sparse = cleaner.sparse(
             target_taxon="background",
-            negative_sample_ratio={"tree": 1, "shrub": 1, "herb": 1},
+            negative_sample_ratio=1,
         )
 
     assert cleaned.index.tolist() == ["background-label-target", "other-background"]
@@ -684,7 +684,7 @@ def test_sparse_downsamples_by_lifeform_with_lightweight_view_and_full_rows(
 
     sparse = cleaner.sparse(
         target_taxon="Target species",
-        negative_sample_ratio={"tree": 2, "shrub": 3, "herb": 5},
+        negative_sample_ratio=2,
         negative_stratified_col="species",
         random_state=99,
     )
@@ -697,7 +697,7 @@ def test_sparse_downsamples_by_lifeform_with_lightweight_view_and_full_rows(
         "shrub",
         "herb",
     ]
-    assert [call["target_num"] for call in sampler_calls] == [4, 3, 5]
+    assert [call["target_num"] for call in sampler_calls] == [4, 2, 2]
     assert [call["random_state"] for call in sampler_calls] == [99, 99, 99]
     assert [call["stratified_col"] for call in sampler_calls] == [
         data_clean2.SPECIES_COLUMN,
@@ -787,7 +787,7 @@ def test_sparse_warns_for_zero_positive_lifeform_with_background_candidates(
     with caplog.at_level("WARNING", logger=data_clean2.__name__):
         sparse = cleaner.sparse(
             target_taxon="Target species",
-            negative_sample_ratio={"tree": 1, "shrub": 1, "herb": 1},
+            negative_sample_ratio=1,
         )
 
     assert sparse.index.tolist() == ["negative-tree", "target-tree"]
@@ -834,7 +834,7 @@ def test_sparse_does_not_warn_for_zero_positive_lifeform_without_candidates(
     with caplog.at_level("WARNING", logger=data_clean2.__name__):
         sparse = cleaner.sparse(
             target_taxon="Target species",
-            negative_sample_ratio={"tree": 1, "shrub": 1, "herb": 1},
+            negative_sample_ratio=1,
         )
 
     assert sparse.index.tolist() == ["negative-tree", "target-tree"]
@@ -925,7 +925,7 @@ def test_sparse_preserves_same_genus_background_without_reducing_lifeform_quota(
 
     sparse = cleaner.sparse(
         target_taxon="Target species",
-        negative_sample_ratio={"tree": 1, "shrub": 1, "herb": 1},
+        negative_sample_ratio=1,
         exclude_target_genus=True,
         random_state=99,
     )
@@ -1404,6 +1404,20 @@ def test_clean_lifeform_parameter_prefilters_step4(
         paths,
         step4_rows=[
             step4_row(
+                "shrub-a",
+                species="Kept shrub",
+                family="Rosaceae",
+                genus="Rosa",
+                lifeform="shrub",
+            ),
+            step4_row(
+                "shrub-b",
+                species="Kept shrub",
+                family="Rosaceae",
+                genus="Rosa",
+                lifeform="shrub",
+            ),
+            step4_row(
                 "herb-a",
                 species="Kept herb",
                 family="Poaceae",
@@ -1433,12 +1447,16 @@ def test_clean_lifeform_parameter_prefilters_step4(
             ),
         ],
         step9_rows=[
+            step9_row("shrub-a"),
+            step9_row("shrub-b"),
             step9_row("herb-a"),
             step9_row("herb-b"),
             step9_row("tree-a"),
             step9_row("tree-b"),
         ],
         step12_rows=[
+            step12_row("shrub-a", lulc=11, feature_value=0.5),
+            step12_row("shrub-b", lulc=11, feature_value=0.75),
             step12_row("herb-a", lulc=11, feature_value=1.0),
             step12_row("herb-b", lulc=11, feature_value=2.0),
             step12_row("tree-a", lulc=2, feature_value=3.0),
@@ -1455,3 +1473,51 @@ def test_clean_lifeform_parameter_prefilters_step4(
     assert cleaned.index.tolist() == ["herb-a", "herb-b"]
     assert cleaned[data_clean2.LIFEFORM_COLUMN].tolist() == ["herb", "herb"]
     assert cleaned[data_clean2.FEATURE_COLUMNS[0]].tolist() == [1.0, 2.0]
+
+
+def test_clean_rangeland_lifeform_prefilters_shrub_and_herb_records(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    paths = patch_input_dirs(monkeypatch, tmp_path)
+    write_complete_sources(
+        paths,
+        step4_rows=[
+            step4_row("shrub-a", species="Kept shrub", lifeform="shrub"),
+            step4_row("shrub-b", species="Kept shrub", lifeform="shrub"),
+            step4_row("herb-a", species="Kept herb", lifeform="herb"),
+            step4_row("herb-b", species="Kept herb", lifeform="herb"),
+            step4_row("tree-a", species="Kept tree", lifeform="tree"),
+            step4_row("tree-b", species="Kept tree", lifeform="tree"),
+        ],
+        step9_rows=[
+            step9_row("shrub-a"),
+            step9_row("shrub-b"),
+            step9_row("herb-a"),
+            step9_row("herb-b"),
+            step9_row("tree-a"),
+            step9_row("tree-b"),
+        ],
+        step12_rows=[
+            step12_row("shrub-a", lulc=11),
+            step12_row("shrub-b", lulc=11),
+            step12_row("herb-a", lulc=11),
+            step12_row("herb-b", lulc=11),
+            step12_row("tree-a", lulc=2),
+            step12_row("tree-b", lulc=2),
+        ],
+    )
+
+    cleaned = data_clean2.Cleaner(target_level="species").clean(
+        year=(2024,),
+        lifeform="rangeland",
+        minimum_records=2,
+    )
+
+    assert cleaned.index.tolist() == ["herb-a", "herb-b", "shrub-a", "shrub-b"]
+    assert cleaned[data_clean2.LIFEFORM_COLUMN].tolist() == [
+        "herb",
+        "herb",
+        "shrub",
+        "shrub",
+    ]

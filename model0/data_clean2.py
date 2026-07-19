@@ -32,7 +32,7 @@ if not logging.getLogger().handlers:
 TargetLevel = Literal["species", "genus", "family"]
 StratifiedColumn = Literal["family", "genus", "species"]
 Lifeform = Literal["tree", "shrub", "herb"]
-NegativeSampleRatio = dict[Lifeform, int]
+NegativeSampleRatio = int
 
 STEP4_DIR = Path("sync/step4_clean")
 STEP9_DIR = Path("sync/step9_tag_ecoregion")
@@ -99,6 +99,7 @@ ALLOWED_STRATIFIED_COLUMNS: tuple[StratifiedColumn, ...] = (
     SPECIES_COLUMN,
 )
 SAMPLE_LIFEFORMS: tuple[Lifeform, ...] = ("tree", "shrub", "herb")
+RANGELAND_LIFEFORMS: tuple[Lifeform, ...] = ("shrub", "herb")
 PARQUET_FILE_PATTERN = "global_*.parquet"
 
 
@@ -274,25 +275,16 @@ def _validate_target_taxon(
 
 
 def _validate_negative_sample_ratio(
-    value: dict[str, int] | None,
+    value: int | None,
 ) -> NegativeSampleRatio | None:
     if value is None:
         return None
 
-    if not isinstance(value, dict):
-        msg = "negative_sample_ratio must be None or a dict with tree, shrub, and herb ratios"
+    if isinstance(value, bool) or not isinstance(value, int) or value <= 0:
+        msg = "negative_sample_ratio must be a positive integer or None"
         raise ValueError(msg)
 
-    if set(value) != set(SAMPLE_LIFEFORMS):
-        msg = "negative_sample_ratio must contain exactly tree, shrub, and herb keys"
-        raise ValueError(msg)
-
-    for ratio in value.values():
-        if isinstance(ratio, bool) or not isinstance(ratio, int) or ratio <= 0:
-            msg = "negative_sample_ratio values must be positive integers"
-            raise ValueError(msg)
-
-    return {lifeform: value[lifeform] for lifeform in SAMPLE_LIFEFORMS}
+    return value
 
 
 def _validate_stratified_column(value: str) -> StratifiedColumn:
@@ -364,7 +356,10 @@ def _dataset_filter(
             filters.append(ds.field(LONGITUDE_COLUMN) <= bbox["lon_max"])
 
     if lifeform is not None:
-        filters.append(ds.field(LIFEFORM_COLUMN) == lifeform)
+        if lifeform == "rangeland":
+            filters.append(ds.field(LIFEFORM_COLUMN).isin(RANGELAND_LIFEFORMS))
+        else:
+            filters.append(ds.field(LIFEFORM_COLUMN) == lifeform)
 
     return _combine_expressions(filters)
 
@@ -524,7 +519,7 @@ def _sparse_by_stratified_target(
                 dataset=lifeform_candidates,
                 random_state=random_state,
             ).stratified_subsample(
-                target_num=positive_count * negative_sample_ratio[lifeform],
+                target_num=positive_count * negative_sample_ratio,
                 stratified_col=negative_stratified_col,
             )
         )
@@ -557,7 +552,10 @@ class Cleaner:
         minimum_records: int = 3,
         strict_lifeform_filter: bool = False,
     ) -> pd.DataFrame:
-        """Validate global cleaning parameters and return the cleaned dataset."""
+        """Validate global cleaning parameters and return the cleaned dataset.
+
+        ``lifeform="rangeland"`` selects both shrub and herb records.
+        """
 
         config = _build_clean_config(
             year=year,
@@ -692,7 +690,7 @@ class Cleaner:
         self,
         *,
         target_taxon: str | list[str] | tuple[str, ...],
-        negative_sample_ratio: dict[str, int] | None = None,
+        negative_sample_ratio: int | None = None,
         negative_stratified_col: StratifiedColumn = SPECIES_COLUMN,
         exclude_target_genus: bool = False,
         random_state: int = 0,
@@ -756,11 +754,22 @@ class Cleaner:
 if __name__ == "__main__":
     from taxon_config import load_target_taxon
 
-    target_taxa_by_lifeform = load_target_taxon("species")
-    for lifeform in ("tree", "herb"):
-        target_taxa = target_taxa_by_lifeform[lifeform]
-        cleaner = Cleaner(target_level="species")
-        cleaner.clean(
+    target_taxa_by_lifeform = load_target_taxon("genus")
+    target_groups = (
+        ("tree", target_taxa_by_lifeform.get("tree", ())),
+        (
+            "rangeland",
+            tuple(
+                dict.fromkeys(
+                    target_taxa_by_lifeform.get("shrub", ())
+                    + target_taxa_by_lifeform.get("herb", ())
+                )
+            ),
+        ),
+    )
+    for lifeform, target_taxa_group in target_groups:
+        cleaner = Cleaner(target_level="genus")
+        cleaned_dataset = cleaner.clean(
             year=(2024,),
             bounding_box={
                 "lon_min": -10.000,
@@ -770,17 +779,17 @@ if __name__ == "__main__":
             },
             lifeform=lifeform,
             max_coordinate_uncertainty_in_meters=10,
-            strict_lifeform_filter=False
+            strict_lifeform_filter=True,
         )
-        sparse_dataset = cleaner.sparse(
-            target_taxon=target_taxa,
-            # negative_sample_ratio={"tree": 3, "shrub": 3, "herb": 3},
-            negative_sample_ratio=None,
-            exclude_target_genus=True,
-        )
-        target_record_count = sparse_dataset[SPECIES_COLUMN].isin(target_taxa).sum()
-        non_target_record_count = len(sparse_dataset) - target_record_count
-        print(
-            f"{lifeform}: target records={target_record_count}, "
-            f"non-target records={non_target_record_count}"
-        )
+
+        for target_taxa in target_taxa_group:
+            target_record_count = (cleaned_dataset[GENUS_COLUMN] == target_taxa).sum()
+            background_record_count = len(cleaned_dataset) - target_record_count
+
+            if target_record_count == 0:
+                print(f"No records for {target_taxa}")
+                continue
+            else:
+                print(
+                    f"{lifeform}: {target_taxa} | {target_record_count}:{background_record_count} | 1:{background_record_count / target_record_count:.2f}"
+                )

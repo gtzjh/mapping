@@ -8,40 +8,41 @@
 target_genus:
   tree:
     - Acer
-    # - Aesculus
+    - Aesculus
     - Alnus       # 含致敏种
     - Betula      # 含致敏种
-    # - Carpinus
+    - Carpinus
     - Pinus
     - Quercus     # 含致敏种
-    # - Taxus
+    - Taxus
     - Tilia
     - Castanea    # 含致敏种
-    # - Fagus     # 这个直接用原始数据做就很高精度，可以先放着
-    # - Fraxinus
-    # - Juglans
-    # - Picea
-    # - Populus
-    # - Ulmus
-    # - Platanus  # 含致敏种
-    # - Larix     # 花粉量太小
-    # - Abies     # 花粉量太小
-  shrub:
-    # - Sambucus
-    # - Corylus   # 含致敏种
-    # - Erica
-    # - Salix
-  herb:
-    - Artemisia      # 含致敏种
-    # - Urtica
-    # - Plantago     # 含致敏种
-    # - Chenopodium  # 含致敏种
-    # - Rumex
-    - Ambrosia       # 含致敏种
-    # - Galium
-    # - Humulus
-    # - Impatiens    # 花粉量太小
-    # - Secale       # 含致敏种
+    - Fagus       # 这个直接用原始数据做就很高精度，可以先放着
+    - Fraxinus
+    - Juglans
+    - Picea
+    - Populus
+    - Ulmus
+    - Platanus  # 含致敏种
+    - Larix     # 花粉量太小
+    - Abies     # 花粉量太小
+  rangeland:
+    # shrub
+    - Sambucus
+    - Corylus   # 含致敏种
+    - Erica
+    - Salix
+    # herb
+    - Artemisia    # 含致敏种
+    - Urtica
+    - Plantago     # 含致敏种
+    - Chenopodium  # 含致敏种
+    - Rumex
+    - Ambrosia     # 含致敏种
+    - Galium
+    - Humulus
+    - Impatiens    # 花粉量太小
+    - Secale       # 含致敏种
 
 target_species:
   tree:
@@ -63,11 +64,12 @@ target_species:
     - Vachellia farnesiana
     - Coffea arabica
     - Syringa vulgaris
-  shrub:
+  rangeland:
+    # shrub
     - Artemisia gmelinii
     - Artemisia capillaris
     - Ligustrum vulgare
-  herb:
+    # herb
     - Parietaria judaica       # 效果好
     - Ambrosia artemisiifolia  # 效果好
     - Ambrosia trifida

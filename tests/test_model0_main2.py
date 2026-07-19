@@ -36,6 +36,7 @@ def _load_main2_module(
     grouped_taxa = (
         {
             "tree": ("Tree species one", "Tree species two"),
+            "shrub": ("Shrub species",),
             "herb": ("Herb species",),
         }
         if target_groups is None
@@ -135,7 +136,7 @@ def _load_main2_module(
     return main_module
 
 
-def test_pipeline_cleans_once_per_lifeform_and_checks_each_target(
+def test_pipeline_cleans_once_per_land_cover_group_and_checks_each_target(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
@@ -177,6 +178,7 @@ def test_pipeline_cleans_once_per_lifeform_and_checks_each_target(
                 "lifeform": "tree",
                 "max_coordinate_uncertainty_in_meters": 10,
                 "minimum_records": 5,
+                "strict_lifeform_filter": False,
             },
         ),
         (
@@ -184,9 +186,10 @@ def test_pipeline_cleans_once_per_lifeform_and_checks_each_target(
             {
                 "year": main_module.YEAR,
                 "bounding_box": main_module.BOUNDING_BOX,
-                "lifeform": "herb",
+                "lifeform": "rangeland",
                 "max_coordinate_uncertainty_in_meters": 10,
                 "minimum_records": 5,
+                "strict_lifeform_filter": False,
             },
         ),
     ]
@@ -210,6 +213,14 @@ def test_pipeline_cleans_once_per_lifeform_and_checks_each_target(
         (
             1,
             {
+                "target_taxon": "Shrub species",
+                "negative_sample_ratio": None,
+                "exclude_target_genus": False,
+            },
+        ),
+        (
+            1,
+            {
                 "target_taxon": "Herb species",
                 "negative_sample_ratio": None,
                 "exclude_target_genus": False,
@@ -221,12 +232,14 @@ def test_pipeline_cleans_once_per_lifeform_and_checks_each_target(
         "Tree species one",
         "Tree species two",
         "Tree species two",
+        "Shrub species",
+        "Shrub species",
         "Herb species",
         "Herb species",
     ]
-    assert [call["random_state"] for call in load_calls] == [1, 2, 1, 2, 1, 2]
+    assert [call["random_state"] for call in load_calls] == [1, 2, 1, 2, 1, 2, 1, 2]
     assert all(call["dataset"] is sampled_frame for call in load_calls)
-    assert len(run_calls) == 6
+    assert len(run_calls) == 8
 
 
 def _run_pipeline_with_log_capture(main_module: types.ModuleType) -> str:
