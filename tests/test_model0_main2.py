@@ -36,8 +36,7 @@ def _load_main2_module(
     grouped_taxa = (
         {
             "tree": ("Tree species one", "Tree species two"),
-            "shrub": ("Shrub species",),
-            "herb": ("Herb species",),
+            "shrub_herb": ("Shrub species", "Herb species"),
         }
         if target_groups is None
         else target_groups

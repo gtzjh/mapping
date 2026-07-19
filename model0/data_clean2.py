@@ -7,7 +7,6 @@ Step4/Step9/Step12 id join used by the current cleaning implementation.
 
 from __future__ import annotations
 
-from dataclasses import dataclass
 import logging
 import math
 from numbers import Real
@@ -32,6 +31,7 @@ if not logging.getLogger().handlers:
 TargetLevel = Literal["species", "genus", "family"]
 StratifiedColumn = Literal["family", "genus", "species"]
 Lifeform = Literal["tree", "shrub", "herb"]
+LifeformFilter = str | list[Lifeform] | tuple[Lifeform, ...] | None
 NegativeSampleRatio = int
 
 STEP4_DIR = Path("sync/step4_clean")
@@ -99,7 +99,6 @@ ALLOWED_STRATIFIED_COLUMNS: tuple[StratifiedColumn, ...] = (
     SPECIES_COLUMN,
 )
 SAMPLE_LIFEFORMS: tuple[Lifeform, ...] = ("tree", "shrub", "herb")
-RANGELAND_LIFEFORMS: tuple[Lifeform, ...] = ("shrub", "herb")
 PARQUET_FILE_PATTERN = "global_*.parquet"
 
 
@@ -107,16 +106,14 @@ BoundingBox = dict[str, float | None]
 NormalizedBoundingBox = tuple[tuple[str, float], ...]
 
 
-@dataclass(frozen=True)
-class CleanConfig:
-    """Immutable normalized configuration for one ``Cleaner.clean`` run."""
-
-    year: tuple[int, ...] | None
-    bounding_box: NormalizedBoundingBox | None
-    lifeform: str | None
-    max_coordinate_uncertainty_in_meters: float
-    minimum_records: int
-    strict_lifeform_filter: bool
+NormalizedCleanConfig = tuple[
+    tuple[int, ...] | None,
+    NormalizedBoundingBox | None,
+    str | tuple[Lifeform, ...] | None,
+    float,
+    int,
+    bool,
+]
 
 
 def empty_output_frame() -> pd.DataFrame:
@@ -136,61 +133,62 @@ def _normalize_target_level(target_level: str) -> TargetLevel:
     return target_level  # type: ignore[return-value]
 
 
-def _validate_minimum_records(minimum_records: int) -> int:
-    if isinstance(minimum_records, bool) or not isinstance(minimum_records, int):
-        msg = "minimum_records must be an integer >= 1"
-        raise ValueError(msg)
-    if minimum_records < 1:
-        msg = "minimum_records must be >= 1"
-        raise ValueError(msg)
-    return minimum_records
+def _normalize_lifeform(lifeform: LifeformFilter) -> str | tuple[Lifeform, ...] | None:
+    """Validate and deduplicate the requested lifeform filter."""
 
-
-def _validate_strict_lifeform_filter(value: bool) -> bool:
-    if not isinstance(value, bool):
-        msg = "strict_lifeform_filter must be a boolean"
-        raise ValueError(msg)
-    return value
-
-
-def _normalize_year(year: list[int] | tuple[int, ...] | None) -> tuple[int, ...] | None:
-    if year is None:
+    if lifeform is None:
         return None
-    if not isinstance(year, (list, tuple)):
+    if isinstance(lifeform, str):
+        if lifeform not in SAMPLE_LIFEFORMS:
+            msg = "lifeform must be one of: tree, shrub, herb"
+            raise ValueError(msg)
+        return lifeform
+    if not isinstance(lifeform, (list, tuple)):
+        msg = "lifeform must be a string or a list/tuple of lifeforms"
+        raise ValueError(msg)
+
+    normalized: list[Lifeform] = []
+    for value in lifeform:
+        if value not in SAMPLE_LIFEFORMS or not isinstance(value, str):
+            msg = "lifeform entries must be one of: tree, shrub, herb"
+            raise ValueError(msg)
+        if value not in normalized:
+            normalized.append(value)
+    return tuple(normalized) or None
+
+
+def _normalize_clean_config(
+    *,
+    year: list[int] | tuple[int, ...] | None,
+    bounding_box: BoundingBox | None,
+    lifeform: LifeformFilter,
+    minimum_records: int,
+    max_coordinate_uncertainty_in_meters: float,
+    strict_lifeform_filter: bool,
+) -> NormalizedCleanConfig:
+    """Validate and normalize parameters used to identify a clean run."""
+
+    if year is not None and not isinstance(year, (list, tuple)):
         msg = "year must be None or a list/tuple of integers"
         raise ValueError(msg)
-    if any(isinstance(value, bool) or not isinstance(value, int) for value in year):
+    if year is not None and any(
+        isinstance(value, bool) or not isinstance(value, int) for value in year
+    ):
         msg = "year values must be integers"
         raise ValueError(msg)
-    return tuple(year)
+    normalized_year = None if year is None else tuple(year)
+    normalized_lifeform = _normalize_lifeform(lifeform)
 
-
-def _validate_coordinate_uncertainty(value: float) -> float:
-    if isinstance(value, bool) or not isinstance(value, Real):
-        msg = "max_coordinate_uncertainty_in_meters must be finite numeric >= 0"
-        raise ValueError(msg)
-    numeric_value = float(value)
-    if not math.isfinite(numeric_value) or numeric_value < 0:
-        msg = "max_coordinate_uncertainty_in_meters must be finite numeric >= 0"
-        raise ValueError(msg)
-    return numeric_value
-
-
-def _normalize_bounding_box(
-    bounding_box: BoundingBox | None,
-) -> NormalizedBoundingBox | None:
-    if bounding_box is None:
-        return None
-
+    bounds = {} if bounding_box is None else bounding_box
     allowed_keys = {"lat_min", "lat_max", "lon_min", "lon_max"}
-    unsupported_keys = set(bounding_box) - allowed_keys
+    unsupported_keys = set(bounds) - allowed_keys
     if unsupported_keys:
         keys = ", ".join(sorted(unsupported_keys))
         msg = f"bounding_box contains unsupported keys: {keys}"
         raise ValueError(msg)
 
-    normalized: dict[str, float] = {}
-    for key, value in bounding_box.items():
+    normalized_bounds: dict[str, float] = {}
+    for key, value in bounds.items():
         if value is None:
             continue
         if isinstance(value, bool) or not isinstance(value, Real):
@@ -204,45 +202,48 @@ def _normalize_bounding_box(
         if key.startswith("lon") and not -180 <= numeric_value <= 180:
             msg = "bounding_box longitude values must be between -180 and 180"
             raise ValueError(msg)
+        normalized_bounds[key] = numeric_value
 
-        normalized[key] = numeric_value
+    for prefix, label in (("lat", "latitude"), ("lon", "longitude")):
+        lower_key = f"{prefix}_min"
+        upper_key = f"{prefix}_max"
+        if normalized_bounds.get(lower_key, -math.inf) > normalized_bounds.get(
+            upper_key, math.inf
+        ):
+            msg = f"bounding_box {label} min must be <= max"
+            raise ValueError(msg)
 
-    if (
-        "lat_min" in normalized
-        and "lat_max" in normalized
-        and normalized["lat_min"] > normalized["lat_max"]
+    normalized_bounding_box = (
+        None if bounding_box is None else tuple(sorted(normalized_bounds.items()))
+    )
+
+    if isinstance(max_coordinate_uncertainty_in_meters, bool) or not isinstance(
+        max_coordinate_uncertainty_in_meters, Real
     ):
-        msg = "bounding_box latitude min must be <= max"
+        msg = "max_coordinate_uncertainty_in_meters must be finite numeric >= 0"
         raise ValueError(msg)
-    if (
-        "lon_min" in normalized
-        and "lon_max" in normalized
-        and normalized["lon_min"] > normalized["lon_max"]
-    ):
-        msg = "bounding_box longitude min must be <= max"
+    normalized_uncertainty = float(max_coordinate_uncertainty_in_meters)
+    if not math.isfinite(normalized_uncertainty) or normalized_uncertainty < 0:
+        msg = "max_coordinate_uncertainty_in_meters must be finite numeric >= 0"
         raise ValueError(msg)
 
-    return tuple(sorted(normalized.items()))
+    if isinstance(minimum_records, bool) or not isinstance(minimum_records, int):
+        msg = "minimum_records must be an integer >= 1"
+        raise ValueError(msg)
+    if minimum_records < 1:
+        msg = "minimum_records must be >= 1"
+        raise ValueError(msg)
+    if not isinstance(strict_lifeform_filter, bool):
+        msg = "strict_lifeform_filter must be a boolean"
+        raise ValueError(msg)
 
-
-def _build_clean_config(
-    *,
-    year: list[int] | tuple[int, ...] | None,
-    bounding_box: BoundingBox | None,
-    lifeform: str | None,
-    minimum_records: int,
-    max_coordinate_uncertainty_in_meters: float,
-    strict_lifeform_filter: bool,
-) -> CleanConfig:
-    return CleanConfig(
-        year=_normalize_year(year),
-        bounding_box=_normalize_bounding_box(bounding_box),
-        lifeform=lifeform,
-        minimum_records=_validate_minimum_records(minimum_records),
-        max_coordinate_uncertainty_in_meters=_validate_coordinate_uncertainty(
-            max_coordinate_uncertainty_in_meters
-        ),
-        strict_lifeform_filter=_validate_strict_lifeform_filter(strict_lifeform_filter),
+    return (
+        normalized_year,
+        normalized_bounding_box,
+        normalized_lifeform,
+        normalized_uncertainty,
+        minimum_records,
+        strict_lifeform_filter,
     )
 
 
@@ -338,7 +339,7 @@ def _dataset_filter(
     year: tuple[int, ...] | None,
     bounding_box: NormalizedBoundingBox | None,
     include_year: bool,
-    lifeform: str | None = None,
+    lifeform: str | tuple[Lifeform, ...] | None = None,
 ) -> ds.Expression | None:
     filters: list[ds.Expression] = []
     if include_year and year is not None:
@@ -356,8 +357,8 @@ def _dataset_filter(
             filters.append(ds.field(LONGITUDE_COLUMN) <= bbox["lon_max"])
 
     if lifeform is not None:
-        if lifeform == "rangeland":
-            filters.append(ds.field(LIFEFORM_COLUMN).isin(RANGELAND_LIFEFORMS))
+        if isinstance(lifeform, tuple):
+            filters.append(ds.field(LIFEFORM_COLUMN).isin(list(lifeform)))
         else:
             filters.append(ds.field(LIFEFORM_COLUMN) == lifeform)
 
@@ -539,7 +540,7 @@ class Cleaner:
 
     def __init__(self, *, target_level: TargetLevel) -> None:
         self.target_level = _normalize_target_level(target_level)
-        self._clean_config: CleanConfig | None = None
+        self._clean_config: NormalizedCleanConfig | None = None
         self._cleaned_dataset: pd.DataFrame | None = None
 
     def clean(
@@ -547,17 +548,17 @@ class Cleaner:
         *,
         year: list[int] | tuple[int, ...] | None = None,
         bounding_box: BoundingBox | None = None,
-        lifeform: str | None = None,
+        lifeform: LifeformFilter = None,
         max_coordinate_uncertainty_in_meters: float = 10,
         minimum_records: int = 3,
         strict_lifeform_filter: bool = False,
     ) -> pd.DataFrame:
         """Validate global cleaning parameters and return the cleaned dataset.
 
-        ``lifeform="rangeland"`` selects both shrub and herb records.
+        ``lifeform=("shrub", "herb")`` selects both shrub and herb records.
         """
 
-        config = _build_clean_config(
+        config = _normalize_clean_config(
             year=year,
             bounding_box=bounding_box,
             lifeform=lifeform,
@@ -565,6 +566,14 @@ class Cleaner:
             max_coordinate_uncertainty_in_meters=max_coordinate_uncertainty_in_meters,
             strict_lifeform_filter=strict_lifeform_filter,
         )
+        (
+            year,
+            bounding_box,
+            lifeform,
+            max_coordinate_uncertainty_in_meters,
+            minimum_records,
+            strict_lifeform_filter,
+        ) = config
 
         if self._clean_config == config and self._cleaned_dataset is not None:
             return self._cleaned_dataset.copy()
@@ -573,12 +582,12 @@ class Cleaner:
             raise RuntimeError(msg)
 
         self._clean_config = config
-        step4_files = _select_year_files(STEP4_DIR, config.year)
-        step9_files = _select_year_files(STEP9_DIR, config.year)
-        step12_files = _select_year_files(STEP12_DIR, config.year)
-        step4_missing_years = _missing_requested_years(step4_files, config.year)
-        step9_missing_years = _missing_requested_years(step9_files, config.year)
-        step12_missing_years = _missing_requested_years(step12_files, config.year)
+        step4_files = _select_year_files(STEP4_DIR, year)
+        step9_files = _select_year_files(STEP9_DIR, year)
+        step12_files = _select_year_files(STEP12_DIR, year)
+        step4_missing_years = _missing_requested_years(step4_files, year)
+        step9_missing_years = _missing_requested_years(step9_files, year)
+        step12_missing_years = _missing_requested_years(step12_files, year)
         if (
             not step4_files
             or not step9_files
@@ -604,10 +613,10 @@ class Cleaner:
             step4_files,
             STEP4_COLUMNS,
             _dataset_filter(
-                year=config.year,
-                bounding_box=config.bounding_box,
+                year=year,
+                bounding_box=bounding_box,
                 include_year=True,
-                lifeform=config.lifeform,
+                lifeform=lifeform,
             ),
         )
         logger.info("Step4 candidate records after lazy filters: %s", len(step4))
@@ -615,9 +624,7 @@ class Cleaner:
             step4[COORDINATE_UNCERTAINTY_COLUMN],
             errors="coerce",
         )
-        uncertainty_mask = (
-            uncertainty_values <= config.max_coordinate_uncertainty_in_meters
-        )
+        uncertainty_mask = uncertainty_values <= max_coordinate_uncertainty_in_meters
         _log_drop(
             "coordinate uncertainty",
             int((~uncertainty_mask).sum()),
@@ -630,7 +637,7 @@ class Cleaner:
             STEP9_COLUMNS,
             _dataset_filter(
                 year=None,
-                bounding_box=config.bounding_box,
+                bounding_box=bounding_box,
                 include_year=False,
             ),
         )
@@ -641,8 +648,8 @@ class Cleaner:
             step12_files,
             STEP12_COLUMNS,
             _dataset_filter(
-                year=config.year,
-                bounding_box=config.bounding_box,
+                year=year,
+                bounding_box=bounding_box,
                 include_year=True,
             ),
         )
@@ -671,12 +678,12 @@ class Cleaner:
 
         joined = _filter_lulc_classes(
             joined,
-            strict_lifeform_filter=config.strict_lifeform_filter,
+            strict_lifeform_filter=strict_lifeform_filter,
         )
         joined = _filter_minimum_records(
             joined,
             target_level=self.target_level,
-            minimum_records=config.minimum_records,
+            minimum_records=minimum_records,
         )
         if joined.empty:
             logger.warning("No records remain after applying clean rules.")
@@ -754,11 +761,13 @@ class Cleaner:
 if __name__ == "__main__":
     from taxon_config import load_target_taxon
 
-    target_taxa_by_lifeform = load_target_taxon("genus")
+    TARGET_LEVEL = "species"
+
+    target_taxa_by_lifeform = load_target_taxon(TARGET_LEVEL)
     target_groups = (
         ("tree", target_taxa_by_lifeform.get("tree", ())),
         (
-            "rangeland",
+            ("shrub", "herb"),
             tuple(
                 dict.fromkeys(
                     target_taxa_by_lifeform.get("shrub", ())
@@ -768,7 +777,7 @@ if __name__ == "__main__":
         ),
     )
     for lifeform, target_taxa_group in target_groups:
-        cleaner = Cleaner(target_level="genus")
+        cleaner = Cleaner(target_level=TARGET_LEVEL)
         cleaned_dataset = cleaner.clean(
             year=(2024,),
             bounding_box={
@@ -782,6 +791,7 @@ if __name__ == "__main__":
             strict_lifeform_filter=True,
         )
 
+        '''
         for target_taxa in target_taxa_group:
             target_record_count = (cleaned_dataset[GENUS_COLUMN] == target_taxa).sum()
             background_record_count = len(cleaned_dataset) - target_record_count
@@ -793,3 +803,4 @@ if __name__ == "__main__":
                 print(
                     f"{lifeform}: {target_taxa} | {target_record_count}:{background_record_count} | 1:{background_record_count / target_record_count:.2f}"
                 )
+        '''

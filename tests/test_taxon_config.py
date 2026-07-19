@@ -72,19 +72,17 @@ def test_load_target_taxon_reads_grouped_genus_in_order(tmp_path: Path) -> None:
 def test_load_target_taxon_reads_default_grouped_species_config() -> None:
     result = taxon_config.load_target_taxon("species")
 
-    assert list(result) == ["tree", "shrub", "herb"]
+    assert list(result) == ["tree", "shrub_herb"]
     assert result["tree"][:2] == ("Juniperus oxycedrus", "Olea europaea")
-    assert result["shrub"] == ()
-    assert result["herb"][:1] == ("Parietaria judaica",)
+    assert result["shrub_herb"][:1] == ("Artemisia gmelinii",)
 
 
 def test_load_target_taxon_reads_default_grouped_genus_config() -> None:
     result = taxon_config.load_target_taxon("genus")
 
-    assert list(result) == ["tree", "shrub", "herb"]
+    assert list(result) == ["tree", "shrub_herb"]
     assert result["tree"][:2] == ("Acer", "Aesculus")
-    assert result["shrub"][:2] == ("Sambucus", "Corylus")
-    assert result["herb"][:2] == ("Artemisia", "Urtica")
+    assert result["shrub_herb"][:2] == ("Sambucus", "Corylus")
 
 
 @pytest.mark.parametrize("taxon_level", ["species", "genus"])

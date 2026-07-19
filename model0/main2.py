@@ -1,3 +1,15 @@
+"""运行 model0 的数据清洗、空间划分、训练与评估流程。
+
+核心流程：从 ``target_taxon.yaml`` 读取目标分类群，按 tree 和 shrub/herb
+两组清洗数据，再逐分类群、逐随机种子训练并汇总评估指标。
+参考实现：``data_clean2.py`` 中的直接运行 demo。
+输入：``sync/step4_clean/``、``sync/step9_join/``、``sync/step12_lulc/`` 中按年份
+命名的 parquet 文件，以及 ``model0/target_taxon.yaml``。
+输出：``results/<lifeform>/<taxon>/`` 下的模型、预测、图表和指标汇总，及日志文件。
+可调参数：下方大写常量用于配置清洗、空间划分、训练和阈值优化。
+注意：shrub 与 herb 共用一次清洗结果，目标分类群合并时保持顺序并去重。
+"""
+
 import logging
 import subprocess
 from collections.abc import Sequence
@@ -31,7 +43,8 @@ BOUNDING_BOX: dict[str, float | None] = {  # 经纬度边界框筛选，None 表
 }
 MAX_COORDINATE_UNCERTAINTY_IN_METERS = 10  # 最大坐标不确定度（米）
 MINIMUM_RECORDS = 5  # 保留记录数大于等于该值的 taxon
-STRICT_LIFEFORM_FILTER = False  # 是否用物种lifeform与地类对照，注意这可能导致50%以上的样本被丢掉
+# 是否用物种lifeform与地类对照，注意这可能导致50%以上的样本被丢掉
+STRICT_LIFEFORM_FILTER = False
 
 # 数据清洗2
 NEGATIVE_SAMPLE_RATIO = None  # 不进行负样本下采样
@@ -109,14 +122,12 @@ def write_metrics_summary(
     pd.DataFrame([summary_row]).to_csv(output_path, index=False)
 
 
-def iter_target_groups() -> tuple[tuple[str, tuple[str, ...]], ...]:
-    """Return tree and rangeland target groups from lifeform configuration."""
-
+def pipeline() -> None:
     target_taxa_by_lifeform = load_target_taxon(TARGET_LEVEL)
     target_groups = (
         ("tree", target_taxa_by_lifeform.get("tree", ())),
         (
-            "rangeland",
+            ("shrub", "herb"),
             tuple(
                 dict.fromkeys(
                     target_taxa_by_lifeform.get("shrub", ())
@@ -125,39 +136,26 @@ def iter_target_groups() -> tuple[tuple[str, tuple[str, ...]], ...]:
             ),
         ),
     )
-    non_empty_groups = []
+
     for lifeform, target_taxa in target_groups:
         if not target_taxa:
             logger.info(f"Skipping empty target group: lifeform={lifeform}")
             continue
-        non_empty_groups.append((lifeform, target_taxa))
 
-    return tuple(non_empty_groups)
-
-
-def pipeline() -> None:
-    # 按 tree 和 rangeland（shrub + herb）迭代。
-    for lifeform, target_taxa in iter_target_groups():
-        lifeform_results_dir = (
-            ROOT_DIR if lifeform is None else ROOT_DIR / str(lifeform)
+        lifeform_results_dir = ROOT_DIR / (
+            "_".join(lifeform) if isinstance(lifeform, tuple) else lifeform
         )
 
         # 数据清洗
         cleaner = Cleaner(target_level=TARGET_LEVEL)
-        cleaned_dataset = cleaner.clean(
+        cleaner.clean(
             year=YEAR,
             bounding_box=BOUNDING_BOX,
             lifeform=lifeform,
-            max_coordinate_uncertainty_in_meters=(MAX_COORDINATE_UNCERTAINTY_IN_METERS),
+            max_coordinate_uncertainty_in_meters=MAX_COORDINATE_UNCERTAINTY_IN_METERS,
             minimum_records=MINIMUM_RECORDS,
             strict_lifeform_filter=STRICT_LIFEFORM_FILTER,
         )
-        if cleaned_dataset.empty:
-            logger.warning(
-                f"Skipping empty cleaned dataset: target_level={TARGET_LEVEL}, "
-                f"lifeform={lifeform}"
-            )
-            continue
 
         # 逐物种迭代
         for i in target_taxa:
@@ -166,12 +164,6 @@ def pipeline() -> None:
                 negative_sample_ratio=NEGATIVE_SAMPLE_RATIO,
                 exclude_target_genus=EXCLUDE_TARGET_GENUS,
             )
-            if target_dataset.empty:
-                logger.warning(
-                    f"Skipping empty sparse dataset: lifeform={lifeform}, "
-                    f"target_taxon={i}"
-                )
-                continue
             logger.info(
                 "\n".join(
                     (

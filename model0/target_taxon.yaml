@@ -17,7 +17,7 @@ target_genus:
     - Taxus
     - Tilia
     - Castanea    # 含致敏种
-    - Fagus       # 这个直接用原始数据做就很高精度，可以先放着
+    - Fagus       # 这个直接用原始数据做就很高精度，可以先放着，推测可能是因为这个物种的占比本身比较高
     - Fraxinus
     - Juglans
     - Picea
@@ -26,13 +26,12 @@ target_genus:
     - Platanus  # 含致敏种
     - Larix     # 花粉量太小
     - Abies     # 花粉量太小
-  rangeland:
-    # shrub
+  shrub:
     - Sambucus
     - Corylus   # 含致敏种
     - Erica
     - Salix
-    # herb
+  herb:
     - Artemisia    # 含致敏种
     - Urtica
     - Plantago     # 含致敏种
@@ -64,12 +63,11 @@ target_species:
     - Vachellia farnesiana
     - Coffea arabica
     - Syringa vulgaris
-  rangeland:
-    # shrub
+  shrub:
     - Artemisia gmelinii
     - Artemisia capillaris
     - Ligustrum vulgare
-    # herb
+  herb:
     - Parietaria judaica       # 效果好
     - Ambrosia artemisiifolia  # 效果好
     - Ambrosia trifida

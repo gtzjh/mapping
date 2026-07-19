@@ -202,13 +202,14 @@ def test_clean_normalizes_public_config_and_caches_same_parameters() -> None:
         strict_lifeform_filter=True,
     )
 
-    assert cleaner._clean_config == data_clean2.CleanConfig(
-        year=(2024, 2023),
-        bounding_box=(("lat_min", -10.0), ("lon_max", 30.0)),
-        lifeform="tree",
-        max_coordinate_uncertainty_in_meters=5.0,
-        minimum_records=3,
-        strict_lifeform_filter=True,
+    assert not hasattr(data_clean2, "CleanConfig")
+    assert cleaner._clean_config == (
+        (2024, 2023),
+        (("lat_min", -10.0), ("lon_max", 30.0)),
+        "tree",
+        5.0,
+        3,
+        True,
     )
 
     first.loc["synthetic", data_clean2.YEAR_COLUMN] = 2024
@@ -274,6 +275,11 @@ def test_clean_retries_after_initial_read_failure(
         ({"minimum_records": True}, "minimum_records"),
         ({"minimum_records": 1.5}, "minimum_records"),
         ({"strict_lifeform_filter": 1}, "strict_lifeform_filter"),
+        ({"lifeform": "rangeland"}, "lifeform"),
+        ({"lifeform": " Tree "}, "lifeform"),
+        ({"lifeform": ["tree", "flower"]}, "lifeform"),
+        ({"lifeform": ("tree", 1)}, "lifeform"),
+        ({"lifeform": {"tree"}}, "lifeform"),
         (
             {"max_coordinate_uncertainty_in_meters": -1},
             "max_coordinate_uncertainty_in_meters",
@@ -1475,7 +1481,7 @@ def test_clean_lifeform_parameter_prefilters_step4(
     assert cleaned[data_clean2.FEATURE_COLUMNS[0]].tolist() == [1.0, 2.0]
 
 
-def test_clean_rangeland_lifeform_prefilters_shrub_and_herb_records(
+def test_clean_lifeform_sequence_prefilters_shrub_and_herb_records(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
@@ -1508,12 +1514,15 @@ def test_clean_rangeland_lifeform_prefilters_shrub_and_herb_records(
         ],
     )
 
-    cleaned = data_clean2.Cleaner(target_level="species").clean(
+    cleaner = data_clean2.Cleaner(target_level="species")
+    cleaned = cleaner.clean(
         year=(2024,),
-        lifeform="rangeland",
+        lifeform=("shrub", "herb", "shrub"),
         minimum_records=2,
     )
 
+    assert cleaner._clean_config is not None
+    assert cleaner._clean_config[2] == ("shrub", "herb")
     assert cleaned.index.tolist() == ["herb-a", "herb-b", "shrub-a", "shrub-b"]
     assert cleaned[data_clean2.LIFEFORM_COLUMN].tolist() == [
         "herb",
@@ -1521,3 +1530,32 @@ def test_clean_rangeland_lifeform_prefilters_shrub_and_herb_records(
         "shrub",
         "shrub",
     ]
+
+
+@pytest.mark.parametrize("lifeform", [["shrub", "herb", "shrub"], [], ()])
+def test_clean_lifeform_list_and_empty_sequences(
+    lifeform: list[str] | tuple[str, ...],
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    paths = patch_input_dirs(monkeypatch, tmp_path)
+    step4_rows = [
+        step4_row("shrub", species="Shrub", lifeform="shrub"),
+        step4_row("herb", species="Herb", lifeform="herb"),
+        step4_row("tree", species="Tree", lifeform="tree"),
+    ]
+    write_complete_sources(
+        paths,
+        step4_rows=step4_rows,
+        step9_rows=[step9_row(row[data_clean2.INDEX_COLUMN]) for row in step4_rows],
+        step12_rows=[step12_row(row[data_clean2.INDEX_COLUMN]) for row in step4_rows],
+    )
+
+    cleaned = data_clean2.Cleaner(target_level="species").clean(
+        year=(2024,),
+        lifeform=lifeform,
+        minimum_records=1,
+    )
+
+    expected = ["herb", "shrub"] if lifeform else ["herb", "shrub", "tree"]
+    assert cleaned[data_clean2.LIFEFORM_COLUMN].tolist() == expected
