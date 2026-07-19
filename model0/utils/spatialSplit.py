@@ -3,8 +3,8 @@
 from __future__ import annotations
 
 import json
+import logging
 import math
-import warnings
 from collections.abc import Sequence
 from numbers import Real
 from pathlib import Path
@@ -14,6 +14,9 @@ import duckdb
 import numpy as np
 import pandas as pd
 from sklearn.model_selection import GroupShuffleSplit
+
+
+logger = logging.getLogger(__name__)
 
 
 _LON_ORIGIN = -180.0
@@ -57,6 +60,11 @@ _LEGACY_RESERVED_COLUMNS = frozenset(
     }
 )
 _INTERNAL_RESERVED_COLUMNS = _ACTIVE_RESERVED_COLUMNS | _LEGACY_RESERVED_COLUMNS
+
+
+def _warn(message: str) -> None:
+    """Report a user-facing spatial split warning through the module logger."""
+    logger.warning(f"{message}")
 
 
 def _validate_positive_finite_real(value: object, parameter_name: str) -> float:
@@ -252,6 +260,10 @@ class SpatialSplitter:
             if buffer_distance is None
             else _validate_positive_finite_real(buffer_distance, "buffer_distance")
         )
+        logger.info(
+            f"Starting spatial split for {len(df)} rows with grid_size={self.grid_size}, "
+            f"test_size={test_size}, and crs={self.crs}."
+        )
         coordinate_values = _validate_dataframe_contract(
             df,
             lon_col=lon_col,
@@ -275,13 +287,16 @@ class SpatialSplitter:
             warn_singleton_groups=True,
         )
         data = _add_region_assignments_if_configured(data, self)
+        logger.info(
+            f"Prepared {len(data)} rows across {data[_GROUP_COL].nunique()} spatial grids."
+        )
         train_ids, test_ids = _split_by_group_pool(
             data,
             test_size=test_size,
             random_state=random_state,
             has_regions=self.region_path is not None,
         )
-        return _finalize_output(
+        train_df, test_df = _finalize_output(
             data,
             train_ids,
             test_ids,
@@ -290,6 +305,11 @@ class SpatialSplitter:
             label_col=label_col,
             buffer_distance=buffer_distance,
         )
+        logger.info(
+            f"Completed spatial split with {len(train_df)} train rows and "
+            f"{len(test_df)} test rows."
+        )
+        return train_df, test_df
 
     def assign_folds(
         self,
@@ -312,6 +332,10 @@ class SpatialSplitter:
         if isinstance(random_state, bool) or not isinstance(random_state, int):
             raise TypeError("random_state must be an integer.")
         drop_na_coords = _validate_boolean(drop_na_coords, "drop_na_coords")
+        logger.info(
+            f"Starting spatial fold assignment for {len(df)} rows with "
+            f"n_splits={n_splits} and grid_size={self.grid_size}."
+        )
         coordinate_values = _validate_dataframe_contract(
             df,
             lon_col=lon_col,
@@ -351,6 +375,10 @@ class SpatialSplitter:
         _warn_about_fold_class_coverage(grid_metadata, grid_folds, n_splits=n_splits)
         folds = _expand_fold_assignments(data, grid_folds)
         _validate_fold_assignment_contract(folds)
+        logger.info(
+            f"Completed spatial fold assignment for {len(folds)} rows across "
+            f"{len(grid_metadata)} spatial grids."
+        )
         return folds
 
 
@@ -373,11 +401,8 @@ def _prepare_input_dataframe(
     if label_col is not None:
         missing_label_mask = data[label_col].isna()
         if missing_label_count := int(missing_label_mask.sum()):
-            warnings.warn(
-                f"Dropped {missing_label_count} rows with missing labels in "
-                f"{label_col!r}.",
-                UserWarning,
-                stacklevel=2,
+            _warn(
+                f"Dropped {missing_label_count} rows with missing labels in {label_col!r}."
             )
             data = data.loc[~missing_label_mask].copy()
         if data.empty:
@@ -388,11 +413,7 @@ def _prepare_input_dataframe(
     # Drop rows with missing coordinates and emit an explicit warning count.
     missing_mask = data[[lon_col, lat_col]].isna().any(axis=1)
     if missing_count := int(missing_mask.sum()):
-        warnings.warn(
-            f"Dropped {missing_count} rows with missing lon/lat coordinates.",
-            UserWarning,
-            stacklevel=2,
-        )
+        _warn(f"Dropped {missing_count} rows with missing lon/lat coordinates.")
         data = data.loc[~missing_mask].copy()
 
     # Assign prevalidated numeric coordinates after rows have been filtered.
@@ -440,11 +461,7 @@ def _generate_grid(
     if warn_singleton_groups:
         group_sizes = result[_GROUP_COL].value_counts()
         if (group_sizes == 1).any() and (group_sizes > 1).any():
-            warnings.warn(
-                "One or more spatial groups contain a single sample.",
-                UserWarning,
-                stacklevel=2,
-            )
+            _warn("One or more spatial groups contain a single sample.")
     return result
 
 
@@ -749,13 +766,11 @@ def _assign_region_by_grid_area_duckdb(
     largest_area_ties = grid_region["n_area_ties"] > 1
     if largest_area_ties.any():
         sample_groups = grid_region.loc[largest_area_ties, _GROUP_COL].head(5).tolist()
-        warnings.warn(
+        _warn(
             "Found largest-area region ties for "
             f"{int(largest_area_ties.sum())} spatial grids; selected the first "
             f"region after sorting by {splitter.region_col!r}. "
             f"Sample groups: {sample_groups}.",
-            UserWarning,
-            stacklevel=2,
         )
     return grid_region[[_GROUP_COL, _ASSIGNED_REGION_COL]]
 
@@ -780,7 +795,7 @@ def _merge_region_assignments(
     data: Any,
     grid_region: Any,
 ) -> Any:
-    """Attach assigned regions to samples and drop unmatched grids with warnings."""
+    """Attach assigned regions to samples and log unmatched-grid removals."""
     # Merge grid-level region assignments back to sample rows.
     grid_region_indexed = grid_region.set_index(_GROUP_COL)
     result = data.join(grid_region_indexed, on=_GROUP_COL)
@@ -790,11 +805,9 @@ def _merge_region_assignments(
     if unmatched_mask.any():
         unmatched_groups = result.loc[unmatched_mask, _GROUP_COL].nunique()
         unmatched_rows = int(unmatched_mask.sum())
-        warnings.warn(
+        _warn(
             "Dropped unmatched spatial grids with no region assignment: "
             f"{unmatched_groups} grids and {unmatched_rows} rows.",
-            UserWarning,
-            stacklevel=2,
         )
         result = result.loc[~unmatched_mask].copy()
 
@@ -837,22 +850,16 @@ def _split_by_group_pool(
                     "The global split pool has a single spatial grid; "
                     "all rows were assigned to test."
                 )
-            warnings.warn(
-                warning_message,
-                UserWarning,
-                stacklevel=2,
-            )
+            _warn(warning_message)
             test_ids.extend(pool_data[_INTERNAL_ID_COL].tolist())
             continue
 
         if _pool_test_size_leaves_empty(n_pool_groups, n_test_groups):
             if is_region_pool:
-                warnings.warn(
+                _warn(
                     f"Region {pool_value!r} has {n_pool_groups} spatial grids; "
                     f"test_size={test_size} would leave an empty split, "
                     "so all rows for that region were assigned to test.",
-                    UserWarning,
-                    stacklevel=2,
                 )
                 test_ids.extend(pool_data[_INTERNAL_ID_COL].tolist())
                 continue
@@ -1017,12 +1024,10 @@ def _assign_spatial_fold_groups(
 
     for region_value, pool in pools:
         if len(pool) < n_splits:
-            warnings.warn(
+            _warn(
                 f"Region {region_value!r} has {len(pool)} spatial grids, fewer "
                 f"than n_splits={n_splits}; some folds will not receive "
                 "a grid from this region.",
-                UserWarning,
-                stacklevel=2,
             )
         capacities = _regional_fold_capacities(
             n_grids=len(pool),
@@ -1144,11 +1149,9 @@ def _warn_about_fold_class_coverage(
         key=str,
     )
     if rare_labels:
-        warnings.warn(
+        _warn(
             "Some classes appear in fewer spatial grids than n_splits and cannot "
             f"cover every fold: {rare_labels[:5]}.",
-            UserWarning,
-            stacklevel=2,
         )
 
     labels_by_fold = [set() for _ in range(n_splits)]
@@ -1160,10 +1163,8 @@ def _warn_about_fold_class_coverage(
         if all_labels.difference(labels)
     }
     if missing_by_fold:
-        warnings.warn(
+        _warn(
             f"Some spatial folds do not contain every class: {missing_by_fold}.",
-            UserWarning,
-            stacklevel=2,
         )
 
 
@@ -1205,11 +1206,9 @@ def _filter_test_grid_edges(
         return test_df
 
     if buffer_distance >= splitter.grid_size / 2:
-        warnings.warn(
+        _warn(
             "buffer_distance is greater than or equal to half the grid size; "
             "test-set edge filtering may remove all test rows.",
-            UserWarning,
-            stacklevel=2,
         )
 
     left = splitter.x_origin + test_df[_X_BIN_COL] * splitter.grid_size
@@ -1228,11 +1227,8 @@ def _filter_test_grid_edges(
     edge_mask = edge_distance < buffer_distance
     dropped_count = int(edge_mask.sum())
     if dropped_count:
-        warnings.warn(
-            "Dropped "
-            f"{dropped_count} test rows within buffer_distance of test grid edges.",
-            UserWarning,
-            stacklevel=2,
+        _warn(
+            f"Dropped {dropped_count} test rows within buffer_distance of test grid edges."
         )
     return test_df.loc[~edge_mask].copy()
 
@@ -1252,11 +1248,9 @@ def _warn_if_test_has_unseen_labels(
     unseen_labels = sorted(test_labels.difference(train_labels), key=str)
     if unseen_labels:
         sample_labels = unseen_labels[:5]
-        warnings.warn(
+        _warn(
             "test labels contain values absent from train labels: "
             f"{len(unseen_labels)} labels; sample labels: {sample_labels}.",
-            UserWarning,
-            stacklevel=2,
         )
 
 

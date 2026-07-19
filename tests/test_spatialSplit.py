@@ -3,7 +3,6 @@ from __future__ import annotations
 import inspect
 import json
 import math
-import warnings
 from pathlib import Path
 
 import duckdb
@@ -247,6 +246,14 @@ def _assert_core_split_invariants(
     """Assert index and derived spatial-group separation between outputs."""
     assert set(train_df.index).isdisjoint(test_df.index)
     assert _grid_keys(train_df).isdisjoint(_grid_keys(test_df))
+
+
+def _assert_warning_logged(caplog: pytest.LogCaptureFixture, message: str) -> None:
+    """Assert that spatialSplit reported a warning containing ``message``."""
+    assert any(
+        record.name == split_module.__name__ and message in record.getMessage()
+        for record in caplog.records
+    )
 
 
 def test_public_api_exposes_spatial_splitter_only() -> None:
@@ -603,7 +610,9 @@ def test_region_split_stratifies_each_region_when_possible(
     _assert_core_split_invariants(train_df, test_df)
 
 
-def test_region_split_assigns_unsplittable_region_to_test(tmp_path: Path) -> None:
+def test_region_split_assigns_unsplittable_region_to_test(
+    tmp_path: Path, caplog: pytest.LogCaptureFixture
+) -> None:
     """Assign regions that cannot be split non-empty entirely to test."""
     region_path = _write_regions(
         tmp_path,
@@ -619,14 +628,14 @@ def test_region_split_assigns_unsplittable_region_to_test(tmp_path: Path) -> Non
         }
     )
 
-    with pytest.warns(UserWarning, match="single spatial grid"):
-        train_df, test_df = _split(
-            df,
-            region_path=region_path,
-            region_col="region",
-            test_size=1,
-        )
+    train_df, test_df = _split(
+        df,
+        region_path=region_path,
+        region_col="region",
+        test_size=1,
+    )
 
+    _assert_warning_logged(caplog, "single spatial grid")
     assert train_df["lon"].tolist()
     assert test_df["lon"].tolist()
     assert 0.2 not in set(train_df["lon"])
@@ -634,7 +643,9 @@ def test_region_split_assigns_unsplittable_region_to_test(tmp_path: Path) -> Non
     _assert_core_split_invariants(train_df, test_df)
 
 
-def test_region_split_drops_unmatched_grids_with_warning(tmp_path: Path) -> None:
+def test_region_split_drops_unmatched_grids_with_warning(
+    tmp_path: Path, caplog: pytest.LogCaptureFixture
+) -> None:
     """Drop region-aware split rows whose grid-region overlap has no match."""
     region_path = _write_regions(
         tmp_path, [("Region_A", _rectangle_polygon(0, 0, 10, 10))]
@@ -647,14 +658,14 @@ def test_region_split_drops_unmatched_grids_with_warning(tmp_path: Path) -> None
         index=["matched_a", "matched_b", "unmatched"],
     )
 
-    with pytest.warns(UserWarning, match="unmatched"):
-        train_df, test_df = _split(
-            df,
-            region_path=region_path,
-            region_col="region",
-            test_size=1,
-        )
+    train_df, test_df = _split(
+        df,
+        region_path=region_path,
+        region_col="region",
+        test_size=1,
+    )
 
+    _assert_warning_logged(caplog, "unmatched")
     combined = _combined(train_df, test_df)
     assert combined.index.tolist() == ["matched_a", "matched_b"]
     _assert_core_split_invariants(train_df, test_df)
@@ -946,13 +957,13 @@ def test_rejects_non_unique_dataframe_index(
 
 
 def test_drops_missing_coordinates_with_warning(
-    many_grid_df: pd.DataFrame,
+    many_grid_df: pd.DataFrame, caplog: pytest.LogCaptureFixture
 ) -> None:
     """Drop rows with missing coordinates and emit a warning when configured."""
     df = many_grid_df.copy()
     df.loc[0, "lon"] = None
-    with pytest.warns(UserWarning, match="missing"):
-        train_df, test_df = _split(df, drop_na_coords=True)
+    train_df, test_df = _split(df, drop_na_coords=True)
+    _assert_warning_logged(caplog, "missing")
     assert 0 not in set(train_df.index) | set(test_df.index)
 
 
@@ -967,21 +978,23 @@ def test_rejects_missing_coordinates_when_requested(
 
 
 def test_drops_missing_labels_with_warning(
-    many_grid_df: pd.DataFrame,
+    many_grid_df: pd.DataFrame, caplog: pytest.LogCaptureFixture
 ) -> None:
     """Drop rows with missing labels and emit a warning."""
     df = many_grid_df.assign(species="known")
     df.loc[0, "species"] = None
 
-    with pytest.warns(UserWarning, match="missing labels"):
-        train_df, test_df = _split(df, label_col="species")
+    train_df, test_df = _split(df, label_col="species")
+    _assert_warning_logged(caplog, "missing labels")
 
     combined = _combined(train_df, test_df)
     assert 0 not in set(combined.index)
     assert combined["species"].isna().sum() == 0
 
 
-def test_assign_folds_drops_missing_labels_and_coordinates_with_warnings() -> None:
+def test_assign_folds_drops_missing_labels_and_coordinates_with_warnings(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
     """Drop invalid rows and return assignments only for retained indices."""
     df = pd.DataFrame(
         {
@@ -992,13 +1005,10 @@ def test_assign_folds_drops_missing_labels_and_coordinates_with_warnings() -> No
         index=["kept_a", "missing_label", "missing_coord", "kept_b"],
     )
 
-    with warnings.catch_warnings(record=True) as caught:
-        warnings.simplefilter("always")
-        assignment = _assign_folds(df, n_splits=2)
+    assignment = _assign_folds(df, n_splits=2)
 
-    messages = [str(item.message) for item in caught]
-    assert any("missing labels" in message for message in messages)
-    assert any("missing lon/lat coordinates" in message for message in messages)
+    _assert_warning_logged(caplog, "missing labels")
+    _assert_warning_logged(caplog, "missing lon/lat coordinates")
     assert assignment.index.tolist() == ["kept_a", "kept_b"]
 
 
@@ -1017,34 +1027,34 @@ def test_label_col_none_does_not_drop_missing_labels(
 
 
 def test_all_missing_labels_raise_after_warning(
-    many_grid_df: pd.DataFrame,
+    many_grid_df: pd.DataFrame, caplog: pytest.LogCaptureFixture
 ) -> None:
     """Raise an error when missing-label filtering removes every row."""
     df = many_grid_df.assign(species=None)
 
-    with pytest.warns(UserWarning, match="missing labels"):
-        with pytest.raises(ValueError, match="missing labels"):
-            _split(df, label_col="species")
+    with pytest.raises(ValueError, match="missing labels"):
+        _split(df, label_col="species")
+    _assert_warning_logged(caplog, "missing labels")
 
 
 def test_missing_label_rows_are_removed_before_coordinate_validation(
-    many_grid_df: pd.DataFrame,
+    many_grid_df: pd.DataFrame, caplog: pytest.LogCaptureFixture
 ) -> None:
     """Remove missing-label rows before validating their coordinates."""
     df = many_grid_df.assign(species="known")
     df.loc[0, "species"] = None
     df.loc[0, "lon"] = 999
 
-    with pytest.warns(UserWarning, match="missing labels"):
-        train_df, test_df = _split(df, label_col="species")
+    train_df, test_df = _split(df, label_col="species")
+    _assert_warning_logged(caplog, "missing labels")
 
     combined = _combined(train_df, test_df)
     assert 0 not in set(combined.index)
 
 
-def test_missing_label_coordinate_rows_do_not_widen_surviving_coordinate_dtype() -> (
-    None
-):
+def test_missing_label_coordinate_rows_do_not_widen_surviving_coordinate_dtype(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
     """Exclude missing-label coordinates before numeric dtype inference."""
     df = pd.DataFrame(
         {
@@ -1054,8 +1064,8 @@ def test_missing_label_coordinate_rows_do_not_widen_surviving_coordinate_dtype()
         }
     )
 
-    with pytest.warns(UserWarning, match="missing labels"):
-        train_df, test_df = _split(df, label_col="species")
+    train_df, test_df = _split(df, label_col="species")
+    _assert_warning_logged(caplog, "missing labels")
 
     combined = _combined(train_df, test_df)
     assert combined.index.tolist() == [0, 1, 2, 3]
@@ -1079,7 +1089,9 @@ def test_assign_folds_spreads_multiclass_labels_when_possible() -> None:
     assert labels_by_fold.map(lambda labels: labels == {"a", "b", "c"}).all()
 
 
-def test_assign_folds_warns_when_class_cannot_cover_every_fold() -> None:
+def test_assign_folds_warns_when_class_cannot_cover_every_fold(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
     """Warn but continue when a class appears in too few spatial grids."""
     df = pd.DataFrame(
         {
@@ -1089,8 +1101,8 @@ def test_assign_folds_warns_when_class_cannot_cover_every_fold() -> None:
         }
     )
 
-    with pytest.warns(UserWarning, match="fewer spatial grids"):
-        assignment = _assign_folds(df, n_splits=3)
+    assignment = _assign_folds(df, n_splits=3)
+    _assert_warning_logged(caplog, "fewer spatial grids")
 
     assert set(assignment) == {0, 1, 2}
 
@@ -1163,7 +1175,7 @@ def test_assign_folds_region_aware_balances_each_region_across_global_folds(
 
 
 def test_assign_folds_region_aware_warns_when_region_has_too_few_grids(
-    two_region_path: Path,
+    two_region_path: Path, caplog: pytest.LogCaptureFixture
 ) -> None:
     """Warn when a region cannot contribute grids to every fold."""
     df = pd.DataFrame(
@@ -1174,19 +1186,19 @@ def test_assign_folds_region_aware_warns_when_region_has_too_few_grids(
         }
     )
 
-    with pytest.warns(UserWarning, match="fewer than n_splits"):
-        assignment = _assign_folds(
-            df,
-            n_splits=3,
-            region_path=two_region_path,
-            region_col="region",
-        )
+    assignment = _assign_folds(
+        df,
+        n_splits=3,
+        region_path=two_region_path,
+        region_col="region",
+    )
+    _assert_warning_logged(caplog, "fewer than n_splits")
 
     assert set(assignment) == {0, 1, 2}
 
 
 def test_assign_folds_region_aware_drops_unmatched_grids_with_warning(
-    tmp_path: Path,
+    tmp_path: Path, caplog: pytest.LogCaptureFixture
 ) -> None:
     """Drop region-aware fold rows whose grid-region overlap has no match."""
     region_path = _write_regions(
@@ -1201,13 +1213,13 @@ def test_assign_folds_region_aware_drops_unmatched_grids_with_warning(
         index=["matched_a", "matched_b", "unmatched"],
     )
 
-    with pytest.warns(UserWarning, match="unmatched"):
-        assignment = _assign_folds(
-            df,
-            n_splits=2,
-            region_path=region_path,
-            region_col="region",
-        )
+    assignment = _assign_folds(
+        df,
+        n_splits=2,
+        region_path=region_path,
+        region_col="region",
+    )
+    _assert_warning_logged(caplog, "unmatched")
 
     assert assignment.index.tolist() == ["matched_a", "matched_b"]
     assert set(assignment) == {0, 1}
@@ -1369,7 +1381,9 @@ def test_grid_boundary_points_follow_floor_rule() -> None:
     assert set(train_df.index).isdisjoint(test_df.index)
 
 
-def test_buffer_distance_filters_only_test_grid_edges() -> None:
+def test_buffer_distance_filters_only_test_grid_edges(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
     """Remove only test rows that are strictly inside the edge buffer."""
     df = pd.DataFrame(
         {
@@ -1384,23 +1398,25 @@ def test_buffer_distance_filters_only_test_grid_edges() -> None:
         }
     )
 
-    with pytest.warns(UserWarning, match="Dropped 1 test rows"):
-        train_df, test_df = SpatialSplitter(grid_size=1.0).split(
-            df,
-            lon_col="lon",
-            lat_col="lat",
-            test_size=1,
-            random_state=42,
-            buffer_distance=0.10,
-            keep_grid_id=True,
-        )
+    train_df, test_df = SpatialSplitter(grid_size=1.0).split(
+        df,
+        lon_col="lon",
+        lat_col="lat",
+        test_size=1,
+        random_state=42,
+        buffer_distance=0.10,
+        keep_grid_id=True,
+    )
+    _assert_warning_logged(caplog, "Dropped 1 test rows")
 
     assert "train-left-edge" in set(train_df["sample_id"])
     assert set(test_df["sample_id"]) == {"test-exact-buffer", "test-interior"}
     assert set(test_df["grid_id"]) == {"181_90"}
 
 
-def test_buffer_distance_filters_all_four_edges_without_adjacency_checks() -> None:
+def test_buffer_distance_filters_all_four_edges_without_adjacency_checks(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
     """Filter edge rows from every test grid without inspecting neighboring grids."""
     df = pd.DataFrame(
         {
@@ -1419,21 +1435,23 @@ def test_buffer_distance_filters_all_four_edges_without_adjacency_checks() -> No
         }
     )
 
-    with pytest.warns(UserWarning, match="Dropped 5 test rows"):
-        train_df, test_df = SpatialSplitter(grid_size=1.0).split(
-            df,
-            lon_col="lon",
-            lat_col="lat",
-            test_size=2,
-            random_state=42,
-            buffer_distance=0.10,
-        )
+    train_df, test_df = SpatialSplitter(grid_size=1.0).split(
+        df,
+        lon_col="lon",
+        lat_col="lat",
+        test_size=2,
+        random_state=42,
+        buffer_distance=0.10,
+    )
+    _assert_warning_logged(caplog, "Dropped 5 test rows")
 
     assert "train-grid" in set(train_df["sample_id"])
     assert set(test_df["sample_id"]) == {"center", "isolated-test-center"}
 
 
-def test_buffer_distance_warns_when_at_least_half_grid_size() -> None:
+def test_buffer_distance_warns_when_at_least_half_grid_size(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
     """Warn and continue when buffer_distance can erase the grid interior."""
     df = pd.DataFrame(
         {
@@ -1442,22 +1460,24 @@ def test_buffer_distance_warns_when_at_least_half_grid_size() -> None:
         }
     )
 
-    with pytest.warns(UserWarning, match="half the grid size"):
-        train_df, test_df = SpatialSplitter(grid_size=1.0).split(
-            df,
-            lon_col="lon",
-            lat_col="lat",
-            test_size=1,
-            random_state=42,
-            buffer_distance=0.50,
-        )
+    train_df, test_df = SpatialSplitter(grid_size=1.0).split(
+        df,
+        lon_col="lon",
+        lat_col="lat",
+        test_size=1,
+        random_state=42,
+        buffer_distance=0.50,
+    )
+    _assert_warning_logged(caplog, "half the grid size")
 
     assert not train_df.empty
     assert not test_df.empty
     assert set(test_df["lon"]) == {1.50}
 
 
-def test_buffer_distance_raises_when_all_test_rows_are_filtered() -> None:
+def test_buffer_distance_raises_when_all_test_rows_are_filtered(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
     """Raise the final empty-test error if edge filtering removes every test row."""
     df = pd.DataFrame(
         {
@@ -1466,19 +1486,21 @@ def test_buffer_distance_raises_when_all_test_rows_are_filtered() -> None:
         }
     )
 
-    with pytest.warns(UserWarning, match="Dropped 1 test rows"):
-        with pytest.raises(ValueError, match="test_df=0"):
-            SpatialSplitter(grid_size=1.0).split(
-                df,
-                lon_col="lon",
-                lat_col="lat",
-                test_size=1,
-                random_state=42,
-                buffer_distance=0.10,
-            )
+    with pytest.raises(ValueError, match="test_df=0"):
+        SpatialSplitter(grid_size=1.0).split(
+            df,
+            lon_col="lon",
+            lat_col="lat",
+            test_size=1,
+            random_state=42,
+            buffer_distance=0.10,
+        )
+    _assert_warning_logged(caplog, "Dropped 1 test rows")
 
 
-def test_buffer_distance_emits_no_drop_warning_when_no_rows_filtered() -> None:
+def test_buffer_distance_emits_no_drop_warning_when_no_rows_filtered(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
     """Do not emit a drop-count warning when filtering removes no test rows."""
     df = pd.DataFrame(
         {
@@ -1487,20 +1509,18 @@ def test_buffer_distance_emits_no_drop_warning_when_no_rows_filtered() -> None:
         }
     )
 
-    with warnings.catch_warnings(record=True) as caught:
-        warnings.simplefilter("always")
-        train_df, test_df = SpatialSplitter(grid_size=1.0).split(
-            df,
-            lon_col="lon",
-            lat_col="lat",
-            test_size=1,
-            random_state=42,
-            buffer_distance=0.10,
-        )
+    train_df, test_df = SpatialSplitter(grid_size=1.0).split(
+        df,
+        lon_col="lon",
+        lat_col="lat",
+        test_size=1,
+        random_state=42,
+        buffer_distance=0.10,
+    )
 
     assert not train_df.empty
     assert not test_df.empty
-    assert not any("Dropped" in str(warning.message) for warning in caught)
+    assert not any("Dropped" in record.getMessage() for record in caplog.records)
 
 
 def test_lon_lat_max_values_are_clamped_to_last_valid_grid() -> None:
@@ -1594,7 +1614,9 @@ def test_assigns_grid_to_largest_overlap_region(tmp_path: Path) -> None:
     assert grid_region.loc["180_90", "_spatialsplit_region"] == "Region_B"
 
 
-def test_largest_area_ties_warn_and_choose_sorted_first(tmp_path: Path) -> None:
+def test_largest_area_ties_warn_and_choose_sorted_first(
+    tmp_path: Path, caplog: pytest.LogCaptureFixture
+) -> None:
     """Warn on largest-area ties and pick the alphabetically first region label."""
     region_path = _write_regions(
         tmp_path,
@@ -1614,13 +1636,13 @@ def test_largest_area_ties_warn_and_choose_sorted_first(tmp_path: Path) -> None:
     )
     grid_table = _build_grid_polygon_table(data, splitter)
 
-    with pytest.warns(UserWarning, match="largest-area"):
-        grid_region = _assign_region_by_grid_area_duckdb(grid_table, splitter)
+    grid_region = _assign_region_by_grid_area_duckdb(grid_table, splitter)
+    _assert_warning_logged(caplog, "largest-area")
     assert grid_region.loc[0, "_spatialsplit_region"] == "Region_A"
 
 
 def test_warns_when_test_contains_labels_absent_from_train(
-    many_grid_df: pd.DataFrame,
+    many_grid_df: pd.DataFrame, caplog: pytest.LogCaptureFixture
 ) -> None:
     """Warn when the test split contains a label absent from train."""
     baseline_train, baseline_test = _split(many_grid_df)
@@ -1628,24 +1650,22 @@ def test_warns_when_test_contains_labels_absent_from_train(
     df.loc[baseline_test.index[0], "species"] = "test_only"
 
     assert not baseline_train.empty
-    with pytest.warns(UserWarning, match="test.*train.*test_only"):
-        _split(df, label_col="species")
+    _split(df, label_col="species")
+    _assert_warning_logged(caplog, "test labels contain values absent from train")
+    _assert_warning_logged(caplog, "test_only")
 
 
 def test_does_not_warn_for_train_only_labels(
-    many_grid_df: pd.DataFrame,
+    many_grid_df: pd.DataFrame, caplog: pytest.LogCaptureFixture
 ) -> None:
     """Do not warn when labels are absent from test but present in train."""
     baseline_train, _ = _split(many_grid_df)
     df = many_grid_df.assign(species="shared")
     df.loc[baseline_train.index[0], "species"] = "train_only"
 
-    with warnings.catch_warnings(record=True) as records:
-        warnings.simplefilter("always")
-        _split(df, label_col="species")
+    _split(df, label_col="species")
 
-    messages = [str(record.message) for record in records]
-    assert not any("test labels" in message for message in messages)
+    assert not any("test labels" in record.getMessage() for record in caplog.records)
 
 
 def test_projected_crs_split_uses_meter_grid() -> None:
