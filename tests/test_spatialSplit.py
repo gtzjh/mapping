@@ -563,6 +563,19 @@ def test_group_none_splits_all_grids_globally(many_grid_df: pd.DataFrame) -> Non
     _assert_core_split_invariants(train_df, test_df)
 
 
+@pytest.mark.parametrize(
+    ("n_groups", "test_size", "expected"),
+    [(5, 2, 2), (5, 0.2, 1), (5, 0.21, 2)],
+)
+def test_test_group_count_uses_group_count_semantics(
+    n_groups: int,
+    test_size: int | float,
+    expected: int,
+) -> None:
+    """Count requested test groups from integer and fractional sizes."""
+    assert split_module._test_group_count(n_groups, test_size) == expected
+
+
 def test_region_split_stratifies_each_region_when_possible(
     two_region_path: Path,
 ) -> None:

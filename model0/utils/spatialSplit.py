@@ -823,6 +823,7 @@ def _split_by_group_pool(
 
     for pool_value, pool_data in pools:
         n_pool_groups = int(pool_data[_GROUP_COL].nunique())
+        n_test_groups = _test_group_count(n_pool_groups, test_size)
         is_region_pool = has_regions
 
         if n_pool_groups == 1:
@@ -844,7 +845,7 @@ def _split_by_group_pool(
             test_ids.extend(pool_data[_INTERNAL_ID_COL].tolist())
             continue
 
-        if _pool_test_size_leaves_empty(n_pool_groups, test_size):
+        if _pool_test_size_leaves_empty(n_pool_groups, n_test_groups):
             if is_region_pool:
                 warnings.warn(
                     f"Region {pool_value!r} has {n_pool_groups} spatial grids; "
@@ -860,6 +861,7 @@ def _split_by_group_pool(
                 group_value=pool_value,
                 n_group_pool_groups=n_pool_groups,
                 test_size=test_size,
+                n_test_groups=n_test_groups,
             )
 
         pool_seed = int(rng.integers(0, 2**32 - 1))
@@ -879,15 +881,17 @@ def _split_by_group_pool(
 
 def _pool_test_size_leaves_empty(
     n_group_pool_groups: int,
-    test_size: int | float,
+    n_test_groups: int,
 ) -> bool:
     """Return whether a pool-level split would leave train or test empty."""
-    n_test_groups = (
-        test_size
-        if isinstance(test_size, int)
-        else int(math.ceil(n_group_pool_groups * test_size))
-    )
     return n_test_groups >= n_group_pool_groups or n_test_groups <= 0
+
+
+def _test_group_count(n_groups: int, test_size: int | float) -> int:
+    """Return the number of spatial groups requested for the test split."""
+    if isinstance(test_size, int):
+        return test_size
+    return int(math.ceil(n_groups * test_size))
 
 
 def _validate_group_pool_test_size(
@@ -895,14 +899,10 @@ def _validate_group_pool_test_size(
     group_value: Any,
     n_group_pool_groups: int,
     test_size: int | float,
+    n_test_groups: int,
 ) -> None:
     """Reject pool-level split settings that would leave train or test empty."""
-    n_test_groups = (
-        test_size
-        if isinstance(test_size, int)
-        else int(math.ceil(n_group_pool_groups * test_size))
-    )
-    if _pool_test_size_leaves_empty(n_group_pool_groups, test_size):
+    if _pool_test_size_leaves_empty(n_group_pool_groups, n_test_groups):
         if n_test_groups <= 0:
             raise ValueError(
                 f"Group {group_value!r} has {n_group_pool_groups} spatial groups; "
