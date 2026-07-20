@@ -7,94 +7,150 @@
 
 target_genus:
   tree:
-    - Acer
-    - Aesculus
     - Alnus       # 含致敏种
     - Betula      # 含致敏种
     - Carpinus
-    - Pinus
     - Quercus     # 含致敏种
-    - Taxus
-    - Tilia
     - Castanea    # 含致敏种
     - Fagus       # 这个直接用原始数据做就很高精度，可以先放着，推测可能是因为这个物种的占比本身比较高
     - Fraxinus
-    - Juglans
-    - Picea
     - Populus
-    - Ulmus
     - Platanus  # 含致敏种
-    - Larix     # 花粉量太小
-    - Abies     # 花粉量太小
+    - Broussonetia
+    - Chamaecyparis
+    - Cocos
+    - Coffea
+    - Corylus
+    - Cryptomeria
+    - Cupressus
+    - Juniperus
+    - Morus
+    - Olea
+    - Ostrya
+    - Phoenix
+    - Prunus
+    - Syringa
+    - Triplochiton
+    - Vachellia
   shrub:
-    - Sambucus
-    - Corylus   # 含致敏种
-    - Erica
-    - Salix
+    - Catharanthus
+    - Ligustrum
   herb:
     - Artemisia    # 含致敏种
-    - Urtica
     - Plantago     # 含致敏种
     - Chenopodium  # 含致敏种
-    - Rumex
     - Ambrosia     # 含致敏种
-    - Galium
     - Humulus
-    - Impatiens    # 花粉量太小
     - Secale       # 含致敏种
+    - Amaranthus
+    - Anthoxanthum
+    - Bassia
+    - Beta
+    - Brassica
+    - Cannabis
+    - Cynodon
+    - Dactylis
+    - Glycine
+    - Helianthus
+    - Holcus
+    - Hordeum
+    - Lolium
+    - Mercurialis
+    - Oryza
+    - Parietaria
+    - Parthenium
+    - Paspalum
+    - Phalaris
+    - Phleum
+    - Poa
+    - Salsola
+    - Sorghum
+    - Triticum
+    - Urochloa
+    - Zea
+    - Zoysia
 
 target_species:
   tree:
-    - Juniperus oxycedrus  # 效果好
-    - Olea europaea        # 效果好
     - Alnus glutinosa
+    - Artemisia tridentata
     - Betula pendula
+    - Broussonetia papyrifera
+    - Carpinus betulus
     - Castanea sativa
-    - Juniperus virginiana
-    - Juniperus ashei
-    - Platanus orientalis
-    - Quercus acutissima
     - Chamaecyparis obtusa
+    - Cocos nucifera
+    - Coffea arabica
+    - Corylus avellana
     - Cryptomeria japonica
     - Cupressus sempervirens
+    - Fagus sylvatica
+    - Fraxinus excelsior
+    - Juniperus ashei
+    - Juniperus oxycedrus  # 效果好
+    - Juniperus virginiana
+    - Morus alba
+    - Olea europaea        # 效果好
+    - Ostrya carpinifolia
+    - Phoenix dactylifera
+    - Platanus orientalis
+    - Populus nigra
     - Prunus persica
-    - Corylus avellana
-    - Neltuma juliflora
-    - Vachellia farnesiana
-    - Coffea arabica
+    - Quercus acutissima
+    - Quercus alba
+    - Quercus ilex
+    - Quercus mongolica
     - Syringa vulgaris
+    - Triplochiton scleroxylon
+    - Vachellia farnesiana
   shrub:
-    - Artemisia gmelinii
+    - Artemisia californica
     - Artemisia capillaris
+    - Artemisia frigida
+    - Artemisia gmelinii
+    - Catharanthus roseus
     - Ligustrum vulgare
   herb:
-    - Parietaria judaica       # 效果好
-    - Ambrosia artemisiifolia  # 效果好
-    - Ambrosia trifida
-    - Artemisia desertorum
-    - Artemisia argyi
-    - Artemisia vulgaris
-    - Artemisia sieversiana
-    - Artemisia annua
-    - Plantago lanceolata
-    - Triticum aestivum
-    - Helianthus annuus
-    - Cynodon dactylon
-    - Dactylis glomerata
-    - Holcus lanatus
-    - Hordeum vulgare
-    - Oryza sativa
-    - Phalaris aquatica
-    - Secale cereale
-    - Sorghum halepense
-    - Zea mays
-    - Glycine max
     - Amaranthus retroflexus
+    - Ambrosia artemisiifolia  # 效果好
+    - Ambrosia psilostachya
+    - Ambrosia trifida
+    - Anthoxanthum odoratum
+    - Artemisia absinthium
+    - Artemisia annua
+    - Artemisia argyi
+    - Artemisia desertorum
+    - Artemisia ludoviciana
+    - Artemisia ordosica
+    - Artemisia sieversiana
+    - Artemisia vulgaris
     - Bassia scoparia
     - Beta vulgaris
-    - Chenopodium album
-    - Salsola kali
+    - Brassica rapa
     - Cannabis sativa
+    - Chenopodium album
+    - Cynodon dactylon
+    - Dactylis glomerata
+    - Glycine max
+    - Helianthus annuus
+    - Holcus lanatus
+    - Hordeum vulgare
+    - Humulus scandens
     - Lolium perenne
+    - Mercurialis annua
+    - Oryza sativa
+    - Parietaria judaica       # 效果好
+    - Parietaria officinalis
+    - Parthenium hysterophorus
+    - Paspalum notatum
+    - Phalaris aquatica
     - Phleum pratense
+    - Plantago lanceolata
     - Poa pratensis
+    - Salsola kali
+    - Secale cereale
+    - Sorghum halepense
+    - Triticum aestivum
+    - Urochloa mutica
+    - Zea mays
+    - Zoysia matrella

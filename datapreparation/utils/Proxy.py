@@ -14,6 +14,7 @@ DEFAULT_PROXY_URLS = {
 }
 
 TEST_URL = "https://allergen.org"
+# TEST_URL = "https://baidu.com"
 UA = UserAgent()
 
 
