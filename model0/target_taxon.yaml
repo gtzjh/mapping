@@ -73,7 +73,7 @@ target_genus:
 target_species:
   tree:
     - Alnus glutinosa
-    - Artemisia tridentata
+    - Artemisia tridentata  # WCVP的lifeform分类错误，但先不管
     - Betula pendula
     - Broussonetia papyrifera
     - Carpinus betulus
@@ -84,13 +84,13 @@ target_species:
     - Corylus avellana
     - Cryptomeria japonica
     - Cupressus sempervirens
-    - Fagus sylvatica      # 这个直接用原始数据做就很高精度，可分性很强
+    - Fagus sylvatica       # 这个直接用原始数据做就很高精度，可分性很强
     - Fraxinus excelsior
     - Juniperus ashei
-    - Juniperus oxycedrus  # 效果好
+    - Juniperus oxycedrus   # 效果好
     - Juniperus virginiana
     - Morus alba
-    - Olea europaea        # 效果好
+    - Olea europaea         # 效果好
     - Ostrya carpinifolia
     - Phoenix dactylifera
     - Platanus orientalis

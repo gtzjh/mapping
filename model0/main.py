@@ -42,13 +42,12 @@ BOUNDING_BOX: dict[str, float | None] = {  # 经纬度边界框筛选，None 表
     "lat_max": 70.000,
 }
 MAX_COORDINATE_UNCERTAINTY_IN_METERS = 10  # 最大坐标不确定度（米）
-MINIMUM_RECORDS = 5  # 保留记录数大于等于该值的 taxon
-MINIMUM_TARGET_RECORDS = 100  # 启动单个目标分类群训练所需的最少正样本数
-# 是否用物种lifeform与地类对照，注意这可能导致50%以上的样本被丢掉
-STRICT_LIFEFORM_FILTER = True
+MINIMUM_RECORDS = 10                       # 保留记录数大于等于该值的 taxon
+MINIMUM_TARGET_RECORDS = 200               # 启动单个目标分类群训练所需的最少正样本数
+STRICT_LIFEFORM_FILTER = True              # 是否用物种lifeform与地类对照，注意这可能导致50%以上的样本被丢掉
 
 # 数据清洗2
-NEGATIVE_SAMPLE_RATIO = None  # 不进行负样本下采样
+NEGATIVE_SAMPLE_RATIO = 5     # 不进行负样本下采样
 EXCLUDE_TARGET_GENUS = False  # 是否保留目标物种同属的全部背景记录
 
 # 数据加载
@@ -64,7 +63,7 @@ TRAIN_GROUP_COL = "_spatial_fold"  # 训练集空间 fold 分组列
 PROBLEM_TYPE = "binary"  # AutoGluon 训练任务类型
 EVAL_METRIC = "average_precision"  # AutoGluon 调参与模型选择指标
 PRESETS = "best_quality_v150"  # AutoGluon 训练预设
-TIME_LIMIT = 3600 * 1  # AutoGluon 最大训练时间（秒）
+TIME_LIMIT = 3600 * 0.5  # AutoGluon 最大训练时间（秒）
 NUM_CPUS = 100  # AutoGluon 可使用的 CPU 数量
 
 # For threshold
@@ -164,10 +163,8 @@ def pipeline() -> None:
             target_record_count = int((cleaned_dataset[TARGET_LEVEL] == i).sum())
             if target_record_count < MINIMUM_TARGET_RECORDS:
                 logger.warning(
-                    "Skipping target taxon with insufficient records: "
-                    f"target_level={TARGET_LEVEL}, target_taxon={i}, "
-                    f"records={target_record_count}, "
-                    f"minimum_records={MINIMUM_TARGET_RECORDS}"
+                    f"\nSkipping {i} ({TARGET_LEVEL}): {target_record_count} \
+                        is less than {MINIMUM_TARGET_RECORDS}\n\n"
                 )
                 continue
 
@@ -329,6 +326,7 @@ def pipeline() -> None:
                 failed_seeds=failed_seeds,
                 output_path=taxon_results_dir / "metrics_summary.csv",
             )
+            logger.info(f"-------------------------------- Finished {str(i)} --------------------------------\n\n")
 
 
 def main() -> None:
