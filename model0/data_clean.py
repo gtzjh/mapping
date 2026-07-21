@@ -1,31 +1,22 @@
-"""model0 全局数据清理、可选负样本下采样与辅助属性拼接。
+"""model0 second-generation data cleaning API.
 
-本模块负责在单个目标分类器的数据划分前完成共享预处理：读取 Step7
-parquet 数据、按年份文件和记录字段/大洲/经纬度筛选，并可在物种级模型中
-按候选物种 ``lifeform`` 先限制训练池。清理阶段会基于当前完整目标池创建
-临时 ``label``，将目标池记录全部保留；当 ``negative_sample_ratio`` 为整数
-时，再按目标记录数倍数对背景记录做分层下采样。当
-``negative_sample_ratio=None`` 时，不进行负样本下采样，保留当前清理池中的
-全部目标和背景记录。同属背景记录在采样模式下默认仍参与下采样，可通过
-``exclude_target_genus=True`` 将其全部保留并仅下采样不同属背景记录。
-下采样或完整保留后，按 ``id`` 从 Step9 年度生态区汇总文件拼接
-``ECO_NAME``、``BIOME_NAME``、``REALM``，并补充候选物种 ``lifeform``。
-返回数据不包含临时 ``label`` 列，后续每个 taxon 的训练标签由
-``data_loader`` 单独生成。
+This module defines the public ``Cleaner`` interface, shared constants, output
+schema, argument validation, parquet discovery, source filtering, and the
+Step4/Step9/Step12 id join used by the current cleaning implementation.
 """
 
 from __future__ import annotations
 
 import logging
+import math
+from numbers import Real
 from pathlib import Path
 from typing import Literal
 
 import pandas as pd
-import pyarrow as pa
-import pyarrow.compute as pc
 import pyarrow.dataset as ds
 
-from utils import Sampler
+from utils.sampler import Sampler
 
 
 logger = logging.getLogger(__name__)
@@ -36,496 +27,780 @@ if not logging.getLogger().handlers:
         handlers=[logging.StreamHandler()],
     )
 
-TargetLevel = Literal["species", "genus", "family"]
 
-# 输入列
+TargetLevel = Literal["species", "genus", "family"]
+StratifiedColumn = Literal["family", "genus", "species"]
+Lifeform = Literal["tree", "shrub", "herb"]
+LifeformFilter = str | list[Lifeform] | tuple[Lifeform, ...] | None
+NegativeSampleRatio = int
+
+STEP4_DIR = Path("sync/step4_clean")
+STEP9_DIR = Path("sync/step9_tag_ecoregion")
+STEP12_DIR = Path("sync/step12_extract")
+
 INDEX_COLUMN = "id"
 YEAR_COLUMN = "year"
-CONTINENT_COLUMN = "continent"
-SPECIES_COLUMN = "species"
-GENUS_COLUMN = "genus"
-FAMILY_COLUMN = "family"
-LABEL_COLUMN = "label"
 LATITUDE_COLUMN = "decimalLatitude"
 LONGITUDE_COLUMN = "decimalLongitude"
-FEATURE_COLUMNS = tuple(f"A{i:02d}" for i in range(64))
-ECOREGION_DIR = Path("sync/step9_tag_ecoregion_for_old_step7")
-ECOREGION_FILE_PATTERN = "global_*.parquet"
+FAMILY_COLUMN = "family"
+GENUS_COLUMN = "genus"
+SPECIES_COLUMN = "species"
+LIFEFORM_COLUMN = "lifeform"
+COORDINATE_UNCERTAINTY_COLUMN = "coordinateUncertaintyInMeters"
+LULC_COLUMN = "LULC"
 ECO_NAME_COLUMN = "ECO_NAME"
 BIOME_NAME_COLUMN = "BIOME_NAME"
 REALM_COLUMN = "REALM"
-ECOREGION_COLUMNS = (
+FEATURE_COLUMNS = tuple(f"A{i:02d}" for i in range(64))
+OUTPUT_COLUMNS = (
+    YEAR_COLUMN,
+    LATITUDE_COLUMN,
+    LONGITUDE_COLUMN,
+    FAMILY_COLUMN,
+    GENUS_COLUMN,
+    SPECIES_COLUMN,
+    LIFEFORM_COLUMN,
+    *FEATURE_COLUMNS,
     ECO_NAME_COLUMN,
     BIOME_NAME_COLUMN,
     REALM_COLUMN,
 )
-CANDIDATE_SPECIES_PATH = Path("sync/step1_3_combine_species/candidate_species.parquet")
-LIFEFORM_COLUMN = "lifeform"
-CANDIDATE_SPECIES_COLUMNS = (
+STEP4_COLUMNS = (
+    INDEX_COLUMN,
+    YEAR_COLUMN,
+    LATITUDE_COLUMN,
+    LONGITUDE_COLUMN,
+    COORDINATE_UNCERTAINTY_COLUMN,
+    FAMILY_COLUMN,
+    GENUS_COLUMN,
     SPECIES_COLUMN,
     LIFEFORM_COLUMN,
 )
-PARQUET_FILE_PATTERN = "*.parquet"
+STEP9_COLUMNS = (
+    INDEX_COLUMN,
+    ECO_NAME_COLUMN,
+    BIOME_NAME_COLUMN,
+    REALM_COLUMN,
+)
+STEP12_COLUMNS = (
+    INDEX_COLUMN,
+    *FEATURE_COLUMNS,
+    LULC_COLUMN,
+)
 
-# 目标分类级别
-TARGET_LEVEL_SPECIES = SPECIES_COLUMN
-TARGET_LEVEL_GENUS = GENUS_COLUMN
-TARGET_LEVEL_FAMILY = FAMILY_COLUMN
+TARGET_LEVEL_COLUMNS: dict[TargetLevel, str] = {
+    "species": SPECIES_COLUMN,
+    "genus": GENUS_COLUMN,
+    "family": FAMILY_COLUMN,
+}
+ALLOWED_STRATIFIED_COLUMNS: tuple[StratifiedColumn, ...] = (
+    FAMILY_COLUMN,
+    GENUS_COLUMN,
+    SPECIES_COLUMN,
+)
+SAMPLE_LIFEFORMS: tuple[Lifeform, ...] = ("tree", "shrub", "herb")
+PARQUET_FILE_PATTERN = "global_*.parquet"
 
 
-BACKGROUND_LABEL = "background"  # 负样本统一标签
-RECORD_THRESHOLD = 3  # 保留物种的最低记录数量
-NEGATIVE_SAMPLE_RATIO = 5  # 下采样比例
-RANDOM_STATE = 0  # 默认随机种子，用来控制下采样
+BoundingBox = dict[str, float | None]
+NormalizedBoundingBox = tuple[tuple[str, float], ...]
 
 
-def _matches_year_suffix(parquet_file: Path, year: list[int] | tuple[int, ...]) -> bool:
-    year_suffixes = tuple(f"_{year_value}" for year_value in year)
-    return parquet_file.stem.endswith(year_suffixes)
+NormalizedCleanConfig = tuple[
+    tuple[int, ...] | None,
+    NormalizedBoundingBox | None,
+    str | tuple[Lifeform, ...] | None,
+    float,
+    int,
+    bool,
+]
 
 
-def _select_parquet_input_by_year(
-    dataset_path: Path | str,
-    year: list[int] | tuple[int, ...],
-    *,
-    parquet_file_pattern: str = PARQUET_FILE_PATTERN,
-) -> Path | list[Path]:
-    """Return only yearly parquet files matching the configured year filter."""
+def empty_output_frame() -> pd.DataFrame:
+    """Return an empty cleaned dataset with the public output schema."""
 
-    path = Path(dataset_path)
-    if not path.is_dir():
-        return path
-
-    return sorted(
-        parquet_file
-        for parquet_file in path.glob(parquet_file_pattern)
-        if _matches_year_suffix(parquet_file, year)
+    return pd.DataFrame(
+        columns=list(OUTPUT_COLUMNS),
+        index=pd.Index([], name=INDEX_COLUMN, dtype="object"),
     )
 
 
-def read_parquet_files(
-    dataset_path: Path | str, year: list[int] | tuple[int, ...] | None = None
-) -> pd.DataFrame:
-    """从 parquet 文件或目录读取 model0 清理阶段需要的字段。"""
-
-    required_input_columns = (
-        INDEX_COLUMN,
-        YEAR_COLUMN,
-        CONTINENT_COLUMN,
-        LATITUDE_COLUMN,
-        LONGITUDE_COLUMN,
-        FAMILY_COLUMN,
-        GENUS_COLUMN,
-        SPECIES_COLUMN,
-        *FEATURE_COLUMNS,
-    )
-
-    if year is None:
-        df = pd.read_parquet(dataset_path, columns=list(required_input_columns))
-    else:
-        selected_input = _select_parquet_input_by_year(dataset_path, year)
-        if not selected_input:
-            df = pd.DataFrame(columns=list(required_input_columns))
-            df.set_index(INDEX_COLUMN, inplace=True)
-            return df
-
-        table = ds.dataset(selected_input, format="parquet").to_table(
-            columns=list(required_input_columns),
-            filter=ds.field(YEAR_COLUMN).isin(year),
-        )
-        df = table.to_pandas()
-
-    df.set_index(INDEX_COLUMN, inplace=True)
-    return df
+def _normalize_target_level(target_level: str) -> TargetLevel:
+    if target_level not in TARGET_LEVEL_COLUMNS:
+        allowed = ", ".join(TARGET_LEVEL_COLUMNS)
+        msg = f"target_level must be one of: {allowed}"
+        raise ValueError(msg)
+    return target_level  # type: ignore[return-value]
 
 
-def filters(
-    dataset: pd.DataFrame,
+def _normalize_lifeform(lifeform: LifeformFilter) -> str | tuple[Lifeform, ...] | None:
+    """Validate and deduplicate the requested lifeform filter."""
+
+    if lifeform is None:
+        return None
+    if isinstance(lifeform, str):
+        if lifeform not in SAMPLE_LIFEFORMS:
+            msg = "lifeform must be one of: tree, shrub, herb"
+            raise ValueError(msg)
+        return lifeform
+    if not isinstance(lifeform, (list, tuple)):
+        msg = "lifeform must be a string or a list/tuple of lifeforms"
+        raise ValueError(msg)
+
+    normalized: list[Lifeform] = []
+    for value in lifeform:
+        if value not in SAMPLE_LIFEFORMS or not isinstance(value, str):
+            msg = "lifeform entries must be one of: tree, shrub, herb"
+            raise ValueError(msg)
+        if value not in normalized:
+            normalized.append(value)
+    return tuple(normalized) or None
+
+
+def _normalize_clean_config(
     *,
     year: list[int] | tuple[int, ...] | None,
-    continent: str | list[str] | tuple[str, ...] | set[str] | None,
-    bounding_box: dict[str, float | None] | None = None,
+    bounding_box: BoundingBox | None,
+    lifeform: LifeformFilter,
+    minimum_records: int,
+    max_coordinate_uncertainty_in_meters: float,
+    strict_lifeform_filter: bool,
+) -> NormalizedCleanConfig:
+    """Validate and normalize parameters used to identify a clean run."""
+
+    if year is not None and not isinstance(year, (list, tuple)):
+        msg = "year must be None or a list/tuple of integers"
+        raise ValueError(msg)
+    if year is not None and any(
+        isinstance(value, bool) or not isinstance(value, int) for value in year
+    ):
+        msg = "year values must be integers"
+        raise ValueError(msg)
+    normalized_year = None if year is None else tuple(year)
+    normalized_lifeform = _normalize_lifeform(lifeform)
+
+    bounds = {} if bounding_box is None else bounding_box
+    allowed_keys = {"lat_min", "lat_max", "lon_min", "lon_max"}
+    unsupported_keys = set(bounds) - allowed_keys
+    if unsupported_keys:
+        keys = ", ".join(sorted(unsupported_keys))
+        msg = f"bounding_box contains unsupported keys: {keys}"
+        raise ValueError(msg)
+
+    normalized_bounds: dict[str, float] = {}
+    for key, value in bounds.items():
+        if value is None:
+            continue
+        if isinstance(value, bool) or not isinstance(value, Real):
+            msg = "bounding_box values must be numeric"
+            raise ValueError(msg)
+
+        numeric_value = float(value)
+        if key.startswith("lat") and not -90 <= numeric_value <= 90:
+            msg = "bounding_box latitude values must be between -90 and 90"
+            raise ValueError(msg)
+        if key.startswith("lon") and not -180 <= numeric_value <= 180:
+            msg = "bounding_box longitude values must be between -180 and 180"
+            raise ValueError(msg)
+        normalized_bounds[key] = numeric_value
+
+    for prefix, label in (("lat", "latitude"), ("lon", "longitude")):
+        lower_key = f"{prefix}_min"
+        upper_key = f"{prefix}_max"
+        if normalized_bounds.get(lower_key, -math.inf) > normalized_bounds.get(
+            upper_key, math.inf
+        ):
+            msg = f"bounding_box {label} min must be <= max"
+            raise ValueError(msg)
+
+    normalized_bounding_box = (
+        None if bounding_box is None else tuple(sorted(normalized_bounds.items()))
+    )
+
+    if isinstance(max_coordinate_uncertainty_in_meters, bool) or not isinstance(
+        max_coordinate_uncertainty_in_meters, Real
+    ):
+        msg = "max_coordinate_uncertainty_in_meters must be finite numeric >= 0"
+        raise ValueError(msg)
+    normalized_uncertainty = float(max_coordinate_uncertainty_in_meters)
+    if not math.isfinite(normalized_uncertainty) or normalized_uncertainty < 0:
+        msg = "max_coordinate_uncertainty_in_meters must be finite numeric >= 0"
+        raise ValueError(msg)
+
+    if isinstance(minimum_records, bool) or not isinstance(minimum_records, int):
+        msg = "minimum_records must be an integer >= 1"
+        raise ValueError(msg)
+    if minimum_records < 1:
+        msg = "minimum_records must be >= 1"
+        raise ValueError(msg)
+    if not isinstance(strict_lifeform_filter, bool):
+        msg = "strict_lifeform_filter must be a boolean"
+        raise ValueError(msg)
+
+    return (
+        normalized_year,
+        normalized_bounding_box,
+        normalized_lifeform,
+        normalized_uncertainty,
+        minimum_records,
+        strict_lifeform_filter,
+    )
+
+
+def _validate_target_taxon(
+    target_taxon: str | list[str] | tuple[str, ...],
+) -> tuple[str, ...]:
+    if isinstance(target_taxon, str):
+        normalized_taxon = target_taxon.strip()
+        if not normalized_taxon:
+            msg = "target_taxon must be non-empty"
+            raise ValueError(msg)
+        return (normalized_taxon,)
+
+    if not target_taxon:
+        msg = "target_taxon must be non-empty"
+        raise ValueError(msg)
+
+    normalized_taxa: list[str] = []
+    for taxon in target_taxon:
+        if not isinstance(taxon, str):
+            msg = "target_taxon entries must be non-empty strings"
+            raise ValueError(msg)
+        normalized_taxon = taxon.strip()
+        if not normalized_taxon:
+            msg = "target_taxon entries must be non-empty strings"
+            raise ValueError(msg)
+        normalized_taxa.append(normalized_taxon)
+
+    return tuple(normalized_taxa)
+
+
+def _validate_negative_sample_ratio(
+    value: int | None,
+) -> NegativeSampleRatio | None:
+    if value is None:
+        return None
+
+    if isinstance(value, bool) or not isinstance(value, int) or value <= 0:
+        msg = "negative_sample_ratio must be a positive integer or None"
+        raise ValueError(msg)
+
+    return value
+
+
+def _validate_stratified_column(value: str) -> StratifiedColumn:
+    if value not in ALLOWED_STRATIFIED_COLUMNS:
+        allowed = ", ".join(ALLOWED_STRATIFIED_COLUMNS)
+        msg = f"negative_stratified_col must be one of: {allowed}"
+        raise ValueError(msg)
+    return value  # type: ignore[return-value]
+
+
+def _select_year_files(directory: Path, year: tuple[int, ...] | None) -> list[Path]:
+    path = Path(directory)
+    if not path.is_dir():
+        return []
+
+    files = sorted(path.glob(PARQUET_FILE_PATTERN))
+    if year is None:
+        return files
+
+    year_suffixes = tuple(f"_{value}" for value in year)
+    return [file for file in files if file.stem.endswith(year_suffixes)]
+
+
+def _missing_requested_years(
+    files: list[Path],
+    year: tuple[int, ...] | None,
+) -> tuple[int, ...]:
+    if year is None:
+        return ()
+
+    selected_years = {
+        int(file.stem.rsplit("_", maxsplit=1)[-1])
+        for file in files
+        if file.stem.rsplit("_", maxsplit=1)[-1].isdigit()
+    }
+    return tuple(value for value in year if value not in selected_years)
+
+
+def _combine_expressions(expressions: list[ds.Expression]) -> ds.Expression | None:
+    if not expressions:
+        return None
+
+    combined = expressions[0]
+    for expression in expressions[1:]:
+        combined &= expression
+    return combined
+
+
+def _dataset_filter(
+    *,
+    year: tuple[int, ...] | None,
+    bounding_box: NormalizedBoundingBox | None,
+    include_year: bool,
+    lifeform: str | tuple[Lifeform, ...] | None = None,
+) -> ds.Expression | None:
+    filters: list[ds.Expression] = []
+    if include_year and year is not None:
+        filters.append(ds.field(YEAR_COLUMN).isin(list(year)))
+
+    if bounding_box is not None:
+        bbox = dict(bounding_box)
+        if "lat_min" in bbox:
+            filters.append(ds.field(LATITUDE_COLUMN) >= bbox["lat_min"])
+        if "lat_max" in bbox:
+            filters.append(ds.field(LATITUDE_COLUMN) <= bbox["lat_max"])
+        if "lon_min" in bbox:
+            filters.append(ds.field(LONGITUDE_COLUMN) >= bbox["lon_min"])
+        if "lon_max" in bbox:
+            filters.append(ds.field(LONGITUDE_COLUMN) <= bbox["lon_max"])
+
+    if lifeform is not None:
+        if isinstance(lifeform, tuple):
+            filters.append(ds.field(LIFEFORM_COLUMN).isin(list(lifeform)))
+        else:
+            filters.append(ds.field(LIFEFORM_COLUMN) == lifeform)
+
+    return _combine_expressions(filters)
+
+
+def _read_dataset(
+    files: list[Path],
+    columns: tuple[str, ...],
+    filter_expression: ds.Expression | None,
 ) -> pd.DataFrame:
-    """应用年份、大洲和经纬度范围过滤条件。"""
+    if not files:
+        return pd.DataFrame(columns=list(columns))
 
-    filtered = dataset
-
-    if year is not None:
-        year_values = pd.to_numeric(filtered[YEAR_COLUMN], errors="coerce")
-        filtered = filtered.loc[year_values.isin(year)]
-
-    if continent is not None:
-        continent_values = (continent,) if isinstance(continent, str) else continent
-        filtered = filtered.loc[filtered[CONTINENT_COLUMN].isin(continent_values)]
-
-    if bounding_box:
-        if (lat_min := bounding_box.get("lat_min")) is not None:
-            filtered = filtered.loc[filtered[LATITUDE_COLUMN] >= lat_min]
-        if (lat_max := bounding_box.get("lat_max")) is not None:
-            filtered = filtered.loc[filtered[LATITUDE_COLUMN] <= lat_max]
-        if (lon_min := bounding_box.get("lon_min")) is not None:
-            filtered = filtered.loc[filtered[LONGITUDE_COLUMN] >= lon_min]
-        if (lon_max := bounding_box.get("lon_max")) is not None:
-            filtered = filtered.loc[filtered[LONGITUDE_COLUMN] <= lon_max]
-
-    return filtered
+    table = ds.dataset(files, format="parquet").to_table(
+        columns=list(columns),
+        filter=filter_expression,
+    )
+    return table.to_pandas()
 
 
-def create_y_label(
+def _set_id_index(frame: pd.DataFrame) -> pd.DataFrame:
+    if frame.empty:
+        output = frame.copy()
+        output.index = pd.Index([], name=INDEX_COLUMN, dtype="object")
+        return output.drop(columns=[INDEX_COLUMN], errors="ignore")
+
+    output = frame.copy()
+    output[INDEX_COLUMN] = output[INDEX_COLUMN].astype(str)
+    return output.set_index(INDEX_COLUMN, drop=True)
+
+
+def _log_drop(stage: str, dropped_records: int, total_records: int) -> None:
+    percentage = dropped_records / total_records * 100 if total_records else 0.0
+    logger.info(
+        "%s dropped %s records (%.2f%% of %s records).",
+        stage,
+        dropped_records,
+        percentage,
+        total_records,
+    )
+
+
+def _filter_lulc_classes(
     dataset: pd.DataFrame,
+    *,
+    strict_lifeform_filter: bool,
+) -> pd.DataFrame:
+    """Keep S2TSLULC Tree and Rangeland records, optionally by lifeform.
+
+    S2TSLULC defines LULC class 2 as Tree and class 11 as Rangeland:
+    https://gee-community-catalog.org/projects/S2TSLULC/
+    """
+
+    if dataset.empty:
+        logger.info("LULC class filter received an empty dataset.")
+        return dataset.copy()
+
+    # Retain S2TSLULC class 2 (Tree) and class 11 (Rangeland).
+    keep_mask = dataset[LULC_COLUMN].isin({2, 11})
+    _log_drop("LULC classes", int((~keep_mask).sum()), len(dataset))
+    filtered_dataset = dataset.loc[keep_mask].copy()
+
+    if not strict_lifeform_filter:
+        return filtered_dataset
+
+    strict_keep_mask = (
+        (filtered_dataset[LIFEFORM_COLUMN] == "tree")
+        & (filtered_dataset[LULC_COLUMN] == 2)
+    ) | (
+        filtered_dataset[LIFEFORM_COLUMN].isin({"shrub", "herb"})
+        & (filtered_dataset[LULC_COLUMN] == 11)
+    )
+    _log_drop(
+        "strict lifeform/LULC",
+        int((~strict_keep_mask).sum()),
+        len(filtered_dataset),
+    )
+    return filtered_dataset.loc[strict_keep_mask].copy()
+
+
+def _filter_minimum_records(
+    dataset: pd.DataFrame,
+    *,
     target_level: TargetLevel,
-    target_taxon: str | list[str] | tuple[str, ...],
-    *,
-    family_col: str = FAMILY_COLUMN,
-    genus_col: str = GENUS_COLUMN,
-    species_col: str = SPECIES_COLUMN,
-    label_col: str = LABEL_COLUMN,
-    background_label: str = BACKGROUND_LABEL,
+    minimum_records: int,
 ) -> pd.DataFrame:
-    """生成临时 ``label`` 列，用于识别全局目标池和背景样本。"""
+    """Keep taxa at the target level with at least ``minimum_records`` rows."""
 
-    target_taxa = (target_taxon,) if isinstance(target_taxon, str) else target_taxon
+    if dataset.empty:
+        logger.info("minimum records filter received an empty dataset.")
+        return dataset.copy()
 
-    level_col = {
-        TARGET_LEVEL_SPECIES: species_col,
-        TARGET_LEVEL_GENUS: genus_col,
-        TARGET_LEVEL_FAMILY: family_col,
-    }[target_level]
+    target_column = TARGET_LEVEL_COLUMNS[target_level]
+    taxon_counts = dataset[target_column].value_counts(dropna=False).sort_index()
+    kept_taxa = taxon_counts[taxon_counts >= minimum_records].index
+    keep_mask = dataset[target_column].isin(kept_taxa)
+    dropped_records = int((~keep_mask).sum())
+    dropped_taxa = int((taxon_counts < minimum_records).sum())
+    record_percentage = dropped_records / len(dataset) * 100 if len(dataset) else 0.0
+    taxon_percentage = (
+        dropped_taxa / len(taxon_counts) * 100 if len(taxon_counts) else 0.0
+    )
+    logger.info(
+        "minimum records for %s dropped %s taxa and %s records "
+        "(%.2f%% of %s taxa, %.2f%% of %s records).",
+        target_level,
+        dropped_taxa,
+        dropped_records,
+        taxon_percentage,
+        len(taxon_counts),
+        record_percentage,
+        len(dataset),
+    )
+    return dataset.loc[keep_mask].copy()
 
-    output = dataset.copy()
-    output.loc[:, label_col] = background_label
 
-    target_mask = output[level_col].isin(target_taxa)
-    output.loc[target_mask, label_col] = output.loc[target_mask, level_col]
-
-    return output
-
-
-def sparse_by_stratified_target(
+def _sparse_by_stratified_target(
     dataset: pd.DataFrame,
     *,
-    label_col: str,
-    target_taxon: str | list[str] | tuple[str, ...],
-    genus_col: str,
-    stratified_col: str,
-    negative_sample_ratio: int = 10,
-    exclude_target_genus: bool = False,
-    random_state: int = 0,
+    target_level: TargetLevel,
+    target_taxa: tuple[str, ...],
+    negative_sample_ratio: NegativeSampleRatio,
+    negative_stratified_col: StratifiedColumn,
+    exclude_target_genus: bool,
+    random_state: int,
 ) -> pd.DataFrame:
-    """按目标样本倍数对负样本进行分层下采样。"""
+    """Return target records plus stratified background samples."""
 
-    target_taxa = (target_taxon,) if isinstance(target_taxon, str) else target_taxon
-
-    target_mask = dataset[label_col].isin(target_taxa)
-
+    target_column = TARGET_LEVEL_COLUMNS[target_level]
+    target_mask = dataset[target_column].isin(target_taxa)
     target_records = dataset.loc[target_mask]
     negative_records = dataset.loc[~target_mask]
-    sample_target = len(target_records) * negative_sample_ratio
 
-    preserved_negatives = negative_records.iloc[0:0].copy()
+    preserved_negatives = negative_records.iloc[0:0]
     sampling_candidates = negative_records
-
     if exclude_target_genus:
-        target_genera = pd.Index(target_records[genus_col].dropna().unique())
-
-        same_genus_mask = negative_records[genus_col].isin(target_genera)
+        target_genera = target_records[GENUS_COLUMN].dropna().unique()
+        same_genus_mask = negative_records[GENUS_COLUMN].isin(target_genera)
         preserved_negatives = negative_records.loc[same_genus_mask]
         sampling_candidates = negative_records.loc[~same_genus_mask]
 
-    sampled_negatives = Sampler(
-        dataset=sampling_candidates,
-        random_state=random_state,
-    ).stratified_subsample(
-        target_num=sample_target,
-        stratified_col=stratified_col,
-    )
+    sampled_parts: list[pd.DataFrame] = []
+    for lifeform in SAMPLE_LIFEFORMS:
+        positive_count = int((target_records[LIFEFORM_COLUMN] == lifeform).sum())
+        lifeform_candidates = sampling_candidates.loc[
+            sampling_candidates[LIFEFORM_COLUMN] == lifeform
+        ]
+        if positive_count == 0:
+            if not lifeform_candidates.empty:
+                logger.warning(
+                    "Skipping %s background sampling because no positive target records exist for that lifeform.",
+                    lifeform,
+                )
+            continue
+
+        sampled_parts.append(
+            Sampler(
+                dataset=lifeform_candidates,
+                random_state=random_state,
+            ).stratified_subsample(
+                target_num=positive_count * negative_sample_ratio,
+                stratified_col=negative_stratified_col,
+            )
+        )
 
     return (
-        pd.concat([target_records, preserved_negatives, sampled_negatives])
+        pd.concat(
+            [target_records, preserved_negatives, *sampled_parts],
+            axis=0,
+        )
         .sort_index()
         .copy()
     )
 
 
-def join_ecoregion_columns(
-    sampled_dataset: pd.DataFrame,
-    *,
-    ecoregion_dir: Path | str | None = None,
-    year: list[int] | tuple[int, ...] | None = None,
-) -> pd.DataFrame:
-    """Join Step9 ecoregion metadata by ``id`` and keep matched sampled rows."""
+class Cleaner:
+    """Validate and cache a clean dataset for a configured target level."""
 
-    if ecoregion_dir is None:
-        ecoregion_dir = ECOREGION_DIR
+    def __init__(self, *, target_level: TargetLevel) -> None:
+        self.target_level = _normalize_target_level(target_level)
+        self._clean_config: NormalizedCleanConfig | None = None
+        self._cleaned_dataset: pd.DataFrame | None = None
 
-    ecoregion_path = Path(ecoregion_dir)
-    if not ecoregion_path.is_dir():
-        ecoregion_files: list[Path] = []
-    elif year is None:
-        ecoregion_files = sorted(ecoregion_path.glob(ECOREGION_FILE_PATTERN))
-    else:
-        selected_ecoregion_files = _select_parquet_input_by_year(
-            ecoregion_path,
+    def clean(
+        self,
+        *,
+        year: list[int] | tuple[int, ...] | None = None,
+        bounding_box: BoundingBox | None = None,
+        lifeform: LifeformFilter = None,
+        max_coordinate_uncertainty_in_meters: float = 10,
+        minimum_records: int = 3,
+        strict_lifeform_filter: bool = False,
+    ) -> pd.DataFrame:
+        """Validate global cleaning parameters and return the cleaned dataset.
+
+        ``lifeform=("shrub", "herb")`` selects both shrub and herb records.
+        """
+
+        config = _normalize_clean_config(
+            year=year,
+            bounding_box=bounding_box,
+            lifeform=lifeform,
+            minimum_records=minimum_records,
+            max_coordinate_uncertainty_in_meters=max_coordinate_uncertainty_in_meters,
+            strict_lifeform_filter=strict_lifeform_filter,
+        )
+        (
             year,
-            parquet_file_pattern=ECOREGION_FILE_PATTERN,
+            bounding_box,
+            lifeform,
+            max_coordinate_uncertainty_in_meters,
+            minimum_records,
+            strict_lifeform_filter,
+        ) = config
+
+        if self._clean_config == config and self._cleaned_dataset is not None:
+            return self._cleaned_dataset.copy()
+        if self._clean_config is not None and self._cleaned_dataset is not None:
+            msg = "clean() has already been called with a different config"
+            raise RuntimeError(msg)
+
+        self._clean_config = config
+        step4_files = _select_year_files(STEP4_DIR, year)
+        step9_files = _select_year_files(STEP9_DIR, year)
+        step12_files = _select_year_files(STEP12_DIR, year)
+        step4_missing_years = _missing_requested_years(step4_files, year)
+        step9_missing_years = _missing_requested_years(step9_files, year)
+        step12_missing_years = _missing_requested_years(step12_files, year)
+        if (
+            not step4_files
+            or not step9_files
+            or not step12_files
+            or step4_missing_years
+            or step9_missing_years
+            or step12_missing_years
+        ):
+            logger.warning(
+                "Missing requested yearly parquet files: "
+                "step4=%s missing=%s step9=%s missing=%s step12=%s missing=%s",
+                len(step4_files),
+                step4_missing_years,
+                len(step9_files),
+                step9_missing_years,
+                len(step12_files),
+                step12_missing_years,
+            )
+            self._cleaned_dataset = empty_output_frame()
+            return self._cleaned_dataset.copy()
+
+        step4 = _read_dataset(
+            step4_files,
+            STEP4_COLUMNS,
+            _dataset_filter(
+                year=year,
+                bounding_box=bounding_box,
+                include_year=True,
+                lifeform=lifeform,
+            ),
         )
-        ecoregion_files = (
-            [selected_ecoregion_files]
-            if isinstance(selected_ecoregion_files, Path)
-            else selected_ecoregion_files
+        logger.info("Step4 candidate records after lazy filters: %s", len(step4))
+        uncertainty_values = pd.to_numeric(
+            step4[COORDINATE_UNCERTAINTY_COLUMN],
+            errors="coerce",
         )
-    if not ecoregion_files:
-        raise FileNotFoundError(
-            f"No {ECOREGION_FILE_PATTERN} files found in {ecoregion_path}"
+        uncertainty_mask = uncertainty_values <= max_coordinate_uncertainty_in_meters
+        _log_drop(
+            "coordinate uncertainty",
+            int((~uncertainty_mask).sum()),
+            len(step4),
         )
+        step4 = _set_id_index(step4.loc[uncertainty_mask].copy())
 
-    if sampled_dataset.empty:
-        return sampled_dataset.assign(
-            **{column: pd.Series(dtype="string") for column in ECOREGION_COLUMNS}
+        step9 = _read_dataset(
+            step9_files,
+            STEP9_COLUMNS,
+            _dataset_filter(
+                year=None,
+                bounding_box=bounding_box,
+                include_year=False,
+            ),
         )
+        logger.info("Step9 candidate records after lazy filters: %s", len(step9))
+        step9 = _set_id_index(step9)
 
-    target_ids = pd.Index(sampled_dataset.index.map(str), name=INDEX_COLUMN)
-    target_id_values = target_ids.unique().tolist()
-    matched_frames: list[pd.DataFrame] = []
-    seen_ids: set[str] = set()
-    selected_columns = [INDEX_COLUMN, *ECOREGION_COLUMNS]
-
-    for ecoregion_file in ecoregion_files:
-        remaining_ids = [value for value in target_id_values if value not in seen_ids]
-        if not remaining_ids:
-            break
-
-        id_filter = pc.field(INDEX_COLUMN).isin(
-            pa.array(remaining_ids, type=pa.string())
+        step12 = _read_dataset(
+            step12_files,
+            STEP12_COLUMNS,
+            _dataset_filter(
+                year=year,
+                bounding_box=bounding_box,
+                include_year=True,
+            ),
         )
-        table = ds.dataset(ecoregion_file, format="parquet").to_table(
-            columns=selected_columns,
-            filter=id_filter,
+        logger.info("Step12 candidate records after lazy filters: %s", len(step12))
+        step12 = _set_id_index(step12)
+
+        joined = step4.merge(
+            step9,
+            how="inner",
+            left_index=True,
+            right_index=True,
+            suffixes=("", "_step9"),
         )
-        if table.num_rows == 0:
-            continue
-
-        frame = table.to_pandas()
-        frame[INDEX_COLUMN] = frame[INDEX_COLUMN].astype(str)
-        frame = frame.loc[~frame[INDEX_COLUMN].isin(seen_ids)]
-        if frame.empty:
-            continue
-
-        frame = frame.drop_duplicates(subset=[INDEX_COLUMN], keep="first")
-        matched_frames.append(frame)
-        seen_ids.update(frame[INDEX_COLUMN])
-
-    if not matched_frames:
-        return sampled_dataset.iloc[0:0].assign(
-            **{column: pd.Series(dtype="string") for column in ECOREGION_COLUMNS}
+        joined = joined.merge(
+            step12,
+            how="inner",
+            left_index=True,
+            right_index=True,
+            suffixes=("", "_step12"),
         )
+        _log_drop("three-source inner join", len(step4) - len(joined), len(step4))
+        if joined.empty:
+            logger.warning("No records remain after joining Step4, Step9, and Step12.")
+            self._cleaned_dataset = empty_output_frame()
+            return self._cleaned_dataset.copy()
 
-    ecoregion = pd.concat(matched_frames, ignore_index=True)
-    ecoregion = ecoregion.set_index(INDEX_COLUMN)
-
-    output = sampled_dataset.copy()
-    join_key = f"__{INDEX_COLUMN}_ecoregion_key"
-    output[join_key] = output.index.map(str)
-    joined = output.merge(
-        ecoregion,
-        how="inner",
-        left_on=join_key,
-        right_index=True,
-        sort=False,
-    )
-    return joined.drop(columns=[join_key])
-
-
-def join_lifeform_columns(
-    sampled_dataset: pd.DataFrame,
-    *,
-    candidate_species_path: Path | str | None = None,
-) -> pd.DataFrame:
-    """Join candidate species lifeform by ``species`` and keep matched rows."""
-
-    if candidate_species_path is None:
-        candidate_species_path = CANDIDATE_SPECIES_PATH
-
-    candidate_path = Path(candidate_species_path)
-    if not candidate_path.exists():
-        raise FileNotFoundError(
-            f"Candidate species parquet not found: {candidate_path}"
+        joined = _filter_lulc_classes(
+            joined,
+            strict_lifeform_filter=strict_lifeform_filter,
         )
-
-    candidate_dataset = ds.dataset(candidate_path, format="parquet")
-    missing_columns = sorted(
-        set(CANDIDATE_SPECIES_COLUMNS).difference(candidate_dataset.schema.names)
-    )
-    if missing_columns:
-        raise ValueError(
-            f"Candidate species parquet missing required columns: {missing_columns}"
+        joined = _filter_minimum_records(
+            joined,
+            target_level=self.target_level,
+            minimum_records=minimum_records,
         )
+        if joined.empty:
+            logger.warning("No records remain after applying clean rules.")
+            self._cleaned_dataset = empty_output_frame()
+            return self._cleaned_dataset.copy()
 
-    if sampled_dataset.empty:
-        return sampled_dataset.assign(**{LIFEFORM_COLUMN: pd.Series(dtype="string")})
+        self._cleaned_dataset = joined.loc[:, OUTPUT_COLUMNS].copy().sort_index()
+        return self._cleaned_dataset.copy()
 
-    lifeform_lookup = candidate_dataset.to_table(
-        columns=list(CANDIDATE_SPECIES_COLUMNS),
-    ).to_pandas()
-    lifeform_lookup = lifeform_lookup.drop_duplicates(
-        subset=[SPECIES_COLUMN],
-        keep="first",
-    )
-    lifeform_lookup = lifeform_lookup.set_index(SPECIES_COLUMN)
+    def sparse(
+        self,
+        *,
+        target_taxon: str | list[str] | tuple[str, ...],
+        negative_sample_ratio: int | None = None,
+        negative_stratified_col: StratifiedColumn = SPECIES_COLUMN,
+        exclude_target_genus: bool = False,
+        random_state: int = 0,
+    ) -> pd.DataFrame:
+        """Validate sparse sampling parameters and return a sampled dataset."""
 
-    return sampled_dataset.merge(
-        lifeform_lookup[[LIFEFORM_COLUMN]],
-        how="inner",
-        left_on=SPECIES_COLUMN,
-        right_index=True,
-        sort=False,
-    )
+        target_taxa = _validate_target_taxon(target_taxon)
+        negative_sample_ratio = _validate_negative_sample_ratio(negative_sample_ratio)
+        negative_stratified_col = _validate_stratified_column(negative_stratified_col)
 
+        if self._cleaned_dataset is None:
+            msg = "clean() must be called before sparse()"
+            raise RuntimeError(msg)
 
-def filter_lifeform(dataset: pd.DataFrame, lifeform: str) -> pd.DataFrame:
-    """Keep records matching the requested candidate species lifeform."""
+        if self._cleaned_dataset.empty:
+            logger.warning("Sparse sampling received an empty cleaned dataset.")
+            return empty_output_frame()
 
-    return dataset.loc[dataset[LIFEFORM_COLUMN] == lifeform].copy()
-
-
-def drop_sparse_taxa(
-    dataset: pd.DataFrame,
-    *,
-    target_level: TargetLevel,
-    record_threshold: int,
-) -> pd.DataFrame:
-    """Drop taxa whose record count is less than or equal to the threshold."""
-
-    level_col = {
-        TARGET_LEVEL_SPECIES: SPECIES_COLUMN,
-        TARGET_LEVEL_GENUS: GENUS_COLUMN,
-        TARGET_LEVEL_FAMILY: FAMILY_COLUMN,
-    }[target_level]
-
-    if dataset.empty:
-        logger.warning(
-            "drop_sparse_taxa dropped 0 %s taxa "
-            "(0.00%% of 0 total %s taxa) and 0 records "
-            "(0.00%% of 0 total records).",
-            target_level,
-            target_level,
+        working_columns = list(
+            dict.fromkeys(
+                (
+                    FAMILY_COLUMN,
+                    GENUS_COLUMN,
+                    SPECIES_COLUMN,
+                    LIFEFORM_COLUMN,
+                    negative_stratified_col,
+                )
+            )
         )
-        return dataset.copy()
+        working_view = self._cleaned_dataset.loc[:, working_columns].copy()
+        target_column = TARGET_LEVEL_COLUMNS[self.target_level]
+        if not working_view[target_column].isin(target_taxa).any():
+            logger.warning(
+                "No positive target records found for target_taxon=%s at target_level=%s.",
+                target_taxa,
+                self.target_level,
+            )
+            return empty_output_frame()
 
-    taxon_counts = dataset[level_col].value_counts(dropna=False)
-    kept_taxa = taxon_counts.loc[taxon_counts > record_threshold].index
-    filtered = dataset.loc[dataset[level_col].isin(kept_taxa)].copy().sort_index()
+        if negative_sample_ratio is None:
+            return self._cleaned_dataset.copy()
 
-    total_taxa = len(taxon_counts)
-    dropped_taxa = total_taxa - len(kept_taxa)
-    total_records = len(dataset)
-    dropped_records = total_records - len(filtered)
-    dropped_taxa_ratio = dropped_taxa / total_taxa * 100 if total_taxa else 0.0
-    dropped_record_ratio = (
-        dropped_records / total_records * 100 if total_records else 0.0
-    )
-    logger.info(
-        "drop_sparse_taxa dropped %s %s taxa "
-        "(%.2f%% of %s total %s taxa) and %s records "
-        "(%.2f%% of %s total records).",
-        dropped_taxa,
-        target_level,
-        dropped_taxa_ratio,
-        total_taxa,
-        target_level,
-        dropped_records,
-        dropped_record_ratio,
-        total_records,
-    )
-    return filtered
-
-
-def data_clean(
-    dataset_path: Path | str,
-    year: list[int] | tuple[int, ...] | None = None,
-    continent: str | list[str] | tuple[str, ...] | set[str] | None = None,
-    bounding_box: dict[str, float | None] | None = None,
-    *,
-    target_level: TargetLevel,
-    target_taxon: str | list[str] | tuple[str, ...],
-    negative_sample_ratio: int | None = None,
-    negative_stratified_col: str = SPECIES_COLUMN,
-    exclude_target_genus: bool = False,
-    random_state: int = RANDOM_STATE,
-    lifeform: str | None = None,
-    record_threshold: int = RECORD_THRESHOLD,
-) -> pd.DataFrame:
-    """读取、清理并拼接生态区信息。
-
-    Args:
-        dataset_path: Step7 parquet 文件或目录路径。
-        year: 需要读取的年份列表；为 ``None`` 时读取全部年份。
-        continent: 需要保留的大洲名称；为 ``None`` 时不按大洲筛选。
-        bounding_box: 经纬度筛选边界，键为 ``lon_min``、``lon_max``、
-            ``lat_min`` 和 ``lat_max``；值为 ``None`` 的边界不生效。
-        target_level: 用于创建临时标签和稀疏 taxon 过滤的分类级别。
-        target_taxon: 需要标记为目标样本的 taxon 名称。
-        negative_sample_ratio: 背景负样本下采样到目标记录数的倍数；为 ``None``
-            时不进行下采样并保留全部背景记录。默认值为 ``None``。
-        negative_stratified_col: 负样本分层下采样使用的列名。
-        exclude_target_genus: 是否保留目标属内背景记录并仅下采样其他背景记录。
-        random_state: 全局负样本下采样随机种子；默认值 0 可保持清理结果可复现。
-        lifeform: 候选物种生活型筛选条件；显式传入时会在创建标签和负样本
-            下采样前限制候选物种池。
-        record_threshold: 稀疏 taxon 记录数阈值；会在创建标签和下采样前
-            删除当前 ``target_level`` 下记录数小于等于该阈值的 taxon，
-            默认值 3 会删除单记录 taxon。
-
-    Returns:
-        无临时 ``label`` 列的下采样数据。
-    """
-
-    dataset = read_parquet_files(dataset_path, year=year)
-    dataset = filters(
-        dataset,
-        year=None,
-        continent=continent,
-        bounding_box=bounding_box,
-    )
-    if lifeform is not None:
-        dataset = join_lifeform_columns(
-            dataset,
-            candidate_species_path=CANDIDATE_SPECIES_PATH,
-        )
-        dataset = filter_lifeform(dataset, lifeform)
-
-    dataset = drop_sparse_taxa(
-        dataset,
-        target_level=target_level,
-        record_threshold=record_threshold,
-    )
-    dataset = create_y_label(
-        dataset,
-        target_level,
-        target_taxon,
-    )
-    if negative_sample_ratio is None:
-        sampled_dataset = dataset
-    else:
-        sampled_dataset = sparse_by_stratified_target(
-            dataset,
-            label_col=LABEL_COLUMN,
-            target_taxon=target_taxon,
-            genus_col=GENUS_COLUMN,
-            stratified_col=negative_stratified_col,
+        sampled = _sparse_by_stratified_target(
+            working_view,
+            target_level=self.target_level,
+            target_taxa=target_taxa,
             negative_sample_ratio=negative_sample_ratio,
+            negative_stratified_col=negative_stratified_col,
             exclude_target_genus=exclude_target_genus,
             random_state=random_state,
         )
-    sampled_dataset = join_ecoregion_columns(
-        sampled_dataset,
-        ecoregion_dir=ECOREGION_DIR,
-        year=year,
+        sparse_dataset = self._cleaned_dataset.loc[sampled.index, OUTPUT_COLUMNS].copy()
+        _log_drop(
+            "sparse downsampling",
+            len(self._cleaned_dataset) - len(sparse_dataset),
+            len(self._cleaned_dataset),
+        )
+        return sparse_dataset
+
+
+if __name__ == "__main__":
+    from taxon_config import load_target_taxon
+
+    TARGET_LEVEL = "species"
+
+    target_taxa_by_lifeform = load_target_taxon(TARGET_LEVEL)
+    target_groups = (
+        ("tree", target_taxa_by_lifeform.get("tree", ())),
+        (
+            ("shrub", "herb"),
+            tuple(
+                dict.fromkeys(
+                    target_taxa_by_lifeform.get("shrub", ())
+                    + target_taxa_by_lifeform.get("herb", ())
+                )
+            ),
+        ),
     )
-    if lifeform is None:
-        sampled_dataset = join_lifeform_columns(
-            sampled_dataset,
-            candidate_species_path=CANDIDATE_SPECIES_PATH,
+    for lifeform, target_taxa_group in target_groups:
+        cleaner = Cleaner(target_level=TARGET_LEVEL)
+        cleaned_dataset = cleaner.clean(
+            year=(2024,),
+            bounding_box={
+                "lon_min": -10.000,
+                "lon_max": 40.000,
+                "lat_min": 35.0000,
+                "lat_max": 70.000,
+            },
+            lifeform=lifeform,
+            max_coordinate_uncertainty_in_meters=10,
+            strict_lifeform_filter=True,
         )
 
-    return sampled_dataset.drop(columns=[LABEL_COLUMN])
+        '''
+        for target_taxa in target_taxa_group:
+            target_record_count = (cleaned_dataset[GENUS_COLUMN] == target_taxa).sum()
+            background_record_count = len(cleaned_dataset) - target_record_count
+
+            if target_record_count == 0:
+                print(f"No records for {target_taxa}")
+                continue
+            else:
+                print(
+                    f"{lifeform}: {target_taxa} | {target_record_count}:{background_record_count} | 1:{background_record_count / target_record_count:.2f}"
+                )
+        '''

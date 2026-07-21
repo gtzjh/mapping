@@ -7,20 +7,19 @@
 
 target_genus:
   tree:
-    - Alnus       # 含致敏种
-    - Betula      # 含致敏种
+    - Alnus
+    - Betula
     - Carpinus
-    - Quercus     # 含致敏种
-    - Castanea    # 含致敏种
-    - Fagus       # 这个直接用原始数据做就很高精度，可以先放着，推测可能是因为这个物种的占比本身比较高
+    - Quercus
+    - Castanea
+    - Fagus       # 这个直接用原始数据做就很高精度，可分性很强
     - Fraxinus
     - Populus
-    - Platanus  # 含致敏种
+    - Platanus
     - Broussonetia
     - Chamaecyparis
     - Cocos
     - Coffea
-    - Corylus
     - Cryptomeria
     - Cupressus
     - Juniperus
@@ -33,20 +32,21 @@ target_genus:
     - Triplochiton
     - Vachellia
   shrub:
-    - Catharanthus
+    - Corylus
     - Ligustrum
+    - Brassica
   herb:
-    - Artemisia    # 含致敏种
-    - Plantago     # 含致敏种
-    - Chenopodium  # 含致敏种
-    - Ambrosia     # 含致敏种
+    - Artemisia
+    - Plantago
+    - Chenopodium
+    - Catharanthus
+    - Ambrosia
     - Humulus
-    - Secale       # 含致敏种
+    - Secale
     - Amaranthus
     - Anthoxanthum
     - Bassia
     - Beta
-    - Brassica
     - Cannabis
     - Cynodon
     - Dactylis
@@ -84,7 +84,7 @@ target_species:
     - Corylus avellana
     - Cryptomeria japonica
     - Cupressus sempervirens
-    - Fagus sylvatica
+    - Fagus sylvatica      # 这个直接用原始数据做就很高精度，可分性很强
     - Fraxinus excelsior
     - Juniperus ashei
     - Juniperus oxycedrus  # 效果好
