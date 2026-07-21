@@ -6,7 +6,6 @@ from typing import Any
 import numpy as np
 import pandas as pd
 import pytest
-from sklearn.metrics import log_loss
 
 from model0.multiclass_evaluator import MulticlassEvaluator
 
@@ -53,7 +52,7 @@ def _evaluate(
     return MulticlassEvaluator(predictor=predictor).evaluate(**kwargs)
 
 
-def test_evaluate_computes_metrics_with_argmax_and_top_k(tmp_path: Path) -> None:
+def test_evaluate_computes_metrics_with_argmax(tmp_path: Path) -> None:
     classes = ["a", "b", "c", "d", "e", "f"]
     probabilities = pd.DataFrame(
         [
@@ -73,14 +72,8 @@ def test_evaluate_computes_metrics_with_argmax_and_top_k(tmp_path: Path) -> None
     assert result["accuracy"] == pytest.approx(0.5)
     assert result["balanced_accuracy"] == pytest.approx(0.5)
     assert result["macro_f1"] == pytest.approx(2 / 9)
-    assert result["weighted_f1"] == pytest.approx(0.5)
     assert result["macro_precision"] == pytest.approx(0.25)
     assert result["macro_recall"] == pytest.approx(0.25)
-    assert result["log_loss"] == pytest.approx(
-        log_loss(data["label"], probabilities, labels=classes)
-    )
-    assert result["top_3_accuracy"] == pytest.approx(0.75)
-    assert result["top_5_accuracy"] == pytest.approx(0.75)
 
 
 def test_evaluate_saves_compact_predictions_and_all_artifacts(
@@ -101,12 +94,8 @@ def test_evaluate_saves_compact_predictions_and_all_artifacts(
         "accuracy",
         "balanced_accuracy",
         "macro_f1",
-        "weighted_f1",
         "macro_precision",
         "macro_recall",
-        "log_loss",
-        "top_3_accuracy",
-        "top_5_accuracy",
         "prediction_csv_path",
         "per_class_csv_path",
         "confusion_matrix_csv_path",
@@ -149,19 +138,6 @@ def test_evaluate_saves_compact_predictions_and_all_artifacts(
         {"true_label": "c", "predicted_label": "a", "count": 1},
         {"true_label": "c", "predicted_label": "b", "count": 1},
     ]
-
-
-def test_top_k_uses_all_available_classes_when_fewer_than_five(
-    tmp_path: Path,
-) -> None:
-    probabilities = pd.DataFrame(
-        [[0.6, 0.3, 0.1], [0.5, 0.3, 0.2]], columns=["a", "b", "c"]
-    )
-
-    result = _evaluate(FakePredictor(probabilities), _data(["c", "c"]), tmp_path)
-
-    assert result["top_3_accuracy"] == 1.0
-    assert result["top_5_accuracy"] == 1.0
 
 
 def test_argmax_tie_uses_predictor_class_order(tmp_path: Path) -> None:

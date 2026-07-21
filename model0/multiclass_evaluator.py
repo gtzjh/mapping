@@ -13,7 +13,6 @@ from sklearn.metrics import (
     accuracy_score,
     confusion_matrix,
     f1_score,
-    log_loss,
     precision_recall_fscore_support,
     precision_score,
     recall_score,
@@ -82,11 +81,7 @@ class MulticlassEvaluator:
         confusion_matrix_csv_path: Path,
         top_confusion_pairs_csv_path: Path,
     ) -> dict[str, Any]:
-        """Evaluate one split and save compact prediction diagnostics.
-
-        Top-3 and top-5 accuracy use all available classes when the predictor
-        has fewer than three or five classes, respectively.
-        """
+        """Evaluate one split and save compact prediction diagnostics."""
         self._validate_inputs(
             split_name=split_name,
             data=data,
@@ -135,15 +130,6 @@ class MulticlassEvaluator:
                 zero_division=0,
             )
         )
-        weighted_f1 = float(
-            f1_score(
-                y_true_values,
-                predicted_labels,
-                labels=self.class_labels,
-                average="weighted",
-                zero_division=0,
-            )
-        )
         macro_precision = float(
             precision_score(
                 y_true_values,
@@ -162,22 +148,6 @@ class MulticlassEvaluator:
                 zero_division=0,
             )
         )
-        label_indices = {label: index for index, label in enumerate(self.class_labels)}
-        y_true_indices = np.asarray([label_indices[label] for label in y_true_values])
-        multiclass_log_loss = float(
-            log_loss(
-                y_true_indices,
-                probability_values,
-                labels=range(len(self.class_labels)),
-            )
-        )
-        top_3_accuracy = self._top_k_accuracy(
-            y_true_values, ranked_indices, requested_k=3
-        )
-        top_5_accuracy = self._top_k_accuracy(
-            y_true_values, ranked_indices, requested_k=5
-        )
-
         prediction_data = self._prediction_data(
             y_true=y_true,
             predicted_labels=predicted_labels,
@@ -207,12 +177,8 @@ class MulticlassEvaluator:
             "accuracy": accuracy,
             "balanced_accuracy": balanced_accuracy,
             "macro_f1": macro_f1,
-            "weighted_f1": weighted_f1,
             "macro_precision": macro_precision,
             "macro_recall": macro_recall,
-            "log_loss": multiclass_log_loss,
-            "top_3_accuracy": top_3_accuracy,
-            "top_5_accuracy": top_5_accuracy,
             "prediction_csv_path": prediction_csv_path,
             "per_class_csv_path": per_class_csv_path,
             "confusion_matrix_csv_path": confusion_matrix_csv_path,
@@ -220,14 +186,13 @@ class MulticlassEvaluator:
         }
         logger.info(
             "Evaluated %s: samples=%d, classes=%d, accuracy=%.6f, "
-            "balanced_accuracy=%.6f, macro_f1=%.6f, log_loss=%.6f",
+            "balanced_accuracy=%.6f, macro_f1=%.6f",
             split_name,
             len(data),
             len(self.class_labels),
             accuracy,
             balanced_accuracy,
             macro_f1,
-            multiclass_log_loss,
         )
         return result
 
@@ -293,19 +258,6 @@ class MulticlassEvaluator:
         if not np.allclose(probability_values.sum(axis=1), 1.0, rtol=1e-7, atol=1e-8):
             raise ValueError("each probability row must sum to 1.0.")
         return probability_data
-
-    def _top_k_accuracy(
-        self,
-        y_true: np.ndarray,
-        ranked_indices: np.ndarray,
-        *,
-        requested_k: int,
-    ) -> float:
-        effective_k = min(requested_k, len(self.class_labels))
-        ranked_labels = np.asarray(self.class_labels, dtype=object)[
-            ranked_indices[:, :effective_k]
-        ]
-        return float(np.mean((ranked_labels == y_true[:, None]).any(axis=1)))
 
     def _prediction_data(
         self,
