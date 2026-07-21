@@ -311,6 +311,46 @@ class SpatialSplitter:
         )
         return train_df, test_df
 
+    def assign_grid_ids(
+        self,
+        df: Any,
+        lon_col: str,
+        lat_col: str,
+        *,
+        drop_na_coords: bool = True,
+    ) -> Any:
+        """Return grid IDs indexed by the input rows retained during preparation."""
+        lon_col = _validate_required_string(lon_col, "lon_col")
+        lat_col = _validate_required_string(lat_col, "lat_col")
+        drop_na_coords = _validate_boolean(drop_na_coords, "drop_na_coords")
+        coordinate_values = _validate_dataframe_contract(
+            df,
+            lon_col=lon_col,
+            lat_col=lat_col,
+            label_col=None,
+            keep_grid_id=False,
+            drop_na_coords=drop_na_coords,
+        )
+        data = _prepare_input_dataframe(
+            df,
+            lon_col=lon_col,
+            lat_col=lat_col,
+            label_col=None,
+            coordinate_values=coordinate_values,
+        )
+        data = _generate_grid(
+            data,
+            splitter=self,
+            lon_col=lon_col,
+            lat_col=lat_col,
+            warn_singleton_groups=False,
+        )
+        data = _add_region_assignments_if_configured(data, self)
+        grid_ids = data[_GROUP_COL].copy()
+        grid_ids.name = _PUBLIC_GRID_ID_COL
+        grid_ids.index.name = df.index.name
+        return grid_ids
+
     def assign_folds(
         self,
         df: Any,

@@ -335,6 +335,47 @@ def test_assign_folds_method_exposes_fold_options() -> None:
     assert not hasattr(SpatialSplitter, "group_folds")
 
 
+def test_assign_grid_ids_returns_index_aligned_stable_series() -> None:
+    """Expose prepared grid IDs without performing a train/test split."""
+    df = pd.DataFrame(
+        {
+            "lon": [2.2, 0.2, 1.2],
+            "lat": [1.2, 1.2, 1.2],
+        },
+        index=pd.Index([30, 10, 20], name="sample_id"),
+    )
+    splitter = SpatialSplitter(grid_size=1.0)
+
+    grid_ids = splitter.assign_grid_ids(df, lon_col="lon", lat_col="lat")
+
+    expected = pd.Series(
+        ["182_91", "180_91", "181_91"],
+        index=df.index,
+        name="grid_id",
+    )
+    pd.testing.assert_series_equal(grid_ids, expected)
+
+
+def test_assign_grid_ids_reuses_missing_coordinate_policy() -> None:
+    """Keep returned IDs aligned to rows retained by spatial preparation."""
+    df = pd.DataFrame(
+        {"lon": [0.2, None, 1.2], "lat": [1.2, 1.2, 1.2]},
+        index=[4, 5, 6],
+    )
+    splitter = SpatialSplitter(grid_size=1.0)
+
+    grid_ids = splitter.assign_grid_ids(df, lon_col="lon", lat_col="lat")
+
+    assert grid_ids.index.tolist() == [4, 6]
+    with pytest.raises(ValueError, match="missing lon/lat"):
+        splitter.assign_grid_ids(
+            df,
+            lon_col="lon",
+            lat_col="lat",
+            drop_na_coords=False,
+        )
+
+
 def test_assign_folds_returns_lightweight_assignment_series() -> None:
     """Return only original row index and integer spatial fold assignments."""
     df = pd.DataFrame(

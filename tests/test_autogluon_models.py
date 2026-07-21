@@ -83,7 +83,7 @@ def _load_models_module(monkeypatch: pytest.MonkeyPatch) -> types.ModuleType:
     return importlib.import_module("model0.models")
 
 
-def test_run_autogluon_forwards_positive_class_to_tabular_predictor(
+def test_run_autogluon_preserves_binary_defaults_and_positive_class(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
@@ -102,8 +102,67 @@ def test_run_autogluon_forwards_positive_class_to_tabular_predictor(
     )
 
     assert predictor is FakeTabularPredictor.last_instance
+    assert FakeTabularPredictor.init_kwargs[-1]["problem_type"] == "binary"
+    assert FakeTabularPredictor.init_kwargs[-1]["eval_metric"] == "average_precision"
     assert FakeTabularPredictor.init_kwargs[-1]["positive_class"] == "target"
+    assert FakeTabularPredictor.init_kwargs[-1]["sample_weight"] == "balance_weight"
     assert FakeTabularPredictor.init_kwargs[-1]["groups"] is None
+
+
+def test_run_autogluon_forwards_multiclass_configuration(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    models = cast(Any, _load_models_module(monkeypatch))
+    dataset = pd.DataFrame(
+        {
+            "feature": [0, 1, 2],
+            "label": ["class_a", "class_b", "class_c"],
+        }
+    )
+
+    predictor = models.run_autogluon(
+        train_data=dataset,
+        results_dir=tmp_path,
+        problem_type="multiclass",
+        eval_metric="f1_macro",
+        positive_class=None,
+    )
+
+    assert predictor is FakeTabularPredictor.last_instance
+    assert FakeTabularPredictor.init_kwargs[-1]["problem_type"] == "multiclass"
+    assert FakeTabularPredictor.init_kwargs[-1]["eval_metric"] == "f1_macro"
+    assert FakeTabularPredictor.init_kwargs[-1]["positive_class"] is None
+    assert FakeTabularPredictor.init_kwargs[-1]["sample_weight"] == "balance_weight"
+    assert len(FakeTabularPredictor.fit_kwargs) == 1
+
+
+def test_run_autogluon_rejects_positive_class_for_multiclass_before_predictor_init(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    models = cast(Any, _load_models_module(monkeypatch))
+    dataset = pd.DataFrame(
+        {
+            "feature": [0, 1, 2],
+            "label": ["class_a", "class_b", "class_c"],
+        }
+    )
+
+    with pytest.raises(
+        ValueError,
+        match=r"positive_class must be None when problem_type is 'multiclass'\.",
+    ):
+        models.run_autogluon(
+            train_data=dataset,
+            results_dir=tmp_path,
+            problem_type="multiclass",
+            eval_metric="f1_macro",
+            positive_class="class_a",
+        )
+
+    assert FakeTabularPredictor.init_kwargs == []
+    assert FakeTabularPredictor.fit_kwargs == []
 
 
 def test_run_autogluon_uses_spatial_groups_and_does_not_use_validation_tuning(

@@ -34,15 +34,15 @@ def run_autogluon(
     num_bag_folds: int = 5,
     random_state: int = 42,
 ) -> TabularPredictor:
-    """Train a binary AutoGluon model and return the fitted predictor.
+    """Train an AutoGluon classification model and return the fitted predictor.
 
     Args:
         train_data: Training data with features, label column, and optional group column.
         results_dir: Directory where AutoGluon outputs and figures are written.
         y_name: Label column name.
         group: Optional column passed to AutoGluon as grouped bagging folds.
-        positive_class: Label value AutoGluon should treat as the positive class.
-            When ``None``, AutoGluon uses its default binary positive class.
+        positive_class: Label value AutoGluon should treat as the positive class for
+            binary classification. Must be ``None`` for multiclass classification.
         problem_type: AutoGluon problem type used by the predictor.
         eval_metric: AutoGluon metric used for validation and model selection.
         presets: AutoGluon preset controlling the training quality/speed trade-off.
@@ -56,22 +56,27 @@ def run_autogluon(
         The fitted AutoGluon predictor.
     """
 
+    if problem_type == "multiclass" and positive_class is not None:
+        raise ValueError(
+            "positive_class must be None when problem_type is 'multiclass'."
+        )
+
     random.seed(random_state)
     np.random.seed(random_state)
 
     if group is not None and group not in train_data.columns:
         raise ValueError(f"Training data must contain group column {group!r}.")
 
-    x_list = [
-        column for column in train_data.columns if column not in {y_name, group}
-    ]
+    x_list = [column for column in train_data.columns if column not in {y_name, group}]
 
     try:
         train_columns = [*x_list, y_name] if group is None else [*x_list, group, y_name]
         data_train = train_data[train_columns].copy()
 
         group_message = (
-            f" and group column {group!r}" if group is not None else " without group column"
+            f" and group column {group!r}"
+            if group is not None
+            else " without group column"
         )
         logger.info(
             f"Training AutoGluon model with {len(data_train)} train samples, "
@@ -80,7 +85,7 @@ def run_autogluon(
         predictor = TabularPredictor(
             label=y_name,
             problem_type=problem_type,
-            eval_metric=eval_metric,  # 将会按照 positive_class 或 AutoGluon 默认正类计算 eval_metric
+            eval_metric=eval_metric,
             sample_weight="balance_weight",
             weight_evaluation=False,
             path=results_dir / "autogluon",
@@ -107,8 +112,9 @@ def run_autogluon(
             refit_full="best",
             set_best_to_refit_full=True,
         )
-        logger.info(f"AutoGluon class labels: {predictor.class_labels}")
-        logger.info(f"AutoGluon positive class: {predictor.positive_class}")
+        logger.info(f"AutoGluon {problem_type} class labels: {predictor.class_labels}")
+        if problem_type == "binary":
+            logger.info(f"AutoGluon positive class: {predictor.positive_class}")
         logger.info(f"\n{predictor.leaderboard()}")
         return predictor
 
