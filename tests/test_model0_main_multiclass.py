@@ -62,7 +62,7 @@ def _load_main_module(
         )
         val = pd.DataFrame({"feature": [4, 5], "label": labels})
         test = pd.DataFrame({"feature": [6, 7], "label": labels})
-        return {"train": train, "val": val, "test": {"test_full": test}}
+        return {"train": train, "val": val, "test": test}
 
     class FakePredictor:
         def __init__(self, *, group_name: str, seed: int) -> None:
@@ -163,20 +163,23 @@ def test_pipeline_runs_one_multiclass_model_per_group_with_seed_42(
     evaluate_calls = cast(list[dict[str, Any]], module._test_evaluate_calls)
     predictors = cast(list[Any], module._test_predictors)
 
-    assert module.TARGET_LEVEL == "species"
-    assert module.MINIMUM_CLASS_RECORDS == 200
+    assert module.TARGET_LEVEL == "genus"
+    assert module.MINIMUM_CLASS_RECORDS == 100
     assert module.MINIMUM_CLASS_GRIDS == 10
     assert [call[1]["lifeform"] for call in clean_calls] == [
         "tree",
         ("shrub", "herb"),
     ]
-    assert all(call[1]["minimum_records"] == 200 for call in clean_calls)
+    assert all(
+        call[1]["minimum_records"] == module.MINIMUM_CLASS_RECORDS
+        for call in clean_calls
+    )
     assert len(load_calls) == 2
     assert [call["random_state"] for call in load_calls] == [42, 42]
     assert all(call["minimum_class_grid_count"] == 10 for call in load_calls)
     assert len(run_calls) == 2
     assert [call["random_state"] for call in run_calls] == [42, 42]
-    assert all(call["problem_type"] == "multiclass" for call in run_calls)
+    assert all("problem_type" not in call for call in run_calls)
     assert all(call["eval_metric"] == "f1_macro" for call in run_calls)
     assert all(call["positive_class"] is None for call in run_calls)
     assert all(call["group"] == "_spatial_fold" for call in run_calls)
@@ -185,16 +188,16 @@ def test_pipeline_runs_one_multiclass_model_per_group_with_seed_42(
     assert {call["split_name"] for call in evaluate_calls} == {
         "train",
         "val",
-        "test_full",
+        "test",
     }
 
     for group_name in ("tree", "shrub_herb"):
-        group_dir = tmp_path / "results_multiclass" / "species" / group_name
+        group_dir = tmp_path / module.ROOT_DIR / module.TARGET_LEVEL / group_name
         assert not (group_dir / "metrics_summary.csv").exists()
         assert not (group_dir / "metrics.csv").exists()
         assert not (group_dir / "class_distribution.csv").exists()
         assert not (group_dir / "seed_42").exists()
-        for split_name in ("train", "val", "test_full"):
+        for split_name in ("train", "val", "test"):
             assert (group_dir / f"{split_name}_predictions.csv").exists()
             assert (group_dir / f"{split_name}_per_class_metrics.csv").exists()
             assert (group_dir / f"{split_name}_confusion_matrix.csv").exists()
@@ -224,14 +227,14 @@ def test_pipeline_isolates_group_failure(
     run_calls = cast(list[dict[str, Any]], module._test_run_calls)
     assert len(run_calls) == 1
 
-    result_root = tmp_path / "results_multiclass" / "species"
+    result_root = tmp_path / module.ROOT_DIR / module.TARGET_LEVEL
     evaluate_calls = cast(list[dict[str, Any]], module._test_evaluate_calls)
     assert len(evaluate_calls) == 3
     assert not (result_root / "tree" / "metrics_summary.csv").exists()
     assert not (result_root / "shrub_herb" / "metrics_summary.csv").exists()
     assert not (result_root / "tree" / "metrics.csv").exists()
     assert not (result_root / "shrub_herb" / "metrics.csv").exists()
-    assert (result_root / "shrub_herb" / "test_full_predictions.csv").exists()
+    assert (result_root / "shrub_herb" / "test_predictions.csv").exists()
 
 
 def test_pipeline_rejects_existing_group_directory_and_continues_to_next_group(
@@ -240,7 +243,7 @@ def test_pipeline_rejects_existing_group_directory_and_continues_to_next_group(
 ) -> None:
     monkeypatch.chdir(tmp_path)
     module = _load_main_module(monkeypatch)
-    existing_group_dir = tmp_path / "results_multiclass" / "species" / "tree"
+    existing_group_dir = tmp_path / module.ROOT_DIR / module.TARGET_LEVEL / "tree"
     existing_group_dir.mkdir(parents=True)
     sentinel_path = existing_group_dir / "existing.txt"
     sentinel_path.write_text("preserve", encoding="utf-8")
@@ -249,13 +252,13 @@ def test_pipeline_rejects_existing_group_directory_and_continues_to_next_group(
 
     load_calls = cast(list[dict[str, Any]], module._test_load_calls)
     assert [call["random_state"] for call in load_calls] == [42]
-    result_root = tmp_path / "results_multiclass" / "species"
+    result_root = tmp_path / module.ROOT_DIR / module.TARGET_LEVEL
     assert sentinel_path.read_text(encoding="utf-8") == "preserve"
     assert not (result_root / "tree" / "metrics_summary.csv").exists()
     assert not (result_root / "shrub_herb" / "metrics_summary.csv").exists()
     assert not (existing_group_dir / "metrics.csv").exists()
     assert not (result_root / "shrub_herb" / "metrics.csv").exists()
-    assert (result_root / "shrub_herb" / "test_full_predictions.csv").exists()
+    assert (result_root / "shrub_herb" / "test_predictions.csv").exists()
 
 
 def test_pipeline_isolates_group_directory_setup_failure(
@@ -264,7 +267,7 @@ def test_pipeline_isolates_group_directory_setup_failure(
 ) -> None:
     monkeypatch.chdir(tmp_path)
     module = _load_main_module(monkeypatch)
-    failed_group_dir = Path("results_multiclass/species/tree")
+    failed_group_dir = module.ROOT_DIR / module.TARGET_LEVEL / "tree"
     original_mkdir = Path.mkdir
 
     def fail_one_group_mkdir(
@@ -287,12 +290,12 @@ def test_pipeline_isolates_group_directory_setup_failure(
     assert len(run_calls) == 1
     assert [call["random_state"] for call in load_calls] == [42]
 
-    result_root = tmp_path / "results_multiclass" / "species"
+    result_root = tmp_path / module.ROOT_DIR / module.TARGET_LEVEL
     assert not (tmp_path / failed_group_dir).exists()
     assert not (result_root / "tree" / "metrics_summary.csv").exists()
     assert not (result_root / "shrub_herb" / "metrics_summary.csv").exists()
     assert not (result_root / "shrub_herb" / "metrics.csv").exists()
-    assert (result_root / "shrub_herb" / "test_full_predictions.csv").exists()
+    assert (result_root / "shrub_herb" / "test_predictions.csv").exists()
 
 
 def test_cleanup_failure_keeps_completed_seed_successful(
@@ -311,11 +314,11 @@ def test_cleanup_failure_keeps_completed_seed_successful(
         if predictor.group_name == "tree" and predictor.seed == 42
     )
     assert failed_cleanup_predictor.save_space_calls == 1
-    result_root = tmp_path / "results_multiclass" / "species"
+    result_root = tmp_path / module.ROOT_DIR / module.TARGET_LEVEL
     assert not (result_root / "tree" / "metrics_summary.csv").exists()
     assert not (result_root / "tree" / "metrics.csv").exists()
     assert not (result_root / "shrub_herb" / "metrics.csv").exists()
-    assert (result_root / "tree" / "test_full_predictions.csv").exists()
+    assert (result_root / "tree" / "test_predictions.csv").exists()
 
 
 def test_failed_run_does_not_write_metrics_files(
@@ -332,7 +335,7 @@ def test_failed_run_does_not_write_metrics_files(
 
     module.pipeline()
 
-    result_root = tmp_path / "results_multiclass" / "species"
+    result_root = tmp_path / module.ROOT_DIR / module.TARGET_LEVEL
     for group_name in ("tree", "shrub_herb"):
         group_dir = result_root / group_name
         assert not (group_dir / "metrics_summary.csv").exists()

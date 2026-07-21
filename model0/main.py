@@ -42,12 +42,14 @@ BOUNDING_BOX: dict[str, float | None] = {  # 经纬度边界框筛选，None 表
     "lat_max": 70.000,
 }
 MAX_COORDINATE_UNCERTAINTY_IN_METERS = 10  # 最大坐标不确定度（米）
-MINIMUM_RECORDS = 10                       # 保留记录数大于等于该值的 taxon
-MINIMUM_TARGET_RECORDS = 200               # 启动单个目标分类群训练所需的最少正样本数
-STRICT_LIFEFORM_FILTER = True              # 是否用物种lifeform与地类对照，注意这可能导致50%以上的样本被丢掉
+MINIMUM_RECORDS = 10  # 保留记录数大于等于该值的 taxon
+MINIMUM_TARGET_RECORDS = 200  # 启动单个目标分类群训练所需的最少正样本数
+STRICT_LIFEFORM_FILTER = (
+    True  # 是否用物种lifeform与地类对照，注意这可能导致50%以上的样本被丢掉
+)
 
 # 数据清洗2
-NEGATIVE_SAMPLE_RATIO = 5     # 不进行负样本下采样
+NEGATIVE_SAMPLE_RATIO = 5  # 不进行负样本下采样
 EXCLUDE_TARGET_GENUS = False  # 是否保留目标物种同属的全部背景记录
 
 # 数据加载
@@ -56,11 +58,10 @@ SPATIAL_GRID_SIZE = 10_000  # 空间划分投影网格边长（单位：米）
 SPATIAL_CRS = 3035  # 空间划分投影坐标系
 SPATIAL_BUFFER_DISTANCE = 100  # 验证/测试 split 缓冲距离（单位：米）
 VALIDATION_SIZE = 0.25  # 初始训练侧划为验证集的比例
-TRAIN_FOLD_COUNT = 10  # AutoGluon 空间分组 bagging fold 数量
+TRAIN_FOLD_COUNT = 10  # 训练集空间分组数量
 TRAIN_GROUP_COL = "_spatial_fold"  # 训练集空间 fold 分组列
 
 # For model training
-PROBLEM_TYPE = "binary"  # AutoGluon 训练任务类型
 EVAL_METRIC = "average_precision"  # AutoGluon 调参与模型选择指标
 PRESETS = "best_quality_v150"  # AutoGluon 训练预设
 TIME_LIMIT = 3600 * 0.5  # AutoGluon 最大训练时间（秒）
@@ -216,7 +217,7 @@ def pipeline() -> None:
                     )
                     train_data = dataset_bundle["train"]
                     val_data = dataset_bundle["val"]
-                    test_datasets = dataset_bundle["test"]
+                    test_data = dataset_bundle["test"]
 
                     logger.info(
                         "\n".join(
@@ -229,7 +230,7 @@ def pipeline() -> None:
                                 f"  Train folds:      {TRAIN_FOLD_COUNT}",
                                 f"  Random_state:     {seed}",
                                 "Training config:",
-                                f"  AutoGluon:        problem_type: {PROBLEM_TYPE} / eval_metric: {EVAL_METRIC} / presets: {PRESETS}",
+                                f"  AutoGluon:        eval_metric: {EVAL_METRIC} / presets: {PRESETS}",
                                 f"  Time limit:       {TIME_LIMIT}s",
                                 f"  CPUs:             {NUM_CPUS}",
                                 f"  Threshold_metric: {THRESHOLD_OPTIMIZED_METRIC}",
@@ -244,12 +245,10 @@ def pipeline() -> None:
                         y_name=Y_NAME,
                         group=TRAIN_GROUP_COL,
                         positive_class=i,
-                        problem_type=PROBLEM_TYPE,
                         eval_metric=EVAL_METRIC,
                         presets=PRESETS,
                         time_limit=TIME_LIMIT,
                         num_cpus=NUM_CPUS,
-                        num_bag_folds=TRAIN_FOLD_COUNT,
                         random_state=seed,
                     )
 
@@ -275,7 +274,7 @@ def pipeline() -> None:
                     evaluation_datasets = {
                         "train": train_data,
                         "val": val_data,
-                        **test_datasets,
+                        "test": test_data,
                     }
                     for split_name, split_data in evaluation_datasets.items():
                         if split_name not in {"train", "val"} and split_data.empty:
@@ -326,7 +325,9 @@ def pipeline() -> None:
                 failed_seeds=failed_seeds,
                 output_path=taxon_results_dir / "metrics_summary.csv",
             )
-            logger.info(f"-------------------------------- Finished {str(i)} --------------------------------\n\n")
+            logger.info(
+                f"-------------------------------- Finished {str(i)} --------------------------------\n\n"
+            )
 
 
 def main() -> None:

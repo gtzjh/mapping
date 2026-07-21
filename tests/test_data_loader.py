@@ -368,7 +368,7 @@ def test_load_dataset_returns_train_validation_and_merged_test_splits(
     )
     train_data = dataset_bundle["train"]
     val_data = dataset_bundle["val"]
-    test_full = dataset_bundle["test"]["test_full"]
+    test_data = dataset_bundle["test"]
 
     expected_eval_output_columns = [*FEATURE_COLUMNS, LABEL_COLUMN]
     expected_train_output_columns = [*FEATURE_COLUMNS, LABEL_COLUMN]
@@ -402,14 +402,13 @@ def test_load_dataset_returns_train_validation_and_merged_test_splits(
         },
     ]
     assert set(dataset_bundle) == {"train", "val", "test"}
-    assert set(dataset_bundle["test"]) == {"test_full"}
     assert assign_folds_calls == []
     assert train_data.index.tolist() == [0, 1]
     assert val_data.index.tolist() == [3, 2]
-    assert test_full.index.tolist() == [5, 6, 7]
+    assert test_data.index.tolist() == [5, 6, 7]
     assert list(train_data.columns) == expected_train_output_columns
     assert list(val_data.columns) == expected_eval_output_columns
-    assert list(test_full.columns) == expected_eval_output_columns
+    assert list(test_data.columns) == expected_eval_output_columns
 
 
 def test_load_dataset_materializes_requested_train_group_series(
@@ -505,7 +504,7 @@ def test_load_dataset_materializes_requested_train_group_series(
     )
     train_data = dataset_bundle["train"]
     val_data = dataset_bundle["val"]
-    test_data = dataset_bundle["test"]["test_full"]
+    test_data = dataset_bundle["test"]
 
     assert assign_folds_calls == [
         {

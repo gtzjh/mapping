@@ -15,7 +15,7 @@
 from __future__ import annotations
 
 import logging
-from typing import Literal, TypedDict
+from typing import Literal
 
 import pandas as pd
 
@@ -31,16 +31,6 @@ if not logging.getLogger().handlers:
 
 
 TargetLevel = Literal["species", "genus", "family"]
-
-
-class TestDatasets(TypedDict):
-    test_full: pd.DataFrame
-
-
-class LoadedDataset(TypedDict):
-    train: pd.DataFrame
-    val: pd.DataFrame
-    test: TestDatasets
 
 
 # 输入列
@@ -225,7 +215,7 @@ def _split_labeled_dataset(
     train_group_col: str | None,
     random_state: int,
     always_assign_folds: bool = False,
-) -> tuple[LoadedDataset, pd.Series | None]:
+) -> tuple[dict[str, pd.DataFrame], pd.Series | None]:
     initial_train_df, test_df = splitter.split(
         dataset,
         lon_col=LONGITUDE_COLUMN,
@@ -270,12 +260,10 @@ def _split_labeled_dataset(
     logger.info("Test set:")
     log_description(dataset=test_df)
 
-    loaded_dataset: LoadedDataset = {
+    loaded_dataset: dict[str, pd.DataFrame] = {
         "train": train_df.loc[:, train_output_columns],
         "val": val_df.loc[:, [*FEATURE_COLUMNS, LABEL_COLUMN]],
-        "test": {
-            "test_full": test_df.loc[:, [*FEATURE_COLUMNS, LABEL_COLUMN]],
-        },
+        "test": test_df.loc[:, [*FEATURE_COLUMNS, LABEL_COLUMN]],
     }
     return loaded_dataset, fold_assignment
 
@@ -334,7 +322,7 @@ def _validate_input_grid_coverage(
 
 
 def _validate_multiclass_splits(
-    loaded_dataset: LoadedDataset,
+    loaded_dataset: dict[str, pd.DataFrame],
     fold_assignment: pd.Series,
     *,
     input_classes: pd.Index,
@@ -352,7 +340,7 @@ def _validate_multiclass_splits(
 
     for split_name, split_df in (
         ("validation", loaded_dataset["val"]),
-        ("test", loaded_dataset["test"]["test_full"]),
+        ("test", loaded_dataset["test"]),
     ):
         unseen = set(split_df[LABEL_COLUMN].unique()).difference(train_classes)
         if unseen:
@@ -392,7 +380,7 @@ def load_dataset(
     train_fold_count: int = DEFAULT_TRAIN_FOLD_COUNT,
     train_group_col: str | None = None,
     random_state: int = 42,
-) -> LoadedDataset:
+) -> dict[str, pd.DataFrame]:
     """组装单个目标分类器的 model0 训练数据。
 
     Args:
@@ -410,9 +398,9 @@ def load_dataset(
         random_state: 传给空间切分流程的随机种子，默认为 42。
 
     Returns:
-        包含训练集、验证集和测试集映射的字典。``train`` 为训练集；
-        ``val`` 为阈值校准用验证集；``test`` 为测试集字典，包含
-        ``test_full`` 完整 held-out 测试集。训练集保留特征列、
+        包含训练集、验证集和测试集数据框的字典。``train`` 为训练集；
+        ``val`` 为阈值校准用验证集；``test`` 为完整 held-out 测试集。
+        训练集保留特征列、
         ``label`` 和可选分组列；验证集和测试集仅保留特征列与 ``label``。
     """
 
@@ -451,7 +439,7 @@ def load_multiclass_dataset(
     train_fold_count: int = DEFAULT_TRAIN_FOLD_COUNT,
     train_group_col: str | None = None,
     random_state: int = 42,
-) -> LoadedDataset:
+) -> dict[str, pd.DataFrame]:
     """Build spatially isolated multiclass train, validation, and test data.
 
     Labels are copied directly from ``target_level``. Every input class must have

@@ -72,7 +72,7 @@ def _load_main2_module(
         return {
             "train": train_data,
             "val": validation_data,
-            "test": {"test_full": test_data},
+            "test": test_data,
         }
 
     class FakePredictor:

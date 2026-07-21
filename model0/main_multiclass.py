@@ -1,7 +1,7 @@
 """独立运行两个 model0 多分类模型组的训练与评估。
 
 乔木模型和灌木/草本组合模型分别进行数据清洗、空间切分、训练和评估。
-所有随机过程统一使用种子 42，结果写入 ``results_multiclass/species``。
+所有随机过程统一使用种子 42，结果写入 ``results/<target_level>/``。
 """
 
 from __future__ import annotations
@@ -18,12 +18,13 @@ from multiclass_evaluator import MulticlassEvaluator
 
 
 # 多分类实验的输出根目录。
-ROOT_DIR = Path("results_multiclass")
+ROOT_DIR = Path("results/")
+ROOT_DIR.mkdir(parents=True, exist_ok=True)
 
 # 数据切分和模型训练统一使用的随机种子。
 RANDOM_STATE = 42
 # 多分类任务使用的分类学目标层级。
-TARGET_LEVEL: Literal["species", "genus"] = "species"
+TARGET_LEVEL: Literal["species", "genus"] = "genus"
 
 # 数据清洗年份；设为 None 时不按年份筛选。
 YEAR = (2024,)
@@ -37,7 +38,7 @@ BOUNDING_BOX: dict[str, float | None] = {
 # 可接受的最大坐标不确定性，单位为米。
 MAX_COORDINATE_UNCERTAINTY_IN_METERS = 10
 # 数据清洗时每个类别所需的最少记录数。
-MINIMUM_CLASS_RECORDS = 200
+MINIMUM_CLASS_RECORDS = 100
 # 是否应用物种生活型与土地覆盖一致性筛选。
 STRICT_LIFEFORM_FILTER = True
 
@@ -58,14 +59,12 @@ TRAIN_GROUP_COL = "_spatial_fold"
 # 每个保留类别所需的最少不同空间网格数。
 MINIMUM_CLASS_GRIDS = 10
 
-# AutoGluon 任务类型。
-PROBLEM_TYPE = "multiclass"
 # AutoGluon 模型选择指标。
 EVAL_METRIC = "f1_macro"
 # AutoGluon 训练预设。
 PRESETS = "best_quality_v150"
 # 每个模型的最长训练时间，单位为秒。
-TIME_LIMIT = 3600 * 0.5
+TIME_LIMIT = 3600 * 12
 # 每次模型拟合可用的 CPU 数量。
 NUM_CPUS = 100
 
@@ -75,7 +74,7 @@ MODEL_GROUPS = (
     ("shrub_herb", ("shrub", "herb")),
 )
 
-ROOT_DIR.mkdir(parents=True, exist_ok=True)
+
 _log_file = ROOT_DIR / "log"
 logging.basicConfig(
     level=logging.INFO,
@@ -91,10 +90,7 @@ logger = logging.getLogger(__name__)
 
 def pipeline() -> None:
     """清洗、训练并评估两个多分类模型组。"""
-
-    target_root = ROOT_DIR / TARGET_LEVEL
     for group_name, lifeform in MODEL_GROUPS:
-        group_results_dir = target_root / group_name
         cleaner = Cleaner(target_level=TARGET_LEVEL)
         cleaned_dataset = cleaner.clean(
             year=YEAR,
@@ -105,87 +101,76 @@ def pipeline() -> None:
             strict_lifeform_filter=STRICT_LIFEFORM_FILTER,
         )
 
-        if cleaned_dataset.empty:
-            logger.warning(
-                "\n\n跳过清洗后为空的多分类数据集：target_level=%s，group=%s\n\n",
-                TARGET_LEVEL,
+        try:
+            results_dir = ROOT_DIR / TARGET_LEVEL / group_name
+            results_dir.mkdir(parents=True, exist_ok=False)
+            dataset_bundle = load_multiclass_dataset(
+                dataset=cleaned_dataset,
+                target_level=TARGET_LEVEL,
+                minimum_class_grid_count=MINIMUM_CLASS_GRIDS,
+                spatial_grid_size=SPATIAL_GRID_SIZE,
+                spatial_crs=SPATIAL_CRS,
+                spatial_buffer_distance=SPATIAL_BUFFER_DISTANCE,
+                validation_size=VALIDATION_SIZE,
+                train_fold_count=TRAIN_FOLD_COUNT,
+                train_group_col=TRAIN_GROUP_COL,
+                random_state=RANDOM_STATE,
+            )
+            train_data = dataset_bundle["train"]
+            val_data = dataset_bundle["val"]
+            test_data = dataset_bundle["test"]
+
+            predictor = run_autogluon(
+                train_data=train_data,
+                results_dir=results_dir,
+                y_name=Y_NAME,
+                group=TRAIN_GROUP_COL,
+                positive_class=None,
+                eval_metric=EVAL_METRIC,
+                presets=PRESETS,
+                time_limit=TIME_LIMIT,
+                num_cpus=NUM_CPUS,
+                random_state=RANDOM_STATE,
+            )
+            evaluator = MulticlassEvaluator(predictor=predictor)
+            evaluation_datasets = {
+                "train": train_data,
+                "val": val_data,
+                "test": test_data,
+            }
+            for split_name, split_data in evaluation_datasets.items():
+                evaluator.evaluate(
+                    split_name=split_name,
+                    data=split_data,
+                    y_name=Y_NAME,
+                    prediction_csv_path=results_dir / f"{split_name}_predictions.csv",
+                    per_class_csv_path=results_dir
+                    / f"{split_name}_per_class_metrics.csv",
+                    confusion_matrix_csv_path=results_dir
+                    / f"{split_name}_confusion_matrix.csv",
+                    top_confusion_pairs_csv_path=results_dir
+                    / f"{split_name}_top_confusion_pairs.csv",
+                )
+        except Exception as exc:
+            logger.exception(
+                "多分类流程失败：group=%s，seed=%s；将继续处理下一个模型组。错误：%s: %s",
                 group_name,
+                RANDOM_STATE,
+                type(exc).__name__,
+                exc,
             )
         else:
-            results_dir = group_results_dir
-
             try:
-                results_dir.mkdir(parents=True, exist_ok=False)
-                dataset_bundle = load_multiclass_dataset(
-                    dataset=cleaned_dataset,
-                    target_level=TARGET_LEVEL,
-                    minimum_class_grid_count=MINIMUM_CLASS_GRIDS,
-                    spatial_grid_size=SPATIAL_GRID_SIZE,
-                    spatial_crs=SPATIAL_CRS,
-                    spatial_buffer_distance=SPATIAL_BUFFER_DISTANCE,
-                    validation_size=VALIDATION_SIZE,
-                    train_fold_count=TRAIN_FOLD_COUNT,
-                    train_group_col=TRAIN_GROUP_COL,
-                    random_state=RANDOM_STATE,
-                )
-                train_data = dataset_bundle["train"]
-                val_data = dataset_bundle["val"]
-                test_data = dataset_bundle["test"]["test_full"]
-
-                predictor = run_autogluon(
-                    train_data=train_data,
-                    results_dir=results_dir,
-                    y_name=Y_NAME,
-                    group=TRAIN_GROUP_COL,
-                    positive_class=None,
-                    problem_type=PROBLEM_TYPE,
-                    eval_metric=EVAL_METRIC,
-                    presets=PRESETS,
-                    time_limit=TIME_LIMIT,
-                    num_cpus=NUM_CPUS,
-                    num_bag_folds=TRAIN_FOLD_COUNT,
-                    random_state=RANDOM_STATE,
-                )
-                evaluator = MulticlassEvaluator(predictor=predictor)
-                evaluation_datasets = {
-                    "train": train_data,
-                    "val": val_data,
-                    "test_full": test_data,
-                }
-                for split_name, split_data in evaluation_datasets.items():
-                    evaluator.evaluate(
-                        split_name=split_name,
-                        data=split_data,
-                        y_name=Y_NAME,
-                        prediction_csv_path=results_dir
-                        / f"{split_name}_predictions.csv",
-                        per_class_csv_path=results_dir
-                        / f"{split_name}_per_class_metrics.csv",
-                        confusion_matrix_csv_path=results_dir
-                        / f"{split_name}_confusion_matrix.csv",
-                        top_confusion_pairs_csv_path=results_dir
-                        / f"{split_name}_top_confusion_pairs.csv",
-                    )
+                predictor.save_space()
             except Exception as exc:
                 logger.exception(
-                    "多分类流程失败：group=%s，seed=%s；将继续处理下一个模型组。错误：%s: %s",
+                    "Predictor 清理失败：group=%s，seed=%s；"
+                    "保留已完成的结果。错误：%s: %s",
                     group_name,
                     RANDOM_STATE,
                     type(exc).__name__,
                     exc,
                 )
-            else:
-                try:
-                    predictor.save_space()
-                except Exception as exc:
-                    logger.exception(
-                        "Predictor 清理失败：group=%s，seed=%s；"
-                        "保留已完成的结果。错误：%s: %s",
-                        group_name,
-                        RANDOM_STATE,
-                        type(exc).__name__,
-                        exc,
-                    )
 
         logger.info("多分类模型组已完成：%s\n\n", group_name)
 

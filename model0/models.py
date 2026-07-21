@@ -26,12 +26,10 @@ def run_autogluon(
     y_name: str = "label",
     group: str | None = None,
     positive_class: Hashable | None = None,
-    problem_type: str = "binary",
     eval_metric: str = "average_precision",
     presets: str = "medium_quality",
     time_limit: int = 3600,
     num_cpus: int = 10,
-    num_bag_folds: int = 5,
     random_state: int = 42,
 ) -> TabularPredictor:
     """Train an AutoGluon classification model and return the fitted predictor.
@@ -42,24 +40,18 @@ def run_autogluon(
         y_name: Label column name.
         group: Optional column passed to AutoGluon as grouped bagging folds.
         positive_class: Label value AutoGluon should treat as the positive class for
-            binary classification. Must be ``None`` for multiclass classification.
-        problem_type: AutoGluon problem type used by the predictor.
+            binary classification. Must be ``None`` when the label has more than two
+            classes.
         eval_metric: AutoGluon metric used for validation and model selection.
         presets: AutoGluon preset controlling the training quality/speed trade-off.
         time_limit: Maximum AutoGluon fit time in seconds.
         num_cpus: Number of CPUs AutoGluon can use during fitting.
-        num_bag_folds: Number of bagging folds AutoGluon should derive from groups.
         random_state: Seed used for Python, NumPy, and AutoGluon training
             randomness that is exposed through the lightweight training API.
 
     Returns:
         The fitted AutoGluon predictor.
     """
-
-    if problem_type == "multiclass" and positive_class is not None:
-        raise ValueError(
-            "positive_class must be None when problem_type is 'multiclass'."
-        )
 
     random.seed(random_state)
     np.random.seed(random_state)
@@ -84,7 +76,6 @@ def run_autogluon(
         )
         predictor = TabularPredictor(
             label=y_name,
-            problem_type=problem_type,
             eval_metric=eval_metric,
             sample_weight="balance_weight",
             weight_evaluation=False,
@@ -99,7 +90,6 @@ def run_autogluon(
             num_cpus=num_cpus,
             time_limit=time_limit,
             keep_only_best=False,
-            num_bag_folds=num_bag_folds,
             # tuning_data=None,       # 用tuning_data就需要配合 use_bag_holdout=True
             # use_bag_holdout=False,
             ag_args_ensemble={
@@ -112,8 +102,11 @@ def run_autogluon(
             refit_full="best",
             set_best_to_refit_full=True,
         )
-        logger.info(f"AutoGluon {problem_type} class labels: {predictor.class_labels}")
-        if problem_type == "binary":
+        logger.info(
+            f"AutoGluon inferred problem type: {predictor.problem_type}; "
+            f"class labels: {predictor.class_labels}"
+        )
+        if predictor.problem_type == "binary":
             logger.info(f"AutoGluon positive class: {predictor.positive_class}")
         logger.info(f"\n{predictor.leaderboard()}")
         return predictor

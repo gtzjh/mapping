@@ -23,8 +23,9 @@ class FakeTabularPredictor:
     def __init__(self, **kwargs: object) -> None:
         self.init_kwargs.append(kwargs)
         FakeTabularPredictor.last_instance = self
-        self.class_labels = ["background", "target"]
-        self.class_labels_internal_map = {"background": 0, "target": 1}
+        self.class_labels: list[str] = []
+        self.class_labels_internal_map: dict[str, int] = {}
+        self.problem_type = ""
         self.positive_class = kwargs.get("positive_class")
         self.decision_threshold = 0.5
         self.calibrate_decision_threshold_calls = 0
@@ -35,6 +36,12 @@ class FakeTabularPredictor:
     def fit(self, *args: object, **kwargs: object) -> FakeTabularPredictor:
         if args:
             kwargs["data_train"] = args[0]
+        train_data = cast(pd.DataFrame, kwargs["data_train"])
+        self.class_labels = train_data["label"].drop_duplicates().tolist()
+        self.class_labels_internal_map = {
+            label: index for index, label in enumerate(self.class_labels)
+        }
+        self.problem_type = "binary" if len(self.class_labels) == 2 else "multiclass"
         self.fit_kwargs.append(kwargs)
         return self
 
@@ -83,7 +90,7 @@ def _load_models_module(monkeypatch: pytest.MonkeyPatch) -> types.ModuleType:
     return importlib.import_module("model0.models")
 
 
-def test_run_autogluon_preserves_binary_defaults_and_positive_class(
+def test_run_autogluon_allows_autogluon_to_infer_binary_and_preserves_positive_class(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
@@ -102,14 +109,15 @@ def test_run_autogluon_preserves_binary_defaults_and_positive_class(
     )
 
     assert predictor is FakeTabularPredictor.last_instance
-    assert FakeTabularPredictor.init_kwargs[-1]["problem_type"] == "binary"
+    assert "problem_type" not in FakeTabularPredictor.init_kwargs[-1]
+    assert predictor.problem_type == "binary"
     assert FakeTabularPredictor.init_kwargs[-1]["eval_metric"] == "average_precision"
     assert FakeTabularPredictor.init_kwargs[-1]["positive_class"] == "target"
     assert FakeTabularPredictor.init_kwargs[-1]["sample_weight"] == "balance_weight"
     assert FakeTabularPredictor.init_kwargs[-1]["groups"] is None
 
 
-def test_run_autogluon_forwards_multiclass_configuration(
+def test_run_autogluon_allows_autogluon_to_infer_multiclass_configuration(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
@@ -124,20 +132,20 @@ def test_run_autogluon_forwards_multiclass_configuration(
     predictor = models.run_autogluon(
         train_data=dataset,
         results_dir=tmp_path,
-        problem_type="multiclass",
         eval_metric="f1_macro",
         positive_class=None,
     )
 
     assert predictor is FakeTabularPredictor.last_instance
-    assert FakeTabularPredictor.init_kwargs[-1]["problem_type"] == "multiclass"
+    assert "problem_type" not in FakeTabularPredictor.init_kwargs[-1]
+    assert predictor.problem_type == "multiclass"
     assert FakeTabularPredictor.init_kwargs[-1]["eval_metric"] == "f1_macro"
     assert FakeTabularPredictor.init_kwargs[-1]["positive_class"] is None
     assert FakeTabularPredictor.init_kwargs[-1]["sample_weight"] == "balance_weight"
     assert len(FakeTabularPredictor.fit_kwargs) == 1
 
 
-def test_run_autogluon_rejects_positive_class_for_multiclass_before_predictor_init(
+def test_run_autogluon_rejects_problem_type_argument(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
@@ -149,16 +157,35 @@ def test_run_autogluon_rejects_positive_class_for_multiclass_before_predictor_in
         }
     )
 
-    with pytest.raises(
-        ValueError,
-        match=r"positive_class must be None when problem_type is 'multiclass'\.",
-    ):
+    with pytest.raises(TypeError, match=r"unexpected keyword argument 'problem_type'"):
         models.run_autogluon(
             train_data=dataset,
             results_dir=tmp_path,
             problem_type="multiclass",
             eval_metric="f1_macro",
-            positive_class="class_a",
+        )
+
+    assert FakeTabularPredictor.init_kwargs == []
+    assert FakeTabularPredictor.fit_kwargs == []
+
+
+def test_run_autogluon_rejects_num_bag_folds_argument(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    models = cast(Any, _load_models_module(monkeypatch))
+    dataset = pd.DataFrame(
+        {
+            "feature": [0, 1],
+            "label": ["target", "background"],
+        }
+    )
+
+    with pytest.raises(TypeError, match=r"unexpected keyword argument 'num_bag_folds'"):
+        models.run_autogluon(
+            train_data=dataset,
+            results_dir=tmp_path,
+            num_bag_folds=5,
         )
 
     assert FakeTabularPredictor.init_kwargs == []
@@ -192,7 +219,7 @@ def test_run_autogluon_uses_spatial_groups_and_does_not_use_validation_tuning(
     assert predictor.predict_call_count == 0
     assert predictor.predict_proba_call_count == 0
     assert FakeTabularPredictor.init_kwargs[-1]["groups"] == "_spatial_fold"
-    assert FakeTabularPredictor.fit_kwargs[-1]["num_bag_folds"] == 5
+    assert "num_bag_folds" not in FakeTabularPredictor.fit_kwargs[-1]
     data_train = FakeTabularPredictor.fit_kwargs[-1]["data_train"]
     assert isinstance(data_train, pd.DataFrame)
     assert list(data_train.columns) == ["feature", "_spatial_fold", "label"]

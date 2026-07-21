@@ -111,10 +111,9 @@ def test_load_multiclass_dataset_preserves_classes_and_bundle_shape(
 
     assert calls == ["init", "grids", "split", "split", "folds"]
     assert set(bundle) == {"train", "val", "test"}
-    assert set(bundle["test"]) == {"test_full"}
     assert set(bundle["train"][LABEL_COLUMN]) == {"Species A", "Species B"}
     assert set(bundle["val"][LABEL_COLUMN]) == {"Species A", "Species B"}
-    assert set(bundle["test"]["test_full"][LABEL_COLUMN]) == {
+    assert set(bundle["test"][LABEL_COLUMN]) == {
         "Species A",
         "Species B",
     }
@@ -151,10 +150,10 @@ def test_multiclass_split_validation_rejects_class_loss_and_fold_undercoverage()
 ):
     train = pd.DataFrame({LABEL_COLUMN: ["A", "B", "A", "B"]}, index=range(4))
     empty = pd.DataFrame({LABEL_COLUMN: pd.Series(dtype="object")})
-    bundle: data_loader.LoadedDataset = {
+    bundle: dict[str, pd.DataFrame] = {
         "train": train,
         "val": empty,
-        "test": {"test_full": empty},
+        "test": empty,
     }
 
     with pytest.raises(ValueError, match="absent from training"):
@@ -176,10 +175,10 @@ def test_multiclass_split_validation_rejects_unseen_evaluation_labels() -> None:
     train = pd.DataFrame({LABEL_COLUMN: ["A", "B", "A", "B"]}, index=range(4))
     validation = pd.DataFrame({LABEL_COLUMN: ["C"]}, index=[4])
     empty = pd.DataFrame({LABEL_COLUMN: pd.Series(dtype="object")})
-    bundle: data_loader.LoadedDataset = {
+    bundle: dict[str, pd.DataFrame] = {
         "train": train,
         "val": validation,
-        "test": {"test_full": empty},
+        "test": empty,
     }
 
     with pytest.raises(ValueError, match="Validation labels unseen"):
