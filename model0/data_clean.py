@@ -32,6 +32,7 @@ TargetLevel = Literal["species", "genus", "family"]
 StratifiedColumn = Literal["family", "genus", "species"]
 Lifeform = Literal["tree", "shrub", "herb"]
 LifeformFilter = str | list[Lifeform] | tuple[Lifeform, ...] | None
+ExcludedTaxa = list[str] | tuple[str, ...] | None
 NegativeSampleRatio = int
 
 STEP4_DIR = Path("sync/step4_clean")
@@ -110,6 +111,7 @@ NormalizedCleanConfig = tuple[
     tuple[int, ...] | None,
     NormalizedBoundingBox | None,
     str | tuple[Lifeform, ...] | None,
+    tuple[str, ...] | None,
     float,
     int,
     bool,
@@ -157,11 +159,31 @@ def _normalize_lifeform(lifeform: LifeformFilter) -> str | tuple[Lifeform, ...] 
     return tuple(normalized) or None
 
 
+def _normalize_exclude_taxa(exclude_taxa: ExcludedTaxa) -> tuple[str, ...] | None:
+    """Validate and deduplicate taxa excluded at the configured target level."""
+
+    if exclude_taxa is None:
+        return None
+    if not isinstance(exclude_taxa, (list, tuple)):
+        msg = "exclude_taxa must be a list or tuple of non-empty strings"
+        raise ValueError(msg)
+
+    normalized_taxa: list[str] = []
+    for taxon in exclude_taxa:
+        if not isinstance(taxon, str) or not (normalized_taxon := taxon.strip()):
+            msg = "exclude_taxa entries must be non-empty strings"
+            raise ValueError(msg)
+        if normalized_taxon not in normalized_taxa:
+            normalized_taxa.append(normalized_taxon)
+    return tuple(normalized_taxa) or None
+
+
 def _normalize_clean_config(
     *,
     year: list[int] | tuple[int, ...] | None,
     bounding_box: BoundingBox | None,
     lifeform: LifeformFilter,
+    exclude_taxa: ExcludedTaxa,
     minimum_records: int,
     max_coordinate_uncertainty_in_meters: float,
     strict_lifeform_filter: bool,
@@ -178,6 +200,7 @@ def _normalize_clean_config(
         raise ValueError(msg)
     normalized_year = None if year is None else tuple(year)
     normalized_lifeform = _normalize_lifeform(lifeform)
+    normalized_exclude_taxa = _normalize_exclude_taxa(exclude_taxa)
 
     bounds = {} if bounding_box is None else bounding_box
     allowed_keys = {"lat_min", "lat_max", "lon_min", "lon_max"}
@@ -241,6 +264,7 @@ def _normalize_clean_config(
         normalized_year,
         normalized_bounding_box,
         normalized_lifeform,
+        normalized_exclude_taxa,
         normalized_uncertainty,
         minimum_records,
         strict_lifeform_filter,
@@ -402,6 +426,45 @@ def _log_drop(stage: str, dropped_records: int, total_records: int) -> None:
     )
 
 
+def _filter_excluded_taxa(
+    dataset: pd.DataFrame,
+    *,
+    target_level: TargetLevel,
+    exclude_taxa: tuple[str, ...] | None,
+) -> pd.DataFrame:
+    """Remove excluded target-level taxa and log individual and total losses."""
+
+    if exclude_taxa is None:
+        return dataset
+
+    target_column = TARGET_LEVEL_COLUMNS[target_level]
+    total_records = len(dataset)
+    for taxon in exclude_taxa:
+        dropped_records = int(dataset[target_column].eq(taxon).sum())
+        percentage = dropped_records / total_records * 100 if total_records else 0.0
+        logger.info(
+            "exclude_taxa %s=%r dropped %s records (%.2f%% of %s total records).",
+            target_column,
+            taxon,
+            dropped_records,
+            percentage,
+            total_records,
+        )
+
+    keep_mask = ~dataset[target_column].isin(exclude_taxa)
+    total_dropped_records = int((~keep_mask).sum())
+    total_percentage = (
+        total_dropped_records / total_records * 100 if total_records else 0.0
+    )
+    logger.info(
+        "exclude_taxa total dropped %s records (%.2f%% of %s total records).",
+        total_dropped_records,
+        total_percentage,
+        total_records,
+    )
+    return dataset.loc[keep_mask].copy()
+
+
 def _filter_lulc_classes(
     dataset: pd.DataFrame,
     *,
@@ -549,6 +612,7 @@ class Cleaner:
         year: list[int] | tuple[int, ...] | None = None,
         bounding_box: BoundingBox | None = None,
         lifeform: LifeformFilter = None,
+        exclude_taxa: ExcludedTaxa = None,
         max_coordinate_uncertainty_in_meters: float = 10,
         minimum_records: int = 3,
         strict_lifeform_filter: bool = False,
@@ -556,12 +620,15 @@ class Cleaner:
         """Validate global cleaning parameters and return the cleaned dataset.
 
         ``lifeform=("shrub", "herb")`` selects both shrub and herb records.
+        ``exclude_taxa`` removes matching names from the column selected by
+        ``target_level`` after source datasets are joined.
         """
 
         config = _normalize_clean_config(
             year=year,
             bounding_box=bounding_box,
             lifeform=lifeform,
+            exclude_taxa=exclude_taxa,
             minimum_records=minimum_records,
             max_coordinate_uncertainty_in_meters=max_coordinate_uncertainty_in_meters,
             strict_lifeform_filter=strict_lifeform_filter,
@@ -570,6 +637,7 @@ class Cleaner:
             year,
             bounding_box,
             lifeform,
+            exclude_taxa,
             max_coordinate_uncertainty_in_meters,
             minimum_records,
             strict_lifeform_filter,
@@ -671,8 +739,15 @@ class Cleaner:
             suffixes=("", "_step12"),
         )
         _log_drop("three-source inner join", len(step4) - len(joined), len(step4))
+        joined = _filter_excluded_taxa(
+            joined,
+            target_level=self.target_level,
+            exclude_taxa=exclude_taxa,
+        )
         if joined.empty:
-            logger.warning("No records remain after joining Step4, Step9, and Step12.")
+            logger.warning(
+                "No records remain after joining source datasets and exclusions."
+            )
             self._cleaned_dataset = empty_output_frame()
             return self._cleaned_dataset.copy()
 
@@ -756,51 +831,3 @@ class Cleaner:
             len(self._cleaned_dataset),
         )
         return sparse_dataset
-
-
-if __name__ == "__main__":
-    from taxon_config import load_target_taxon
-
-    TARGET_LEVEL = "species"
-
-    target_taxa_by_lifeform = load_target_taxon(TARGET_LEVEL)
-    target_groups = (
-        ("tree", target_taxa_by_lifeform.get("tree", ())),
-        (
-            ("shrub", "herb"),
-            tuple(
-                dict.fromkeys(
-                    target_taxa_by_lifeform.get("shrub", ())
-                    + target_taxa_by_lifeform.get("herb", ())
-                )
-            ),
-        ),
-    )
-    for lifeform, target_taxa_group in target_groups:
-        cleaner = Cleaner(target_level=TARGET_LEVEL)
-        cleaned_dataset = cleaner.clean(
-            year=(2024,),
-            bounding_box={
-                "lon_min": -10.000,
-                "lon_max": 40.000,
-                "lat_min": 35.0000,
-                "lat_max": 70.000,
-            },
-            lifeform=lifeform,
-            max_coordinate_uncertainty_in_meters=10,
-            strict_lifeform_filter=True,
-        )
-
-        '''
-        for target_taxa in target_taxa_group:
-            target_record_count = (cleaned_dataset[GENUS_COLUMN] == target_taxa).sum()
-            background_record_count = len(cleaned_dataset) - target_record_count
-
-            if target_record_count == 0:
-                print(f"No records for {target_taxa}")
-                continue
-            else:
-                print(
-                    f"{lifeform}: {target_taxa} | {target_record_count}:{background_record_count} | 1:{background_record_count / target_record_count:.2f}"
-                )
-        '''

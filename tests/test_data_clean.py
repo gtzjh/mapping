@@ -13,7 +13,7 @@ MODEL0_DIR = PROJECT_ROOT / "model0"
 if str(MODEL0_DIR) not in sys.path:
     sys.path.insert(0, str(MODEL0_DIR))
 
-import data_clean2  # noqa: E402
+import data_clean as data_clean2  # noqa: E402
 
 
 EXPECTED_OUTPUT_COLUMNS = (
@@ -174,6 +174,7 @@ def test_clean_public_signature_matches_scaffold_spec() -> None:
         "year",
         "bounding_box",
         "lifeform",
+        "exclude_taxa",
         "max_coordinate_uncertainty_in_meters",
         "minimum_records",
         "strict_lifeform_filter",
@@ -181,6 +182,7 @@ def test_clean_public_signature_matches_scaffold_spec() -> None:
     assert signature.parameters["year"].default is None
     assert signature.parameters["bounding_box"].default is None
     assert signature.parameters["lifeform"].default is None
+    assert signature.parameters["exclude_taxa"].default is None
     assert signature.parameters["max_coordinate_uncertainty_in_meters"].default == 10
     assert signature.parameters["minimum_records"].default == 3
     assert signature.parameters["strict_lifeform_filter"].default is False
@@ -207,6 +209,7 @@ def test_clean_normalizes_public_config_and_caches_same_parameters() -> None:
         (2024, 2023),
         (("lat_min", -10.0), ("lon_max", 30.0)),
         "tree",
+        None,
         5.0,
         3,
         True,
@@ -280,6 +283,10 @@ def test_clean_retries_after_initial_read_failure(
         ({"lifeform": ["tree", "flower"]}, "lifeform"),
         ({"lifeform": ("tree", 1)}, "lifeform"),
         ({"lifeform": {"tree"}}, "lifeform"),
+        ({"exclude_taxa": "Quercus robur"}, "exclude_taxa"),
+        ({"exclude_taxa": {"Quercus robur"}}, "exclude_taxa"),
+        ({"exclude_taxa": ["Quercus robur", 1]}, "exclude_taxa"),
+        ({"exclude_taxa": ["Quercus robur", "   "]}, "exclude_taxa"),
         (
             {"max_coordinate_uncertainty_in_meters": -1},
             "max_coordinate_uncertainty_in_meters",
@@ -1358,6 +1365,85 @@ def test_clean_minimum_records_uses_target_level(
 
     assert cleaned.index.tolist() == expected_ids
     assert f"minimum records for {target_level} dropped" in caplog.text
+
+
+@pytest.mark.parametrize(
+    ("target_level", "expected_ids", "target_column", "expected_drop_counts"),
+    [
+        ("species", ["genus-match", "kept"], "species", (2, 0)),
+        ("genus", ["kept", "species-match-only"], "genus", (0, 2)),
+    ],
+)
+@pytest.mark.parametrize(
+    "exclude_taxa",
+    [
+        [" Excluded species", "Excluded genus", "Excluded species"],
+        (" Excluded species", "Excluded genus", "Excluded species"),
+    ],
+)
+def test_clean_excludes_taxa_at_target_level_and_logs_record_counts(
+    target_level: data_clean2.TargetLevel,
+    expected_ids: list[str],
+    target_column: str,
+    expected_drop_counts: tuple[int, int],
+    exclude_taxa: list[str] | tuple[str, ...],
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    paths = patch_input_dirs(monkeypatch, tmp_path)
+    step4_rows = [
+        step4_row(
+            "species-match",
+            genus="Excluded genus",
+            species="Excluded species",
+        ),
+        step4_row(
+            "genus-match",
+            genus="Excluded genus",
+            species="Kept species",
+        ),
+        step4_row(
+            "species-match-only",
+            genus="Kept genus",
+            species="Excluded species",
+        ),
+        step4_row(
+            "kept",
+            genus="Kept genus",
+            species="Kept species",
+        ),
+    ]
+    write_complete_sources(
+        paths,
+        step4_rows=step4_rows,
+        step9_rows=[step9_row(row[data_clean2.INDEX_COLUMN]) for row in step4_rows],
+        step12_rows=[step12_row(row[data_clean2.INDEX_COLUMN]) for row in step4_rows],
+    )
+
+    cleaner = data_clean2.Cleaner(target_level=target_level)
+    with caplog.at_level("INFO", logger=data_clean2.__name__):
+        cleaned = cleaner.clean(
+            year=(2024,),
+            exclude_taxa=exclude_taxa,
+            minimum_records=1,
+        )
+
+    assert cleaner._clean_config is not None
+    assert cleaner._clean_config[3] == ("Excluded species", "Excluded genus")
+    assert cleaned.index.tolist() == expected_ids
+    for taxon, dropped_records in zip(
+        ("Excluded species", "Excluded genus"), expected_drop_counts, strict=True
+    ):
+        assert (
+            f"exclude_taxa {target_column}={taxon!r} dropped {dropped_records} "
+            f"records ({dropped_records / 4 * 100:.2f}% of 4 total records)."
+            in caplog.text
+        )
+    assert (
+        "exclude_taxa total dropped 2 records (50.00% of 4 total records)."
+        in caplog.text
+    )
 
 
 def test_clean_reuses_cache_for_same_parameters_and_returns_copy(

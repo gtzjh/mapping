@@ -88,6 +88,37 @@ logging.basicConfig(
 logger = logging.getLogger(__name__)
 
 
+def exclude_taxa(
+    target_level: Literal["species", "genus"],
+) -> tuple[str, ...] | None:
+    """从 YAML 加载指定目标层级需要剔除的分类群。"""
+
+    import yaml  # type: ignore[import-untyped]
+
+    config_path = Path(__file__).with_name("exclude_taxon.yaml")
+    with config_path.open("r", encoding="utf-8") as file:
+        config = yaml.safe_load(file)
+
+    if not isinstance(config, dict):
+        raise ValueError(f"Exclude taxon config must be a mapping: {config_path}")
+
+    taxa = config.get(target_level)
+    if taxa is None:
+        return None
+    if not isinstance(taxa, list):
+        raise ValueError(f"{target_level} in {config_path} must be a list of strings.")
+
+    normalized_taxa: list[str] = []
+    for taxon in taxa:
+        if not isinstance(taxon, str) or not (normalized_taxon := taxon.strip()):
+            raise ValueError(
+                f"{target_level} in {config_path} must contain non-empty strings."
+            )
+        if normalized_taxon not in normalized_taxa:
+            normalized_taxa.append(normalized_taxon)
+    return tuple(normalized_taxa) or None
+
+
 def pipeline() -> None:
     """清洗、训练并评估两个多分类模型组。"""
     for group_name, lifeform in MODEL_GROUPS:
@@ -96,6 +127,7 @@ def pipeline() -> None:
             year=YEAR,
             bounding_box=BOUNDING_BOX,
             lifeform=lifeform,
+            exclude_taxa=exclude_taxa(TARGET_LEVEL),
             max_coordinate_uncertainty_in_meters=MAX_COORDINATE_UNCERTAINTY_IN_METERS,
             minimum_records=MINIMUM_CLASS_RECORDS,
             strict_lifeform_filter=STRICT_LIFEFORM_FILTER,
