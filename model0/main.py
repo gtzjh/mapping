@@ -42,14 +42,13 @@ BOUNDING_BOX: dict[str, float | None] = {  # 经纬度边界框筛选，None 表
     "lat_max": 70.000,
 }
 MAX_COORDINATE_UNCERTAINTY_IN_METERS = 10  # 最大坐标不确定度（米）
-MINIMUM_RECORDS = 10  # 保留记录数大于等于该值的 taxon
-MINIMUM_TARGET_RECORDS = 200  # 启动单个目标分类群训练所需的最少正样本数
-STRICT_LIFEFORM_FILTER = (
-    True  # 是否用物种lifeform与地类对照，注意这可能导致50%以上的样本被丢掉
-)
+MINIMUM_RECORDS = 100  # 每个类别所需的最少记录数
+MINIMUM_TARGET_RECORDS = 100  # 启动单个目标分类群训练所需的最少正样本数
+# 是否用物种lifeform与地类对照，注意这可能导致50%以上的样本被丢掉
+STRICT_LIFEFORM_FILTER = True
 
 # 数据清洗2
-NEGATIVE_SAMPLE_RATIO = 5  # 不进行负样本下采样
+NEGATIVE_SAMPLE_RATIO = None  # 不进行负样本下采样
 EXCLUDE_TARGET_GENUS = False  # 是否保留目标物种同属的全部背景记录
 
 # 数据加载
@@ -83,6 +82,37 @@ logging.basicConfig(
     force=True,
 )
 logger = logging.getLogger(__name__)
+
+
+def exclude_taxa(
+    target_level: Literal["species", "genus"],
+) -> tuple[str, ...] | None:
+    """从 YAML 加载指定目标层级需要剔除的分类群。"""
+
+    import yaml  # type: ignore[import-untyped]
+
+    config_path = Path(__file__).with_name("exclude_taxon.yaml")
+    with config_path.open("r", encoding="utf-8") as file:
+        config = yaml.safe_load(file)
+
+    if not isinstance(config, dict):
+        raise ValueError(f"Exclude taxon config must be a mapping: {config_path}")
+
+    taxa = config.get(target_level)
+    if taxa is None:
+        return None
+    if not isinstance(taxa, list):
+        raise ValueError(f"{target_level} in {config_path} must be a list of strings.")
+
+    normalized_taxa: list[str] = []
+    for taxon in taxa:
+        if not isinstance(taxon, str) or not (normalized_taxon := taxon.strip()):
+            raise ValueError(
+                f"{target_level} in {config_path} must contain non-empty strings."
+            )
+        if normalized_taxon not in normalized_taxa:
+            normalized_taxa.append(normalized_taxon)
+    return tuple(normalized_taxa) or None
 
 
 def write_metrics_summary(
@@ -153,6 +183,7 @@ def pipeline() -> None:
             year=YEAR,
             bounding_box=BOUNDING_BOX,
             lifeform=lifeform,
+            exclude_taxa=exclude_taxa(TARGET_LEVEL),
             max_coordinate_uncertainty_in_meters=MAX_COORDINATE_UNCERTAINTY_IN_METERS,
             minimum_records=MINIMUM_RECORDS,
             strict_lifeform_filter=STRICT_LIFEFORM_FILTER,

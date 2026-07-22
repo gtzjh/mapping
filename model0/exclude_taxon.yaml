@@ -1,4 +1,13 @@
 genus:
-  # - Pinus
-  # - Salix
+  - Pinus
+  - Picea
+  - Salix
+  - Frangula
+  - Sorbus
+  - Tilia
+  - Crataegus
+  - Acer
+  - Ilex
+  - Rhododendron
+  - Ulmus
 species:
