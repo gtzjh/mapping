@@ -12,9 +12,9 @@
 
 import logging
 import subprocess
-from collections.abc import Sequence
 from pathlib import Path
 from typing import Literal
+import yaml
 
 import pandas as pd
 
@@ -42,14 +42,15 @@ BOUNDING_BOX: dict[str, float | None] = {  # 经纬度边界框筛选，None 表
     "lat_max": 70.000,
 }
 MAX_COORDINATE_UNCERTAINTY_IN_METERS = 10  # 最大坐标不确定度（米）
-MINIMUM_RECORDS = 100  # 每个类别所需的最少记录数
-MINIMUM_TARGET_RECORDS = 100  # 启动单个目标分类群训练所需的最少正样本数
-# 是否用物种lifeform与地类对照，注意这可能导致50%以上的样本被丢掉
+MINIMUM_RECORDS = 3  # 每个类别所需的最少记录数
+MINIMUM_TARGET_RECORDS = 200  # 启动单个目标分类群训练所需的最少正样本数
+# 是否用物种lifeform与地类对照
+# 注意这可能导致50%以上的样本被丢掉
 STRICT_LIFEFORM_FILTER = True
 
 # 数据清洗2
-NEGATIVE_SAMPLE_RATIO = None  # 不进行负样本下采样
-EXCLUDE_TARGET_GENUS = False  # 是否保留目标物种同属的全部背景记录
+# NEGATIVE_SAMPLE_RATIO = None     # 不进行负样本下采样
+# EXCLUDE_TARGET_GENUS = False     # 是否保留目标物种同属的全部背景记录
 
 # 数据加载
 Y_NAME = "label"  # 标签列名
@@ -63,7 +64,7 @@ TRAIN_GROUP_COL = "_spatial_fold"  # 训练集空间 fold 分组列
 # For model training
 EVAL_METRIC = "average_precision"  # AutoGluon 调参与模型选择指标
 PRESETS = "best_quality_v150"  # AutoGluon 训练预设
-TIME_LIMIT = 3600 * 0.5  # AutoGluon 最大训练时间（秒）
+TIME_LIMIT = 3600 * 1  # AutoGluon 最大训练时间（秒）
 NUM_CPUS = 100  # AutoGluon 可使用的 CPU 数量
 
 # For threshold
@@ -89,8 +90,6 @@ def exclude_taxa(
 ) -> tuple[str, ...] | None:
     """从 YAML 加载指定目标层级需要剔除的分类群。"""
 
-    import yaml  # type: ignore[import-untyped]
-
     config_path = Path(__file__).with_name("exclude_taxon.yaml")
     with config_path.open("r", encoding="utf-8") as file:
         config = yaml.safe_load(file)
@@ -115,42 +114,45 @@ def exclude_taxa(
     return tuple(normalized_taxa) or None
 
 
-def write_metrics_summary(
+def log_metrics_summary(
     *,
-    taxon: str,
-    seed_metrics: list[dict[str, object]],
-    failed_seeds: Sequence[int],
-    output_path: Path,
+    seed_metrics: list[dict[str, float]] | tuple[dict[str, float], ...],
 ) -> None:
-    """Write one wide summary row for a taxon's repeated spatial holdout runs."""
+    """Log mean and standard deviation for repeated spatial holdout metrics."""
 
-    _SUMMARY_METRICS = ("f1", "precision", "recall", "average_precision")
-    summary_splits = tuple(
-        dict.fromkeys(str(metric_row["split"]) for metric_row in seed_metrics)
-    )
-
-    successful_seeds = {int(metric_row["seed"]) for metric_row in seed_metrics}
-    summary_row: dict[str, object] = {
-        "taxon": taxon,
-        "n_success": len(successful_seeds),
-        "n_failed": len(failed_seeds),
-        "failed_seeds": ",".join(str(seed) for seed in failed_seeds)
-        if failed_seeds
-        else None,
-    }
-    for split in summary_splits:
-        split_rows = [
-            metric_row for metric_row in seed_metrics if metric_row["split"] == split
-        ]
-        for metric in _SUMMARY_METRICS:
-            values = pd.Series(
-                [float(metric_row[metric]) for metric_row in split_rows],
-                dtype="float64",
+    if not isinstance(seed_metrics, (list, tuple)):
+        raise TypeError("seed_metrics must be a list or tuple of metric dictionaries.")
+    for metric_row in seed_metrics:
+        if not isinstance(metric_row, dict):
+            raise TypeError("seed_metrics entries must be metric dictionaries.")
+        if not all(
+            isinstance(metric_name, str) and isinstance(metric_value, float)
+            for metric_name, metric_value in metric_row.items()
+        ):
+            raise TypeError(
+                "Metric names and values must be str and float, respectively."
             )
-            summary_row[f"{split}_{metric}_mean"] = values.mean()
-            summary_row[f"{split}_{metric}_std"] = values.std()
-    output_path.parent.mkdir(parents=True, exist_ok=True)
-    pd.DataFrame([summary_row]).to_csv(output_path, index=False)
+
+    metric_names = tuple(
+        dict.fromkeys(
+            metric_name for metric_row in seed_metrics for metric_name in metric_row
+        )
+    )
+    summary_lines = ["Metrics summary:"]
+    for metric_name in metric_names:
+        values = pd.Series(
+            [
+                metric_row[metric_name]
+                for metric_row in seed_metrics
+                if metric_name in metric_row
+            ],
+            dtype="float64",
+        )
+        mean = values.mean()
+        std = values.std()
+        std_text = f"{std:.2f}" if pd.notna(std) else "N/A"
+        summary_lines.append(f"  {metric_name}: {mean:.2f} ± {std_text}")
+    logger.info("\n".join(summary_lines))
 
 
 def pipeline() -> None:
@@ -189,8 +191,32 @@ def pipeline() -> None:
             strict_lifeform_filter=STRICT_LIFEFORM_FILTER,
         )
 
+        logger.info(
+            "\n".join(
+                (
+                    "Cleaning config:",
+                    f"  Target level:      {TARGET_LEVEL}",
+                    f"  Lifeform:          {lifeform}",
+                    f"  Year:              {YEAR}",
+                    f"  Boundary:          {BOUNDING_BOX}",
+                    f"  Max uncertainty:   {MAX_COORDINATE_UNCERTAINTY_IN_METERS}m",
+                    f"  Minimum records:   {MINIMUM_RECORDS}",
+                    # f"  Negative ratios:   {NEGATIVE_SAMPLE_RATIO}",
+                )
+            )
+        )
+
         # 逐物种迭代
         for i in target_taxa:
+            """
+            # 对负样本下采样
+            cleaned_dataset = cleaner.sparse(
+                target_taxon=i,
+                negative_sample_ratio=NEGATIVE_SAMPLE_RATIO,
+                exclude_target_genus=EXCLUDE_TARGET_GENUS,
+            )
+            """
+
             # 正样本过少时不执行负样本抽样和后续模型训练。
             target_record_count = int((cleaned_dataset[TARGET_LEVEL] == i).sum())
             if target_record_count < MINIMUM_TARGET_RECORDS:
@@ -200,42 +226,19 @@ def pipeline() -> None:
                 )
                 continue
 
-            # 对负样本下采样
-            target_dataset = cleaner.sparse(
-                target_taxon=i,
-                negative_sample_ratio=NEGATIVE_SAMPLE_RATIO,
-                exclude_target_genus=EXCLUDE_TARGET_GENUS,
-            )
-            logger.info(
-                "\n".join(
-                    (
-                        "Cleaning config:",
-                        f"  Target level:      {TARGET_LEVEL}",
-                        f"  Target taxon:      {i}",
-                        f"  Lifeform:          {lifeform}",
-                        f"  Year:              {YEAR}",
-                        f"  Boundary:          {BOUNDING_BOX}",
-                        f"  Max uncertainty:   {MAX_COORDINATE_UNCERTAINTY_IN_METERS}m",
-                        f"  Minimum records:   {MINIMUM_RECORDS}",
-                        f"  Negative ratios:   {NEGATIVE_SAMPLE_RATIO}",
-                    )
-                )
-            )
-
             taxon_results_dir = lifeform_results_dir / str(i.replace(" ", "_"))
-            seed_metrics: list[dict[str, object]] = []
-            failed_seeds: list[int] = []
+            seed_metrics: list[dict[str, float]] = []
 
-            # 方便以后做不同随机种子的分析
+            # 做不同随机种子的分析
             for seed in RANDOM_STATES:
                 results_dir = taxon_results_dir / f"seed_{seed}"
                 results_dir.mkdir(parents=True, exist_ok=True)
-                current_seed_metrics: list[dict[str, object]] = []
+                current_seed_metric: dict[str, float] = {}
 
                 try:
                     # 数据划分
                     dataset_bundle = load_dataset(
-                        dataset=target_dataset,
+                        dataset=cleaned_dataset,
                         target_level=TARGET_LEVEL,
                         target_taxon=i,
                         spatial_grid_size=SPATIAL_GRID_SIZE,
@@ -259,7 +262,6 @@ def pipeline() -> None:
                                 f"  Split buffer:     {SPATIAL_BUFFER_DISTANCE}m",
                                 f"  Validation size:  {VALIDATION_SIZE}",
                                 f"  Train folds:      {TRAIN_FOLD_COUNT}",
-                                f"  Random_state:     {seed}",
                                 "Training config:",
                                 f"  AutoGluon:        eval_metric: {EVAL_METRIC} / presets: {PRESETS}",
                                 f"  Time limit:       {TIME_LIMIT}s",
@@ -325,39 +327,31 @@ def pipeline() -> None:
                         }
 
                         result = evaluator.evaluate(**evaluation_kwargs)
-                        current_seed_metrics.append(
+                        current_seed_metric.update(
                             {
-                                "seed": seed,
-                                "split": split_name,
-                                "f1": result["f1"],
-                                "precision": result["precision"],
-                                "recall": result["recall"],
-                                "average_precision": result["average_precision"],
+                                f"{split_name}_{metric_name}": float(metric_value)
+                                for metric_name, metric_value in result.items()
                             }
                         )
 
-                    seed_metrics.extend(current_seed_metrics)
+                    seed_metrics.append(current_seed_metric)
 
                 except Exception as exc:
-                    failed_seeds.append(seed)
                     logger.exception(
-                        f"Pipeline failed for {TARGET_LEVEL}: {i}, seed {seed}; "
-                        f"skipping to next seed. Error: {type(exc).__name__}: {exc}"
+                        f"Pipeline failed for {TARGET_LEVEL}: {i}; "
+                        f"skipping to next run. Error: {type(exc).__name__}: {exc}"
                     )
                     continue
 
                 # 清除多余的文件释放空间；清理失败向外抛出，由 main() 入口层记录。
                 predictor.save_space()
 
-            # 写入汇总结果
-            write_metrics_summary(
-                taxon=i,
-                seed_metrics=seed_metrics,
-                failed_seeds=failed_seeds,
-                output_path=taxon_results_dir / "metrics_summary.csv",
-            )
+            # 记录汇总结果
+            if len(seed_metrics) > 1:
+                log_metrics_summary(seed_metrics=seed_metrics)
+
             logger.info(
-                f"-------------------------------- Finished {str(i)} --------------------------------\n\n"
+                f"----------------------------------------- Finished {str(i)} -----------------------------------------\n\n"
             )
 
 

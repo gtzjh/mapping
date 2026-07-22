@@ -1,13 +1,25 @@
 genus:
-  - Pinus
-  - Picea
-  - Salix
+  - Abies
+  - Acer
+  - Aesculus
+  - Amelanchier
+  - Cornus
+  - Corylus
+  - Crataegus
+  - Euonymus
   - Frangula
+  - Ilex
+  - Juglans
+  - Malus
+  - Picea
+  - Pinus
+  - Pistacia
+  - Rhododendron
+  - Robinia
+  - Salix
+  - Sambucus
   - Sorbus
   - Tilia
-  - Crataegus
-  - Acer
-  - Ilex
-  - Rhododendron
   - Ulmus
+  - Viburnum
 species:
