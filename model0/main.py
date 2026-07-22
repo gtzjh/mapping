@@ -327,10 +327,12 @@ def pipeline() -> None:
                         }
 
                         result = evaluator.evaluate(**evaluation_kwargs)
+                        # Evaluator also returns split metadata and output paths.
                         current_seed_metric.update(
                             {
                                 f"{split_name}_{metric_name}": float(metric_value)
                                 for metric_name, metric_value in result.items()
+                                if type(metric_value) in (int, float)
                             }
                         )
 
