@@ -8,7 +8,7 @@
 target_genus:
   tree:
     - Alnus
-    - Betula
+    # - Betula
     # - Carpinus
     - Quercus
     # - Castanea
