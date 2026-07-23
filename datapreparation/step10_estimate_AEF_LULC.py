@@ -41,10 +41,11 @@ from shapely.geometry import box, shape
 
 # 需要处理的年份；可配置为 tuple 或 list，默认仅处理 2024 年。
 YEARS = (
-    # 2017, 2018, 2019, 2020, 
-    2021, 2022, 2023, 
-    # 2024
+    # 2017, 2018, 2019, 2020,
+    # 2021, 2022, 2023,
+    2024,
 )
+
 
 # 欧洲范围
 MIN_LON = -10.000
@@ -441,7 +442,11 @@ def add_land_fraction_columns(candidates, row_id_column, bbox_gdf, land_in_bbox)
     if row_id_column not in result.columns:
         raise ValueError(f"候选数据缺少行 ID 字段: {row_id_column}")
 
-    candidates_ea = result[[row_id_column, result.geometry.name]].to_crs("EPSG:6933")
+    area_geometry_mask = result.geometry.geom_type.isin(["Polygon", "MultiPolygon"])
+    candidates_ea = result.loc[
+        area_geometry_mask,
+        [row_id_column, result.geometry.name],
+    ].to_crs("EPSG:6933")
     bbox_ea = bbox_gdf.to_crs("EPSG:6933")
     land_ea = land_in_bbox.to_crs("EPSG:6933")
 
