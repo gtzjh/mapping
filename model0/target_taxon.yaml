@@ -9,66 +9,66 @@ target_genus:
   tree:
     - Alnus
     - Betula
-    - Carpinus
+    # - Carpinus
     - Quercus
-    - Castanea
+    # - Castanea
     - Fagus       # 这个直接用原始数据做就很高精度，可分性很强
-    - Fraxinus
-    - Populus
-    - Platanus
-    - Broussonetia
-    - Chamaecyparis
-    - Cocos
-    - Coffea
-    - Cryptomeria
-    - Cupressus
+    # - Fraxinus
+    # - Populus
+    # - Platanus
+    # - Broussonetia
+    # - Chamaecyparis
+    # - Cocos
+    # - Coffea
+    # - Cryptomeria
+    # - Cupressus
     - Juniperus
-    - Morus
-    - Olea
-    - Ostrya
-    - Phoenix
+    # - Morus
+    # - Olea
+    # - Ostrya
+    # - Phoenix
     - Prunus
-    - Syringa
-    - Triplochiton
-    - Vachellia
+    # - Syringa
+    # - Triplochiton
+    # - Vachellia
   shrub:
-    - Corylus
-    - Ligustrum
-    - Brassica
+    # - Corylus
+    # - Ligustrum
+    # - Brassica
   herb:
-    - Artemisia
-    - Plantago
-    - Chenopodium
-    - Catharanthus
-    - Ambrosia
-    - Humulus
-    - Secale
-    - Amaranthus
-    - Anthoxanthum
-    - Bassia
-    - Beta
-    - Cannabis
-    - Cynodon
-    - Dactylis
-    - Glycine
-    - Helianthus
-    - Holcus
-    - Hordeum
-    - Lolium
-    - Mercurialis
-    - Oryza
-    - Parietaria
-    - Parthenium
-    - Paspalum
-    - Phalaris
-    - Phleum
-    - Poa
-    - Salsola
-    - Sorghum
-    - Triticum
-    - Urochloa
-    - Zea
-    - Zoysia
+    # - Artemisia
+    # - Plantago
+    # - Chenopodium
+    # - Catharanthus
+    # - Ambrosia
+    # - Humulus
+    # - Secale
+    # - Amaranthus
+    # - Anthoxanthum
+    # - Bassia
+    # - Beta
+    # - Cannabis
+    # - Cynodon
+    # - Dactylis
+    # - Glycine
+    # - Helianthus
+    # - Holcus
+    # - Hordeum
+    # - Lolium
+    # - Mercurialis
+    # - Oryza
+    # - Parietaria
+    # - Parthenium
+    # - Paspalum
+    # - Phalaris
+    # - Phleum
+    # - Poa
+    # - Salsola
+    # - Sorghum
+    # - Triticum
+    # - Urochloa
+    # - Zea
+    # - Zoysia
 
 target_species:
   tree:
