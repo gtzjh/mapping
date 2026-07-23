@@ -16,7 +16,8 @@
   sync/step10_estimate_AEF_LULC/download_verify_report.csv 为校验报告；
   sync/step10_estimate_AEF_LULC/download_[dataset].stdout.log/stderr.log 为下载日志。
 可配置参数：
-  DOWNLOAD_MANIFESTS、REPORT_PATH、DOWNLOAD_LOG_DIR、S5CMD_BINARY、S5CMD_NO_SIGN_REQUEST。
+  DOWNLOAD_MANIFESTS、REPORT_PATH、DOWNLOAD_LOG_DIR、S5CMD_BINARY、
+  S5CMD_NO_SIGN_REQUEST、S5CMD_NUM_WORKERS。
 重要说明：
   本地总字节数与远端总字节数不一致时只记录 warning，不作为硬错误。
   本地文件缺失、远端对象缺失、GeoTIFF/VRT 无法读取会作为硬错误。
@@ -50,6 +51,8 @@ REPORT_PATH = DOWNLOAD_LOG_DIR / "download_verify_report.csv"
 # s5cmd 可执行文件及公开桶访问参数
 S5CMD_BINARY = "s5cmd"
 S5CMD_NO_SIGN_REQUEST = True
+# 通过本机代理访问公开桶时限制并发，避免连接资源耗尽
+S5CMD_NUM_WORKERS = 100
 
 REPORT_COLUMNS = [
     "dataset",
@@ -69,9 +72,6 @@ LOG_FORMAT = "%(asctime)s - %(levelname)s - %(message)s"
 LOG_DATE_FORMAT = "%Y-%m-%d %H:%M:%S"
 LOGGER = logging.getLogger(__name__)
 logging.basicConfig(level=logging.INFO, format=LOG_FORMAT, datefmt=LOG_DATE_FORMAT)
-
-RemoteSizeCollector = Callable[[Sequence[str]], dict[str, int]]
-ReadabilityChecker = Callable[[Path], tuple[bool, str]]
 
 
 @dataclass(frozen=True)
@@ -165,7 +165,7 @@ def parse_s5cmd_cp_manifest(commands_path: Path) -> list[DownloadEntry]:
 
 
 def s5cmd_base_command() -> list[str]:
-    command = [S5CMD_BINARY]
+    command = [S5CMD_BINARY, "--numworkers", str(S5CMD_NUM_WORKERS)]
     if S5CMD_NO_SIGN_REQUEST:
         command.append("--no-sign-request")
     return command
@@ -284,8 +284,10 @@ def verify_manifest(
     dataset_name: str,
     commands_path: Path,
     *,
-    remote_size_collector: RemoteSizeCollector = collect_remote_sizes,
-    readability_checker: ReadabilityChecker = check_file_readability,
+    remote_size_collector: Callable[
+        [Sequence[str]], dict[str, int]
+    ] = collect_remote_sizes,
+    readability_checker: Callable[[Path], tuple[bool, str]] = check_file_readability,
 ) -> list[VerificationRow]:
     entries = parse_s5cmd_cp_manifest(commands_path)
     remote_sizes = remote_size_collector([entry.source_uri for entry in entries])
@@ -307,8 +309,7 @@ def verify_manifest(
             size_match = local_bytes == remote_bytes
             if not size_match:
                 warnings.append(
-                    "size mismatch: "
-                    f"remote={remote_bytes} local={local_bytes}"
+                    f"size mismatch: remote={remote_bytes} local={local_bytes}"
                 )
 
         if not exists:
@@ -366,7 +367,9 @@ def write_report(rows: Iterable[VerificationRow], report_path: Path) -> None:
                     "dataset": row.dataset,
                     "source_uri": row.source_uri,
                     "local_path": str(row.local_path),
-                    "remote_bytes": "" if row.remote_bytes is None else row.remote_bytes,
+                    "remote_bytes": ""
+                    if row.remote_bytes is None
+                    else row.remote_bytes,
                     "local_bytes": "" if row.local_bytes is None else row.local_bytes,
                     "exists": row.exists,
                     "size_match": "" if row.size_match is None else row.size_match,

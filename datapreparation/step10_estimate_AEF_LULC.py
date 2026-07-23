@@ -4,8 +4,8 @@
 核心流程：
   1. 确保本地存在 AEF index parquet，必要时用 s5cmd 从公开 S3 下载。
   2. 读取 Natural Earth 陆地边界并裁剪到目标 bbox，用等面积投影计算陆地占比。
-  3. 按 YEAR、bbox 与 AEF_MIN_LAND_FRACTION 筛选 AEF 瓦片，生成 TIFF/VRT 下载命令。
-  4. 通过 Impact Observatory STAC 查询 LULC supercell，按 LULC_MIN_LAND_FRACTION 筛选并生成 TIFF 下载命令。
+  3. 按 YEARS、bbox 与 AEF_MIN_LAND_FRACTION 筛选 AEF 瓦片，生成 TIFF/VRT 下载命令。
+  4. 逐年通过 Impact Observatory STAC 查询 LULC supercell，按 LULC_MIN_LAND_FRACTION 筛选并生成 TIFF 下载命令。
   5. 分别批量执行 s5cmd ls，汇总 AEF 与 LULC 的对象数量和估算下载大小。
 参考文档：
   AEF public S3: s3://us-west-2.opendata.source.coop/tge-labs/aef/
@@ -19,7 +19,8 @@
   sync/step10_estimate_AEF_LULC/download_LULC.s5cmd；
   AEF 下载目标根目录为 LargeImages/AEF，LULC 下载目标根目录为 LargeImages/LULC。
 可配置参数：
-  YEAR、目标 bbox、AEF/LULC 陆地占比阈值、PATH_COLUMN、S3/本地索引路径、输出目录与命令文件。
+  YEARS、目标 bbox、AEF/LULC 陆地占比阈值、PATH_COLUMN、S3/本地索引路径、输出目录与命令文件。
+  s5cmd 并发 worker 数；
   LULC STAC URL、asset key、分页 limit、请求超时和 datetime 模板。
 重要说明：
   需要本机可执行 s5cmd；面积计算使用 EPSG:6933；命令文件只生成下载命令，不直接下载影像。
@@ -38,19 +39,14 @@ import requests
 from shapely.geometry import box, shape
 
 
-YEAR = 2024
+# 需要处理的年份；可配置为 tuple 或 list，默认仅处理 2024 年。
+YEARS = (2017, 2018, 2019, 2020, 2021, 2022, 2023, 2024)
 
 # 欧洲范围
 MIN_LON = -10.000
 MAX_LON = 40.000
 MIN_LAT = 35.0000
 MAX_LAT = 70.000
-
-# 马德里范围
-# MIN_LON = -4.0
-# MAX_LON = -3.0
-# MIN_LAT = 40.0
-# MAX_LAT = 41.0
 
 # 生成的下载目标根目录
 LARGE_IMAGES_DIR = Path("LargeImages")
@@ -68,6 +64,9 @@ INDEX_LOCAL = Path("sync/step10_estimate_AEF_LULC/AEF_index.parquet")
 # AEF index 中存放完整 S3 TIFF URI 的字段名
 PATH_COLUMN = "path"
 
+# s5cmd 批量命令的并发 worker 数；通过本机代理访问公开桶时默认使用 16。
+S5CMD_NUM_WORKERS = 100
+
 LAND_URL = "https://naturalearth.s3.amazonaws.com/110m_physical/ne_110m_land.zip"
 
 DOWNLOAD_CMDS = Path("sync/step10_estimate_AEF_LULC/download_AEF.s5cmd")
@@ -81,18 +80,14 @@ LULC_S3_ROOT = "s3://io-10m-annual-lulc/"
 LULC_STAC_ASSET_KEY = "supercell"
 LULC_STAC_ITEMS_LIMIT = 200
 LULC_STAC_REQUEST_TIMEOUT_SECONDS = 30
-LULC_STAC_DATETIME_TEMPLATE = (
-    "{year}-01-01T00:00:00Z/{year}-12-31T23:59:59Z"
-)
+LULC_STAC_DATETIME_TEMPLATE = "{year}-01-01T00:00:00Z/{year}-12-31T23:59:59Z"
 
 
-LOG_FORMAT = "%(asctime)s - %(levelname)s - %(message)s"
-LOG_DATE_FORMAT = "%Y-%m-%d %H:%M:%S"
-LOGGER = logging.getLogger(__name__)
+logger = logging.getLogger(__name__)
 logging.basicConfig(
     level=logging.INFO,
-    format=LOG_FORMAT,
-    datefmt=LOG_DATE_FORMAT,
+    format="%(asctime)s - %(levelname)s - %(message)s",
+    datefmt="%Y-%m-%d %H:%M:%S",
 )
 
 
@@ -106,19 +101,21 @@ def human_size(num_bytes):
 
 def ensure_index():
     if INDEX_LOCAL.exists():
-        LOGGER.info("Using existing %s", INDEX_LOCAL)
+        logger.info("Using existing %s", INDEX_LOCAL)
         return
 
     INDEX_LOCAL.parent.mkdir(parents=True, exist_ok=True)
-    LOGGER.info("Downloading AEF index...")
+    logger.info("Downloading AEF index...")
     cmd = [
         "s5cmd",
+        "--numworkers",
+        str(S5CMD_NUM_WORKERS),
         "--no-sign-request",
         "cp",
         INDEX_S3,
         str(INDEX_LOCAL),
     ]
-    LOGGER.info("+ %s", " ".join(cmd))
+    logger.info("+ %s", " ".join(cmd))
     subprocess.run(cmd, check=True)
 
 
@@ -187,7 +184,7 @@ def fetch_lulc_collection_metadata():
         response.raise_for_status()
         return response.json()
     except (requests.RequestException, ValueError) as exc:
-        LOGGER.warning("Unable to read LULC STAC collection metadata: %s", exc)
+        logger.warning("Unable to read LULC STAC collection metadata: %s", exc)
         return None
 
 
@@ -353,11 +350,18 @@ def estimate_size_with_s5cmd(file_uris):
         for uri in file_uris:
             f.write(f'ls "{uri}"\n')
 
-    LOGGER.info("Estimating download size with s5cmd...")
+    logger.info("Estimating download size with s5cmd...")
 
     try:
         result = subprocess.run(
-            ["s5cmd", "--no-sign-request", "run", str(cmd_file)],
+            [
+                "s5cmd",
+                "--numworkers",
+                str(S5CMD_NUM_WORKERS),
+                "--no-sign-request",
+                "run",
+                str(cmd_file),
+            ],
             check=True,
             text=True,
             capture_output=True,
@@ -403,7 +407,7 @@ def build_target_bbox():
 
 
 def read_land_in_bbox(bbox_gdf):
-    LOGGER.info("Land dataset: %s", LAND_URL)
+    logger.info("Land dataset: %s", LAND_URL)
     land = gpd.read_file(LAND_URL).to_crs("EPSG:4326")
     land_in_bbox = gpd.overlay(
         land[["geometry"]],
@@ -450,9 +454,9 @@ def add_land_fraction_columns(candidates, row_id_column, bbox_gdf, land_in_bbox)
         tile_bbox_intersection["tile_bbox_km2"] = (
             tile_bbox_intersection.geometry.area / 1e6
         )
-        tile_bbox_area = (
-            tile_bbox_intersection.groupby(row_id_column)["tile_bbox_km2"].sum()
-        )
+        tile_bbox_area = tile_bbox_intersection.groupby(row_id_column)[
+            "tile_bbox_km2"
+        ].sum()
         stats = stats.merge(
             tile_bbox_area.rename("computed_tile_bbox_km2"),
             on=row_id_column,
@@ -467,9 +471,7 @@ def add_land_fraction_columns(candidates, row_id_column, bbox_gdf, land_in_bbox)
         how="intersection",
     )
     if not tile_land_intersection.empty:
-        tile_land_intersection["land_km2"] = (
-            tile_land_intersection.geometry.area / 1e6
-        )
+        tile_land_intersection["land_km2"] = tile_land_intersection.geometry.area / 1e6
         tile_land_area = tile_land_intersection.groupby(row_id_column)["land_km2"].sum()
         stats = stats.merge(
             tile_land_area.rename("computed_land_km2"),
@@ -489,41 +491,48 @@ def add_land_fraction_columns(candidates, row_id_column, bbox_gdf, land_in_bbox)
     return result.merge(stats, on=row_id_column, how="left")
 
 
-def log_download_summary(dataset_name, download_uris, objects, total_bytes, commands_path):
-    LOGGER.info("%s download objects: %s", dataset_name, len(download_uris))
-    LOGGER.info("%s wrote %s", dataset_name, commands_path)
-    LOGGER.info(
+def log_download_summary(
+    dataset_name, download_uris, objects, total_bytes, commands_path
+):
+    logger.info("%s download objects: %s", dataset_name, len(download_uris))
+    logger.info("%s wrote %s", dataset_name, commands_path)
+    logger.info(
         "%s estimated download size:\n  objects: %s\n  bytes:   %s\n  size:    %s",
         dataset_name,
         objects,
         total_bytes,
         human_size(total_bytes),
     )
-    LOGGER.info("To download %s:\n  s5cmd --no-sign-request run %s", dataset_name, commands_path)
+    logger.info(
+        "To download %s:\n  %s run %s",
+        dataset_name,
+        f"s5cmd --numworkers {S5CMD_NUM_WORKERS} --no-sign-request",
+        commands_path,
+    )
 
 
 def run_aef_pipeline(bbox, bbox_gdf, land_in_bbox):
-    LOGGER.info("Read AEF index")
+    logger.info("Read AEF index")
     idx = gpd.read_parquet(INDEX_LOCAL)
     idx = normalize_to_epsg4326(idx)
 
-    LOGGER.info("Filter AEF index to year %s", YEAR)
-    idx = idx[idx["year"] == YEAR].copy()
+    logger.info("Filter AEF index to years %s", YEARS)
+    idx = idx[idx["year"].isin(YEARS)].copy()
     idx = idx.reset_index(drop=True)
     idx["tile_row"] = idx.index
 
-    LOGGER.info("Validate AEF tile path column")
+    logger.info("Validate AEF tile path column")
     if PATH_COLUMN not in idx.columns:
         raise ValueError(
             f"找不到路径字段 {PATH_COLUMN!r}。索引字段为: {list(idx.columns)}"
         )
-    LOGGER.info("Path column: %s", PATH_COLUMN)
+    logger.info("Path column: %s", PATH_COLUMN)
 
-    LOGGER.info("Filter AEF tiles by bbox")
+    logger.info("Filter AEF tiles by bbox")
     idx_bbox = idx[idx.geometry.intersects(bbox)].copy()
-    LOGGER.info("AEF tiles intersecting bbox: %s", len(idx_bbox))
+    logger.info("AEF tiles intersecting bbox: %s", len(idx_bbox))
 
-    LOGGER.info("Compute AEF land fractions")
+    logger.info("Compute AEF land fractions")
     idx_with_stats = add_land_fraction_columns(
         idx_bbox,
         "tile_row",
@@ -536,13 +545,13 @@ def run_aef_pipeline(bbox, bbox_gdf, land_in_bbox):
 
     if "utm_zone" in hits.columns:
         zones = sorted(map(str, hits["utm_zone"].unique()))
-        LOGGER.info("Selected AEF UTM zones:\n  %s", " ".join(zones))
+        logger.info("Selected AEF UTM zones:\n  %s", " ".join(zones))
 
-    LOGGER.info("Build AEF download URI list")
+    logger.info("Build AEF download URI list")
     tiff_uris = hits[PATH_COLUMN]
     download_uris = build_download_uris(tiff_uris)
 
-    LOGGER.info("Write AEF s5cmd download script")
+    logger.info("Write AEF s5cmd download script")
     write_download_commands(download_uris, OUT_DIR, DOWNLOAD_CMDS, aef_destination_path)
     objects, total_bytes = estimate_size_with_s5cmd(download_uris)
     log_download_summary("AEF", download_uris, objects, total_bytes, DOWNLOAD_CMDS)
@@ -561,7 +570,7 @@ def log_lulc_collection_metadata(metadata):
         return
 
     if not isinstance(metadata, dict):
-        LOGGER.warning(
+        logger.warning(
             "Malformed or unexpected LULC STAC collection metadata: %s",
             type(metadata).__name__,
         )
@@ -573,7 +582,7 @@ def log_lulc_collection_metadata(metadata):
     if not isinstance(interval, list):
         interval = "unknown"
 
-    LOGGER.info(
+    logger.info(
         "LULC STAC collection metadata: stac_version=%s title=%s temporal_extent=%s",
         metadata.get("stac_version", "unknown"),
         metadata.get("title", "unknown"),
@@ -586,31 +595,39 @@ def run_lulc_pipeline(bbox, bbox_gdf, land_in_bbox):
     log_lulc_collection_metadata(metadata)
 
     bbox_bounds = bbox.bounds
-    features = fetch_lulc_stac_items(YEAR, bbox_bounds)
-    lulc_tiles = parse_lulc_stac_features(features, YEAR, bbox_bounds)
-    lulc_tiles = lulc_tiles[lulc_tiles.geometry.intersects(bbox)].copy()
-    lulc_tiles = lulc_tiles.reset_index(drop=True)
-    lulc_tiles["tile_row"] = lulc_tiles.index
+    download_uris = []
 
-    LOGGER.info("LULC STAC items intersecting bbox: %s", len(lulc_tiles))
-    lulc_with_stats = add_land_fraction_columns(
-        lulc_tiles,
-        "tile_row",
-        bbox_gdf,
-        land_in_bbox,
-    )
-    hits = lulc_with_stats[
-        lulc_with_stats["land_fraction"] > LULC_MIN_LAND_FRACTION
-    ].copy()
+    for year in YEARS:
+        features = fetch_lulc_stac_items(year, bbox_bounds)
+        lulc_tiles = parse_lulc_stac_features(features, year, bbox_bounds)
+        lulc_tiles = lulc_tiles[lulc_tiles.geometry.intersects(bbox)].copy()
+        lulc_tiles = lulc_tiles.reset_index(drop=True)
+        lulc_tiles["tile_row"] = lulc_tiles.index
 
-    if hits.empty:
-        raise RuntimeError(
-            "No LULC STAC items remain after land filtering "
-            f"for year={YEAR}, bbox={format_bbox_for_stac(bbox_bounds)}"
+        logger.info(
+            "LULC STAC items intersecting bbox for year %s: %s",
+            year,
+            len(lulc_tiles),
         )
+        lulc_with_stats = add_land_fraction_columns(
+            lulc_tiles,
+            "tile_row",
+            bbox_gdf,
+            land_in_bbox,
+        )
+        hits = lulc_with_stats[
+            lulc_with_stats["land_fraction"] > LULC_MIN_LAND_FRACTION
+        ].copy()
 
-    download_uris = hits["s3_uri"].tolist()
-    LOGGER.info("Selected LULC files:\n  %s", "\n  ".join(hits["filename"].tolist()))
+        if hits.empty:
+            raise RuntimeError(
+                "No LULC STAC items remain after land filtering "
+                f"for year={year}, bbox={format_bbox_for_stac(bbox_bounds)}"
+            )
+
+        download_uris.extend(hits["s3_uri"].tolist())
+
+    download_uris = list(dict.fromkeys(download_uris))
     write_download_commands(
         download_uris,
         LULC_OUT_DIR,
@@ -618,7 +635,9 @@ def run_lulc_pipeline(bbox, bbox_gdf, land_in_bbox):
         lulc_destination_path,
     )
     objects, total_bytes = estimate_size_with_s5cmd(download_uris)
-    log_download_summary("LULC", download_uris, objects, total_bytes, LULC_DOWNLOAD_CMDS)
+    log_download_summary(
+        "LULC", download_uris, objects, total_bytes, LULC_DOWNLOAD_CMDS
+    )
 
     return {
         "dataset": "LULC",
@@ -631,25 +650,25 @@ def run_lulc_pipeline(bbox, bbox_gdf, land_in_bbox):
 
 def main():
     bbox_text = format_bbox_for_stac((MIN_LON, MIN_LAT, MAX_LON, MAX_LAT))
-    LOGGER.info("Step10 run timestamp UTC: %s", datetime.now(timezone.utc).isoformat())
-    LOGGER.info("Configured YEAR=%s bbox=%s", YEAR, bbox_text)
-    LOGGER.info("AEF index: %s", INDEX_LOCAL)
-    LOGGER.info("LULC STAC collection URL: %s", LULC_STAC_COLLECTION_URL)
-    LOGGER.info("LULC STAC items URL: %s", LULC_STAC_ITEMS_URL)
+    logger.info("Step10 run timestamp UTC: %s", datetime.now(timezone.utc).isoformat())
+    logger.info("Configured YEARS=%s bbox=%s", YEARS, bbox_text)
+    logger.info("AEF index: %s", INDEX_LOCAL)
+    logger.info("LULC STAC collection URL: %s", LULC_STAC_COLLECTION_URL)
+    logger.info("LULC STAC items URL: %s", LULC_STAC_ITEMS_URL)
 
-    LOGGER.info("[Step 01] Ensure AEF index is available")
+    logger.info("[Step 01] Ensure AEF index is available")
     ensure_index()
 
-    LOGGER.info("[Step 02] Create target bounding box")
+    logger.info("[Step 02] Create target bounding box")
     bbox, bbox_gdf = build_target_bbox()
 
-    LOGGER.info("[Step 03] Read and clip land polygons")
+    logger.info("[Step 03] Read and clip land polygons")
     land_in_bbox = read_land_in_bbox(bbox_gdf)
 
-    LOGGER.info("[Step 04] Run AEF pipeline")
+    logger.info("[Step 04] Run AEF pipeline")
     run_aef_pipeline(bbox, bbox_gdf, land_in_bbox)
 
-    LOGGER.info("[Step 05] Run LULC pipeline")
+    logger.info("[Step 05] Run LULC pipeline")
     run_lulc_pipeline(bbox, bbox_gdf, land_in_bbox)
 
 

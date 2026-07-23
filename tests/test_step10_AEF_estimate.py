@@ -7,7 +7,7 @@ import geopandas as gpd
 import pytest
 from shapely.geometry import box, mapping
 
-from datapreparation import step10_AEF_estimate as step10
+from datapreparation import step10_estimate_AEF_LULC as step10
 
 
 class FakeResponse:
@@ -60,8 +60,7 @@ def test_lulc_feature_parsing_uses_asset_href_basename_not_item_id() -> None:
             lulc_feature(
                 item_id="strange-item",
                 href=(
-                    "https://io-10m-annual-lulc.s3.us-west-2.amazonaws.com/"
-                    "31U_2024.tif"
+                    "https://io-10m-annual-lulc.s3.us-west-2.amazonaws.com/31U_2024.tif"
                 ),
             ),
         ],
@@ -168,19 +167,23 @@ def test_lulc_collection_metadata_malformed_json_logs_without_raising(
     assert "unknown" in caplog.text
 
 
-def test_main_generates_aef_and_lulc_uri_sets_when_external_calls_are_mocked(
+def test_main_generates_aef_and_lulc_uri_sets_for_all_configured_years(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     index = gpd.GeoDataFrame(
         {
             "path": [
+                step10.S3_ROOT + "v1/annual/2023/30N/tile-a.tiff",
+                step10.S3_ROOT + "v1/annual/2023/30N/tile-b.tiff",
                 step10.S3_ROOT + "v1/annual/2024/30N/tile-a.tiff",
                 step10.S3_ROOT + "v1/annual/2024/30N/tile-b.tiff",
             ],
-            "year": [step10.YEAR, step10.YEAR],
-            "utm_zone": ["30N", "30N"],
+            "year": [2023, 2023, 2024, 2024],
+            "utm_zone": ["30N", "30N", "30N", "30N"],
         },
         geometry=[
+            box(-4.4, 39.1, -3.8, 39.8),
+            box(-3.7, 39.2, -3.1, 39.9),
             box(-4.4, 39.1, -3.8, 39.8),
             box(-3.7, 39.2, -3.1, 39.9),
         ],
@@ -200,6 +203,7 @@ def test_main_generates_aef_and_lulc_uri_sets_when_external_calls_are_mocked(
     ) -> None:
         captured[commands_path] = list(file_uris)
 
+    monkeypatch.setattr(step10, "YEARS", (2023, 2024))
     monkeypatch.setattr(step10, "ensure_index", lambda: None)
     monkeypatch.setattr(step10.gpd, "read_parquet", lambda _: index)
     monkeypatch.setattr(step10.gpd, "read_file", lambda _: land)
@@ -207,7 +211,15 @@ def test_main_generates_aef_and_lulc_uri_sets_when_external_calls_are_mocked(
     monkeypatch.setattr(
         step10,
         "fetch_lulc_stac_items",
-        lambda year, bbox_bounds: [lulc_feature()],
+        lambda year, bbox_bounds: [
+            lulc_feature(
+                item_id=f"30T-{year}",
+                href=(
+                    "https://io-10m-annual-lulc.s3.us-west-2.amazonaws.com/"
+                    f"30T_{year}.tif"
+                ),
+            )
+        ],
     )
     monkeypatch.setattr(step10, "write_download_commands", fake_write_download_commands)
     monkeypatch.setattr(
@@ -219,11 +231,16 @@ def test_main_generates_aef_and_lulc_uri_sets_when_external_calls_are_mocked(
     step10.main()
 
     assert captured[step10.DOWNLOAD_CMDS] == [
+        step10.S3_ROOT + "v1/annual/2023/30N/tile-a.tiff",
+        step10.S3_ROOT + "v1/annual/2023/30N/tile-a.vrt",
+        step10.S3_ROOT + "v1/annual/2023/30N/tile-b.tiff",
+        step10.S3_ROOT + "v1/annual/2023/30N/tile-b.vrt",
         step10.S3_ROOT + "v1/annual/2024/30N/tile-a.tiff",
         step10.S3_ROOT + "v1/annual/2024/30N/tile-a.vrt",
         step10.S3_ROOT + "v1/annual/2024/30N/tile-b.tiff",
         step10.S3_ROOT + "v1/annual/2024/30N/tile-b.vrt",
     ]
     assert captured[step10.LULC_DOWNLOAD_CMDS] == [
-        "s3://io-10m-annual-lulc/30T_2024.tif"
+        "s3://io-10m-annual-lulc/30T_2023.tif",
+        "s3://io-10m-annual-lulc/30T_2024.tif",
     ]

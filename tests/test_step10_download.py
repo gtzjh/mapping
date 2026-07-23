@@ -6,6 +6,15 @@ from types import SimpleNamespace
 from datapreparation import step10_download
 
 
+def test_s5cmd_base_command_uses_configured_worker_count(monkeypatch) -> None:
+    monkeypatch.setattr(step10_download, "S5CMD_NUM_WORKERS", 7)
+
+    command = step10_download.s5cmd_base_command()
+
+    assert command[:3] == [step10_download.S5CMD_BINARY, "--numworkers", "7"]
+    assert "--no-sign-request" in command
+
+
 def test_parse_s5cmd_cp_manifest_preserves_quoted_paths(tmp_path: Path) -> None:
     commands_path = tmp_path / "download.s5cmd"
     commands_path.write_text(
