@@ -12,7 +12,7 @@ genus:
   - Crataegus
   - Euonymus
   - Frangula
-  - Fraxinus
+  # - Fraxinus
   - Ilex
   - Juglans
   - Larix
@@ -20,7 +20,7 @@ genus:
   - Picea
   - Pinus
   - Pistacia
-  - Populus
+  # - Populus
   - Rhododendron
   - Robinia
   - Salix
