@@ -19,6 +19,10 @@ if not logging.getLogger().handlers:
     )
 
 
+# 最大内存限制
+_MEMORY_LIMIT = 290
+
+
 def run_autogluon(
     *,
     train_data: pd.DataFrame,
@@ -88,6 +92,7 @@ def run_autogluon(
             data_train,
             presets=presets,
             num_cpus=num_cpus,
+            memory_limit=_MEMORY_LIMIT,
             time_limit=time_limit,
             keep_only_best=False,
             # tuning_data=None,       # 用tuning_data就需要配合 use_bag_holdout=True
