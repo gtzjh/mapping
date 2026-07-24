@@ -43,3 +43,15 @@ For evaluator changes:
 
 - Run Python scripts, linters, type checkers, and tests with `conda run -n mapping2 <command>` (or an equivalent explicit activation).
 - Run R scripts and tests from the repository root with `Rscript <file>`; no Conda activation is required.
+
+
+# 运行前检查
+
+用户会在推送到云服务器前安排agent先检查，要注意：
+- 云服务器是100C300G的配置，不用担心内存压力问题
+- 云服务器的环境与本地一致，并且安装好了autogluon，因此不用担心环境问题
+- 云服务器上的duckdb已经下载好了spatial模块，因此不用担心这个问题
+- 在云服务器上是从项目根目录运行 `python model0/main.py` 或 `python model0/main_multiclass.py`，因此不用担心包的导入问题
+- 无论成功还是失败都调用 `.run.sh 80` 是为了防止云服务器长期空转而被服务商关闭，因此不用关心这个问题
+- `sync` 将会由用户手动同步，所以不用担心这个问题
+- 不要在本地运行空间切分测试

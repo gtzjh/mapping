@@ -1,4 +1,4 @@
-"""组装 model0 二分类或多分类训练集、验证集和测试集：
+"""组装 model0 二分类或多分类空间隔离数据集：
 
 1. 接收已由 ``data_clean.data_clean`` 完成全局清理和下采样的数据框
 2. 根据训练模式生成标签列：
@@ -6,10 +6,10 @@
    - genus：目标属→属名，其余→background
    - family：目标科→科名，其余→background
    - 多分类：直接使用选定分类层级的值，不创建 background 类
-3. 使用 10 km 投影网格和 500 m 缓冲区先划分初始训练/测试集
-4. 初始训练集继续按相同空间规则划分训练/验证集
-5. 可选生成最终训练集空间分组列，供 AutoGluon 分组 bagging 使用
-6. 输出训练集按配置保留特征、标签和可选分组列；验证/测试集仅保留特征和标签
+3. 二分类依次划分训练/测试和训练/验证，多分类只划分一次训练/测试
+4. 多分类训练集固定生成空间 fold，并同步删除只覆盖 0 或 1 个训练 fold 的类别
+5. 可选输出训练集空间分组列，供 AutoGluon 分组 bagging 使用
+6. 二分类返回 train/val/test，多分类返回 train/test
 """
 
 from __future__ import annotations
@@ -45,8 +45,6 @@ FEATURE_COLUMNS = tuple(f"A{i:02d}" for i in range(64))
 # 负样本统一标签
 BACKGROUND_LABEL = "background"
 
-GRID_ID_COLUMN = "grid_id"
-
 # 输出列
 BASE_OUTPUT_COLUMNS = (
     LATITUDE_COLUMN,
@@ -75,7 +73,7 @@ DEFAULT_SPATIAL_BUFFER_DISTANCE = 500  # 测试/验证缓冲区距离，单位�
 DEFAULT_TEST_SIZE = 0.2  # 初始测试集比例
 DEFAULT_VALIDATION_SIZE = 0.25  # 初始训练侧验证集比例
 DEFAULT_TRAIN_FOLD_COUNT = 5  # 训练集空间 fold 数量
-DEFAULT_MINIMUM_CLASS_GRID_COUNT = 10  # 多分类输入中每类最少空间网格数
+DEFAULT_MULTICLASS_TRAIN_FOLD_COUNT = 10  # 多分类训练集空间 fold 数量
 
 
 def create_y_label(
@@ -196,6 +194,9 @@ def _assign_train_folds(
         raise ValueError(
             "Spatial fold assignment index contains rows outside training data."
         )
+    missing_index = train_df.index.difference(fold_assignment.index)
+    if not missing_index.empty:
+        raise ValueError("Spatial fold assignment is missing rows from training data.")
     if fold_assignment.nunique() != train_fold_count:
         raise ValueError(
             "Spatial fold assignment must contain exactly "
@@ -214,7 +215,6 @@ def _split_labeled_dataset(
     train_fold_count: int,
     train_group_col: str | None,
     random_state: int,
-    always_assign_folds: bool = False,
 ) -> tuple[dict[str, pd.DataFrame], pd.Series | None]:
     initial_train_df, test_df = splitter.split(
         dataset,
@@ -237,7 +237,7 @@ def _split_labeled_dataset(
 
     train_output_columns = [*FEATURE_COLUMNS, LABEL_COLUMN]
     fold_assignment = None
-    if train_group_col is not None or always_assign_folds:
+    if train_group_col is not None:
         if train_group_col is not None and train_group_col in train_df.columns:
             raise ValueError(
                 f"Training data already contains group column {train_group_col!r}."
@@ -284,86 +284,103 @@ def _validate_multiclass_labels(dataset: pd.DataFrame) -> pd.Index:
     return classes
 
 
-def _validate_minimum_class_grid_count(value: object) -> int:
-    if isinstance(value, bool) or not isinstance(value, int):
-        raise TypeError("minimum_class_grid_count must be an integer.")
-    if value < 1:
-        raise ValueError("minimum_class_grid_count must be at least 1.")
-    return value
-
-
-def _validate_input_grid_coverage(
-    dataset: pd.DataFrame,
-    grid_ids: pd.Series,
-    *,
-    classes: pd.Index,
-    minimum_class_grid_count: int,
-) -> None:
-    outside_index = grid_ids.index.difference(dataset.index)
-    if not outside_index.empty:
-        raise ValueError("Spatial grid assignment contains rows outside input data.")
-
-    coverage = (
-        dataset.loc[grid_ids.index]
-        .assign(**{GRID_ID_COLUMN: grid_ids})
-        .groupby(LABEL_COLUMN, dropna=False)[GRID_ID_COLUMN]
-        .nunique()
-        .reindex(classes, fill_value=0)
-    )
-    insufficient = coverage[coverage < minimum_class_grid_count]
-    if not insufficient.empty:
-        details = ", ".join(
-            f"{label!r}: {count}" for label, count in insufficient.items()
-        )
-        raise ValueError(
-            "Each multiclass label must occur in at least "
-            f"{minimum_class_grid_count} input spatial grids; found {details}."
-        )
-
-
-def _validate_multiclass_splits(
-    loaded_dataset: dict[str, pd.DataFrame],
+def _filter_multiclass_splits(
+    train_df: pd.DataFrame,
+    test_df: pd.DataFrame,
     fold_assignment: pd.Series,
     *,
     input_classes: pd.Index,
-) -> None:
-    train_df = loaded_dataset["train"]
-    train_classes = set(train_df[LABEL_COLUMN].unique())
-    missing_from_train = [
-        label for label in input_classes if label not in train_classes
-    ]
-    if missing_from_train:
-        raise ValueError(
-            "Input classes absent from training data: "
-            f"{sorted(missing_from_train, key=str)}."
-        )
-
-    for split_name, split_df in (
-        ("validation", loaded_dataset["val"]),
-        ("test", loaded_dataset["test"]),
-    ):
-        unseen = set(split_df[LABEL_COLUMN].unique()).difference(train_classes)
-        if unseen:
-            raise ValueError(
-                f"{split_name.capitalize()} labels unseen in training data: "
-                f"{sorted(unseen, key=str)}."
-            )
-
+) -> tuple[pd.DataFrame, pd.DataFrame, pd.Series]:
+    """Filter 0/1-fold classes from both splits using training coverage only."""
+    if not fold_assignment.index.is_unique:
+        raise ValueError("Multiclass fold assignment index must be unique.")
+    split_train_df = train_df
+    train_df = train_df.loc[fold_assignment.index].copy()
     fold_counts = (
-        train_df.loc[train_df.index.intersection(fold_assignment.index)]
-        .assign(_fold=fold_assignment)
+        train_df.assign(_fold=fold_assignment)
         .groupby(LABEL_COLUMN)["_fold"]
         .nunique()
         .reindex(input_classes, fill_value=0)
     )
+    removed = fold_counts[fold_counts <= 1]
+    retained_classes = fold_counts.index[fold_counts >= 2]
+
+    if not removed.empty:
+        details = []
+        for label in sorted(removed.index, key=str):
+            details.append(
+                f"{label!r} (folds={int(removed[label])}, "
+                f"train_rows={int(split_train_df[LABEL_COLUMN].eq(label).sum())}, "
+                f"test_rows={int(test_df[LABEL_COLUMN].eq(label).sum())})"
+            )
+        logger.warning(
+            "Removed multiclass labels with fewer than two training folds: %s.",
+            "; ".join(details),
+        )
+
+    train_df = train_df.loc[train_df[LABEL_COLUMN].isin(retained_classes)].copy()
+    test_df = test_df.loc[test_df[LABEL_COLUMN].isin(retained_classes)].copy()
+    fold_assignment = fold_assignment.loc[train_df.index]
+    return train_df, test_df, fold_assignment
+
+
+def _validate_multiclass_splits(
+    train_df: pd.DataFrame,
+    test_df: pd.DataFrame,
+    fold_assignment: pd.Series,
+    *,
+    train_fold_count: int,
+) -> None:
+    """Enforce the final multiclass train/test and fold contract."""
+    if train_df.empty:
+        raise ValueError(
+            "Multiclass training data must not be empty after fold-coverage filtering."
+        )
+    if test_df.empty:
+        raise ValueError(
+            "Multiclass test data must not be empty after fold-coverage filtering."
+        )
+    train_classes = pd.Index(train_df[LABEL_COLUMN].unique())
+    if len(train_classes) < 2:
+        raise ValueError(
+            "Multiclass training data must retain at least two classes after "
+            "fold-coverage filtering."
+        )
+    unseen_test_classes = pd.Index(test_df[LABEL_COLUMN].unique()).difference(
+        train_classes
+    )
+    if not unseen_test_classes.empty:
+        raise ValueError(
+            "Multiclass test labels must be a subset of training labels; found "
+            f"{sorted(unseen_test_classes, key=str)}."
+        )
+    if not train_df.index.equals(fold_assignment.index):
+        raise ValueError(
+            "Multiclass training rows and fold assignment must have identical "
+            "aligned indices."
+        )
+
+    fold_counts = (
+        train_df.assign(_fold=fold_assignment)
+        .groupby(LABEL_COLUMN)["_fold"]
+        .nunique()
+        .reindex(train_classes, fill_value=0)
+    )
     insufficient = fold_counts[fold_counts < 2]
     if not insufficient.empty:
         details = ", ".join(
-            f"{label!r}: {count}" for label, count in insufficient.items()
+            f"{label!r}: {int(count)}" for label, count in insufficient.items()
         )
         raise ValueError(
-            "Each multiclass label must be present in at least two training folds; "
-            f"found {details}."
+            "Each retained multiclass label must occur in at least two training "
+            f"folds; found {details}."
+        )
+    actual_fold_count = fold_assignment.nunique()
+    if actual_fold_count != train_fold_count:
+        raise ValueError(
+            "Multiclass training data must retain exactly "
+            f"{train_fold_count} nonempty folds after class filtering; found "
+            f"{actual_fold_count}."
         )
 
 
@@ -430,59 +447,90 @@ def load_multiclass_dataset(
     dataset: pd.DataFrame,
     *,
     target_level: TargetLevel,
-    minimum_class_grid_count: int = DEFAULT_MINIMUM_CLASS_GRID_COUNT,
     spatial_grid_size: float = DEFAULT_SPATIAL_GRID_SIZE,
     spatial_crs: int = DEFAULT_SPATIAL_CRS,
     spatial_buffer_distance: float = DEFAULT_SPATIAL_BUFFER_DISTANCE,
     test_size: float = DEFAULT_TEST_SIZE,
-    validation_size: float = DEFAULT_VALIDATION_SIZE,
-    train_fold_count: int = DEFAULT_TRAIN_FOLD_COUNT,
+    train_fold_count: int = DEFAULT_MULTICLASS_TRAIN_FOLD_COUNT,
     train_group_col: str | None = None,
     random_state: int = 42,
 ) -> dict[str, pd.DataFrame]:
-    """Build spatially isolated multiclass train, validation, and test data.
+    """Build one spatially isolated multiclass train/test split.
 
-    Labels are copied directly from ``target_level``. Every input class must have
-    at least ``minimum_class_grid_count`` spatial grids, survive in training, and
-    occur in at least two generated training folds. Validation and test labels
-    must also have been observed in training.
+    Labels are copied directly from ``target_level``. Training folds are always
+    assigned once. Classes occurring in fewer than two training folds are removed
+    from both splits based only on training-fold coverage; folds are not reassigned
+    after filtering.
+
+    Args:
+        dataset: Cleaned feature data whose selected taxonomic column supplies labels.
+        target_level: Label granularity: ``species``, ``genus``, or ``family``.
+        spatial_grid_size: Projected spatial grid edge length in metres.
+        spatial_crs: Projected CRS used for splitting and fold assignment.
+        spatial_buffer_distance: Buffer excluded around held-out test grids in metres.
+        test_size: Held-out test fraction or spatial-grid count.
+        train_fold_count: Required number of nonempty training folds, default 10.
+        train_group_col: Optional output column containing training fold identifiers.
+        random_state: Random seed passed to splitting and fold assignment.
+
+    Returns:
+        A ``train``/``test`` mapping. Both contain features and ``label``; ``train``
+        also contains ``train_group_col`` when requested.
+
+    Raises:
+        ValueError: If final splits, classes, alignment, or fold coverage violate
+            the multiclass contract.
     """
-    minimum_class_grid_count = _validate_minimum_class_grid_count(
-        minimum_class_grid_count
-    )
     dataset = create_multiclass_y_label(dataset, target_level)
     input_classes = _validate_multiclass_labels(dataset)
     splitter = _build_spatial_splitter(
         spatial_grid_size=spatial_grid_size,
         spatial_crs=spatial_crs,
     )
-    grid_ids = splitter.assign_grid_ids(
+    train_df, test_df = splitter.split(
         dataset,
         lon_col=LONGITUDE_COLUMN,
         lat_col=LATITUDE_COLUMN,
-    )
-    _validate_input_grid_coverage(
-        dataset,
-        grid_ids,
-        classes=input_classes,
-        minimum_class_grid_count=minimum_class_grid_count,
-    )
-    loaded_dataset, fold_assignment = _split_labeled_dataset(
-        dataset,
-        splitter=splitter,
-        spatial_buffer_distance=spatial_buffer_distance,
         test_size=test_size,
-        validation_size=validation_size,
-        train_fold_count=train_fold_count,
-        train_group_col=train_group_col,
+        label_col=LABEL_COLUMN,
         random_state=random_state,
-        always_assign_folds=True,
+        buffer_distance=spatial_buffer_distance,
     )
-    if fold_assignment is None:
-        raise RuntimeError("Multiclass training fold assignment was not generated.")
-    _validate_multiclass_splits(
-        loaded_dataset,
+    if train_df.empty:
+        raise ValueError("Multiclass training data must not be empty after splitting.")
+    if train_group_col is not None and train_group_col in train_df.columns:
+        raise ValueError(
+            f"Training data already contains group column {train_group_col!r}."
+        )
+    fold_assignment = _assign_train_folds(
+        splitter,
+        train_df,
+        train_fold_count=train_fold_count,
+        random_state=random_state,
+    )
+    train_df, test_df, fold_assignment = _filter_multiclass_splits(
+        train_df,
+        test_df,
         fold_assignment,
         input_classes=input_classes,
     )
-    return loaded_dataset
+    _validate_multiclass_splits(
+        train_df,
+        test_df,
+        fold_assignment,
+        train_fold_count=train_fold_count,
+    )
+
+    train_output_columns = [*FEATURE_COLUMNS, LABEL_COLUMN]
+    if train_group_col is not None:
+        train_df.loc[:, train_group_col] = fold_assignment.astype("int64")
+        train_output_columns.append(train_group_col)
+
+    logger.info("Training set:")
+    log_description(dataset=train_df)
+    logger.info("Test set:")
+    log_description(dataset=test_df)
+    return {
+        "train": train_df.loc[:, train_output_columns],
+        "test": test_df.loc[:, [*FEATURE_COLUMNS, LABEL_COLUMN]],
+    }

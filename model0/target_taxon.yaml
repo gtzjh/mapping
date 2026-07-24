@@ -13,8 +13,8 @@ target_genus:
     - Quercus
     # - Castanea
     - Fagus       # 这个直接用原始数据做就很高精度，可分性很强
-    - Fraxinus
-    - Populus
+    # - Fraxinus
+    # - Populus
     # - Platanus
     # - Broussonetia
     # - Chamaecyparis
@@ -22,12 +22,12 @@ target_genus:
     # - Coffea
     # - Cryptomeria
     # - Cupressus
-    # - Juniperus
+    - Juniperus
     # - Morus
     # - Olea
     # - Ostrya
     # - Phoenix
-    # - Prunus
+    - Prunus
     # - Syringa
     # - Triplochiton
     # - Vachellia

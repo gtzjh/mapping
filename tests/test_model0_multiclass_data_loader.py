@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import logging
 import sys
 from pathlib import Path
 from typing import Any
@@ -23,17 +24,19 @@ from data_loader import (  # noqa: E402
 )
 
 
-def _multiclass_source_df() -> pd.DataFrame:
+def _multiclass_source_df(labels: list[str] | None = None) -> pd.DataFrame:
+    labels = labels or ["A", "A", "B", "B", "C", "A", "B", "C", "D"]
+    row_count = len(labels)
     columns: dict[str, list[Any]] = {
-        "id": list(range(8)),
-        "decimalLatitude": [10.0] * 8,
-        "decimalLongitude": [20.0] * 8,
-        "family": ["Family A"] * 4 + ["Family B"] * 4,
-        "genus": ["Genus A"] * 4 + ["Genus B"] * 4,
-        "species": ["Species A", "Species B"] * 4,
+        "id": list(range(row_count)),
+        "decimalLatitude": [10.0] * row_count,
+        "decimalLongitude": [20.0] * row_count,
+        "family": [f"Family {label}" for label in labels],
+        "genus": [f"Genus {label}" for label in labels],
+        "species": labels,
     }
     for feature_column in FEATURE_COLUMNS:
-        columns[feature_column] = [0.0] * 8
+        columns[feature_column] = [float(index) for index in range(row_count)]
     return pd.DataFrame(columns).set_index("id")
 
 
@@ -50,140 +53,308 @@ def test_create_multiclass_y_label_uses_selected_level_directly() -> None:
 @pytest.mark.parametrize(
     ("labels", "match"),
     [
-        (["Species A", None], "missing"),
-        (["Species A", "  "], "blank"),
-        (["Species A", BACKGROUND_LABEL], "background"),
-        (["Species A", "Species A"], "at least two classes"),
+        (["A", None], "missing"),
+        (["A", "  "], "blank"),
+        (["A", BACKGROUND_LABEL], "background"),
+        (["A", "A"], "at least two classes"),
     ],
 )
 def test_load_multiclass_dataset_rejects_invalid_labels_before_spatial_work(
     labels: list[str | None],
     match: str,
+    monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    source = _multiclass_source_df().iloc[:2].copy()
+    source = _multiclass_source_df(["A", "B"])
     source.loc[:, SPECIES_COLUMN] = labels
 
+    class FailOnConstruction:
+        def __init__(self, **kwargs: object) -> None:
+            raise AssertionError("spatial work must not start for invalid labels")
+
+    monkeypatch.setattr(data_loader, "SpatialSplitter", FailOnConstruction)
+
     with pytest.raises(ValueError, match=match):
-        data_loader.load_multiclass_dataset(
-            source,
-            target_level="species",
-            minimum_class_grid_count=1,
-        )
+        data_loader.load_multiclass_dataset(source, target_level="species")
 
 
-def test_load_multiclass_dataset_preserves_classes_and_bundle_shape(
+def test_load_multiclass_dataset_splits_once_aligns_and_filters_synchronously(
     monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
 ) -> None:
     source = _multiclass_source_df()
     labeled = data_loader.create_multiclass_y_label(source, "species")
-    calls: list[str] = []
+    calls: list[tuple[str, object]] = []
 
     class FakeSpatialSplitter:
         def __init__(self, **kwargs: object) -> None:
-            calls.append("init")
-
-        def assign_grid_ids(self, df: pd.DataFrame, **kwargs: object) -> pd.Series:
-            calls.append("grids")
-            return pd.Series([f"grid-{index}" for index in df.index], index=df.index)
+            calls.append(("init", kwargs))
 
         def split(
             self, df: pd.DataFrame, *args: object, **kwargs: object
         ) -> tuple[pd.DataFrame, pd.DataFrame]:
-            calls.append("split")
-            if len(df) == 8:
-                return labeled.loc[:5].copy(), labeled.loc[6:].copy()
-            return labeled.loc[:3].copy(), labeled.loc[4:5].copy()
+            calls.append(("split", kwargs))
+            return labeled.loc[:4].copy(), labeled.loc[5:].copy()
 
         def assign_folds(
             self, df: pd.DataFrame, *args: object, **kwargs: object
         ) -> pd.Series:
-            calls.append("folds")
-            return pd.Series([0, 0, 1, 1], index=df.index)
+            calls.append(("folds", kwargs))
+            return pd.Series([2, 0, 2, 1, 1], index=[3, 0, 4, 2, 1])
+
+    monkeypatch.setattr(data_loader, "SpatialSplitter", FakeSpatialSplitter)
+
+    with caplog.at_level(logging.WARNING, logger=data_loader.__name__):
+        bundle = data_loader.load_multiclass_dataset(
+            source,
+            target_level="species",
+            train_fold_count=3,
+        )
+
+    assert [name for name, _ in calls] == ["init", "split", "folds"]
+    assert calls[1][1]["test_size"] == data_loader.DEFAULT_TEST_SIZE
+    assert calls[2][1]["n_splits"] == 3
+    assert set(bundle) == {"train", "test"}
+    assert bundle["train"].index.tolist() == [3, 0, 2, 1]
+    assert bundle["test"].index.tolist() == [5, 6]
+    assert list(bundle["train"].columns) == [*FEATURE_COLUMNS, LABEL_COLUMN]
+    assert list(bundle["test"].columns) == [*FEATURE_COLUMNS, LABEL_COLUMN]
+    assert set(bundle["train"][LABEL_COLUMN]) == {"A", "B"}
+    assert set(bundle["test"][LABEL_COLUMN]) == {"A", "B"}
+    assert caplog.messages == [
+        "Removed multiclass labels with fewer than two training folds: "
+        "'C' (folds=1, train_rows=1, test_rows=1); "
+        "'D' (folds=0, train_rows=0, test_rows=1)."
+    ]
+
+
+def test_load_multiclass_dataset_adds_group_column_only_when_requested(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    source = _multiclass_source_df(["A", "A", "B", "B", "A"])
+    labeled = data_loader.create_multiclass_y_label(source, "species")
+
+    class FakeSpatialSplitter:
+        def __init__(self, **kwargs: object) -> None:
+            pass
+
+        def split(
+            self, df: pd.DataFrame, *args: object, **kwargs: object
+        ) -> tuple[pd.DataFrame, pd.DataFrame]:
+            return labeled.loc[:3].copy(), labeled.loc[[4]].copy()
+
+        def assign_folds(
+            self, df: pd.DataFrame, *args: object, **kwargs: object
+        ) -> pd.Series:
+            return pd.Series([0.0, 1.0, 0.0, 1.0], index=df.index)
 
     monkeypatch.setattr(data_loader, "SpatialSplitter", FakeSpatialSplitter)
 
     bundle = data_loader.load_multiclass_dataset(
         source,
         target_level="species",
-        minimum_class_grid_count=4,
         train_fold_count=2,
+        train_group_col="fold",
     )
 
-    assert calls == ["init", "grids", "split", "split", "folds"]
-    assert set(bundle) == {"train", "val", "test"}
-    assert set(bundle["train"][LABEL_COLUMN]) == {"Species A", "Species B"}
-    assert set(bundle["val"][LABEL_COLUMN]) == {"Species A", "Species B"}
-    assert set(bundle["test"][LABEL_COLUMN]) == {
-        "Species A",
-        "Species B",
-    }
-    assert list(bundle["train"].columns) == [*FEATURE_COLUMNS, LABEL_COLUMN]
+    assert list(bundle["train"].columns) == [
+        *FEATURE_COLUMNS,
+        LABEL_COLUMN,
+        "fold",
+    ]
+    assert bundle["train"]["fold"].tolist() == [0, 1, 0, 1]
+    assert str(bundle["train"]["fold"].dtype) == "int64"
+    assert "fold" not in bundle["test"].columns
 
 
-def test_load_multiclass_dataset_rejects_low_input_grid_coverage(
+def test_load_multiclass_dataset_allows_test_to_omit_retained_train_class(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    source = _multiclass_source_df()
+    source = _multiclass_source_df(["A", "A", "B", "B", "A"])
+    labeled = data_loader.create_multiclass_y_label(source, "species")
 
-    class GridOnlySpatialSplitter:
+    class FakeSpatialSplitter:
         def __init__(self, **kwargs: object) -> None:
             pass
 
-        def assign_grid_ids(self, df: pd.DataFrame, **kwargs: object) -> pd.Series:
-            return pd.Series(["a", "b", "c", "d", "a", "a", "a", "a"], index=df.index)
+        def split(
+            self, df: pd.DataFrame, *args: object, **kwargs: object
+        ) -> tuple[pd.DataFrame, pd.DataFrame]:
+            return labeled.loc[:3].copy(), labeled.loc[[4]].copy()
 
-        def split(self, *args: object, **kwargs: object) -> None:
-            raise AssertionError("splitting must not start after failed coverage")
+        def assign_folds(
+            self, df: pd.DataFrame, *args: object, **kwargs: object
+        ) -> pd.Series:
+            return pd.Series([0, 1, 0, 1], index=df.index)
 
-    monkeypatch.setattr(data_loader, "SpatialSplitter", GridOnlySpatialSplitter)
+    monkeypatch.setattr(data_loader, "SpatialSplitter", FakeSpatialSplitter)
 
-    with pytest.raises(ValueError, match="at least 4 input spatial grids"):
+    bundle = data_loader.load_multiclass_dataset(
+        source,
+        target_level="species",
+        train_fold_count=2,
+    )
+
+    assert set(bundle["train"][LABEL_COLUMN]) == {"A", "B"}
+    assert set(bundle["test"][LABEL_COLUMN]) == {"A"}
+
+
+def test_load_multiclass_dataset_uses_ten_folds_by_default(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    labels = ["A", "B"] * 10 + ["A"]
+    source = _multiclass_source_df(labels)
+    labeled = data_loader.create_multiclass_y_label(source, "species")
+    requested_fold_counts: list[int] = []
+
+    class FakeSpatialSplitter:
+        def __init__(self, **kwargs: object) -> None:
+            pass
+
+        def split(
+            self, df: pd.DataFrame, *args: object, **kwargs: object
+        ) -> tuple[pd.DataFrame, pd.DataFrame]:
+            return labeled.iloc[:20].copy(), labeled.iloc[20:].copy()
+
+        def assign_folds(
+            self,
+            df: pd.DataFrame,
+            *args: object,
+            n_splits: int,
+            **kwargs: object,
+        ) -> pd.Series:
+            requested_fold_counts.append(n_splits)
+            return pd.Series(list(range(10)) * 2, index=df.index)
+
+    monkeypatch.setattr(data_loader, "SpatialSplitter", FakeSpatialSplitter)
+
+    bundle = data_loader.load_multiclass_dataset(source, target_level="species")
+
+    assert requested_fold_counts == [10]
+    assert len(bundle["train"]) == 20
+
+
+def test_load_multiclass_dataset_fails_if_filtering_reduces_fold_count(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    source = _multiclass_source_df(["A", "A", "B", "B", "C", "A"])
+    labeled = data_loader.create_multiclass_y_label(source, "species")
+
+    class FakeSpatialSplitter:
+        def __init__(self, **kwargs: object) -> None:
+            pass
+
+        def split(
+            self, df: pd.DataFrame, *args: object, **kwargs: object
+        ) -> tuple[pd.DataFrame, pd.DataFrame]:
+            return labeled.loc[:4].copy(), labeled.loc[[5]].copy()
+
+        def assign_folds(
+            self, df: pd.DataFrame, *args: object, **kwargs: object
+        ) -> pd.Series:
+            return pd.Series([0, 1, 0, 1, 2], index=df.index)
+
+    monkeypatch.setattr(data_loader, "SpatialSplitter", FakeSpatialSplitter)
+
+    with pytest.raises(ValueError, match="retain exactly 3 nonempty folds.*found 2"):
         data_loader.load_multiclass_dataset(
             source,
             target_level="species",
-            minimum_class_grid_count=4,
+            train_fold_count=3,
         )
 
 
-def test_multiclass_split_validation_rejects_class_loss_and_fold_undercoverage() -> (
-    None
-):
-    train = pd.DataFrame({LABEL_COLUMN: ["A", "B", "A", "B"]}, index=range(4))
-    empty = pd.DataFrame({LABEL_COLUMN: pd.Series(dtype="object")})
-    bundle: dict[str, pd.DataFrame] = {
-        "train": train,
-        "val": empty,
-        "test": empty,
-    }
+def test_assign_train_folds_rejects_missing_training_indices() -> None:
+    train = pd.DataFrame(
+        {
+            "decimalLatitude": [10.0, 10.0, 10.0],
+            "decimalLongitude": [20.0, 20.0, 20.0],
+            LABEL_COLUMN: ["A", "A", "B"],
+        },
+        index=[0, 1, 2],
+    )
 
-    with pytest.raises(ValueError, match="absent from training"):
-        data_loader._validate_multiclass_splits(
-            bundle,
-            pd.Series([0, 0, 1, 1], index=train.index),
-            input_classes=pd.Index(["A", "B", "C"]),
-        )
+    class IncompleteSpatialSplitter:
+        def assign_folds(self, *args: object, **kwargs: object) -> pd.Series:
+            return pd.Series([0, 1], index=[0, 2])
 
-    with pytest.raises(ValueError, match="at least two training folds"):
-        data_loader._validate_multiclass_splits(
-            bundle,
-            pd.Series([0, 0, 1, 0], index=train.index),
-            input_classes=pd.Index(["A", "B"]),
+    with pytest.raises(ValueError, match="missing rows from training data"):
+        data_loader._assign_train_folds(
+            IncompleteSpatialSplitter(),
+            train,
+            train_fold_count=2,
+            random_state=42,
         )
 
 
-def test_multiclass_split_validation_rejects_unseen_evaluation_labels() -> None:
-    train = pd.DataFrame({LABEL_COLUMN: ["A", "B", "A", "B"]}, index=range(4))
-    validation = pd.DataFrame({LABEL_COLUMN: ["C"]}, index=[4])
-    empty = pd.DataFrame({LABEL_COLUMN: pd.Series(dtype="object")})
-    bundle: dict[str, pd.DataFrame] = {
-        "train": train,
-        "val": validation,
-        "test": empty,
-    }
+def test_load_multiclass_dataset_fails_if_synchronized_filter_empties_test(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    source = _multiclass_source_df(["A", "A", "B", "B", "C"])
+    labeled = data_loader.create_multiclass_y_label(source, "species")
 
-    with pytest.raises(ValueError, match="Validation labels unseen"):
+    class FakeSpatialSplitter:
+        def __init__(self, **kwargs: object) -> None:
+            pass
+
+        def split(
+            self, df: pd.DataFrame, *args: object, **kwargs: object
+        ) -> tuple[pd.DataFrame, pd.DataFrame]:
+            return labeled.loc[:3].copy(), labeled.loc[[4]].copy()
+
+        def assign_folds(
+            self, df: pd.DataFrame, *args: object, **kwargs: object
+        ) -> pd.Series:
+            return pd.Series([0, 1, 0, 1], index=df.index)
+
+    monkeypatch.setattr(data_loader, "SpatialSplitter", FakeSpatialSplitter)
+
+    with pytest.raises(ValueError, match="test data must not be empty"):
+        data_loader.load_multiclass_dataset(
+            source,
+            target_level="species",
+            train_fold_count=2,
+        )
+
+
+@pytest.mark.parametrize(
+    ("train", "test", "folds", "match"),
+    [
+        (
+            pd.DataFrame({LABEL_COLUMN: ["A", "A"]}, index=[0, 1]),
+            pd.DataFrame({LABEL_COLUMN: ["A"]}, index=[2]),
+            pd.Series([0, 1], index=[0, 1]),
+            "retain at least two classes",
+        ),
+        (
+            pd.DataFrame({LABEL_COLUMN: ["A", "A", "B", "B"]}, index=range(4)),
+            pd.DataFrame({LABEL_COLUMN: ["C"]}, index=[4]),
+            pd.Series([0, 1, 0, 1], index=range(4)),
+            "subset of training labels",
+        ),
+        (
+            pd.DataFrame({LABEL_COLUMN: ["A", "A", "B", "B"]}, index=range(4)),
+            pd.DataFrame({LABEL_COLUMN: ["A"]}, index=[4]),
+            pd.Series([0, 1, 0, 1], index=[1, 0, 2, 3]),
+            "identical aligned indices",
+        ),
+        (
+            pd.DataFrame({LABEL_COLUMN: ["A", "A", "B", "B"]}, index=range(4)),
+            pd.DataFrame({LABEL_COLUMN: ["A"]}, index=[4]),
+            pd.Series([0, 0, 0, 1], index=range(4)),
+            "at least two training folds",
+        ),
+    ],
+)
+def test_validate_multiclass_splits_rejects_final_invariant_violations(
+    train: pd.DataFrame,
+    test: pd.DataFrame,
+    folds: pd.Series,
+    match: str,
+) -> None:
+    with pytest.raises(ValueError, match=match):
         data_loader._validate_multiclass_splits(
-            bundle,
-            pd.Series([0, 0, 1, 1], index=train.index),
-            input_classes=pd.Index(["A", "B"]),
+            train,
+            test,
+            folds,
+            train_fold_count=2,
         )

@@ -60,9 +60,8 @@ def _load_main_module(
                 "_spatial_fold": [0, 1, 0],
             }
         )
-        val = pd.DataFrame({"feature": [4, 5], "label": labels})
         test = pd.DataFrame({"feature": [6, 7], "label": labels})
-        return {"train": train, "val": val, "test": test}
+        return {"train": train, "test": test}
 
     class FakePredictor:
         def __init__(self, *, group_name: str, seed: int) -> None:
@@ -164,8 +163,7 @@ def test_pipeline_runs_one_multiclass_model_per_group_with_seed_42(
     predictors = cast(list[Any], module._test_predictors)
 
     assert module.TARGET_LEVEL == "genus"
-    assert module.MINIMUM_CLASS_RECORDS == 100
-    assert module.MINIMUM_CLASS_GRIDS == 10
+    assert module.MINIMUM_CLASS_RECORDS == 3
     assert [call[1]["lifeform"] for call in clean_calls] == [
         "tree",
         ("shrub", "herb"),
@@ -176,7 +174,9 @@ def test_pipeline_runs_one_multiclass_model_per_group_with_seed_42(
     )
     assert len(load_calls) == 2
     assert [call["random_state"] for call in load_calls] == [42, 42]
-    assert all(call["minimum_class_grid_count"] == 10 for call in load_calls)
+    assert all("minimum_class_grid_count" not in call for call in load_calls)
+    assert all("validation_size" not in call for call in load_calls)
+    assert all(call["train_fold_count"] == 10 for call in load_calls)
     assert len(run_calls) == 2
     assert [call["random_state"] for call in run_calls] == [42, 42]
     assert all("problem_type" not in call for call in run_calls)
@@ -184,12 +184,8 @@ def test_pipeline_runs_one_multiclass_model_per_group_with_seed_42(
     assert all(call["positive_class"] is None for call in run_calls)
     assert all(call["group"] == "_spatial_fold" for call in run_calls)
     assert all(predictor.save_space_calls == 1 for predictor in predictors)
-    assert len(evaluate_calls) == 6
-    assert {call["split_name"] for call in evaluate_calls} == {
-        "train",
-        "val",
-        "test",
-    }
+    assert len(evaluate_calls) == 4
+    assert {call["split_name"] for call in evaluate_calls} == {"train", "test"}
 
     for group_name in ("tree", "shrub_herb"):
         group_dir = tmp_path / module.ROOT_DIR / module.TARGET_LEVEL / group_name
@@ -197,11 +193,18 @@ def test_pipeline_runs_one_multiclass_model_per_group_with_seed_42(
         assert not (group_dir / "metrics.csv").exists()
         assert not (group_dir / "class_distribution.csv").exists()
         assert not (group_dir / "seed_42").exists()
-        for split_name in ("train", "val", "test"):
+        for split_name in ("train", "test"):
             assert (group_dir / f"{split_name}_predictions.csv").exists()
             assert (group_dir / f"{split_name}_per_class_metrics.csv").exists()
             assert (group_dir / f"{split_name}_confusion_matrix.csv").exists()
             assert (group_dir / f"{split_name}_top_confusion_pairs.csv").exists()
+        for diagnostic_name in (
+            "predictions",
+            "per_class_metrics",
+            "confusion_matrix",
+            "top_confusion_pairs",
+        ):
+            assert not (group_dir / f"val_{diagnostic_name}.csv").exists()
 
 
 def test_pipeline_has_no_binary_taxon_or_threshold_workflow() -> None:
@@ -229,7 +232,7 @@ def test_pipeline_isolates_group_failure(
 
     result_root = tmp_path / module.ROOT_DIR / module.TARGET_LEVEL
     evaluate_calls = cast(list[dict[str, Any]], module._test_evaluate_calls)
-    assert len(evaluate_calls) == 3
+    assert len(evaluate_calls) == 2
     assert not (result_root / "tree" / "metrics_summary.csv").exists()
     assert not (result_root / "shrub_herb" / "metrics_summary.csv").exists()
     assert not (result_root / "tree" / "metrics.csv").exists()

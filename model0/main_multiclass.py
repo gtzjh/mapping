@@ -38,7 +38,7 @@ BOUNDING_BOX: dict[str, float | None] = {
 # 可接受的最大坐标不确定性，单位为米。
 MAX_COORDINATE_UNCERTAINTY_IN_METERS = 10
 # 数据清洗时每个类别所需的最少记录数。
-MINIMUM_CLASS_RECORDS = 100
+MINIMUM_CLASS_RECORDS = 3
 # 是否应用物种生活型与土地覆盖一致性筛选。
 STRICT_LIFEFORM_FILTER = True
 
@@ -50,21 +50,17 @@ SPATIAL_GRID_SIZE = 10_000
 SPATIAL_CRS = 3035
 # 验证集和测试集网格周围的排除缓冲距离，单位为米。
 SPATIAL_BUFFER_DISTANCE = 100
-# 从初始训练侧划分为验证集的比例。
-VALIDATION_SIZE = 0.25
 # Bagging 使用的空间分组数量。
 TRAIN_FOLD_COUNT = 10
 # 仅用于训练的空间分组列。
 TRAIN_GROUP_COL = "_spatial_fold"
-# 每个保留类别所需的最少不同空间网格数。
-MINIMUM_CLASS_GRIDS = 10
 
 # AutoGluon 模型选择指标。
 EVAL_METRIC = "f1_macro"
 # AutoGluon 训练预设。
 PRESETS = "best_quality_v150"
 # 每个模型的最长训练时间，单位为秒。
-TIME_LIMIT = 3600 * 12
+TIME_LIMIT = 3600 * 72
 # 每次模型拟合可用的 CPU 数量。
 NUM_CPUS = 100
 
@@ -88,6 +84,7 @@ logging.basicConfig(
 logger = logging.getLogger(__name__)
 
 
+'''
 def exclude_taxa(
     target_level: Literal["species", "genus"],
 ) -> tuple[str, ...] | None:
@@ -117,6 +114,7 @@ def exclude_taxa(
         if normalized_taxon not in normalized_taxa:
             normalized_taxa.append(normalized_taxon)
     return tuple(normalized_taxa) or None
+'''
 
 
 def pipeline() -> None:
@@ -127,7 +125,7 @@ def pipeline() -> None:
             year=YEAR,
             bounding_box=BOUNDING_BOX,
             lifeform=lifeform,
-            exclude_taxa=exclude_taxa(TARGET_LEVEL),
+            # exclude_taxa=exclude_taxa(TARGET_LEVEL),
             max_coordinate_uncertainty_in_meters=MAX_COORDINATE_UNCERTAINTY_IN_METERS,
             minimum_records=MINIMUM_CLASS_RECORDS,
             strict_lifeform_filter=STRICT_LIFEFORM_FILTER,
@@ -139,17 +137,14 @@ def pipeline() -> None:
             dataset_bundle = load_multiclass_dataset(
                 dataset=cleaned_dataset,
                 target_level=TARGET_LEVEL,
-                minimum_class_grid_count=MINIMUM_CLASS_GRIDS,
                 spatial_grid_size=SPATIAL_GRID_SIZE,
                 spatial_crs=SPATIAL_CRS,
                 spatial_buffer_distance=SPATIAL_BUFFER_DISTANCE,
-                validation_size=VALIDATION_SIZE,
                 train_fold_count=TRAIN_FOLD_COUNT,
                 train_group_col=TRAIN_GROUP_COL,
                 random_state=RANDOM_STATE,
             )
             train_data = dataset_bundle["train"]
-            val_data = dataset_bundle["val"]
             test_data = dataset_bundle["test"]
 
             predictor = run_autogluon(
@@ -167,7 +162,6 @@ def pipeline() -> None:
             evaluator = MulticlassEvaluator(predictor=predictor)
             evaluation_datasets = {
                 "train": train_data,
-                "val": val_data,
                 "test": test_data,
             }
             for split_name, split_data in evaluation_datasets.items():
@@ -183,6 +177,7 @@ def pipeline() -> None:
                     top_confusion_pairs_csv_path=results_dir
                     / f"{split_name}_top_confusion_pairs.csv",
                 )
+
         except Exception as exc:
             logger.exception(
                 "多分类流程失败：group=%s，seed=%s；将继续处理下一个模型组。错误：%s: %s",
@@ -192,17 +187,7 @@ def pipeline() -> None:
                 exc,
             )
         else:
-            try:
-                predictor.save_space()
-            except Exception as exc:
-                logger.exception(
-                    "Predictor 清理失败：group=%s，seed=%s；"
-                    "保留已完成的结果。错误：%s: %s",
-                    group_name,
-                    RANDOM_STATE,
-                    type(exc).__name__,
-                    exc,
-                )
+            predictor.save_space()
 
         logger.info("多分类模型组已完成：%s\n\n", group_name)
 

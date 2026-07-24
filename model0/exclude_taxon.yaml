@@ -1,22 +1,39 @@
 genus:
-  # 下面这是优先剔除
+  - Abies
   - Acer
+  - Aesculus
+  - Amelanchier
+  - Arbutus
   - Betula
+  - Carpinus
+  - Castanea
+  - Cornus
   - Corylus
+  - Crataegus
+  - Euonymus
   - Frangula
-  - Juniperus
+  - Fraxinus
+  - Ilex
+  - Juglans
+  - Larix
+  - Malus
   - Picea
   - Pinus
-  - Prunus
+  - Pistacia
+  - Populus
+  - Rhododendron
+  - Robinia
   - Salix
+  - Sambucus
   - Sorbus
+  - Taxus
   - Tilia
   - Ulmus
-  # 下面这是次优先
-  - Crataegus
-  - Sambucus
-  - Carpinus
-  - Ilex
-  - Euonymus
+  - Viburnum
+  - Scandosorbus
+  - Torminalis
+  - Erica
+  - Pseudotsuga
+  - Paulownia
 
 species:
