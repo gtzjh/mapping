@@ -22,12 +22,12 @@ target_genus:
     # - Coffea
     # - Cryptomeria
     # - Cupressus
-    - Juniperus
+    # - Juniperus
     # - Morus
     # - Olea
     # - Ostrya
     # - Phoenix
-    - Prunus
+    # - Prunus
     # - Syringa
     # - Triplochiton
     # - Vachellia
