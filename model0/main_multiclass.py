@@ -51,7 +51,7 @@ SPATIAL_CRS = 3035
 # 验证集和测试集网格周围的排除缓冲距离，单位为米。
 SPATIAL_BUFFER_DISTANCE = 100
 # Bagging 使用的空间分组数量。
-TRAIN_FOLD_COUNT = 10
+TRAIN_FOLD_COUNT = 5
 # 仅用于训练的空间分组列。
 TRAIN_GROUP_COL = "_spatial_fold"
 
@@ -187,9 +187,17 @@ def pipeline() -> None:
                 exc,
             )
         else:
-            predictor.save_space()
-
-        logger.info("多分类模型组已完成：%s\n\n", group_name)
+            try:
+                predictor.save_space()
+            except Exception as exc:
+                logger.exception(
+                    "Predictor 清理失败：group=%s，seed=%s；"
+                    "保留已完成的结果并继续处理下一个模型组。错误：%s: %s",
+                    group_name,
+                    RANDOM_STATE,
+                    type(exc).__name__,
+                    exc,
+                )
 
 
 def main() -> None:
