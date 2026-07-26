@@ -7,9 +7,12 @@
 from __future__ import annotations
 
 import logging
+import random
 import subprocess
 from pathlib import Path
 from typing import Literal
+
+import numpy as np
 
 from data_clean import Cleaner
 from data_loader import load_multiclass_dataset
@@ -147,18 +150,49 @@ def pipeline() -> None:
             train_data = dataset_bundle["train"]
             test_data = dataset_bundle["test"]
 
-            predictor = run_autogluon(
-                train_data=train_data,
-                results_dir=results_dir,
-                y_name=Y_NAME,
-                group=TRAIN_GROUP_COL,
-                positive_class=None,
-                eval_metric=EVAL_METRIC,
-                presets=PRESETS,
-                time_limit=TIME_LIMIT,
-                num_cpus=NUM_CPUS,
-                random_state=RANDOM_STATE,
-            )
+            random.seed(RANDOM_STATE)
+            np.random.seed(RANDOM_STATE)
+            if TRAIN_GROUP_COL not in train_data.columns:
+                raise ValueError(
+                    f"Training data must contain group column {TRAIN_GROUP_COL!r}."
+                )
+            train_columns = [
+                column
+                for column in train_data.columns
+                if column not in {Y_NAME, TRAIN_GROUP_COL}
+            ]
+            train_data_for_fit = train_data[
+                [*train_columns, TRAIN_GROUP_COL, Y_NAME]
+            ].copy()
+            predictor_kwargs = {
+                "label": Y_NAME,
+                "eval_metric": EVAL_METRIC,
+                "sample_weight": "balance_weight",
+                "weight_evaluation": False,
+                "path": results_dir / "autogluon",
+                "verbosity": 1,
+                "positive_class": None,
+                "groups": TRAIN_GROUP_COL,
+                "learner_kwargs": {"random_state": RANDOM_STATE},
+            }
+            fit_kwargs = {
+                "train_data": train_data_for_fit,
+                "presets": PRESETS,
+                "num_cpus": NUM_CPUS,
+                "memory_limit": 290,
+                "time_limit": TIME_LIMIT,
+                "keep_only_best": False,
+                "ag_args_ensemble": {
+                    "fold_fitting_strategy": "sequential_local",
+                    "model_random_seed": RANDOM_STATE,
+                    "vary_seed_across_folds": True,
+                },
+                "excluded_model_types": ["AG_AUTOMM"],
+                "feature_prune_kwargs": {},
+                "refit_full": "best",
+                "set_best_to_refit_full": True,
+            }
+            predictor = run_autogluon(predictor_kwargs, fit_kwargs)
             evaluator = MulticlassEvaluator(predictor=predictor)
             evaluation_datasets = {
                 "train": train_data,

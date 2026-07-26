@@ -77,12 +77,14 @@ def _load_main_module(
             if failing_cleanup == (self.group_name, self.seed):
                 raise RuntimeError("planned cleanup failure")
 
-    def fake_run_autogluon(**kwargs: Any) -> FakePredictor:
-        run_calls.append(dict(kwargs))
-        results_dir = cast(Path, kwargs["results_dir"])
+    def fake_run_autogluon(
+        predictor_kwargs: dict[str, Any], fit_kwargs: dict[str, Any]
+    ) -> FakePredictor:
+        run_calls.append({"predictor_kwargs": predictor_kwargs, "fit_kwargs": fit_kwargs})
+        results_dir = cast(Path, predictor_kwargs["path"]).parent
         predictor = FakePredictor(
             group_name=results_dir.name,
-            seed=cast(int, kwargs["random_state"]),
+            seed=cast(int, predictor_kwargs["learner_kwargs"]["random_state"]),
         )
         predictors.append(predictor)
         return predictor
@@ -176,13 +178,16 @@ def test_pipeline_runs_one_multiclass_model_per_group_with_seed_42(
     assert [call["random_state"] for call in load_calls] == [42, 42]
     assert all("minimum_class_grid_count" not in call for call in load_calls)
     assert all("validation_size" not in call for call in load_calls)
-    assert all(call["train_fold_count"] == 10 for call in load_calls)
+    assert all(call["train_fold_count"] == 5 for call in load_calls)
     assert len(run_calls) == 2
-    assert [call["random_state"] for call in run_calls] == [42, 42]
-    assert all("problem_type" not in call for call in run_calls)
-    assert all(call["eval_metric"] == "f1_macro" for call in run_calls)
-    assert all(call["positive_class"] is None for call in run_calls)
-    assert all(call["group"] == "_spatial_fold" for call in run_calls)
+    assert [
+        call["predictor_kwargs"]["learner_kwargs"]["random_state"]
+        for call in run_calls
+    ] == [42, 42]
+    assert all("problem_type" not in call["predictor_kwargs"] for call in run_calls)
+    assert all(call["predictor_kwargs"]["eval_metric"] == "f1_macro" for call in run_calls)
+    assert all(call["predictor_kwargs"]["positive_class"] is None for call in run_calls)
+    assert all(call["predictor_kwargs"]["groups"] == "_spatial_fold" for call in run_calls)
     assert all(predictor.save_space_calls == 1 for predictor in predictors)
     assert len(evaluate_calls) == 4
     assert {call["split_name"] for call in evaluate_calls} == {"train", "test"}
