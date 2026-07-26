@@ -314,7 +314,10 @@ def pipeline() -> None:
                             "model_random_seed": seed,
                             "vary_seed_across_folds": True,
                         },
-                        "excluded_model_types": ["AG_AUTOMM"],
+                        "excluded_model_types": [
+                            "AG_AUTOMM",
+                            "REALTABPFN-V2",
+                        ],
                         "feature_prune_kwargs": None,
                         "refit_full": "best",
                         "set_best_to_refit_full": True,
