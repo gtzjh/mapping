@@ -17,59 +17,38 @@ from models import run_autogluon
 from multiclass_evaluator import MulticlassEvaluator
 
 
-# 多分类实验的输出根目录。
-ROOT_DIR = Path("results/cpu/")
+ROOT_DIR = Path("results/cpu/")                        # 多分类实验的输出根目录。
 ROOT_DIR.mkdir(parents=True, exist_ok=True)
 
-# 数据切分和模型训练统一使用的随机种子。
-RANDOM_STATE = 42
-# 多分类任务使用的分类学目标层级。
-TARGET_LEVEL: Literal["species", "genus"] = "genus"
+RANDOM_STATE = 42                                      # 数据切分和模型训练统一使用的随机种子。
+TARGET_LEVEL: Literal["species", "genus"] = "genus"    # 多分类任务使用的分类学目标层级。
 
-# 数据清洗年份；设为 None 时不按年份筛选。
-YEAR = (2024,)
-# 地理范围，经纬度单位为度。
-BOUNDING_BOX: dict[str, float | None] = {
+YEAR = (2024,)                                         # 数据清洗年份；设为 None 时不按年份筛选。
+BOUNDING_BOX: dict[str, float | None] = {              # 地理范围，经纬度单位为度。
     "lon_min": -10.000,
     "lon_max": 40.000,
     "lat_min": 35.0000,
     "lat_max": 70.000,
 }
-# 可接受的最大坐标不确定性，单位为米。
-MAX_COORDINATE_UNCERTAINTY_IN_METERS = 10
-# 数据清洗时每个类别所需的最少记录数。
-MINIMUM_CLASS_RECORDS = 3
-# 是否应用物种生活型与土地覆盖一致性筛选。
-STRICT_LIFEFORM_FILTER = True
+MAX_COORDINATE_UNCERTAINTY_IN_METERS = 10              # 可接受的最大坐标不确定性，单位为米。
+MINIMUM_CLASS_RECORDS = 3                              # 数据清洗时每个类别所需的最少记录数。
+STRICT_LIFEFORM_FILTER = True                          # 是否应用物种生活型与土地覆盖一致性筛选。
 
-# AutoGluon 使用的标签列。
-Y_NAME = "label"
-# 投影空间网格的边长，单位为米。
-SPATIAL_GRID_SIZE = 10_000
-# 空间切分使用的 EPSG 代码。
-SPATIAL_CRS = 3035
-# 验证集和测试集网格周围的排除缓冲距离，单位为米。
-SPATIAL_BUFFER_DISTANCE = 100
-# Bagging 使用的空间分组数量。
-TRAIN_FOLD_COUNT = 5
-# 仅用于训练的空间分组列。
-TRAIN_GROUP_COL = "_spatial_fold"
+Y_NAME = "label"                                       # AutoGluon 使用的标签列。
+SPATIAL_GRID_SIZE = 10_000                             # 投影空间网格的边长，单位为米。
+SPATIAL_CRS = 3035                                     # 空间切分使用的 EPSG 代码。
+SPATIAL_BUFFER_DISTANCE = 100                          # 验证集和测试集网格周围的排除缓冲距离，单位为米。
+TRAIN_FOLD_COUNT = 5                                   # Bagging 使用的空间分组数量。
+TRAIN_GROUP_COL = "_spatial_fold"                      # 仅用于训练的空间分组列。
 
-# AutoGluon 模型选择指标。
-EVAL_METRIC = "f1_macro"
-# AutoGluon 训练预设。
-PRESETS = "best_quality_v150"
-# 每个模型的最长训练时间，单位为秒。
-TIME_LIMIT = 3600 * 72
-# 每次模型拟合可用的 CPU 数量。
-NUM_CPUS = 16
-# 每次模型拟合可用的 GPU 数量。
-NUM_GPUS = 1
-# AutoGluon 可用的内存上限，单位为 GB。
-MEM_LIMIT = 128
+EVAL_METRIC = "f1_macro"                               # AutoGluon 模型选择指标。
+PRESETS = "best_quality_v150"                          # AutoGluon 训练预设。
+TIME_LIMIT = 3600 * 72                                 # 每个模型的最长训练时间，单位为秒。
+NUM_CPUS = 16                                          # 每次模型拟合可用的 CPU 数量。
+NUM_GPUS = 1                                           # 每次模型拟合可用的 GPU 数量。
+MEM_LIMIT = 128                                        # AutoGluon 可用的内存上限，单位为 GB。
 
-# 模型组名称及 Cleaner 对应的生活型筛选条件。
-MODEL_GROUPS = (
+MODEL_GROUPS = (                                       # 模型组名称及 Cleaner 对应的生活型筛选条件。
     ("tree", "tree"),
     ("shrub_herb", ("shrub", "herb")),
 )
