@@ -1,6 +1,6 @@
 """独立运行两个 model0 多分类模型组的训练与评估。
 
-乔木模型和灌木/草本组合模型分别进行数据清洗、空间切分、CatBoost 代理特征剪枝、训练和评估。
+乔木模型和灌木/草本组合模型分别进行数据清洗、空间切分、CatBoost 代理特征剪枝、GPU 训练和评估。
 所有随机过程统一使用种子 42，结果写入 ``results/<target_level>/``。
 """
 
@@ -18,7 +18,7 @@ from multiclass_evaluator import MulticlassEvaluator
 
 
 # 多分类实验的输出根目录。
-ROOT_DIR = Path("results/")
+ROOT_DIR = Path("results/cpu/")
 ROOT_DIR.mkdir(parents=True, exist_ok=True)
 
 # 数据切分和模型训练统一使用的随机种子。
@@ -62,7 +62,11 @@ PRESETS = "best_quality_v150"
 # 每个模型的最长训练时间，单位为秒。
 TIME_LIMIT = 3600 * 72
 # 每次模型拟合可用的 CPU 数量。
-NUM_CPUS = 100
+NUM_CPUS = 16
+# 每次模型拟合可用的 GPU 数量。
+NUM_GPUS = 1
+# AutoGluon 可用的内存上限，单位为 GB。
+MEM_LIMIT = 128
 
 # 模型组名称及 Cleaner 对应的生活型筛选条件。
 MODEL_GROUPS = (
@@ -172,13 +176,14 @@ def pipeline() -> None:
                 "train_data": train_data_for_fit,
                 "presets": PRESETS,
                 "num_cpus": NUM_CPUS,
-                "memory_limit": 290,
+                "num_gpus": NUM_GPUS,
+                "memory_limit": MEM_LIMIT,
                 "time_limit": TIME_LIMIT,
             }
             predictor = run_autogluon(
                 predictor_kwargs,
                 fit_kwargs,
-                mode="cpu",
+                mode="gpu",
                 random_state=RANDOM_STATE,
                 prue=True,
             )
