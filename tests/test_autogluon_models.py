@@ -48,7 +48,7 @@ def _load_models_module(monkeypatch: pytest.MonkeyPatch) -> types.ModuleType:
     return importlib.import_module("model0.models")
 
 
-def test_run_autogluon_forwards_two_dicts_unchanged(
+def test_run_autogluon_applies_default_fit_kwargs_and_allows_overrides(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     models = cast(Any, _load_models_module(monkeypatch))
@@ -58,13 +58,22 @@ def test_run_autogluon_forwards_two_dicts_unchanged(
         "path": "results/autogluon",
         "positive_class": "target",
     }
-    fit_kwargs = {"train_data": train_data, "presets": "best_quality"}
+    fit_kwargs = {
+        "train_data": train_data,
+        "presets": "best_quality",
+        "keep_only_best": True,
+    }
 
     predictor = models.run_autogluon(predictor_kwargs, fit_kwargs)
 
     assert predictor is FakeTabularPredictor.last_instance
     assert FakeTabularPredictor.init_kwargs == [predictor_kwargs]
-    assert FakeTabularPredictor.fit_kwargs == [fit_kwargs]
+    assert FakeTabularPredictor.fit_kwargs == [
+        {
+            **models.DEFAULT_FIT_KWARGS,
+            **fit_kwargs,
+        }
+    ]
 
 
 @pytest.mark.parametrize("bad_predictor_kwargs", [None, [], "kwargs"])

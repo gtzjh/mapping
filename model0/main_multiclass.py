@@ -181,16 +181,12 @@ def pipeline() -> None:
                 "num_cpus": NUM_CPUS,
                 "memory_limit": 290,
                 "time_limit": TIME_LIMIT,
-                "keep_only_best": False,
                 "ag_args_ensemble": {
                     "fold_fitting_strategy": "sequential_local",
                     "model_random_seed": RANDOM_STATE,
                     "vary_seed_across_folds": True,
                 },
-                "excluded_model_types": ["AG_AUTOMM"],
                 "feature_prune_kwargs": {},
-                "refit_full": "best",
-                "set_best_to_refit_full": True,
             }
             predictor = run_autogluon(predictor_kwargs, fit_kwargs)
             evaluator = MulticlassEvaluator(predictor=predictor)

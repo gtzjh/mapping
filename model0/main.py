@@ -32,11 +32,11 @@ ROOT_DIR = Path("results/gpu/")
 ROOT_DIR.mkdir(parents=True, exist_ok=True)
 
 # Public variables
-RANDOM_STATES = (42,)                                # repeated spatial holdout 使用的随机种子。
+RANDOM_STATES = (42,)  # repeated spatial holdout 使用的随机种子。
 TARGET_LEVEL: Literal["species", "genus"] = "genus"  # 目标分类级别
 
 # 数据清洗
-YEAR = (2024,)                             # 年份筛选，None 表示不限制
+YEAR = (2024,)  # 年份筛选，None 表示不限制
 BOUNDING_BOX: dict[str, float | None] = {  # 经纬度边界框筛选，None 表示不限制该方向
     "lon_min": -10.000,
     "lon_max": 40.000,
@@ -44,8 +44,8 @@ BOUNDING_BOX: dict[str, float | None] = {  # 经纬度边界框筛选，None 表
     "lat_max": 70.000,
 }
 MAX_COORDINATE_UNCERTAINTY_IN_METERS = 10  # 最大坐标不确定度（米）
-MINIMUM_RECORDS = 3               # 每个类别所需的最少记录数
-MINIMUM_TARGET_RECORDS = 200      # 启动单个目标分类群训练所需的最少正样本数
+MINIMUM_RECORDS = 3  # 每个类别所需的最少记录数
+MINIMUM_TARGET_RECORDS = 200  # 启动单个目标分类群训练所需的最少正样本数
 # 是否用物种lifeform与地类对照
 # 注意这可能导致50%以上的样本被丢掉
 STRICT_LIFEFORM_FILTER = True
@@ -55,20 +55,21 @@ STRICT_LIFEFORM_FILTER = True
 # EXCLUDE_TARGET_GENUS = False     # 是否保留目标物种同属的全部背景记录
 
 # 数据加载
-Y_NAME = "label"                   # 标签列名
-SPATIAL_GRID_SIZE = 10_000         # 空间划分投影网格边长（单位：米）
-SPATIAL_CRS = 3035                 # 空间划分投影坐标系
-SPATIAL_BUFFER_DISTANCE = 100      # 验证/测试 split 缓冲距离（单位：米）
-VALIDATION_SIZE = 0.25             # 初始训练侧划为验证集的比例
-TRAIN_FOLD_COUNT = 10              # 训练集空间分组数量
+Y_NAME = "label"  # 标签列名
+SPATIAL_GRID_SIZE = 10_000  # 空间划分投影网格边长（单位：米）
+SPATIAL_CRS = 3035  # 空间划分投影坐标系
+SPATIAL_BUFFER_DISTANCE = 100  # 验证/测试 split 缓冲距离（单位：米）
+VALIDATION_SIZE = 0.25  # 初始训练侧划为验证集的比例
+TRAIN_FOLD_COUNT = 10  # 训练集空间分组数量
 TRAIN_GROUP_COL = "_spatial_fold"  # 训练集空间 fold 分组列
 
-# For model training
-EVAL_METRIC = "average_precision"  # AutoGluon 调参与模型选择指标
-PRESETS = "extreme_quality"        # AutoGluon 训练预设
-TIME_LIMIT = 3600 * 24 * 4         # AutoGluon 最大训练时间（秒）
-NUM_CPUS = 16                      # AutoGluon 可使用的 CPU 数量
+# 模型训练
+EVAL_METRIC = "average_precision"
+PRESETS = "extreme_quality"
+TIME_LIMIT = None
+NUM_CPUS = 16
 NUM_GPUS = 1
+MEM_LIMIT = 128
 
 # For threshold
 THRESHOLD_OPTIMIZED_METRIC = "f1"  # 用来做阈值调优的指标
@@ -305,22 +306,15 @@ def pipeline() -> None:
                         "presets": PRESETS,
                         "num_cpus": NUM_CPUS,
                         "num_gpus": NUM_GPUS,
-                        "memory_limit": 290,
+                        "memory_limit": MEM_LIMIT,
                         "time_limit": TIME_LIMIT,
-                        "keep_only_best": False,
                         "fit_strategy": "sequential",
                         "ag_args_ensemble": {
                             "fold_fitting_strategy": "sequential_local",
                             "model_random_seed": seed,
                             "vary_seed_across_folds": True,
                         },
-                        "excluded_model_types": [
-                            "AG_AUTOMM",
-                            "REALTABPFN-V2",
-                        ],
-                        "feature_prune_kwargs": None,
-                        "refit_full": "best",
-                        "set_best_to_refit_full": True,
+                        "feature_prune_kwargs": {},
                     }
                     predictor = run_autogluon(
                         predictor_kwargs,

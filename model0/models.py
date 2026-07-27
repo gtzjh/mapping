@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import logging
+from copy import deepcopy
 from typing import Any
 
 from autogluon.tabular import TabularPredictor
@@ -15,6 +16,20 @@ if not logging.getLogger().handlers:
     )
 
 
+DEFAULT_FIT_KWARGS: dict[str, Any] = {
+    "excluded_model_types": [
+        "AG_AUTOMM",
+        "REALTABPFN-V2",
+        "MITRA",
+        "GBM",
+        "GBM_PREP",
+    ],
+    "keep_only_best": False,
+    "refit_full": "best",
+    "set_best_to_refit_full": True,
+}
+
+
 def run_autogluon(
     predictor_kwargs: dict[str, Any],
     fit_kwargs: dict[str, Any],
@@ -27,8 +42,10 @@ def run_autogluon(
         raise TypeError("fit_kwargs must be a dict.")
 
     try:
+        resolved_fit_kwargs = deepcopy(DEFAULT_FIT_KWARGS)
+        resolved_fit_kwargs.update(fit_kwargs)
         predictor = TabularPredictor(**predictor_kwargs)
-        predictor = predictor.fit(**fit_kwargs)
+        predictor = predictor.fit(**resolved_fit_kwargs)
         logger.info(
             "AutoGluon inferred problem type: %s; class labels: %s",
             predictor.problem_type,

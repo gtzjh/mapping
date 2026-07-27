@@ -80,7 +80,9 @@ def _load_main_module(
     def fake_run_autogluon(
         predictor_kwargs: dict[str, Any], fit_kwargs: dict[str, Any]
     ) -> FakePredictor:
-        run_calls.append({"predictor_kwargs": predictor_kwargs, "fit_kwargs": fit_kwargs})
+        run_calls.append(
+            {"predictor_kwargs": predictor_kwargs, "fit_kwargs": fit_kwargs}
+        )
         results_dir = cast(Path, predictor_kwargs["path"]).parent
         predictor = FakePredictor(
             group_name=results_dir.name,
@@ -181,13 +183,23 @@ def test_pipeline_runs_one_multiclass_model_per_group_with_seed_42(
     assert all(call["train_fold_count"] == 5 for call in load_calls)
     assert len(run_calls) == 2
     assert [
-        call["predictor_kwargs"]["learner_kwargs"]["random_state"]
-        for call in run_calls
+        call["predictor_kwargs"]["learner_kwargs"]["random_state"] for call in run_calls
     ] == [42, 42]
     assert all("problem_type" not in call["predictor_kwargs"] for call in run_calls)
-    assert all(call["predictor_kwargs"]["eval_metric"] == "f1_macro" for call in run_calls)
+    assert all(
+        call["predictor_kwargs"]["eval_metric"] == "f1_macro" for call in run_calls
+    )
     assert all(call["predictor_kwargs"]["positive_class"] is None for call in run_calls)
-    assert all(call["predictor_kwargs"]["groups"] == "_spatial_fold" for call in run_calls)
+    assert all(
+        call["predictor_kwargs"]["groups"] == "_spatial_fold" for call in run_calls
+    )
+    default_fit_keys = {
+        "excluded_model_types",
+        "keep_only_best",
+        "refit_full",
+        "set_best_to_refit_full",
+    }
+    assert all(not (call["fit_kwargs"].keys() & default_fit_keys) for call in run_calls)
     assert all(predictor.save_space_calls == 1 for predictor in predictors)
     assert len(evaluate_calls) == 4
     assert {call["split_name"] for call in evaluate_calls} == {"train", "test"}
