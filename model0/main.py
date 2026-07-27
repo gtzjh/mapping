@@ -1,7 +1,7 @@
 """运行 model0 的数据清洗、空间划分、训练与评估流程。
 
 核心流程：从 ``target_taxon.yaml`` 读取目标分类群，按 tree 和 shrub/herb
-两组清洗数据，再逐分类群、逐随机种子训练并汇总评估指标。
+两组清洗数据，再逐分类群、逐随机种子进行 CatBoost 代理特征剪枝、训练并汇总评估指标。
 参考实现：``data_clean2.py`` 中的直接运行 demo。
 输入：``sync/step4_clean/``、``sync/step9_join/``、``sync/step12_lulc/`` 中按年份
 命名的 parquet 文件，以及 ``model0/target_taxon.yaml``。
@@ -11,13 +11,11 @@
 """
 
 import logging
-import random
 import subprocess
 from pathlib import Path
 from typing import Literal
 import yaml
 
-import numpy as np
 import pandas as pd
 
 from data_clean import Cleaner
@@ -71,7 +69,7 @@ NUM_CPUS = 16
 NUM_GPUS = 1
 MEM_LIMIT = 128
 
-# For threshold
+# 二分类任务阈值筛选
 THRESHOLD_OPTIMIZED_METRIC = "f1"  # 用来做阈值调优的指标
 
 
@@ -276,8 +274,6 @@ def pipeline() -> None:
                     )
 
                     # 使用训练集空间 fold 分组训练；验证集仅用于后续阈值校准。
-                    random.seed(seed)
-                    np.random.seed(seed)
                     if TRAIN_GROUP_COL not in train_data.columns:
                         raise ValueError(
                             f"Training data must contain group column {TRAIN_GROUP_COL!r}."
@@ -296,10 +292,8 @@ def pipeline() -> None:
                         "sample_weight": "balance_weight",
                         "weight_evaluation": False,
                         "path": results_dir / "autogluon",
-                        "verbosity": 1,
                         "positive_class": i,
                         "groups": TRAIN_GROUP_COL,
-                        "learner_kwargs": {"random_state": seed},
                     }
                     fit_kwargs = {
                         "train_data": train_data_for_fit,
@@ -308,17 +302,13 @@ def pipeline() -> None:
                         "num_gpus": NUM_GPUS,
                         "memory_limit": MEM_LIMIT,
                         "time_limit": TIME_LIMIT,
-                        "fit_strategy": "sequential",
-                        "ag_args_ensemble": {
-                            "fold_fitting_strategy": "sequential_local",
-                            "model_random_seed": seed,
-                            "vary_seed_across_folds": True,
-                        },
-                        "feature_prune_kwargs": {},
                     }
                     predictor = run_autogluon(
                         predictor_kwargs,
                         fit_kwargs,
+                        mode="gpu",
+                        random_state=seed,
+                        prue=True,
                     )
 
                     # 使用完整验证集通过 AutoGluon 筛选正类决策阈值
@@ -330,6 +320,8 @@ def pipeline() -> None:
                             verbose=False,
                         )
                     )
+                    predictor.set_decision_threshold(decision_threshold)
+                    predictor.save()
                     logger.info(
                         f"Selected decision threshold: {THRESHOLD_OPTIMIZED_METRIC}: "
                         f"{decision_threshold:.6f}"

@@ -1,18 +1,15 @@
 """独立运行两个 model0 多分类模型组的训练与评估。
 
-乔木模型和灌木/草本组合模型分别进行数据清洗、空间切分、训练和评估。
+乔木模型和灌木/草本组合模型分别进行数据清洗、空间切分、CatBoost 代理特征剪枝、训练和评估。
 所有随机过程统一使用种子 42，结果写入 ``results/<target_level>/``。
 """
 
 from __future__ import annotations
 
 import logging
-import random
 import subprocess
 from pathlib import Path
 from typing import Literal
-
-import numpy as np
 
 from data_clean import Cleaner
 from data_loader import load_multiclass_dataset
@@ -150,8 +147,6 @@ def pipeline() -> None:
             train_data = dataset_bundle["train"]
             test_data = dataset_bundle["test"]
 
-            random.seed(RANDOM_STATE)
-            np.random.seed(RANDOM_STATE)
             if TRAIN_GROUP_COL not in train_data.columns:
                 raise ValueError(
                     f"Training data must contain group column {TRAIN_GROUP_COL!r}."
@@ -170,10 +165,8 @@ def pipeline() -> None:
                 "sample_weight": "balance_weight",
                 "weight_evaluation": False,
                 "path": results_dir / "autogluon",
-                "verbosity": 1,
                 "positive_class": None,
                 "groups": TRAIN_GROUP_COL,
-                "learner_kwargs": {"random_state": RANDOM_STATE},
             }
             fit_kwargs = {
                 "train_data": train_data_for_fit,
@@ -181,14 +174,14 @@ def pipeline() -> None:
                 "num_cpus": NUM_CPUS,
                 "memory_limit": 290,
                 "time_limit": TIME_LIMIT,
-                "ag_args_ensemble": {
-                    "fold_fitting_strategy": "sequential_local",
-                    "model_random_seed": RANDOM_STATE,
-                    "vary_seed_across_folds": True,
-                },
-                "feature_prune_kwargs": {},
             }
-            predictor = run_autogluon(predictor_kwargs, fit_kwargs)
+            predictor = run_autogluon(
+                predictor_kwargs,
+                fit_kwargs,
+                mode="cpu",
+                random_state=RANDOM_STATE,
+                prue=True,
+            )
             evaluator = MulticlassEvaluator(predictor=predictor)
             evaluation_datasets = {
                 "train": train_data,
