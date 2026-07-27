@@ -190,14 +190,19 @@ def test_pipeline_runs_one_multiclass_model_per_group_with_seed_42(
     assert [call["random_state"] for call in load_calls] == [42, 42]
     assert all("minimum_class_grid_count" not in call for call in load_calls)
     assert all("validation_size" not in call for call in load_calls)
-    assert all(call["train_fold_count"] == 5 for call in load_calls)
+    assert all(
+        call["train_fold_count"] == module.TRAIN_FOLD_COUNT for call in load_calls
+    )
     assert len(run_calls) == 2
     assert all(call["mode"] == "gpu" for call in run_calls)
     assert [call["random_state"] for call in run_calls] == [42, 42]
     assert all(call["prue"] is True for call in run_calls)
-    assert all(call["fit_kwargs"]["num_gpus"] == module.NUM_GPUS for call in run_calls)
     assert all(
-        call["fit_kwargs"]["memory_limit"] == module.MEM_LIMIT for call in run_calls
+        all(
+            call["fit_kwargs"][key] == value
+            for key, value in module.MODE_TRAINING_CONFIG.items()
+        )
+        for call in run_calls
     )
     assert all("learner_kwargs" not in call["predictor_kwargs"] for call in run_calls)
     assert all("ag_args_ensemble" not in call["fit_kwargs"] for call in run_calls)

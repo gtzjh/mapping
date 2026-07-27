@@ -1,7 +1,7 @@
 """独立运行两个 model0 多分类模型组的训练与评估。
 
-乔木模型和灌木/草本组合模型分别进行数据清洗、空间切分、CatBoost 代理特征剪枝、GPU 训练和评估。
-所有随机过程统一使用种子 42，结果写入 ``results/<target_level>/``。
+乔木模型和灌木/草本组合模型分别进行数据清洗、空间切分、CatBoost 代理特征剪枝、按运行模式训练和评估。
+所有随机过程统一使用种子 42；通过 ``MODE`` 选择 CPU 或 GPU 训练资源，结果写入 ``results/<target_level>/``。
 """
 
 from __future__ import annotations
@@ -17,40 +17,60 @@ from models import run_autogluon
 from multiclass_evaluator import MulticlassEvaluator
 
 
-MODE = "gpu"  # 运行模式
+RANDOM_STATE = 42  # 数据切分和模型训练统一使用的随机种子。
+TARGET_LEVEL: Literal["species", "genus"] = "genus"  # 多分类任务使用的分类学目标层级。
 
-ROOT_DIR = Path(f"results/multiclass/{MODE}")          # 多分类实验的输出根目录。
-ROOT_DIR.mkdir(parents=True, exist_ok=True)
-
-RANDOM_STATE = 42                                      # 数据切分和模型训练统一使用的随机种子。
-TARGET_LEVEL: Literal["species", "genus"] = "genus"    # 多分类任务使用的分类学目标层级。
-
-YEAR = (2024,)                                         # 数据清洗年份；设为 None 时不按年份筛选。
-BOUNDING_BOX: dict[str, float | None] = {              # 地理范围，经纬度单位为度。
+# 数据清洗
+YEAR = (2024,)  # 数据清洗年份；设为 None 时不按年份筛选。
+BOUNDING_BOX: dict[str, float | None] = {  # 地理范围，经纬度单位为度。
     "lon_min": -10.000,
     "lon_max": 40.000,
     "lat_min": 35.0000,
     "lat_max": 70.000,
 }
-MAX_COORDINATE_UNCERTAINTY_IN_METERS = 10              # 可接受的最大坐标不确定性，单位为米。
-MINIMUM_CLASS_RECORDS = 3                              # 数据清洗时每个类别所需的最少记录数。
-STRICT_LIFEFORM_FILTER = True                          # 是否应用物种生活型与土地覆盖一致性筛选。
+MAX_COORDINATE_UNCERTAINTY_IN_METERS = 10  # 可接受的最大坐标不确定性，单位为米。
+MINIMUM_CLASS_RECORDS = 3  # 数据清洗时每个类别所需的最少记录数。
+STRICT_LIFEFORM_FILTER = True  # 是否应用物种生活型与土地覆盖一致性筛选。
 
-Y_NAME = "label"                                       # AutoGluon 使用的标签列。
-SPATIAL_GRID_SIZE = 10_000                             # 投影空间网格的边长，单位为米。
-SPATIAL_CRS = 3035                                     # 空间切分使用的 EPSG 代码。
-SPATIAL_BUFFER_DISTANCE = 100                          # 验证集和测试集网格周围的排除缓冲距离，单位为米。
-TRAIN_FOLD_COUNT = 10                                  # Bagging 使用的空间分组数量。
-TRAIN_GROUP_COL = "_spatial_fold"                      # 仅用于训练的空间分组列。
 
-EVAL_METRIC = "f1_macro"                               # AutoGluon 模型选择指标。
-PRESETS = "extreme_quality"                            # AutoGluon 训练预设。
-TIME_LIMIT = None                                      # 每个模型的最长训练时间，单位为秒。
-NUM_CPUS = 16                                          # 每次模型拟合可用的 CPU 数量。
-NUM_GPUS = 1                                           # 每次模型拟合可用的 GPU 数量。
-MEM_LIMIT = 128                                        # AutoGluon 可用的内存上限，单位为 GB。
+# 数据加载
+Y_NAME = "label"  # AutoGluon 使用的标签列。
+SPATIAL_GRID_SIZE = 10_000  # 投影空间网格的边长，单位为米。
+SPATIAL_CRS = 3035  # 空间切分使用的 EPSG 代码。
+SPATIAL_BUFFER_DISTANCE = 100  # 验证集和测试集网格周围的排除缓冲距离，单位为米。
+TRAIN_FOLD_COUNT = 10  # Bagging 使用的空间分组数量。
+TRAIN_GROUP_COL = "_spatial_fold"  # 仅用于训练的空间分组列。
 
-MODEL_GROUPS = (                                       # 模型组名称及 Cleaner 对应的生活型筛选条件。
+
+# 训练
+MODE = "gpu"  # 运行模式；可设为 "cpu" 或 "gpu"。
+MODE_TRAINING_CONFIGS = {  # 各运行模式的 AutoGluon 训练资源与预设。
+    "gpu": {
+        "presets": "extreme_quality",
+        "num_cpus": 16,
+        "num_gpus": 1,
+        "memory_limit": 128,
+    },
+    "cpu": {
+        "presets": "best_quality_v150",
+        "num_cpus": 100,
+        "num_gpus": 0,
+        "memory_limit": 300,
+    },
+}
+if MODE not in MODE_TRAINING_CONFIGS:
+    raise ValueError("MODE must be either 'cpu' or 'gpu'.")
+MODE_TRAINING_CONFIG = MODE_TRAINING_CONFIGS[MODE]  # 当前运行模式解析后的训练配置。
+
+ROOT_DIR = Path(f"results/multiclass/{MODE}")  # 多分类实验的输出根目录。
+ROOT_DIR.mkdir(parents=True, exist_ok=True)
+
+EVAL_METRIC = "f1_macro"  # AutoGluon 模型选择指标。
+TIME_LIMIT = None  # 单次 AutoGluon fit 的近似总时长上限，单位为秒。
+
+
+# 分组
+MODEL_GROUPS = (  # 模型组名称及 Cleaner 对应的生活型筛选条件。
     ("tree", "tree"),
     ("shrub_herb", ("shrub", "herb")),
 )
@@ -155,10 +175,7 @@ def pipeline() -> None:
             }
             fit_kwargs = {
                 "train_data": train_data_for_fit,
-                "presets": PRESETS,
-                "num_cpus": NUM_CPUS,
-                "num_gpus": NUM_GPUS,
-                "memory_limit": MEM_LIMIT,
+                **MODE_TRAINING_CONFIG,
                 "time_limit": TIME_LIMIT,
             }
             predictor = run_autogluon(

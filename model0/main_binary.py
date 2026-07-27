@@ -6,7 +6,7 @@
 输入：``sync/step4_clean/``、``sync/step9_join/``、``sync/step12_lulc/`` 中按年份
 命名的 parquet 文件，以及 ``model0/target_taxon.yaml``。
 输出：``results/<lifeform>/<taxon>/`` 下的模型、预测、图表和指标汇总，及日志文件。
-可调参数：下方大写常量用于配置清洗、空间划分、训练和阈值优化。
+可调参数：下方大写常量用于配置清洗、空间划分、训练和阈值优化；``MODE`` 选择 CPU 或 GPU 训练资源。
 注意：shrub 与 herb 共用一次清洗结果，目标分类群合并时保持顺序并去重。
 """
 
@@ -25,13 +25,6 @@ from models import run_autogluon
 from taxon_config import load_target_taxon
 
 
-MODE = "gpu"   # 运行模式
-
-# 本轮训练的结果目录
-ROOT_DIR = Path(f"results/binary/{MODE}")
-ROOT_DIR.mkdir(parents=True, exist_ok=True)
-
-# Public variables
 RANDOM_STATES = (42,)  # repeated spatial holdout 使用的随机种子。
 TARGET_LEVEL: Literal["species", "genus"] = "genus"  # 目标分类级别
 
@@ -64,12 +57,31 @@ TRAIN_FOLD_COUNT = 10  # 训练集空间分组数量
 TRAIN_GROUP_COL = "_spatial_fold"  # 训练集空间 fold 分组列
 
 # 模型训练
+MODE = "gpu"  # 运行模式；可设为 "cpu" 或 "gpu"。
+# 本轮训练的结果目录
+ROOT_DIR = Path(f"results/binary/{MODE}")
+ROOT_DIR.mkdir(parents=True, exist_ok=True)
+
+MODE_TRAINING_CONFIGS = {  # 各运行模式的 AutoGluon 训练资源与预设。
+    "gpu": {
+        "presets": "extreme_quality",
+        "num_cpus": 16,
+        "num_gpus": 1,
+        "memory_limit": 128,
+    },
+    "cpu": {
+        "presets": "best_quality_v150",
+        "num_cpus": 100,
+        "num_gpus": 0,
+        "memory_limit": 300,
+    },
+}
+if MODE not in MODE_TRAINING_CONFIGS:
+    raise ValueError("MODE must be either 'cpu' or 'gpu'.")
+MODE_TRAINING_CONFIG = MODE_TRAINING_CONFIGS[MODE]  # 当前运行模式解析后的训练配置。
+
 EVAL_METRIC = "average_precision"
-PRESETS = "extreme_quality"
 TIME_LIMIT = None
-NUM_CPUS = 16
-NUM_GPUS = 1
-MEM_LIMIT = 128
 
 # 二分类任务阈值筛选
 THRESHOLD_OPTIMIZED_METRIC = "f1"  # 用来做阈值调优的指标
@@ -267,9 +279,10 @@ def pipeline() -> None:
                                 f"  Validation size:  {VALIDATION_SIZE}",
                                 f"  Train folds:      {TRAIN_FOLD_COUNT}",
                                 "Training config:",
-                                f"  AutoGluon:        eval_metric: {EVAL_METRIC} / presets: {PRESETS}",
+                                f"  AutoGluon:        eval_metric: {EVAL_METRIC} / presets: "
+                                f"{MODE_TRAINING_CONFIG['presets']}",
                                 f"  Time limit:       {TIME_LIMIT}s",
-                                f"  CPUs:             {NUM_CPUS}",
+                                f"  CPUs:             {MODE_TRAINING_CONFIG['num_cpus']}",
                                 f"  Threshold_metric: {THRESHOLD_OPTIMIZED_METRIC}",
                             )
                         )
@@ -299,10 +312,7 @@ def pipeline() -> None:
                     }
                     fit_kwargs = {
                         "train_data": train_data_for_fit,
-                        "presets": PRESETS,
-                        "num_cpus": NUM_CPUS,
-                        "num_gpus": NUM_GPUS,
-                        "memory_limit": MEM_LIMIT,
+                        **MODE_TRAINING_CONFIG,
                         "time_limit": TIME_LIMIT,
                     }
                     predictor = run_autogluon(

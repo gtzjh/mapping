@@ -173,7 +173,10 @@ def test_pipeline_runs_binary_model_and_persists_calibrated_threshold(
     assert run_call["prue"] is True
     assert run_call["predictor_kwargs"]["positive_class"] == "Target genus"
     assert run_call["predictor_kwargs"]["groups"] == "_spatial_fold"
-    assert run_call["fit_kwargs"]["num_gpus"] == 1
+    assert all(
+        run_call["fit_kwargs"][key] == value
+        for key, value in module.MODE_TRAINING_CONFIG.items()
+    )
 
     assert calibration_calls == [
         {
