@@ -17,7 +17,9 @@ from models import run_autogluon
 from multiclass_evaluator import MulticlassEvaluator
 
 
-ROOT_DIR = Path("results/cpu/")                        # 多分类实验的输出根目录。
+MODE = "gpu"  # 运行模式
+
+ROOT_DIR = Path(f"results/multiclass/{MODE}")          # 多分类实验的输出根目录。
 ROOT_DIR.mkdir(parents=True, exist_ok=True)
 
 RANDOM_STATE = 42                                      # 数据切分和模型训练统一使用的随机种子。
@@ -38,12 +40,12 @@ Y_NAME = "label"                                       # AutoGluon 使用的标�
 SPATIAL_GRID_SIZE = 10_000                             # 投影空间网格的边长，单位为米。
 SPATIAL_CRS = 3035                                     # 空间切分使用的 EPSG 代码。
 SPATIAL_BUFFER_DISTANCE = 100                          # 验证集和测试集网格周围的排除缓冲距离，单位为米。
-TRAIN_FOLD_COUNT = 5                                   # Bagging 使用的空间分组数量。
+TRAIN_FOLD_COUNT = 10                                  # Bagging 使用的空间分组数量。
 TRAIN_GROUP_COL = "_spatial_fold"                      # 仅用于训练的空间分组列。
 
 EVAL_METRIC = "f1_macro"                               # AutoGluon 模型选择指标。
-PRESETS = "best_quality_v150"                          # AutoGluon 训练预设。
-TIME_LIMIT = 3600 * 72                                 # 每个模型的最长训练时间，单位为秒。
+PRESETS = "extreme_quality"                            # AutoGluon 训练预设。
+TIME_LIMIT = None                                      # 每个模型的最长训练时间，单位为秒。
 NUM_CPUS = 16                                          # 每次模型拟合可用的 CPU 数量。
 NUM_GPUS = 1                                           # 每次模型拟合可用的 GPU 数量。
 MEM_LIMIT = 128                                        # AutoGluon 可用的内存上限，单位为 GB。
@@ -162,7 +164,7 @@ def pipeline() -> None:
             predictor = run_autogluon(
                 predictor_kwargs,
                 fit_kwargs,
-                mode="gpu",
+                mode=MODE,
                 random_state=RANDOM_STATE,
                 prue=True,
             )

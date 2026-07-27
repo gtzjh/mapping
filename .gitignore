@@ -5,6 +5,8 @@
 .DS_Store
 .vscode
 
+AutogluonModels/
+
 # 同步目录
 sync/
 LargeImages/

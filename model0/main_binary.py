@@ -25,8 +25,10 @@ from models import run_autogluon
 from taxon_config import load_target_taxon
 
 
+MODE = "gpu"   # 运行模式
+
 # 本轮训练的结果目录
-ROOT_DIR = Path("results/gpu/")
+ROOT_DIR = Path(f"results/binary/{MODE}")
 ROOT_DIR.mkdir(parents=True, exist_ok=True)
 
 # Public variables
@@ -306,7 +308,7 @@ def pipeline() -> None:
                     predictor = run_autogluon(
                         predictor_kwargs,
                         fit_kwargs,
-                        mode="gpu",
+                        mode=MODE,
                         random_state=seed,
                         prue=True,
                     )
