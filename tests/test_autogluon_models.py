@@ -288,47 +288,22 @@ def test_gpu_mode_fits_realtabpfn_then_refits_best(
     ]
 
 
-@pytest.mark.parametrize(
-    ("train_data", "problem_type"),
-    [
-        (pd.DataFrame({"feature": [1] * 100_001, "label": [0] * 100_001}), "binary"),
-        (pd.DataFrame({"feature": [1] * 11, "label": list(range(11))}), "multiclass"),
-        (
-            pd.DataFrame(
-                {
-                    **{f"feature_{index}": [index] for index in range(2_001)},
-                    "label": [0],
-                }
-            ),
-            "binary",
-        ),
-        (pd.DataFrame({"feature": [1], "label": [1]}), "regression"),
-    ],
-)
-def test_gpu_mode_skips_ineligible_realtabpfn_and_still_refits(
-    train_data: pd.DataFrame,
-    problem_type: str,
+def test_gpu_mode_delegates_realtabpfn_eligibility_to_autogluon(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     models = cast(Any, _load_models_module(monkeypatch))
-    original_fit = FakeTabularPredictor.fit
-
-    def fit_with_problem_type(
-        self: FakeTabularPredictor, **kwargs: object
-    ) -> FakeTabularPredictor:
-        self.problem_type = problem_type
-        return original_fit(self, **kwargs)
-
-    monkeypatch.setattr(FakeTabularPredictor, "fit", fit_with_problem_type)
 
     models.run_autogluon(
         {"label": "label"},
-        {"train_data": train_data, "num_gpus": 1},
+        {
+            "train_data": pd.DataFrame({"feature": [1] * 11, "label": list(range(11))}),
+            "num_gpus": 1,
+        },
         mode="gpu",
         random_state=42,
     )
 
-    assert FakeTabularPredictor.fit_extra_kwargs == []
+    assert len(FakeTabularPredictor.fit_extra_kwargs) == 1
     assert len(FakeTabularPredictor.refit_full_kwargs) == 1
 
 

@@ -27,10 +27,6 @@ DEFAULT_FIT_KWARGS: dict[str, Any] = {
     "set_best_to_refit_full": True,
 }
 
-REALTABPFN_MAX_CLASSES = 10
-REALTABPFN_MAX_ROWS = 100_000
-REALTABPFN_MAX_FEATURES = 2_000
-
 FEATURE_PRUNE_KWARGS: dict[str, Any] = {
     "proxy_model_class": CatBoostModel,
     "n_fi_subsample": 10_000,
@@ -67,60 +63,6 @@ def _configure_mode_fit_kwargs(fit_kwargs: dict[str, Any], mode: str) -> dict[st
         "GBM_PREP",
     ]
     return fit_kwargs
-
-
-def _is_realtabpfn_eligible(
-    predictor: TabularPredictor,
-    predictor_kwargs: dict[str, Any],
-    fit_kwargs: dict[str, Any],
-) -> bool:
-    """Return whether the fitted data satisfies RealTabPFN-v2.5 limits."""
-
-    if predictor.problem_type not in {"binary", "multiclass"}:
-        logger.info(
-            "Skipping RealTabPFN-v2.5 because problem type %r is not classification.",
-            predictor.problem_type,
-        )
-        return False
-
-    train_data = fit_kwargs.get("train_data")
-    label = predictor_kwargs.get("label")
-    if not hasattr(train_data, "columns") or label not in train_data.columns:
-        logger.warning(
-            "Skipping RealTabPFN-v2.5 because training data or label metadata is unavailable."
-        )
-        return False
-
-    row_count = len(train_data)
-    class_count = train_data[label].nunique(dropna=True)
-    excluded_columns = {
-        label,
-        predictor_kwargs.get("groups"),
-        predictor_kwargs.get("sample_weight"),
-    }
-    feature_count = sum(column not in excluded_columns for column in train_data.columns)
-    if class_count > REALTABPFN_MAX_CLASSES:
-        logger.info(
-            "Skipping RealTabPFN-v2.5: %d classes exceeds limit of %d.",
-            class_count,
-            REALTABPFN_MAX_CLASSES,
-        )
-        return False
-    if row_count > REALTABPFN_MAX_ROWS:
-        logger.info(
-            "Skipping RealTabPFN-v2.5: %d rows exceeds limit of %d.",
-            row_count,
-            REALTABPFN_MAX_ROWS,
-        )
-        return False
-    if feature_count > REALTABPFN_MAX_FEATURES:
-        logger.info(
-            "Skipping RealTabPFN-v2.5: %d features exceeds limit of %d.",
-            feature_count,
-            REALTABPFN_MAX_FEATURES,
-        )
-        return False
-    return True
 
 
 def _fit_realtabpfn_extra(
@@ -207,10 +149,7 @@ def run_autogluon(
         predictor = TabularPredictor(**resolved_predictor_kwargs)
         predictor = predictor.fit(**resolved_fit_kwargs)
         if mode == "gpu":
-            if _is_realtabpfn_eligible(
-                predictor, predictor_kwargs, resolved_fit_kwargs
-            ):
-                _fit_realtabpfn_extra(predictor, resolved_fit_kwargs)
+            _fit_realtabpfn_extra(predictor, resolved_fit_kwargs)
             predictor.refit_full(
                 model="best",
                 set_best_to_refit_full=True,
