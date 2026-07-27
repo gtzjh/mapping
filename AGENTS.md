@@ -32,11 +32,11 @@ These rules apply to directly runnable preprocessing entry scripts. They do not 
 ## Model0 Evaluator Development Workflow
 
 These rules apply only when a change touches `model0/evaluator.py`, its public use in
-`model0/main.py`, or evaluator-specific tests and documentation.
+`model0/main_binary.py`, or evaluator-specific tests and documentation.
 
 For evaluator changes:
 
-1. Keep evaluator logic separate from AutoGluon training and predictor cleanup; training stays in `model0/models.py`, and orchestration stays in `model0/main.py`.
+1. Keep evaluator logic separate from AutoGluon training and predictor cleanup; training stays in `model0/models.py`, and orchestration stays in `model0/main_binary.py`.
 2. Run focused `pytest` and `ruff` checks for changed Python files.
 
 ## Environment Enforcement
@@ -51,7 +51,7 @@ For evaluator changes:
 - 云服务器是100C300G的配置，不用担心内存压力问题
 - 云服务器的环境与本地一致，并且安装好了autogluon，因此不用担心环境问题
 - 云服务器上的duckdb已经下载好了spatial模块，因此不用担心这个问题
-- 在云服务器上是从项目根目录运行 `python model0/main.py` 或 `python model0/main_multiclass.py`，因此不用担心包的导入问题
+- 在云服务器上是从项目根目录运行 `python model0/main_binary.py` 或 `python model0/main_multiclass.py`，因此不用担心包的导入问题
 - 无论成功还是失败都调用 `.run.sh 80` 是为了防止云服务器长期空转而被服务商关闭，因此不用关心这个问题
 - `sync` 将会由用户手动同步，所以不用担心这个问题
 - 不要在本地运行空间切分测试
