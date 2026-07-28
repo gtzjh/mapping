@@ -131,12 +131,13 @@ def test_constants_and_year_paths_follow_spec(
 
     paths = step11.year_paths(2024)
 
-    assert step11.YEARS == (2021, 2022, 2023)
+    assert step11.YEARS == (2022, 2023)
     assert step11.AEF_DIR == Path("LargeImages/AEF/v1/annual")
     assert step11.LULC_DIR == Path("LargeImages/LULC")
     assert step11.TMP_DIR_TEMPLATE == "_tmp_v2_{year}"
-    assert step11.MAX_CPU_CORES == 12
-    assert step11.MAX_CONCURRENT_TILES == 3
+    assert step11.MAX_CONCURRENT_TILES == 8
+    assert step11.GDAL_NUM_THREADS == 8
+    assert not hasattr(step11, "MAX_CPU_CORES")
     assert step11.OUTPUT_BLOCK_SIZE == 1024
     assert step11.AEF_NODATA == -128
     assert step11.LULC_SOURCE_NODATA == 0
@@ -1319,7 +1320,7 @@ def test_process_year_cleans_tmp_and_summarizes_results(
         tmp_vrt_dir: Path,
         lulc_bounds_index: dict[Path, tuple[float, float, float, float]] | None = None,
         *,
-        gdal_compression_threads: int = 1,
+        gdal_threads: int = 1,
     ) -> step11.TileProcessResult:
         calls.append((aef_vrt_path, year, lulc_paths, tmp_vrt_dir, lulc_bounds_index))
         return step11.TileProcessResult(
@@ -1388,7 +1389,7 @@ def test_process_year_builds_lulc_bounds_index_once_for_all_tiles(
         tmp_vrt_dir: Path,
         lulc_bounds_index: dict[Path, tuple[float, float, float, float]] | None = None,
         *,
-        gdal_compression_threads: int = 1,
+        gdal_threads: int = 1,
     ) -> step11.TileProcessResult:
         received_indexes.append(lulc_bounds_index)
         return step11.TileProcessResult(
@@ -1441,95 +1442,43 @@ def test_process_year_warns_when_no_aef_tiles(
     assert "No AEF VRT files found" in caplog.text
 
 
-def test_resolve_concurrency_plan_defaults_to_three_workers_and_nine_gdal_threads(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    monkeypatch.setattr(step11, "detect_available_cpu_cores", lambda: 12)
-
+def test_resolve_concurrency_plan_uses_immutable_default_configuration() -> None:
     plan = step11.resolve_concurrency_plan()
 
     assert plan == step11.ConcurrencyPlan(
-        requested_cpu_cores=12,
-        requested_tile_workers=3,
-        available_cpu_cores=12,
-        cpu_budget=12,
-        tile_workers=3,
-        gdal_compression_threads=9,
+        tile_workers=8,
+        gdal_threads=8,
     )
     with pytest.raises(FrozenInstanceError):
-        plan.tile_workers = 4  # type: ignore[misc]
+        plan.tile_workers = 9  # type: ignore[misc]
 
 
-def test_detect_available_cpu_cores_prefers_process_affinity(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    monkeypatch.setattr(step11.os, "sched_getaffinity", lambda pid: {2, 4, 6, 8})
-    monkeypatch.setattr(step11.os, "cpu_count", lambda: 99)
-
-    assert step11.detect_available_cpu_cores() == 4
-
-
-def test_detect_available_cpu_cores_handles_empty_affinity_and_fallback(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    monkeypatch.setattr(step11.os, "sched_getaffinity", lambda pid: set())
-    assert step11.detect_available_cpu_cores() == 1
-
-    def raise_not_implemented(pid: int) -> set[int]:
-        raise NotImplementedError
-
-    monkeypatch.setattr(step11.os, "sched_getaffinity", raise_not_implemented)
-    monkeypatch.setattr(step11.os, "cpu_count", lambda: 6)
-    assert step11.detect_available_cpu_cores() == 6
-
-
-def test_resolve_concurrency_plan_clamps_cpu_and_workers_and_warns(
-    monkeypatch: pytest.MonkeyPatch,
+def test_resolve_concurrency_plan_does_not_clamp_or_warn_for_large_values(
     caplog: pytest.LogCaptureFixture,
 ) -> None:
-    monkeypatch.setattr(step11, "detect_available_cpu_cores", lambda: 2)
-
     with (
         capture_step11_logs(caplog),
         caplog.at_level(logging.WARNING, logger=step11.logger.name),
     ):
-        plan = step11.resolve_concurrency_plan(12, 3)
+        plan = step11.resolve_concurrency_plan(10_000, 20_000)
 
-    assert plan.cpu_budget == 2
-    assert plan.tile_workers == 2
-    assert plan.gdal_compression_threads == 1
-    assert "Clamping MAX_CPU_CORES from 12" in caplog.text
-    assert "Clamping MAX_CONCURRENT_TILES from 3" in caplog.text
-
-
-def test_resolve_concurrency_plan_single_core_uses_one_worker_and_one_gdal_thread(
-    monkeypatch: pytest.MonkeyPatch,
-    caplog: pytest.LogCaptureFixture,
-) -> None:
-    monkeypatch.setattr(step11, "detect_available_cpu_cores", lambda: 1)
-
-    with (
-        capture_step11_logs(caplog),
-        caplog.at_level(logging.WARNING, logger=step11.logger.name),
-    ):
-        plan = step11.resolve_concurrency_plan(12, 3)
-
-    assert plan.cpu_budget == 1
-    assert plan.tile_workers == 1
-    assert plan.gdal_compression_threads == 1
-    assert "Clamping MAX_CPU_CORES from 12" in caplog.text
-    assert "Clamping MAX_CONCURRENT_TILES from 3" in caplog.text
+    assert plan == step11.ConcurrencyPlan(
+        tile_workers=10_000,
+        gdal_threads=20_000,
+    )
+    assert caplog.text == ""
 
 
 @pytest.mark.parametrize("invalid_value", [True, False, 0, -1, 1.5, "2", None])
-@pytest.mark.parametrize("config_name", ["max_cpu_cores", "max_concurrent_tiles"])
+@pytest.mark.parametrize(
+    "config_name",
+    ["max_concurrent_tiles", "gdal_num_threads"],
+)
 def test_resolve_concurrency_plan_rejects_invalid_configuration(
-    monkeypatch: pytest.MonkeyPatch,
     config_name: str,
     invalid_value: object,
 ) -> None:
-    monkeypatch.setattr(step11, "detect_available_cpu_cores", lambda: 12)
-    kwargs = {"max_cpu_cores": 12, "max_concurrent_tiles": 3}
+    kwargs = {"max_concurrent_tiles": 8, "gdal_num_threads": 8}
     kwargs[config_name] = invalid_value
 
     with pytest.raises(ValueError, match="must be a positive integer"):
@@ -1559,10 +1508,11 @@ def test_process_year_runs_three_tiles_concurrently_and_preserves_summary(
         tmp_vrt_dir: Path,
         lulc_bounds_index: step11.LulcBoundsIndex | None = None,
         *,
-        gdal_compression_threads: int = 1,
+        gdal_threads: int = 1,
     ) -> step11.TileProcessResult:
         nonlocal active_workers, peak_workers
-        assert gdal_compression_threads == 9
+        assert gdal_threads == 9
+        assert rasterio.env.get_gdal_config("GDAL_NUM_THREADS") == 9
         with lock:
             active_workers += 1
             peak_workers = max(peak_workers, active_workers)
@@ -1578,11 +1528,13 @@ def test_process_year_runs_three_tiles_concurrently_and_preserves_summary(
         )
 
     monkeypatch.setattr(step11, "process_aef_tile", fake_process_aef_tile)
-    plan = step11.ConcurrencyPlan(12, 3, 12, 12, 3, 9)
+    plan = step11.ConcurrencyPlan(tile_workers=3, gdal_threads=9)
+    previous_gdal_threads = rasterio.env.get_gdal_config("GDAL_NUM_THREADS")
 
     result = step11.process_year(2024, plan)
 
     assert peak_workers == 3
+    assert rasterio.env.get_gdal_config("GDAL_NUM_THREADS") == previous_gdal_threads
     assert result == {"aef_tiles": 3, "lulc_rasters": 0, "written": 2, "skipped": 1}
 
 
@@ -1608,7 +1560,7 @@ def test_process_year_joins_workers_and_cleans_tmp_after_unexpected_exception(
         tmp_vrt_dir: Path,
         lulc_bounds_index: step11.LulcBoundsIndex | None = None,
         *,
-        gdal_compression_threads: int = 1,
+        gdal_threads: int = 1,
     ) -> step11.TileProcessResult:
         barrier.wait(timeout=5)
         if aef_vrt_path.stem == "raises":
@@ -1621,7 +1573,7 @@ def test_process_year_joins_workers_and_cleans_tmp_after_unexpected_exception(
         )
 
     monkeypatch.setattr(step11, "process_aef_tile", fake_process_aef_tile)
-    plan = step11.ConcurrencyPlan(2, 2, 2, 2, 2, 1)
+    plan = step11.ConcurrencyPlan(tile_workers=2, gdal_threads=1)
 
     with pytest.raises(KeyError, match="unexpected worker failure"):
         step11.process_year(2024, plan)
@@ -1639,7 +1591,7 @@ def test_process_year_logs_resolved_concurrency_plan(
     monkeypatch.setattr(step11, "find_year_aef_vrts", lambda year: [])
     monkeypatch.setattr(step11, "find_year_lulc_rasters", lambda year: [])
     monkeypatch.setattr(step11, "build_lulc_bounds_index", lambda paths: {})
-    plan = step11.ConcurrencyPlan(12, 3, 10, 10, 3, 7)
+    plan = step11.ConcurrencyPlan(tile_workers=3, gdal_threads=7)
 
     with (
         capture_step11_logs(caplog),
@@ -1647,11 +1599,8 @@ def test_process_year_logs_resolved_concurrency_plan(
     ):
         step11.process_year(2024, plan)
 
-    assert "requested_cpu_cores=12" in caplog.text
-    assert "available_cpu_cores=10" in caplog.text
-    assert "cpu_budget=10" in caplog.text
     assert "tile_workers=3" in caplog.text
-    assert "gdal_compression_threads=7" in caplog.text
+    assert "gdal_threads=7" in caplog.text
 
 
 def test_v2_paths_are_isolated_except_for_formal_output() -> None:
@@ -1667,7 +1616,7 @@ def test_v2_paths_are_isolated_except_for_formal_output() -> None:
 def test_main_resolves_one_plan_and_reuses_it_for_all_years(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    plan = step11.ConcurrencyPlan(12, 3, 12, 12, 3, 9)
+    plan = step11.ConcurrencyPlan(tile_workers=8, gdal_threads=8)
     received: list[tuple[int, step11.ConcurrencyPlan]] = []
     resolve_calls = 0
 

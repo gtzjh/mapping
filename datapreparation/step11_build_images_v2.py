@@ -3,7 +3,7 @@
   将年度 LULC 分类栅格对齐到 AEF 年度 VRT 栅格，并输出包含 64 个 AEF 波段与 1 个 LULC 波段的 GeoTIFF。
 核心流程：
   1. 按 YEARS 逐年处理；每年按路径排序查找 AEF VRT 与 LULC GeoTIFF。
-  2. 按固定 CPU 预算创建 tile 线程池，并在所有年份复用同一并行计划。
+  2. 独立配置 AEF tile 并发数与 GDAL 全局共享线程数，并在所有年份复用同一并行计划。
   3. 每个 AEF VRT 改写为指向同目录本地 TIFF 的临时 VRT，并以该 VRT 的 CRS、transform、宽高作为输出网格。
   4. 先缓存年度 LULC WGS84 bbox，再用 AEF WGS84 bbox 筛选候选 LULC。
   5. 通过 nearest-neighbor 将 LULC 对齐到 AEF 网格。
@@ -20,7 +20,7 @@
   LargeImages/masked/_tmp_v2_<year>/vrt 为 v2 临时改写 VRT 目录。
 可配置参数：
   YEARS、AEF_DIR、LULC_DIR、OUTPUT_DIR、LOG_FILE、TMP_DIR_TEMPLATE；
-  MAX_CPU_CORES（默认 12）、MAX_CONCURRENT_TILES（默认 3）；
+  MAX_CONCURRENT_TILES（默认 8）、GDAL_NUM_THREADS（默认 8）；
   OUTPUT_BLOCK_SIZE（默认 1024）、AEF_NODATA、LULC_SOURCE_NODATA、OUTPUT_NODATA、OUTPUT_DTYPE；
   LULC_RETAINED_CLASSES、OUTPUT_COMPRESSION（默认 zstd）、OUTPUT_PREDICTOR、OUTPUT_ZLEVEL、OUTPUT_ZSTD_LEVEL（默认 3）。
 重要说明：
@@ -73,10 +73,10 @@ OUTPUT_DIR = Path("LargeImages/masked")
 LOG_FILE = OUTPUT_DIR / "step11_build_images_v2.log"
 # 年度临时目录命名模板。
 TMP_DIR_TEMPLATE = "_tmp_v2_{year}"
-# 应用级最大 CPU 核心预算；默认 12。
-MAX_CPU_CORES = 16
-# 同时处理的最大 AEF tile 数；默认 3。
+# 同时处理的最大 AEF tile 数；默认 8。
 MAX_CONCURRENT_TILES = 8
+# GDAL 全局共享线程池的线程数；默认 8。
+GDAL_NUM_THREADS = 8
 # 输出与处理窗口边长，单位为像元；默认匹配 AEF 源 GeoTIFF 1024 像元块。
 OUTPUT_BLOCK_SIZE = 1024
 # AEF 栅格 nodata 值。
@@ -123,20 +123,8 @@ class TileProcessResult:
 class ConcurrencyPlan:
     """Step11 v2 在整个运行期间复用的不可变并行计划。"""
 
-    requested_cpu_cores: int
-    requested_tile_workers: int
-    available_cpu_cores: int
-    cpu_budget: int
     tile_workers: int
-    gdal_compression_threads: int
-
-
-def detect_available_cpu_cores() -> int:
-    """返回当前进程实际可用的 CPU 核心数，优先尊重 Linux affinity。"""
-    try:
-        return max(1, len(os.sched_getaffinity(0)))
-    except (AttributeError, OSError, NotImplementedError):
-        return os.cpu_count() or 1
+    gdal_threads: int
 
 
 def _validate_positive_integer(value: object, name: str) -> int:
@@ -147,45 +135,24 @@ def _validate_positive_integer(value: object, name: str) -> int:
 
 
 def resolve_concurrency_plan(
-    max_cpu_cores: object = _UNSET,
     max_concurrent_tiles: object = _UNSET,
+    gdal_num_threads: object = _UNSET,
 ) -> ConcurrencyPlan:
-    """根据用户配置与进程可用 CPU 解析固定并行计划。"""
-    requested_cpu_cores = _validate_positive_integer(
-        MAX_CPU_CORES if max_cpu_cores is _UNSET else max_cpu_cores,
-        "MAX_CPU_CORES",
-    )
-    requested_tile_workers = _validate_positive_integer(
+    """验证独立的 tile 并发数与 GDAL 全局共享线程数。"""
+    tile_workers = _validate_positive_integer(
         MAX_CONCURRENT_TILES
         if max_concurrent_tiles is _UNSET
         else max_concurrent_tiles,
         "MAX_CONCURRENT_TILES",
     )
-    available_cpu_cores = detect_available_cpu_cores()
-    cpu_budget = min(requested_cpu_cores, available_cpu_cores)
-    tile_workers = min(requested_tile_workers, cpu_budget)
-    gdal_compression_threads = max(1, cpu_budget - tile_workers)
-
-    if cpu_budget < requested_cpu_cores:
-        logger.warning(
-            "Clamping MAX_CPU_CORES from %s to available CPU cores=%s",
-            requested_cpu_cores,
-            available_cpu_cores,
-        )
-    if tile_workers < requested_tile_workers:
-        logger.warning(
-            "Clamping MAX_CONCURRENT_TILES from %s to tile_workers=%s",
-            requested_tile_workers,
-            tile_workers,
-        )
+    gdal_threads = _validate_positive_integer(
+        GDAL_NUM_THREADS if gdal_num_threads is _UNSET else gdal_num_threads,
+        "GDAL_NUM_THREADS",
+    )
 
     return ConcurrencyPlan(
-        requested_cpu_cores=requested_cpu_cores,
-        requested_tile_workers=requested_tile_workers,
-        available_cpu_cores=available_cpu_cores,
-        cpu_budget=cpu_budget,
         tile_workers=tile_workers,
-        gdal_compression_threads=gdal_compression_threads,
+        gdal_threads=gdal_threads,
     )
 
 
@@ -400,7 +367,7 @@ def destination_windows(
 
 def build_output_profile(
     aef_dataset: rasterio.io.DatasetReader,
-    gdal_compression_threads: int,
+    gdal_threads: int,
 ) -> dict[str, object]:
     """基于 AEF VRT 元数据构造 65 波段输出 GeoTIFF profile。"""
     profile = aef_dataset.profile.copy()
@@ -425,8 +392,8 @@ def build_output_profile(
     if OUTPUT_COMPRESSION.lower() == "zstd" and OUTPUT_ZSTD_LEVEL is not None:
         profile["zstd_level"] = OUTPUT_ZSTD_LEVEL
     profile["num_threads"] = _validate_positive_integer(
-        gdal_compression_threads,
-        "gdal_compression_threads",
+        gdal_threads,
+        "gdal_threads",
     )
     return profile
 
@@ -601,7 +568,7 @@ def process_aef_tile(
     tmp_vrt_dir: Path,
     lulc_bounds_index: LulcBoundsIndex | None = None,
     *,
-    gdal_compression_threads: int = 1,
+    gdal_threads: int = 1,
 ) -> TileProcessResult:
     """处理单个 AEF VRT，并在有有效 LULC 时输出 65 波段 GeoTIFF。"""
     output_path = output_path_for_aef_vrt(aef_vrt_path, year)
@@ -631,7 +598,7 @@ def process_aef_tile(
                     aef_vrt_path, output_path, False, "no LULC candidates"
                 )
 
-            profile = build_output_profile(aef_dataset, gdal_compression_threads)
+            profile = build_output_profile(aef_dataset, gdal_threads)
             has_valid_lulc = False
             with (
                 open_lulc_vrts(candidates, aef_dataset) as lulc_vrts,
@@ -689,16 +656,12 @@ def process_year(
         lulc_rasters = find_year_lulc_rasters(year)
         logger.info(
             "Starting Step11 v2 extract year=%s aef_tiles=%s lulc_rasters=%s "
-            "requested_cpu_cores=%s available_cpu_cores=%s cpu_budget=%s "
-            "tile_workers=%s gdal_compression_threads=%s",
+            "tile_workers=%s gdal_threads=%s",
             year,
             len(aef_vrts),
             len(lulc_rasters),
-            plan.requested_cpu_cores,
-            plan.available_cpu_cores,
-            plan.cpu_budget,
             plan.tile_workers,
-            plan.gdal_compression_threads,
+            plan.gdal_threads,
         )
 
         if not aef_vrts:
@@ -717,10 +680,11 @@ def process_year(
             lulc_paths=lulc_rasters,
             tmp_vrt_dir=paths["tmp_vrt_dir"],
             lulc_bounds_index=lulc_bounds_index,
-            gdal_compression_threads=plan.gdal_compression_threads,
+            gdal_threads=plan.gdal_threads,
         )
-        with ThreadPoolExecutor(max_workers=plan.tile_workers) as executor:
-            results = list(executor.map(process_tile, aef_vrts))
+        with rasterio.Env(GDAL_NUM_THREADS=plan.gdal_threads):
+            with ThreadPoolExecutor(max_workers=plan.tile_workers) as executor:
+                results = list(executor.map(process_tile, aef_vrts))
         written = sum(result.written for result in results)
         skipped = len(results) - written
     finally:
