@@ -76,7 +76,7 @@ TMP_DIR_TEMPLATE = "_tmp_v2_{year}"
 # 应用级最大 CPU 核心预算；默认 12。
 MAX_CPU_CORES = 16
 # 同时处理的最大 AEF tile 数；默认 3。
-MAX_CONCURRENT_TILES = 4
+MAX_CONCURRENT_TILES = 8
 # 输出与处理窗口边长，单位为像元；默认匹配 AEF 源 GeoTIFF 1024 像元块。
 OUTPUT_BLOCK_SIZE = 1024
 # AEF 栅格 nodata 值。
@@ -478,12 +478,13 @@ def read_lulc_mosaic(
     shape = (int(window.height), int(window.width))
     mosaic = np.full(shape, OUTPUT_NODATA, dtype=np.int16)
     for vrt in lulc_vrts:
+        # 列表索引保留波段维度，避免 Rasterio 单波段读取在 NumPy 2.5 下修改 ndarray.shape。
         candidate = vrt.read(
-            1,
+            [1],
             window=window,
             out_dtype="int16",
             fill_value=OUTPUT_NODATA,
-        )
+        )[0]
         valid = candidate != OUTPUT_NODATA
         mosaic = np.where(valid, candidate, mosaic)
     return mosaic
