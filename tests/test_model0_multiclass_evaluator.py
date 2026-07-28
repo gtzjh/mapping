@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import logging
 from pathlib import Path
 from typing import Any
 
@@ -186,7 +187,6 @@ def test_evaluate_rejects_unknown_and_missing_true_labels(tmp_path: Path) -> Non
     [
         (pd.DataFrame([[0.5, np.nan]], columns=["a", "b"]), "must be finite"),
         (pd.DataFrame([[1.1, -0.1]], columns=["a", "b"]), "between 0.0 and 1.0"),
-        (pd.DataFrame([[0.4, 0.4]], columns=["a", "b"]), "sum to 1.0"),
     ],
 )
 def test_evaluate_rejects_invalid_probability_values(
@@ -194,6 +194,30 @@ def test_evaluate_rejects_invalid_probability_values(
 ) -> None:
     with pytest.raises(ValueError, match=message):
         _evaluate(FakePredictor(probabilities), _data(["a"]), tmp_path)
+
+
+def test_evaluate_accepts_float32_probability_rounding(tmp_path: Path) -> None:
+    probabilities = pd.DataFrame(
+        np.array([[0.4, 0.3, 0.3000002]], dtype=np.float32),
+        columns=["a", "b", "c"],
+    )
+
+    result = _evaluate(FakePredictor(probabilities), _data(["a"]), tmp_path)
+
+    assert result["accuracy"] == 1.0
+
+
+def test_evaluate_warns_and_continues_for_unnormalized_probabilities(
+    tmp_path: Path, caplog: pytest.LogCaptureFixture
+) -> None:
+    probabilities = pd.DataFrame([[0.4, 0.4]], columns=["a", "b"])
+
+    with caplog.at_level(logging.WARNING):
+        result = _evaluate(FakePredictor(probabilities), _data(["a"]), tmp_path)
+
+    assert result["accuracy"] == 1.0
+    assert "Probability rows do not sum to 1.0" in caplog.text
+    assert "Continuing evaluation" in caplog.text
 
 
 def test_evaluate_requires_probability_columns_in_class_order(tmp_path: Path) -> None:

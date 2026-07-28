@@ -41,7 +41,7 @@ For evaluator changes:
 
 ## Environment Enforcement
 
-- Run Python scripts, linters, type checkers, and tests with `conda run -n mapping2 <command>` (or an equivalent explicit activation).
+- Run Python scripts, linters, type checkers, and tests with `conda run -n mapping <command>` (or an equivalent explicit activation).
 - Run R scripts and tests from the repository root with `Rscript <file>`; no Conda activation is required.
 
 

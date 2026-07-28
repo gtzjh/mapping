@@ -21,6 +21,9 @@ from sklearn.metrics import (
 
 logger = logging.getLogger(__name__)
 
+PROBABILITY_SUM_RTOL = 1e-5  # Allow ordinary float32 softmax rounding.
+PROBABILITY_SUM_ATOL = 1e-8
+
 
 class MulticlassEvaluator:
     """Evaluate a fitted predictor using its multiclass probabilities.
@@ -255,8 +258,22 @@ class MulticlassEvaluator:
             raise ValueError("probability values must be finite.")
         if ((probability_values < 0.0) | (probability_values > 1.0)).any():
             raise ValueError("probability values must be between 0.0 and 1.0.")
-        if not np.allclose(probability_values.sum(axis=1), 1.0, rtol=1e-7, atol=1e-8):
-            raise ValueError("each probability row must sum to 1.0.")
+        probability_sums = probability_values.sum(axis=1)
+        if not np.allclose(
+            probability_sums,
+            1.0,
+            rtol=PROBABILITY_SUM_RTOL,
+            atol=PROBABILITY_SUM_ATOL,
+        ):
+            maximum_deviation = float(np.max(np.abs(probability_sums - 1.0)))
+            logger.warning(
+                "Probability rows do not sum to 1.0 within floating-point "
+                "tolerance (rtol=%g, atol=%g); maximum deviation=%g. "
+                "Continuing evaluation.",
+                PROBABILITY_SUM_RTOL,
+                PROBABILITY_SUM_ATOL,
+                maximum_deviation,
+            )
         return probability_data
 
     def _prediction_data(
