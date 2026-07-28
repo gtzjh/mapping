@@ -158,6 +158,7 @@ def test_run_autogluon_enables_catboost_feature_pruning(
     assert FakeTabularPredictor.fit_kwargs[0]["feature_prune_kwargs"] == {
         "proxy_model_class": FakeCatBoostModel,
         "feature_prune_time_limit": 7_200,
+        "n_train_subsample": None,
         "n_fi_subsample": 10_000,
         "prune_ratio": 0.05,
         "stopping_round": 5,

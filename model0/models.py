@@ -29,12 +29,13 @@ DEFAULT_FIT_KWARGS: dict[str, Any] = {
 
 FEATURE_PRUNE_KWARGS: dict[str, Any] = {
     "proxy_model_class": CatBoostModel,
+    "n_train_subsample": None,
     "n_fi_subsample": 10_000,
     "prune_ratio": 0.05,
-    "stopping_round": 5,
-    "max_fits": 8,
+    "stopping_round": 3,
+    "max_fits": 5,
     "force_prune": False,
-    "raise_exception": True,
+    "raise_exception": False,
 }
 FEATURE_PRUNE_TIME_LIMIT = 3_600 * 2
 
