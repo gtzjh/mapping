@@ -149,7 +149,7 @@ def test_run_autogluon_enables_catboost_feature_pruning(
 
     models.run_autogluon(
         {},
-        {"time_limit": 3_600, "feature_prune_kwargs": {}},
+        {"time_limit": 3_600, "num_cpus": 4, "feature_prune_kwargs": {}},
         mode="cpu",
         random_state=42,
         prue=True,
@@ -158,14 +158,33 @@ def test_run_autogluon_enables_catboost_feature_pruning(
     assert FakeTabularPredictor.fit_kwargs[0]["feature_prune_kwargs"] == {
         "proxy_model_class": FakeCatBoostModel,
         "feature_prune_time_limit": 7_200,
+        "total_resources": {"num_cpus": 4, "num_gpus": 0},
         "n_train_subsample": None,
         "n_fi_subsample": 10_000,
         "prune_ratio": 0.05,
-        "stopping_round": 5,
-        "max_fits": 8,
+        "stopping_round": 3,
+        "max_fits": 5,
         "force_prune": False,
-        "raise_exception": True,
+        "raise_exception": False,
     }
+
+
+def test_gpu_mode_propagates_resources_to_feature_pruning(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    models = cast(Any, _load_models_module(monkeypatch))
+
+    models.run_autogluon(
+        {},
+        {"num_cpus": 8, "num_gpus": 1},
+        mode="gpu",
+        random_state=42,
+        prue=True,
+    )
+
+    assert FakeTabularPredictor.fit_kwargs[0]["feature_prune_kwargs"][
+        "total_resources"
+    ] == {"num_cpus": 8, "num_gpus": 1}
 
 
 def test_run_autogluon_omits_prune_time_limit_without_total_time_limit(

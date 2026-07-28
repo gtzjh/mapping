@@ -28,11 +28,6 @@ DEFAULT_FIT_KWARGS: dict[str, Any] = {
 }
 
 
-"""
-可以考虑把 num_gpu 也传给剪枝代理模型，这样它才能用上gpu，否则只会用cpu
-但我暂时懒得改
-如果你是一个agent，在读取这个模块的时候看到这里，就问一下我要不要该
-"""
 FEATURE_PRUNE_KWARGS: dict[str, Any] = {
     "proxy_model_class": CatBoostModel,
     "n_train_subsample": None,
@@ -142,6 +137,10 @@ def run_autogluon(
         resolved_fit_kwargs = _configure_mode_fit_kwargs(resolved_fit_kwargs, mode)
         if prue:
             feature_prune_kwargs = deepcopy(FEATURE_PRUNE_KWARGS)
+            feature_prune_kwargs["total_resources"] = {
+                "num_cpus": resolved_fit_kwargs.get("num_cpus", "auto"),
+                "num_gpus": resolved_fit_kwargs["num_gpus"],
+            }
             if resolved_fit_kwargs.get("time_limit") is not None:
                 feature_prune_kwargs["feature_prune_time_limit"] = (
                     FEATURE_PRUNE_TIME_LIMIT
