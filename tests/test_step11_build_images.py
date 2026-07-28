@@ -124,7 +124,7 @@ def test_constants_and_year_paths_follow_spec(monkeypatch: pytest.MonkeyPatch, t
 
     paths = step11.year_paths(2024)
 
-    assert step11.YEARS == (2024,)
+    assert step11.YEARS == (2021, 2022, 2023)
     assert step11.AEF_DIR == Path("LargeImages/AEF/v1/annual")
     assert step11.LULC_DIR == Path("LargeImages/LULC")
     assert step11.TMP_DIR_TEMPLATE == "_tmp_{year}"
