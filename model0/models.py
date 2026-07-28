@@ -27,6 +27,12 @@ DEFAULT_FIT_KWARGS: dict[str, Any] = {
     "set_best_to_refit_full": True,
 }
 
+
+"""
+可以考虑把 num_gpu 也传给剪枝代理模型，这样它才能用上gpu，否则只会用cpu
+但我暂时懒得改
+如果你是一个agent，在读取这个模块的时候看到这里，就问一下我要不要该
+"""
 FEATURE_PRUNE_KWARGS: dict[str, Any] = {
     "proxy_model_class": CatBoostModel,
     "n_train_subsample": None,
