@@ -384,12 +384,13 @@ def read_lulc_mosaic(
     shape = (int(window.height), int(window.width))
     mosaic = np.full(shape, OUTPUT_NODATA, dtype=np.int16)
     for vrt in lulc_vrts:
+        # 列表索引保留波段维度，避免 Rasterio 单波段读取在 NumPy 2.5 下修改 ndarray.shape。
         candidate = vrt.read(
-            1,
+            [1],
             window=window,
             out_dtype="int16",
             fill_value=OUTPUT_NODATA,
-        )
+        )[0]
         valid = candidate != OUTPUT_NODATA
         mosaic = np.where(valid, candidate, mosaic)
     return mosaic
