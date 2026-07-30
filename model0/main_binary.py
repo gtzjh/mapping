@@ -174,7 +174,7 @@ def log_metrics_summary(
 def pipeline() -> None:
     target_taxa_by_lifeform = load_target_taxon(TARGET_LEVEL)
     target_groups = (
-        ("tree", target_taxa_by_lifeform.get("tree", ())),
+        # ("tree", target_taxa_by_lifeform.get("tree", ())),
         (
             ("shrub", "herb"),
             tuple(

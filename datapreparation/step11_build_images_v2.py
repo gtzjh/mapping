@@ -57,11 +57,9 @@ from rasterio.warp import transform_bounds
 PROJECT_ROOT = Path(__file__).resolve().parents[1]
 # 需要处理的年份；默认处理 2021、2022、2023 年。
 YEARS = (
-    # 2017, 2018, 2019, 2020,
-    # 2021,
-    2022,
-    2023,
-    # 2024
+    # 2017, 2018, 
+    2019, 2020,
+    # 2021, 2022, 2023, 2024
 )
 # AEF 年度 VRT 根目录，格式为 <year>/**/*.vrt。
 AEF_DIR = Path("LargeImages/AEF/v1/annual")
@@ -74,9 +72,9 @@ LOG_FILE = OUTPUT_DIR / "step11_build_images_v2.log"
 # 年度临时目录命名模板。
 TMP_DIR_TEMPLATE = "_tmp_v2_{year}"
 # 同时处理的最大 AEF tile 数；默认 8。
-MAX_CONCURRENT_TILES = 8
+MAX_CONCURRENT_TILES = 20
 # GDAL 全局共享线程池的线程数；默认 8。
-GDAL_NUM_THREADS = 8
+GDAL_NUM_THREADS = 20
 # 输出与处理窗口边长，单位为像元；默认匹配 AEF 源 GeoTIFF 1024 像元块。
 OUTPUT_BLOCK_SIZE = 1024
 # AEF 栅格 nodata 值。

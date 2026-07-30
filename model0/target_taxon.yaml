@@ -36,7 +36,7 @@ target_genus:
     # - Ligustrum
     # - Brassica
   herb:
-    # - Artemisia
+    - Artemisia
     # - Plantago
     # - Chenopodium
     # - Catharanthus
