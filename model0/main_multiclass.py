@@ -43,7 +43,7 @@ TRAIN_GROUP_COL = "_spatial_fold"  # 仅用于训练的空间分组列。
 
 
 # 训练
-MODE = "gpu"  # 运行模式；可设为 "cpu" 或 "gpu"。
+MODE = "cpu"  # 运行模式；可设为 "cpu" 或 "gpu"。
 MODE_TRAINING_CONFIGS = {  # 各运行模式的 AutoGluon 训练资源与预设。
     "gpu": {
         "presets": "extreme_quality",

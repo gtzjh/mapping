@@ -57,8 +57,8 @@ from rasterio.warp import transform_bounds
 PROJECT_ROOT = Path(__file__).resolve().parents[1]
 # 需要处理的年份；默认处理 2021、2022、2023 年。
 YEARS = (
-    # 2017, 2018, 
-    2019, 2020,
+    2017, 2018, 
+    # 2019, 2020,
     # 2021, 2022, 2023, 2024
 )
 # AEF 年度 VRT 根目录，格式为 <year>/**/*.vrt。

@@ -57,7 +57,7 @@ TRAIN_FOLD_COUNT = 10  # 训练集空间分组数量
 TRAIN_GROUP_COL = "_spatial_fold"  # 训练集空间 fold 分组列
 
 # 模型训练
-MODE = "gpu"  # 运行模式；可设为 "cpu" 或 "gpu"。
+MODE = "cpu"  # 运行模式；可设为 "cpu" 或 "gpu"。
 # 本轮训练的结果目录
 ROOT_DIR = Path(f"results/binary/{MODE}")
 ROOT_DIR.mkdir(parents=True, exist_ok=True)
@@ -174,7 +174,7 @@ def log_metrics_summary(
 def pipeline() -> None:
     target_taxa_by_lifeform = load_target_taxon(TARGET_LEVEL)
     target_groups = (
-        # ("tree", target_taxa_by_lifeform.get("tree", ())),
+        ("tree", target_taxa_by_lifeform.get("tree", ())),
         (
             ("shrub", "herb"),
             tuple(
