@@ -27,7 +27,8 @@ dependencies:
   - imbalanced-learn
   - setuptools=80.10
   - pip
+  - s5cmd
   - pip:
       - pygbif==0.6.6
 
-  # 另外用mamba安装了autogluon和s5cmd
+  # 另外用mamba安装了autogluon

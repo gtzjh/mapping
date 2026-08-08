@@ -1,2 +1,1 @@
-# CLAUDE
-@AGENTS.md
+AGENTS.md

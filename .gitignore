@@ -1,24 +1,22 @@
 # Self-defined files
-.worktrees/
-.worktree/
-.logs/
+.worktrees
+.worktree
 .DS_Store
 .vscode
-
-AutogluonModels/
+AutogluonModels
 
 # 同步目录
-sync/
-LargeImages/
+sync
+LargeImages
 
 # 结果目录
 results
 
 # Agent目录
-.agents/
-.codex/
-.claude/
-.superpowers/
+.agents
+.codex
+.claude
+.superpowers
 
 # 测试数据目录
 tests/test_data
@@ -278,8 +276,58 @@ po/*~
 
 # RStudio Connect folder
 rsconnect/
-/data
 
-# Local implementation worktrees
-.worktrees/
-.worktree/
+
+
+
+
+# For R language
+# History files
+.Rhistory
+.Rapp.history
+
+# Session Data files
+.RData
+.RDataTmp
+
+# User-specific files
+.Ruserdata
+
+# Example code in package build process
+*-Ex.R
+
+# Output files from R CMD build
+/*.tar.gz
+
+# Output files from R CMD check
+/*.Rcheck/
+
+# RStudio files
+.Rproj.user/
+
+# produced vignettes
+vignettes/*.html
+vignettes/*.pdf
+
+# OAuth2 token, see https://github.com/hadley/httr/releases/tag/v0.3
+.httr-oauth
+
+# knitr and R markdown default cache directories
+*_cache/
+/cache/
+
+# Temporary files created by R markdown
+*.utf8.md
+*.knit.md
+
+# R Environment Variables
+.Renviron
+
+# pkgdown site
+docs/
+
+# translation temp files
+po/*~
+
+# RStudio Connect folder
+rsconnect/
