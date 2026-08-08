@@ -1,57 +1,29 @@
-## Scope
+# AGENT
 
-These rules apply to all repository changes. The sections below add requirements for
-country and region code data, `datapreparation/`, and the model0 evaluator.
+以下规则适用于仓库内的所有变更；专门条款仅适用于对应目录或模块。
 
-## Country And Region Code Policy
+- 本项目使用 `conda run -n mapping` 运行针对性的 `pytest` 和 `ruff` 检查，不做 `mypy` 检查，不运行 `py_compile`
+- Python 脚本、测试、linters 和类型检查器均使用 `conda run -n mapping <command>`（或等效的显式环境激活方式）。
+- R 脚本和测试从项目根目录使用 `Rscript <file>` 运行，不需要 `conda`。
 
-- In country or region code columns, `"NA"` is the valid ISO 3166-1 alpha-2 code for Namibia, not a missing value.
-- Use an explicit NA policy when reading country or region code data: for example, `keep_default_na=False` in pandas and explicit `na.strings` in R.
-- Before filtering missing values from these columns, confirm that valid `"NA"` values are preserved.
+## 国家和地区代码
 
-## `datapreparation/` Rules
+- 处理国家或地区代码列时，必须显式设置缺失值策略。`"NA"` 是 Namibia 合法的 ISO 3166-1 alpha-2 代码，不是缺失值。pandas 使用 `keep_default_na=False`；R 显式设置 `na.strings`，并确保合法的 `"NA"` 不被识别为缺失。
+- 过滤这些列的缺失值前，确认合法的 `"NA"` 已被保留。
 
-These rules apply to directly runnable preprocessing entry scripts. They do not apply to
-`__init__.py`, `utils/`, internal helper modules, or `.archive/`.
+## `datapreparation/` 规则
 
-1. Treat entry scripts as independent by default; do not rely on file-local variables from other scripts.
-2. User-adjustable file-level configuration must:
-   - use uppercase naming;
-   - be grouped after the module description and imports, before the main logic; and
-   - include a short comment stating its purpose, default value, format, or unit.
-3. Keep a Chinese comment block at the top of each entry script, within 50 lines where practical. When applicable, it must cover:
-   - the purpose of the module;
-   - the core processing flow;
-   - reference documentation;
-   - input directories and input file naming;
-   - output directories and output file naming;
-   - parameters that users need to configure;
-   - other important notes.
-4. After modifying an entry script, update its comment block when needed so it remains consistent with the script's behavior, inputs, outputs, and configuration.
+以下规则仅适用于可直接运行的预处理入口脚本，不适用于 `__init__.py`、`utils/`、内部辅助模块和 `.archive/`。
 
-## Model0 Evaluator Development Workflow
-
-These rules apply only when a change touches `model0/evaluator.py`, its public use in
-`model0/main_binary.py`, or evaluator-specific tests and documentation.
-
-For evaluator changes:
-
-1. Keep evaluator logic separate from AutoGluon training and predictor cleanup; training stays in `model0/models.py`, and orchestration stays in `model0/main_binary.py`.
-2. Run focused `pytest` and `ruff` checks for changed Python files.
-
-## Environment Enforcement
-
-- Run Python scripts, linters, type checkers, and tests with `conda run -n mapping <command>` (or an equivalent explicit activation).
-- Run R scripts and tests from the repository root with `Rscript <file>`; no Conda activation is required.
+1. 入口脚本必须能够独立运行，不得依赖其他脚本中的文件局部变量。
+2. 用户可调整的模块级配置必须使用大写命名，集中放在模块说明和导入语句之后、主要逻辑之前，并用简短注释说明用途、默认值、格式或单位。
+3. 每个入口脚本顶部必须有简洁的中文说明，记录用途、核心流程、输入、输出、可配置参数和重要注意事项；参考文档按需记录。修改脚本行为、输入、输出或配置后，同时更新说明。
 
 
-# 运行前检查
+## 云服务器运行前检查
 
-用户会在推送到云服务器前安排agent先检查，要注意：
-- 云服务器是100C300G的配置，不用担心内存压力问题
-- 云服务器的环境与本地一致，并且安装好了autogluon，因此不用担心环境问题
-- 云服务器上的duckdb已经下载好了spatial模块，因此不用担心这个问题
-- 在云服务器上是从项目根目录运行 `python model0/main_binary.py` 或 `python model0/main_multiclass.py`，因此不用担心包的导入问题
-- 无论成功还是失败都调用 `.run.sh 80` 是为了防止云服务器长期空转而被服务商关闭，因此不用关心这个问题
-- `sync` 将会由用户手动同步，所以不用担心这个问题
-- 不要在本地运行空间切分测试
+- 云服务器配置为 101C300G / 100C220G，环境与本地一致，已安装 AutoGluon，DuckDB 的 `spatial` 模块已准备好。
+- 从项目根目录运行 `python model0/main_binary.py` 或 `python model0/main_multiclass.py`，不需要额外处理包导入。
+- 无论主程序成功或失败，都执行 `bash ./run.sh 80`，防止云服务器长期空转。
+- `sync` 目录由用户手动同步
+- 不要在本地运行空间切分测试。
