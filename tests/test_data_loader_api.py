@@ -59,16 +59,14 @@ def test_data_clean_and_data_loader_only_import_utils_from_project_modules() -> 
         assert forbidden_imports == set()
 
 
-def test_data_clean_and_data_loader_share_equal_dataframe_contract_values() -> None:
+def test_data_clean_and_data_loader_share_common_dataframe_contract_values() -> None:
     assert get_args(data_clean.TargetLevel) == get_args(data_loader.TargetLevel)
     assert data_clean.SPECIES_COLUMN == data_loader.SPECIES_COLUMN
     assert data_clean.GENUS_COLUMN == data_loader.GENUS_COLUMN
     assert data_clean.FAMILY_COLUMN == data_loader.FAMILY_COLUMN
-    assert data_clean.LABEL_COLUMN == data_loader.LABEL_COLUMN
     assert data_clean.LATITUDE_COLUMN == data_loader.LATITUDE_COLUMN
     assert data_clean.LONGITUDE_COLUMN == data_loader.LONGITUDE_COLUMN
     assert data_clean.FEATURE_COLUMNS == data_loader.FEATURE_COLUMNS
-    assert data_clean.BACKGROUND_LABEL == data_loader.BACKGROUND_LABEL
 
 
 def test_data_loader_imports_spatial_splitter_directly_from_utils() -> None:

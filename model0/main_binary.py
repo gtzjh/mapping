@@ -3,7 +3,7 @@
 核心流程：从 ``target_taxon.yaml`` 读取目标分类群，按 tree 和 shrub/herb
 两组清洗数据，再逐分类群、逐随机种子进行 CatBoost 代理特征剪枝、训练并汇总评估指标。
 参考实现：``data_clean2.py`` 中的直接运行 demo。
-输入：``sync/step4_clean/``、``sync/step9_join/``、``sync/step12_lulc/`` 中按年份
+输入：``sync/step4_clean/``、``sync/step9_tag_ecoregion/``、``sync/step12_extract/`` 中按年份
 命名的 parquet 文件，以及 ``model0/target_taxon.yaml``。
 输出：``results/<lifeform>/<taxon>/`` 下的模型、预测、图表和指标汇总，及日志文件。
 可调参数：下方大写常量用于配置清洗、空间划分、训练和阈值优化；``MODE`` 选择 CPU 或 GPU 训练资源。

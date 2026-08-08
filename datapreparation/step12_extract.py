@@ -43,7 +43,7 @@ from rasterio.windows import Window
 
 # 项目根目录；用于拼接默认同步目录。
 PROJECT_ROOT = Path(__file__).resolve().parents[1]
-# 需要处理的年份；默认先处理 2024 年。
+# 需要处理的年份；默认处理 2017-2024 年。
 YEARS = (2017, 2018, 2019, 2020, 2021, 2022, 2023, 2024)
 # 年度样点输入目录，文件名为 global_<year>.parquet。
 INPUT_DIR = PROJECT_ROOT / "sync" / "step4_clean"

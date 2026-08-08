@@ -39,12 +39,8 @@ import requests
 from shapely.geometry import box, shape
 
 
-# 需要处理的年份；可配置为 tuple 或 list，默认仅处理 2024 年。
-YEARS = (
-    2017, 2018, 
-    # 2019, 2020,
-    # 2021, 2022, 2023, 2024,
-)
+# 需要处理的年份；可配置为 tuple 或 list，默认处理 2017-2024 年。
+YEARS = (2017, 2018, 2019, 2020, 2021, 2022, 2023, 2024)
 
 
 # 欧洲范围
@@ -69,7 +65,7 @@ INDEX_LOCAL = Path("sync/step10_estimate_AEF_LULC/AEF_index.parquet")
 # AEF index 中存放完整 S3 TIFF URI 的字段名
 PATH_COLUMN = "path"
 
-# s5cmd 批量命令的并发 worker 数；通过本机代理访问公开桶时默认使用 16。
+# s5cmd 批量命令的并发 worker 数；默认使用 100。
 S5CMD_NUM_WORKERS = 100
 
 LAND_URL = "https://naturalearth.s3.amazonaws.com/110m_physical/ne_110m_land.zip"

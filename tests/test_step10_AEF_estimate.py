@@ -149,7 +149,7 @@ def test_lulc_collection_metadata_failure_logs_warning_and_continues(
 
     monkeypatch.setattr(step10.requests, "get", fake_get)
 
-    with caplog.at_level(logging.WARNING, logger=step10.LOGGER.name):
+    with caplog.at_level(logging.WARNING, logger=step10.logger.name):
         result = step10.fetch_lulc_collection_metadata()
 
     assert result is None
@@ -159,7 +159,7 @@ def test_lulc_collection_metadata_failure_logs_warning_and_continues(
 def test_lulc_collection_metadata_malformed_json_logs_without_raising(
     caplog: pytest.LogCaptureFixture,
 ) -> None:
-    with caplog.at_level(logging.INFO, logger=step10.LOGGER.name):
+    with caplog.at_level(logging.INFO, logger=step10.logger.name):
         step10.log_lulc_collection_metadata([])
         step10.log_lulc_collection_metadata({"extent": None})
 

@@ -10,7 +10,9 @@ import yaml
 PROJECT_ROOT = Path(__file__).resolve().parents[1]
 TAXON_CONFIG_PATH = PROJECT_ROOT / "model0" / "taxon_config.py"
 
-spec = importlib.util.spec_from_file_location("taxon_config_under_test", TAXON_CONFIG_PATH)
+spec = importlib.util.spec_from_file_location(
+    "taxon_config_under_test", TAXON_CONFIG_PATH
+)
 assert spec is not None
 assert spec.loader is not None
 taxon_config = importlib.util.module_from_spec(spec)
@@ -72,17 +74,19 @@ def test_load_target_taxon_reads_grouped_genus_in_order(tmp_path: Path) -> None:
 def test_load_target_taxon_reads_default_grouped_species_config() -> None:
     result = taxon_config.load_target_taxon("species")
 
-    assert list(result) == ["tree", "shrub_herb"]
-    assert result["tree"][:2] == ("Juniperus oxycedrus", "Olea europaea")
-    assert result["shrub_herb"][:1] == ("Artemisia gmelinii",)
+    assert list(result) == ["tree", "shrub", "herb"]
+    assert result["tree"][:2] == ("Alnus glutinosa", "Artemisia tridentata")
+    assert result["shrub"][:1] == ("Artemisia californica",)
+    assert result["herb"][:1] == ("Amaranthus retroflexus",)
 
 
 def test_load_target_taxon_reads_default_grouped_genus_config() -> None:
     result = taxon_config.load_target_taxon("genus")
 
-    assert list(result) == ["tree", "shrub_herb"]
-    assert result["tree"][:2] == ("Acer", "Aesculus")
-    assert result["shrub_herb"][:2] == ("Sambucus", "Corylus")
+    assert list(result) == ["tree", "shrub", "herb"]
+    assert result["tree"][:2] == ("Alnus", "Quercus")
+    assert result["shrub"] == ()
+    assert result["herb"][:1] == ("Artemisia",)
 
 
 @pytest.mark.parametrize("taxon_level", ["species", "genus"])

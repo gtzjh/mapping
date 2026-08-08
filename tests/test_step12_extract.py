@@ -69,9 +69,9 @@ def build_row(
 
 def normalized_dequantized(raw_values: list[int | float]) -> np.ndarray:
     values = np.asarray(raw_values, dtype="float64")
-    dequantized_values = (
-        (values / step12.AEF_DEQUANTIZATION_SCALE) ** 2
-    ) * np.sign(values)
+    dequantized_values = ((values / step12.AEF_DEQUANTIZATION_SCALE) ** 2) * np.sign(
+        values
+    )
     norm = np.linalg.norm(dequantized_values)
     return dequantized_values / norm
 
@@ -96,7 +96,9 @@ def write_test_raster(
         count=data.shape[0],
         dtype=raster_dtype,
         crs=crs,
-        transform=transform if transform is not None else from_origin(0.0, 2.0, 1.0, 1.0),
+        transform=transform
+        if transform is not None
+        else from_origin(0.0, 2.0, 1.0, 1.0),
         nodata=nodata,
     ) as dataset:
         dataset.write(data.astype(raster_dtype, copy=False))
@@ -123,7 +125,7 @@ def test_constants_and_path_helpers_use_configured_paths(
     monkeypatch.setattr(step12, "MASKED_TIF_DIR", tmp_path / "LargeImages" / "masked")
     monkeypatch.setattr(step12, "OUTPUT_DIR", tmp_path / "sync" / "step12_extract")
 
-    assert step12.YEARS == (2024,)
+    assert step12.YEARS == (2017, 2018, 2019, 2020, 2021, 2022, 2023, 2024)
     assert step12.MASKED_TIF_DIR == tmp_path / "LargeImages" / "masked"
     assert step12.year_paths(2024) == {
         "input_path": tmp_path / "sync" / "step4_clean" / "global_2024.parquet",
@@ -221,9 +223,12 @@ def test_find_year_masked_tifs_returns_formal_tifs_and_logs_ignored_temporary_ti
         path.touch()
     monkeypatch.setattr(step12, "MASKED_TIF_DIR", masked_dir)
 
-    with capture_step12_logs(caplog), caplog.at_level(
-        logging.WARNING,
-        logger=step12.logger.name,
+    with (
+        capture_step12_logs(caplog),
+        caplog.at_level(
+            logging.WARNING,
+            logger=step12.logger.name,
+        ),
     ):
         result = step12.find_year_masked_tifs(2024)
 
@@ -232,7 +237,9 @@ def test_find_year_masked_tifs_returns_formal_tifs_and_logs_ignored_temporary_ti
     assert str(temporary) in caplog.text
 
 
-def test_checked_raster_wgs84_bounds_raises_for_invalid_metadata(tmp_path: Path) -> None:
+def test_checked_raster_wgs84_bounds_raises_for_invalid_metadata(
+    tmp_path: Path,
+) -> None:
     raster_path = tmp_path / "bad_count.tif"
     write_test_raster(raster_path, np.zeros((64, 2, 2), dtype=np.int8))
 
@@ -261,7 +268,9 @@ def test_checked_raster_wgs84_bounds_wraps_rasterio_transform_failure(
     raster_path = tmp_path / "masked.tif"
     write_test_raster(raster_path, masked_raster_data())
 
-    def fail_bounds(*args: object, **kwargs: object) -> tuple[float, float, float, float]:
+    def fail_bounds(
+        *args: object, **kwargs: object
+    ) -> tuple[float, float, float, float]:
         raise WarpOperationError("simulated bounds failure")
 
     monkeypatch.setattr(step12, "raster_wgs84_bounds", fail_bounds)
@@ -374,7 +383,9 @@ def test_finalize_year_reads_whole_parts_directory_once(
     real_read_parquet = pd.read_parquet
     recorded_read_paths: list[Path] = []
 
-    def recording_read_parquet(path: object, *args: object, **kwargs: object) -> pd.DataFrame:
+    def recording_read_parquet(
+        path: object, *args: object, **kwargs: object
+    ) -> pd.DataFrame:
         if isinstance(path, str | Path):
             recorded_read_paths.append(Path(path))
         return real_read_parquet(path, *args, **kwargs)
@@ -416,9 +427,12 @@ def test_finalize_year_does_not_publish_when_no_embedding_can_be_normalized(
         columns=step12.OUTPUT_COLUMNS,
     ).to_parquet(parts_dir / "part_000000.parquet")
 
-    with capture_step12_logs(caplog), caplog.at_level(
-        logging.WARNING,
-        logger=step12.logger.name,
+    with (
+        capture_step12_logs(caplog),
+        caplog.at_level(
+            logging.WARNING,
+            logger=step12.logger.name,
+        ),
     ):
         result = step12.finalize_year(tmp_dir, parts_dir, 2024, output_path)
 
@@ -538,7 +552,9 @@ def test_finalize_year_writes_stable_schema_from_mixed_raw_part_dtypes(
     assert output[step12.YEAR_COLUMN].dtype == "int64"
     assert output[step12.LAT_COLUMN].dtype == "float64"
     assert output[step12.LON_COLUMN].dtype == "float64"
-    assert all(output[band_column].dtype == "float64" for band_column in step12.BAND_COLUMNS)
+    assert all(
+        output[band_column].dtype == "float64" for band_column in step12.BAND_COLUMNS
+    )
     assert str(output[step12.LULC_COLUMN].dtype) == "Int16"
     assert output[step12.LULC_COLUMN].tolist() == [11]
 
@@ -687,9 +703,12 @@ def test_extract_raster_points_logs_no_bbox_candidates(
         columns=step12.POINT_COLUMNS,
     )
 
-    with capture_step12_logs(caplog), caplog.at_level(
-        logging.WARNING,
-        logger=step12.logger.name,
+    with (
+        capture_step12_logs(caplog),
+        caplog.at_level(
+            logging.WARNING,
+            logger=step12.logger.name,
+        ),
     ):
         result = step12.extract_raster_points(raster_path, points, year=2024)
 
@@ -711,9 +730,12 @@ def test_extract_raster_points_logs_all_nodata(
         columns=step12.POINT_COLUMNS,
     )
 
-    with capture_step12_logs(caplog), caplog.at_level(
-        logging.WARNING,
-        logger=step12.logger.name,
+    with (
+        capture_step12_logs(caplog),
+        caplog.at_level(
+            logging.WARNING,
+            logger=step12.logger.name,
+        ),
     ):
         result = step12.extract_raster_points(raster_path, points, year=2024)
 
@@ -737,9 +759,12 @@ def test_extract_raster_points_logs_no_in_bounds_points(
         lambda source_crs, target_crs, xs, ys: ([100.0], [100.0]),
     )
 
-    with capture_step12_logs(caplog), caplog.at_level(
-        logging.WARNING,
-        logger=step12.logger.name,
+    with (
+        capture_step12_logs(caplog),
+        caplog.at_level(
+            logging.WARNING,
+            logger=step12.logger.name,
+        ),
     ):
         result = step12.extract_raster_points(raster_path, points, year=2024)
 
@@ -763,9 +788,12 @@ def test_extract_raster_points_logs_no_valid_pixels(
         lambda *args, **kwargs: ([99], [99]),
     )
 
-    with capture_step12_logs(caplog), caplog.at_level(
-        logging.WARNING,
-        logger=step12.logger.name,
+    with (
+        capture_step12_logs(caplog),
+        caplog.at_level(
+            logging.WARNING,
+            logger=step12.logger.name,
+        ),
     ):
         result = step12.extract_raster_points(raster_path, points, year=2024)
 
@@ -799,7 +827,9 @@ def test_extract_raster_points_raises_for_coordinate_transform_failure(
     write_test_raster(raster_path, masked_raster_data())
     points = pd.DataFrame([build_point_row("id-1")], columns=step12.POINT_COLUMNS)
 
-    def fail_transform(*args: object, **kwargs: object) -> tuple[list[float], list[float]]:
+    def fail_transform(
+        *args: object, **kwargs: object
+    ) -> tuple[list[float], list[float]]:
         raise RuntimeError("projection unavailable")
 
     monkeypatch.setattr(step12, "transform_coordinates", fail_transform)
@@ -817,7 +847,9 @@ def test_extract_raster_points_wraps_rasterio_coordinate_transform_failure(
     write_test_raster(raster_path, masked_raster_data())
     points = pd.DataFrame([build_point_row("id-1")], columns=step12.POINT_COLUMNS)
 
-    def fail_transform(*args: object, **kwargs: object) -> tuple[list[float], list[float]]:
+    def fail_transform(
+        *args: object, **kwargs: object
+    ) -> tuple[list[float], list[float]]:
         raise TransformError("simulated coordinate failure")
 
     monkeypatch.setattr(step12, "transform_coordinates", fail_transform)
@@ -846,7 +878,10 @@ def test_extract_raster_points_wraps_rasterio_pixel_index_failure(
 
     assert error.value.raster_path == raster_path
     assert error.value.reason == "COORDINATE_TRANSFORM_FAILED"
-    assert error.value.detail == "pixel index conversion failed: simulated pixel index failure"
+    assert (
+        error.value.detail
+        == "pixel index conversion failed: simulated pixel index failure"
+    )
 
 
 def test_extract_raster_points_raises_for_raster_read_failure(
@@ -1049,7 +1084,9 @@ def test_process_year_part_write_failure_blocks_publication_and_cleans_up(
 
     real_write_part = step12.write_part
 
-    def fake_write_part(part_df: pd.DataFrame, parts_dir: Path, part_index: int) -> Path:
+    def fake_write_part(
+        part_df: pd.DataFrame, parts_dir: Path, part_index: int
+    ) -> Path:
         if part_index == 0:
             raise OSError("disk full")
         return real_write_part(part_df, parts_dir, part_index)
@@ -1057,7 +1094,10 @@ def test_process_year_part_write_failure_blocks_publication_and_cleans_up(
     monkeypatch.setattr(step12, "extract_raster_points", fake_extract_raster_points)
     monkeypatch.setattr(step12, "write_part", fake_write_part)
 
-    with capture_step12_logs(caplog), caplog.at_level(logging.ERROR, logger=step12.logger.name):
+    with (
+        capture_step12_logs(caplog),
+        caplog.at_level(logging.ERROR, logger=step12.logger.name),
+    ):
         with pytest.raises(step12.YearProcessingError) as error:
             step12.process_year(2024)
 
@@ -1097,7 +1137,10 @@ def test_process_year_returns_no_valid_rows_without_output(
         lambda raster_path, points, *, year: step12.empty_output_frame(),
     )
 
-    with capture_step12_logs(caplog), caplog.at_level(logging.WARNING, logger=step12.logger.name):
+    with (
+        capture_step12_logs(caplog),
+        caplog.at_level(logging.WARNING, logger=step12.logger.name),
+    ):
         result = step12.process_year(2024)
 
     output_path = output_dir / "global_2024.parquet"
@@ -1121,7 +1164,9 @@ def test_process_year_deletes_old_output_then_fails_for_missing_input(
     output_dir = tmp_path / "step12"
     output_dir.mkdir()
     output_path = output_dir / "global_2024.parquet"
-    pd.DataFrame([build_row("stale")], columns=step12.OUTPUT_COLUMNS).to_parquet(output_path)
+    pd.DataFrame([build_row("stale")], columns=step12.OUTPUT_COLUMNS).to_parquet(
+        output_path
+    )
     stale_tmp_dir = output_dir / "_tmp_2024"
     stale_tmp_dir.mkdir()
     (stale_tmp_dir / "stale.txt").write_text("stale", encoding="utf-8")
@@ -1129,7 +1174,10 @@ def test_process_year_deletes_old_output_then_fails_for_missing_input(
     monkeypatch.setattr(step12, "MASKED_TIF_DIR", tmp_path / "masked")
     monkeypatch.setattr(step12, "OUTPUT_DIR", output_dir)
 
-    with capture_step12_logs(caplog), caplog.at_level(logging.INFO, logger=step12.logger.name):
+    with (
+        capture_step12_logs(caplog),
+        caplog.at_level(logging.INFO, logger=step12.logger.name),
+    ):
         with pytest.raises(step12.YearProcessingError) as error:
             step12.process_year(2024)
 
@@ -1161,14 +1209,17 @@ def test_process_year_reset_cleanup_failure_stops_before_extraction(
         lambda *args, **kwargs: pytest.fail("extraction must not start"),
     )
 
-    with capture_step12_logs(caplog), caplog.at_level(logging.ERROR, logger=step12.logger.name):
+    with (
+        capture_step12_logs(caplog),
+        caplog.at_level(logging.ERROR, logger=step12.logger.name),
+    ):
         with pytest.raises(step12.YearProcessingError) as error:
             step12.process_year(2024)
 
-    assert error.value.failures == (
-        "CLEANUP_FAILED stage=reset: reset cleanup denied",
+    assert error.value.failures == ("CLEANUP_FAILED stage=reset: reset cleanup denied",)
+    assert (
+        "CLEANUP_FAILED year=2024 stage=reset error=reset cleanup denied" in caplog.text
     )
-    assert "CLEANUP_FAILED year=2024 stage=reset error=reset cleanup denied" in caplog.text
 
 
 def test_process_year_fails_when_only_temporary_tifs_exist(
@@ -1224,12 +1275,17 @@ def test_process_year_continues_rasters_but_does_not_publish_after_failure(
     ) -> pd.DataFrame:
         processed.append(raster_path)
         if raster_path == raster_a:
-            raise step12.RasterProcessingError(raster_path, "RASTER_READ_FAILED", "broken")
+            raise step12.RasterProcessingError(
+                raster_path, "RASTER_READ_FAILED", "broken"
+            )
         return pd.DataFrame([build_row("id-1")], columns=step12.OUTPUT_COLUMNS)
 
     monkeypatch.setattr(step12, "extract_raster_points", fake_extract)
 
-    with capture_step12_logs(caplog), caplog.at_level(logging.ERROR, logger=step12.logger.name):
+    with (
+        capture_step12_logs(caplog),
+        caplog.at_level(logging.ERROR, logger=step12.logger.name),
+    ):
         with pytest.raises(step12.YearProcessingError) as error:
             step12.process_year(2024)
 
@@ -1272,7 +1328,9 @@ def test_process_year_logs_invalid_raster_metadata_only_as_error(
                 self._dataset.__enter__()
                 return self
 
-            def __exit__(self, exc_type: object, exc: object, traceback: object) -> object:
+            def __exit__(
+                self, exc_type: object, exc: object, traceback: object
+            ) -> object:
                 return self._dataset.__exit__(exc_type, exc, traceback)
 
             def __getattr__(self, name: str) -> object:
@@ -1292,16 +1350,27 @@ def test_process_year_logs_invalid_raster_metadata_only_as_error(
             ),
         )
 
-    with capture_step12_logs(caplog), caplog.at_level(
-        logging.WARNING,
-        logger=step12.logger.name,
+    with (
+        capture_step12_logs(caplog),
+        caplog.at_level(
+            logging.WARNING,
+            logger=step12.logger.name,
+        ),
     ):
         with pytest.raises(step12.YearProcessingError) as error:
             step12.process_year(2024)
 
     assert any("INVALID_RASTER_METADATA" in failure for failure in error.value.failures)
-    error_messages = [record.getMessage() for record in caplog.records if record.levelno >= logging.ERROR]
-    warning_messages = [record.getMessage() for record in caplog.records if record.levelno == logging.WARNING]
+    error_messages = [
+        record.getMessage()
+        for record in caplog.records
+        if record.levelno >= logging.ERROR
+    ]
+    warning_messages = [
+        record.getMessage()
+        for record in caplog.records
+        if record.levelno == logging.WARNING
+    ]
     assert any("INVALID_RASTER_METADATA" in message for message in error_messages)
     assert not any(message.startswith("Skipping ") for message in warning_messages)
 
@@ -1332,10 +1401,15 @@ def test_process_year_cleanup_failure_is_a_year_failure(
     monkeypatch.setattr(
         step12,
         "cleanup_year_artifacts",
-        lambda year, tmp_dir, output_path: (_ for _ in ()).throw(OSError("cleanup denied")),
+        lambda year, tmp_dir, output_path: (_ for _ in ()).throw(
+            OSError("cleanup denied")
+        ),
     )
 
-    with capture_step12_logs(caplog), caplog.at_level(logging.ERROR, logger=step12.logger.name):
+    with (
+        capture_step12_logs(caplog),
+        caplog.at_level(logging.ERROR, logger=step12.logger.name),
+    ):
         with pytest.raises(step12.YearProcessingError) as error:
             step12.process_year(2024)
 
@@ -1373,10 +1447,15 @@ def test_process_year_cleanup_failure_removes_published_output(
     monkeypatch.setattr(
         step12,
         "cleanup_year_artifacts",
-        lambda year, tmp_dir, output_path: (_ for _ in ()).throw(OSError("cleanup denied")),
+        lambda year, tmp_dir, output_path: (_ for _ in ()).throw(
+            OSError("cleanup denied")
+        ),
     )
 
-    with capture_step12_logs(caplog), caplog.at_level(logging.ERROR, logger=step12.logger.name):
+    with (
+        capture_step12_logs(caplog),
+        caplog.at_level(logging.ERROR, logger=step12.logger.name),
+    ):
         with pytest.raises(step12.YearProcessingError) as error:
             step12.process_year(2024)
 
@@ -1414,7 +1493,9 @@ def test_process_year_preserves_failures_when_cleanup_output_retraction_fails(
     monkeypatch.setattr(
         step12,
         "cleanup_year_artifacts",
-        lambda year, tmp_dir, output_path: (_ for _ in ()).throw(OSError("cleanup denied")),
+        lambda year, tmp_dir, output_path: (_ for _ in ()).throw(
+            OSError("cleanup denied")
+        ),
     )
     real_unlink = Path.unlink
 
@@ -1425,7 +1506,10 @@ def test_process_year_preserves_failures_when_cleanup_output_retraction_fails(
 
     monkeypatch.setattr(Path, "unlink", fail_output_retraction)
 
-    with capture_step12_logs(caplog), caplog.at_level(logging.ERROR, logger=step12.logger.name):
+    with (
+        capture_step12_logs(caplog),
+        caplog.at_level(logging.ERROR, logger=step12.logger.name),
+    ):
         with pytest.raises(step12.YearProcessingError) as error:
             step12.process_year(2024)
 
@@ -1467,9 +1551,12 @@ def test_main_continues_all_years_and_raises_failed_year_summary(
 
     monkeypatch.setattr(step12, "process_year", fake_process_year)
 
-    with capture_step12_logs(caplog), caplog.at_level(
-        logging.INFO,
-        logger=step12.logger.name,
+    with (
+        capture_step12_logs(caplog),
+        caplog.at_level(
+            logging.INFO,
+            logger=step12.logger.name,
+        ),
     ):
         with pytest.raises(RuntimeError, match="failed years: 2022, 2023"):
             step12.main()
@@ -1503,13 +1590,15 @@ def test_main_exits_normally_for_success_and_no_valid_rows(
         },
     )
 
-    with capture_step12_logs(caplog), caplog.at_level(
-        logging.INFO,
-        logger=step12.logger.name,
+    with (
+        capture_step12_logs(caplog),
+        caplog.at_level(
+            logging.INFO,
+            logger=step12.logger.name,
+        ),
     ):
         step12.main()
 
     assert (
-        "STEP12_SUMMARY successful_years=[2023] no_result_years=[2024] "
-        "failed_years=[]"
+        "STEP12_SUMMARY successful_years=[2023] no_result_years=[2024] failed_years=[]"
     ) in caplog.text

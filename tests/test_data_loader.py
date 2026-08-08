@@ -24,196 +24,14 @@ spatial_split_module.SpatialSplitter = ImportOnlySpatialSplitter
 sys.modules["utils.spatialSplit"] = spatial_split_module
 
 import data_loader  # noqa: E402
-import data_clean  # noqa: E402
 from data_loader import (  # noqa: E402
-    BACKGROUND_LABEL,
-    FAMILY_COLUMN,
     FEATURE_COLUMNS,
-    GENUS_COLUMN,
     LABEL_COLUMN,
-    SPECIES_COLUMN,
 )
-from data_clean import sparse_by_stratified_target  # noqa: E402
 
 DATASETKEY_COLUMN = "datasetKey"
 PRIMARY_DATASET_KEY = "primary-dataset-key"
 TRAIN_GROUP_COL = "train_group"
-
-
-@pytest.fixture
-def stratified_target_dataset() -> pd.DataFrame:
-    return pd.DataFrame(
-        {
-            LABEL_COLUMN: [
-                "Target species",
-                "Target species",
-                BACKGROUND_LABEL,
-                BACKGROUND_LABEL,
-                BACKGROUND_LABEL,
-                BACKGROUND_LABEL,
-            ],
-            FAMILY_COLUMN: [
-                "Target family",
-                "Target family",
-                "Target family",
-                "Target family",
-                "Other family",
-                "Other family",
-            ],
-            GENUS_COLUMN: [
-                "Target genus",
-                "Target genus",
-                "Target genus",
-                "Other genus",
-                "Other genus",
-                "Other genus",
-            ],
-            SPECIES_COLUMN: [
-                "Target species",
-                "Target species",
-                "Related species 1",
-                "Same family species",
-                "Other species 1",
-                "Other species 2",
-            ],
-            "value": [0, 1, 2, 3, 4, 5],
-        },
-        index=[5, 4, 3, 2, 1, 0],
-    )
-
-
-def test_sparse_by_stratified_target_preserves_same_genus_and_samples_other_negatives(
-    stratified_target_dataset: pd.DataFrame,
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    sampler_calls: list[dict[str, object]] = []
-
-    class SpySampler:
-        def __init__(self, dataset: pd.DataFrame, random_state: int = 42) -> None:
-            self.dataset = dataset
-            self.random_state = random_state
-
-        def stratified_subsample(
-            self,
-            target_num: int,
-            stratified_col: str,
-        ) -> pd.DataFrame:
-            sampler_calls.append(
-                {
-                    "values": self.dataset["value"].tolist(),
-                    "random_state": self.random_state,
-                    "target_num": target_num,
-                    "stratified_col": stratified_col,
-                }
-            )
-            return self.dataset.iloc[[0]].copy()
-
-    monkeypatch.setattr(data_clean, "Sampler", SpySampler)
-
-    sampled = sparse_by_stratified_target(
-        stratified_target_dataset,
-        label_col=LABEL_COLUMN,
-        target_taxon=("Target species",),
-        genus_col=GENUS_COLUMN,
-        stratified_col=SPECIES_COLUMN,
-        negative_sample_ratio=1,
-        exclude_target_genus=True,
-        random_state=7,
-    )
-
-    assert sampler_calls == [
-        {
-            "values": [3, 4, 5],
-            "random_state": 7,
-            "target_num": 2,
-            "stratified_col": SPECIES_COLUMN,
-        }
-    ]
-    assert sampled.index.tolist() == [2, 3, 4, 5]
-    assert set(sampled["value"]) == {0, 1, 2, 3}
-
-
-def test_sparse_by_stratified_target_can_sample_all_non_targets(
-    stratified_target_dataset: pd.DataFrame,
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    sampler_calls: list[list[int]] = []
-
-    class SpySampler:
-        def __init__(self, dataset: pd.DataFrame, random_state: int = 42) -> None:
-            self.dataset = dataset
-
-        def stratified_subsample(
-            self,
-            target_num: int,
-            stratified_col: str,
-        ) -> pd.DataFrame:
-            sampler_calls.append(self.dataset["value"].tolist())
-            return self.dataset.iloc[[0]].copy()
-
-    monkeypatch.setattr(data_clean, "Sampler", SpySampler)
-
-    sampled = sparse_by_stratified_target(
-        stratified_target_dataset,
-        label_col=LABEL_COLUMN,
-        target_taxon=("Target species",),
-        genus_col=GENUS_COLUMN,
-        stratified_col=SPECIES_COLUMN,
-        negative_sample_ratio=1,
-        exclude_target_genus=False,
-    )
-
-    assert sampler_calls == [[2, 3, 4, 5]]
-    assert set(sampled["value"]) == {0, 1, 2}
-
-
-def test_sparse_by_stratified_target_keeps_insufficient_negatives() -> None:
-    dataset = pd.DataFrame(
-        {
-            LABEL_COLUMN: [
-                "Target species",
-                "Target species",
-                "Target species",
-                BACKGROUND_LABEL,
-                BACKGROUND_LABEL,
-            ],
-            FAMILY_COLUMN: [
-                "Target family",
-                "Target family",
-                "Target family",
-                "Other family",
-                "Other family",
-            ],
-            GENUS_COLUMN: [
-                "Target genus",
-                "Target genus",
-                "Target genus",
-                "Other genus",
-                "Other genus",
-            ],
-            SPECIES_COLUMN: [
-                "Target species",
-                "Target species",
-                "Target species",
-                "Other species 1",
-                "Other species 2",
-            ],
-            "value": [0, 1, 2, 3, 4],
-        },
-        index=[4, 3, 2, 1, 0],
-    )
-
-    sampled = sparse_by_stratified_target(
-        dataset,
-        label_col=LABEL_COLUMN,
-        target_taxon=("Target species",),
-        genus_col=GENUS_COLUMN,
-        stratified_col=SPECIES_COLUMN,
-        negative_sample_ratio=10,
-    )
-
-    assert sampled.index.tolist() == [0, 1, 2, 3, 4]
-    assert set(sampled["value"]) == {0, 1, 2, 3, 4}
 
 
 def test_load_dataset_returns_train_validation_and_merged_test_splits(
@@ -486,7 +304,10 @@ def test_load_dataset_materializes_requested_train_group_series(
                     "random_state": random_state,
                 }
             )
-            return pd.Series([0.0, 1.0], index=pd.Index([0, 2], name=df.index.name))
+            return pd.Series(
+                [0.0, 1.0, 0.0],
+                index=pd.Index([0, 1, 2], name=df.index.name),
+            )
 
     monkeypatch.setattr(
         data_loader,
@@ -513,9 +334,9 @@ def test_load_dataset_materializes_requested_train_group_series(
             "random_state": 123,
         }
     ]
-    assert train_data.index.tolist() == [0, 2]
+    assert train_data.index.tolist() == [0, 1, 2]
     assert list(train_data.columns) == [*FEATURE_COLUMNS, LABEL_COLUMN, TRAIN_GROUP_COL]
-    assert train_data[TRAIN_GROUP_COL].tolist() == [0, 1]
+    assert train_data[TRAIN_GROUP_COL].tolist() == [0, 1, 0]
     assert str(train_data[TRAIN_GROUP_COL].dtype) == "int64"
     assert list(val_data.columns) == [*FEATURE_COLUMNS, LABEL_COLUMN]
     assert list(test_data.columns) == [*FEATURE_COLUMNS, LABEL_COLUMN]

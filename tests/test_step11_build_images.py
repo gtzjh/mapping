@@ -2,9 +2,12 @@ from __future__ import annotations
 
 from collections.abc import Iterator
 from contextlib import contextmanager
+from dataclasses import FrozenInstanceError
 import logging
 from pathlib import Path
 import sys
+import threading
+import time
 
 import numpy as np
 import pytest
@@ -59,7 +62,9 @@ def write_test_raster(
         count=data.shape[0],
         dtype=raster_dtype,
         crs=crs,
-        transform=transform if transform is not None else from_origin(0.0, 2.0, 1.0, 1.0),
+        transform=transform
+        if transform is not None
+        else from_origin(0.0, 2.0, 1.0, 1.0),
         nodata=nodata,
     ) as dataset:
         dataset.write(data.astype(raster_dtype, copy=False))
@@ -117,17 +122,21 @@ def make_aef_tile(tmp_path: Path, name: str = "tile") -> tuple[Path, Path]:
     return vrt_path, tiff_path
 
 
-def test_constants_and_year_paths_follow_spec(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
+def test_constants_and_year_paths_follow_spec(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
     assert step11.OUTPUT_DIR == Path("LargeImages/masked")
 
     monkeypatch.setattr(step11, "OUTPUT_DIR", tmp_path / "LargeImages" / "masked")
 
     paths = step11.year_paths(2024)
 
-    assert step11.YEARS == (2021, 2022, 2023)
+    assert step11.YEARS == (2017, 2018, 2019, 2020, 2021, 2022, 2023, 2024)
     assert step11.AEF_DIR == Path("LargeImages/AEF/v1/annual")
     assert step11.LULC_DIR == Path("LargeImages/LULC")
     assert step11.TMP_DIR_TEMPLATE == "_tmp_{year}"
+    assert step11.MAX_CONCURRENT_TILES == 20
+    assert step11.GDAL_NUM_THREADS == 20
     assert step11.OUTPUT_BLOCK_SIZE == 1024
     assert step11.AEF_NODATA == -128
     assert step11.LULC_SOURCE_NODATA == 0
@@ -138,7 +147,7 @@ def test_constants_and_year_paths_follow_spec(monkeypatch: pytest.MonkeyPatch, t
     assert step11.OUTPUT_PREDICTOR == 2
     assert step11.OUTPUT_ZLEVEL is None
     assert step11.OUTPUT_ZSTD_LEVEL == 3
-    assert step11.OUTPUT_NUM_THREADS == "ALL_CPUS"
+    assert not hasattr(step11, "OUTPUT_NUM_THREADS")
     assert not hasattr(step11, "BUILD_OVERVIEWS")
     assert not hasattr(step11, "OVERVIEW_LEVELS")
     assert not hasattr(step11, "OVERVIEW_RESAMPLING")
@@ -303,7 +312,10 @@ def test_checked_aef_dataset_rejects_bad_band_count(
     )
 
     with rasterio.open(raster_path) as dataset:
-        with capture_step11_logs(caplog), caplog.at_level(logging.WARNING, logger=step11.logger.name):
+        with (
+            capture_step11_logs(caplog),
+            caplog.at_level(logging.WARNING, logger=step11.logger.name),
+        ):
             result = step11.checked_aef_dataset(dataset)
 
     assert result is False
@@ -377,7 +389,9 @@ def test_find_lulc_candidates_uses_wgs84_bounds_sorted(tmp_path: Path) -> None:
     )
 
     with rasterio.open(aef_path) as aef_dataset:
-        candidates = step11.find_lulc_candidates(aef_dataset, [outside_lulc, inside_lulc])
+        candidates = step11.find_lulc_candidates(
+            aef_dataset, [outside_lulc, inside_lulc]
+        )
 
     assert candidates == [inside_lulc]
 
@@ -385,7 +399,10 @@ def test_find_lulc_candidates_uses_wgs84_bounds_sorted(tmp_path: Path) -> None:
 def test_destination_windows_use_fixed_block_size_and_clip_edges() -> None:
     windows = list(step11.destination_windows(width=5, height=4, block_size=3))
 
-    assert [(window.col_off, window.row_off, window.width, window.height) for window in windows] == [
+    assert [
+        (window.col_off, window.row_off, window.width, window.height)
+        for window in windows
+    ] == [
         (0, 0, 3, 3),
         (3, 0, 2, 3),
         (0, 3, 3, 1),
@@ -393,7 +410,9 @@ def test_destination_windows_use_fixed_block_size_and_clip_edges() -> None:
     ]
 
 
-def test_temporary_output_path_stays_in_same_dir_with_tmp_before_suffix(tmp_path: Path) -> None:
+def test_temporary_output_path_stays_in_same_dir_with_tmp_before_suffix(
+    tmp_path: Path,
+) -> None:
     output_path = tmp_path / "tile.tif"
 
     assert step11.temporary_output_path(output_path) == tmp_path / "tile.tmp.tif"
@@ -412,7 +431,7 @@ def test_build_output_profile_and_band_descriptions_round_trip(tmp_path: Path) -
     )
 
     with rasterio.open(aef_path) as aef_dataset:
-        profile = step11.build_output_profile(aef_dataset)
+        profile = step11.build_output_profile(aef_dataset, 1)
         with rasterio.open(output_path, "w", **profile) as output:
             step11.set_output_band_descriptions(output, aef_dataset)
             output_data = np.zeros((65, 4, 4), dtype=np.int8)
@@ -443,26 +462,27 @@ def test_build_output_profile_uses_configurable_compression(
     )
 
     with rasterio.open(aef_path) as aef_dataset:
-        default_profile = step11.build_output_profile(aef_dataset)
+        default_profile = step11.build_output_profile(aef_dataset, 1)
 
         monkeypatch.setattr(step11, "OUTPUT_COMPRESSION", "zstd")
         monkeypatch.setattr(step11, "OUTPUT_ZSTD_LEVEL", 9)
-        monkeypatch.setattr(step11, "OUTPUT_NUM_THREADS", "ALL_CPUS")
-        zstd_profile = step11.build_output_profile(aef_dataset)
+        zstd_profile = step11.build_output_profile(aef_dataset, 3)
 
     assert default_profile["compress"] == "zstd"
     assert default_profile["predictor"] == 2
     assert default_profile["zstd_level"] == 3
-    assert default_profile["num_threads"] == "ALL_CPUS"
+    assert default_profile["num_threads"] == 1
     assert "zlevel" not in default_profile
     assert zstd_profile["compress"] == "zstd"
     assert zstd_profile["predictor"] == 2
     assert zstd_profile["zstd_level"] == 9
-    assert zstd_profile["num_threads"] == "ALL_CPUS"
+    assert zstd_profile["num_threads"] == 3
     assert "zlevel" not in zstd_profile
 
 
-def test_read_lulc_mosaic_same_grid_nearest_and_nodata_conversion(tmp_path: Path) -> None:
+def test_read_lulc_mosaic_same_grid_nearest_and_nodata_conversion(
+    tmp_path: Path,
+) -> None:
     aef_path = tmp_path / "aef.tif"
     lulc_path = tmp_path / "lulc_2024.tif"
     aef_data = np.zeros((64, 2, 2), dtype=np.int8)
@@ -476,11 +496,15 @@ def test_read_lulc_mosaic_same_grid_nearest_and_nodata_conversion(tmp_path: Path
         nodata=-128,
         descriptions=aef_descriptions(),
     )
-    write_test_raster(lulc_path, lulc_data, transform=transform, crs="EPSG:4326", nodata=0)
+    write_test_raster(
+        lulc_path, lulc_data, transform=transform, crs="EPSG:4326", nodata=0
+    )
 
     with rasterio.open(aef_path) as aef_dataset:
         with step11.open_lulc_vrts([lulc_path], aef_dataset) as lulc_vrts:
-            result = step11.read_lulc_mosaic(lulc_vrts, rasterio.windows.Window(0, 0, 2, 2))
+            result = step11.read_lulc_mosaic(
+                lulc_vrts, rasterio.windows.Window(0, 0, 2, 2)
+            )
 
     assert result.tolist() == [[1, -128], [2, 3]]
 
@@ -517,7 +541,9 @@ def test_read_lulc_mosaic_later_valid_overrides_but_later_nodata_does_not(
 
     with rasterio.open(aef_path) as aef_dataset:
         with step11.open_lulc_vrts([second_path, first_path], aef_dataset) as lulc_vrts:
-            result = step11.read_lulc_mosaic(lulc_vrts, rasterio.windows.Window(0, 0, 2, 2))
+            result = step11.read_lulc_mosaic(
+                lulc_vrts, rasterio.windows.Window(0, 0, 2, 2)
+            )
 
     assert result.tolist() == [[9, 2], [3, 8]]
 
@@ -545,7 +571,9 @@ def test_read_lulc_mosaic_reprojects_offset_grid_with_nearest(tmp_path: Path) ->
 
     with rasterio.open(aef_path) as aef_dataset:
         with step11.open_lulc_vrts([lulc_path], aef_dataset) as lulc_vrts:
-            result = step11.read_lulc_mosaic(lulc_vrts, rasterio.windows.Window(0, 0, 2, 2))
+            result = step11.read_lulc_mosaic(
+                lulc_vrts, rasterio.windows.Window(0, 0, 2, 2)
+            )
 
     assert result.tolist() == [[8, -128], [-128, -128]]
 
@@ -582,12 +610,16 @@ def test_read_lulc_mosaic_reprojects_different_crs_with_nearest(tmp_path: Path) 
 
     with rasterio.open(aef_path) as aef_dataset:
         with step11.open_lulc_vrts([lulc_path], aef_dataset) as lulc_vrts:
-            result = step11.read_lulc_mosaic(lulc_vrts, rasterio.windows.Window(0, 0, 2, 2))
+            result = step11.read_lulc_mosaic(
+                lulc_vrts, rasterio.windows.Window(0, 0, 2, 2)
+            )
 
     assert result.tolist() == [[11, 12], [13, 14]]
 
 
-def test_read_lulc_mosaic_rejects_values_outside_int8_class_range(tmp_path: Path) -> None:
+def test_read_lulc_mosaic_rejects_values_outside_int8_class_range(
+    tmp_path: Path,
+) -> None:
     aef_path = tmp_path / "aef.tif"
     lulc_path = tmp_path / "bad_2024.tif"
     transform = from_origin(0.0, 2.0, 1.0, 1.0)
@@ -609,7 +641,9 @@ def test_read_lulc_mosaic_rejects_values_outside_int8_class_range(tmp_path: Path
 
     with rasterio.open(aef_path) as aef_dataset:
         with step11.open_lulc_vrts([lulc_path], aef_dataset) as lulc_vrts:
-            result = step11.read_lulc_mosaic(lulc_vrts, rasterio.windows.Window(0, 0, 2, 2))
+            result = step11.read_lulc_mosaic(
+                lulc_vrts, rasterio.windows.Window(0, 0, 2, 2)
+            )
 
     with pytest.raises(ValueError, match="outside valid int8 LULC class range"):
         step11.validate_lulc_class_range(result)
@@ -836,7 +870,9 @@ def test_process_aef_tile_writes_retained_class_masked_output(
     monkeypatch.setattr(step11, "AEF_DIR", aef_dir)
     monkeypatch.setattr(step11, "OUTPUT_DIR", output_dir)
     vrt_path, tiff_path = make_aef_tile(tmp_path)
-    monkeypatch.setattr(step11, "write_local_source_vrt", lambda path, tmp_vrt_dir: tiff_path)
+    monkeypatch.setattr(
+        step11, "write_local_source_vrt", lambda path, tmp_vrt_dir: tiff_path
+    )
     lulc_path = tmp_path / "LULC" / "30T_2024.tif"
     write_test_raster(
         lulc_path,
@@ -875,7 +911,9 @@ def test_process_aef_tile_skipped_windows_reopen_as_output_nodata(
     monkeypatch.setattr(step11, "AEF_DIR", aef_dir)
     monkeypatch.setattr(step11, "OUTPUT_DIR", output_dir)
     vrt_path, tiff_path = make_aef_tile(tmp_path)
-    monkeypatch.setattr(step11, "write_local_source_vrt", lambda path, tmp_vrt_dir: tiff_path)
+    monkeypatch.setattr(
+        step11, "write_local_source_vrt", lambda path, tmp_vrt_dir: tiff_path
+    )
     lulc_path = tmp_path / "LULC" / "30T_2024.tif"
     write_test_raster(
         lulc_path,
@@ -919,7 +957,9 @@ def test_process_aef_tile_writes_no_overviews(
     monkeypatch.setattr(step11, "AEF_DIR", aef_dir)
     monkeypatch.setattr(step11, "OUTPUT_DIR", output_dir)
     vrt_path, tiff_path = make_aef_tile(tmp_path)
-    monkeypatch.setattr(step11, "write_local_source_vrt", lambda path, tmp_vrt_dir: tiff_path)
+    monkeypatch.setattr(
+        step11, "write_local_source_vrt", lambda path, tmp_vrt_dir: tiff_path
+    )
     lulc_path = tmp_path / "LULC" / "30T_2024.tif"
     write_test_raster(
         lulc_path,
@@ -956,8 +996,13 @@ def test_process_aef_tile_uses_rewritten_vrt_and_logs_candidate_count(
         nodata=0,
     )
 
-    with capture_step11_logs(caplog), caplog.at_level(logging.INFO, logger=step11.logger.name):
-        result = step11.process_aef_tile(vrt_path, 2024, [lulc_path], tmp_path / "tmp_vrt")
+    with (
+        capture_step11_logs(caplog),
+        caplog.at_level(logging.INFO, logger=step11.logger.name),
+    ):
+        result = step11.process_aef_tile(
+            vrt_path, 2024, [lulc_path], tmp_path / "tmp_vrt"
+        )
 
     assert result.written is True
     assert "LULC candidate count for AEF tile" in caplog.text
@@ -975,7 +1020,9 @@ def test_process_aef_tile_delegates_each_window_to_output_window_processor(
     monkeypatch.setattr(step11, "AEF_DIR", aef_dir)
     monkeypatch.setattr(step11, "OUTPUT_DIR", output_dir)
     vrt_path, tiff_path = make_aef_tile(tmp_path)
-    monkeypatch.setattr(step11, "write_local_source_vrt", lambda path, tmp_vrt_dir: tiff_path)
+    monkeypatch.setattr(
+        step11, "write_local_source_vrt", lambda path, tmp_vrt_dir: tiff_path
+    )
     lulc_path = tmp_path / "LULC" / "30T_2024.tif"
     write_test_raster(
         lulc_path,
@@ -1031,7 +1078,9 @@ def test_process_aef_tile_writes_when_invalid_lulc_is_masked_by_aef_nodata(
     monkeypatch.setattr(step11, "AEF_DIR", aef_dir)
     monkeypatch.setattr(step11, "OUTPUT_DIR", output_dir)
     vrt_path, tiff_path = make_aef_tile(tmp_path)
-    monkeypatch.setattr(step11, "write_local_source_vrt", lambda path, tmp_vrt_dir: tiff_path)
+    monkeypatch.setattr(
+        step11, "write_local_source_vrt", lambda path, tmp_vrt_dir: tiff_path
+    )
     lulc_path = tmp_path / "LULC" / "30T_2024.tif"
     write_test_raster(
         lulc_path,
@@ -1068,7 +1117,10 @@ def test_process_aef_tile_skips_without_lulc_candidates_and_removes_stale_output
     stale_output.parent.mkdir(parents=True)
     stale_output.write_bytes(b"stale")
 
-    with capture_step11_logs(caplog), caplog.at_level(logging.WARNING, logger=step11.logger.name):
+    with (
+        capture_step11_logs(caplog),
+        caplog.at_level(logging.WARNING, logger=step11.logger.name),
+    ):
         result = step11.process_aef_tile(vrt_path, 2024, [], tmp_path / "tmp_vrt")
 
     assert result.written is False
@@ -1100,8 +1152,13 @@ def test_process_aef_tile_skips_when_lulc_is_all_source_nodata(
         nodata=0,
     )
 
-    with capture_step11_logs(caplog), caplog.at_level(logging.WARNING, logger=step11.logger.name):
-        result = step11.process_aef_tile(vrt_path, 2024, [lulc_path], tmp_path / "tmp_vrt")
+    with (
+        capture_step11_logs(caplog),
+        caplog.at_level(logging.WARNING, logger=step11.logger.name),
+    ):
+        result = step11.process_aef_tile(
+            vrt_path, 2024, [lulc_path], tmp_path / "tmp_vrt"
+        )
 
     assert result.written is False
     assert not result.output_path.exists()
@@ -1132,8 +1189,13 @@ def test_process_aef_tile_skips_when_no_retained_lulc_after_masks(
         nodata=0,
     )
 
-    with capture_step11_logs(caplog), caplog.at_level(logging.WARNING, logger=step11.logger.name):
-        result = step11.process_aef_tile(vrt_path, 2024, [lulc_path], tmp_path / "tmp_vrt")
+    with (
+        capture_step11_logs(caplog),
+        caplog.at_level(logging.WARNING, logger=step11.logger.name),
+    ):
+        result = step11.process_aef_tile(
+            vrt_path, 2024, [lulc_path], tmp_path / "tmp_vrt"
+        )
 
     assert result.written is False
     assert not result.output_path.exists()
@@ -1169,8 +1231,13 @@ def test_process_aef_tile_allows_non_retained_lulc_value_ge_128(
         nodata=0,
     )
 
-    with capture_step11_logs(caplog), caplog.at_level(logging.WARNING, logger=step11.logger.name):
-        result = step11.process_aef_tile(vrt_path, 2024, [lulc_path], tmp_path / "tmp_vrt")
+    with (
+        capture_step11_logs(caplog),
+        caplog.at_level(logging.WARNING, logger=step11.logger.name),
+    ):
+        result = step11.process_aef_tile(
+            vrt_path, 2024, [lulc_path], tmp_path / "tmp_vrt"
+        )
 
     assert result.written is True
     assert result.output_path.exists()
@@ -1195,7 +1262,10 @@ def test_process_aef_tile_isolates_stale_output_removal_errors(
 
     monkeypatch.setattr(step11, "remove_existing_output", raise_remove_error)
 
-    with capture_step11_logs(caplog), caplog.at_level(logging.WARNING, logger=step11.logger.name):
+    with (
+        capture_step11_logs(caplog),
+        caplog.at_level(logging.WARNING, logger=step11.logger.name),
+    ):
         result = step11.process_aef_tile(vrt_path, 2024, [], tmp_path / "tmp_vrt")
 
     assert result.written is False
@@ -1233,7 +1303,13 @@ def test_process_year_cleans_tmp_and_summarizes_results(
     stale_tmp.parent.mkdir(parents=True)
     stale_tmp.write_text("old", encoding="utf-8")
     calls: list[
-        tuple[Path, int, list[Path], Path, dict[Path, tuple[float, float, float, float]] | None]
+        tuple[
+            Path,
+            int,
+            list[Path],
+            Path,
+            dict[Path, tuple[float, float, float, float]] | None,
+        ]
     ] = []
 
     def fake_process_aef_tile(
@@ -1242,6 +1318,8 @@ def test_process_year_cleans_tmp_and_summarizes_results(
         lulc_paths: list[Path],
         tmp_vrt_dir: Path,
         lulc_bounds_index: dict[Path, tuple[float, float, float, float]] | None = None,
+        *,
+        gdal_threads: int = 1,
     ) -> step11.TileProcessResult:
         calls.append((aef_vrt_path, year, lulc_paths, tmp_vrt_dir, lulc_bounds_index))
         return step11.TileProcessResult(
@@ -1251,7 +1329,9 @@ def test_process_year_cleans_tmp_and_summarizes_results(
             reason="written",
         )
 
-    monkeypatch.setattr(step11, "raster_path_wgs84_bounds", lambda path: (0.0, 0.0, 0.0, 0.0))
+    monkeypatch.setattr(
+        step11, "raster_path_wgs84_bounds", lambda path: (0.0, 0.0, 0.0, 0.0)
+    )
     monkeypatch.setattr(step11, "process_aef_tile", fake_process_aef_tile)
 
     result = step11.process_year(2024)
@@ -1307,6 +1387,8 @@ def test_process_year_builds_lulc_bounds_index_once_for_all_tiles(
         lulc_paths: list[Path],
         tmp_vrt_dir: Path,
         lulc_bounds_index: dict[Path, tuple[float, float, float, float]] | None = None,
+        *,
+        gdal_threads: int = 1,
     ) -> step11.TileProcessResult:
         received_indexes.append(lulc_bounds_index)
         return step11.TileProcessResult(
@@ -1316,7 +1398,9 @@ def test_process_year_builds_lulc_bounds_index_once_for_all_tiles(
             reason="written",
         )
 
-    monkeypatch.setattr(step11, "raster_path_wgs84_bounds", fake_raster_path_wgs84_bounds)
+    monkeypatch.setattr(
+        step11, "raster_path_wgs84_bounds", fake_raster_path_wgs84_bounds
+    )
     monkeypatch.setattr(step11, "process_aef_tile", fake_process_aef_tile)
 
     result = step11.process_year(2024)
@@ -1346,9 +1430,189 @@ def test_process_year_warns_when_no_aef_tiles(
     (step11.AEF_DIR / "2024").mkdir(parents=True)
     step11.LULC_DIR.mkdir(parents=True)
 
-    with capture_step11_logs(caplog), caplog.at_level(logging.WARNING, logger=step11.logger.name):
+    with (
+        capture_step11_logs(caplog),
+        caplog.at_level(logging.WARNING, logger=step11.logger.name),
+    ):
         result = step11.process_year(2024)
 
     assert result["aef_tiles"] == 0
     assert result["written"] == 0
     assert "No AEF VRT files found" in caplog.text
+
+
+def test_resolve_concurrency_plan_uses_immutable_default_configuration() -> None:
+    plan = step11.resolve_concurrency_plan()
+
+    assert plan == step11.ConcurrencyPlan(tile_workers=20, gdal_threads=20)
+    with pytest.raises(FrozenInstanceError):
+        plan.tile_workers = 9  # type: ignore[misc]
+
+
+def test_resolve_concurrency_plan_does_not_clamp_or_warn_for_large_values(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    with (
+        capture_step11_logs(caplog),
+        caplog.at_level(logging.WARNING, logger=step11.logger.name),
+    ):
+        plan = step11.resolve_concurrency_plan(10_000, 20_000)
+
+    assert plan == step11.ConcurrencyPlan(tile_workers=10_000, gdal_threads=20_000)
+    assert caplog.text == ""
+
+
+@pytest.mark.parametrize("invalid_value", [True, False, 0, -1, 1.5, "2", None])
+@pytest.mark.parametrize("config_name", ["max_concurrent_tiles", "gdal_num_threads"])
+def test_resolve_concurrency_plan_rejects_invalid_configuration(
+    config_name: str, invalid_value: object
+) -> None:
+    kwargs = {"max_concurrent_tiles": 20, "gdal_num_threads": 20}
+    kwargs[config_name] = invalid_value
+    with pytest.raises(ValueError, match="must be a positive integer"):
+        step11.resolve_concurrency_plan(**kwargs)
+
+
+def test_process_year_runs_three_tiles_concurrently_and_preserves_summary(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    output_dir = tmp_path / "LargeImages" / "masked"
+    aef_paths = [tmp_path / f"{name}.vrt" for name in ("a", "b", "c")]
+    barrier = threading.Barrier(3)
+    active_workers = 0
+    peak_workers = 0
+    lock = threading.Lock()
+    monkeypatch.setattr(step11, "OUTPUT_DIR", output_dir)
+    monkeypatch.setattr(step11, "find_year_aef_vrts", lambda year: aef_paths)
+    monkeypatch.setattr(step11, "find_year_lulc_rasters", lambda year: [])
+    monkeypatch.setattr(step11, "build_lulc_bounds_index", lambda paths: {})
+
+    def fake_process_aef_tile(
+        aef_vrt_path: Path,
+        year: int,
+        lulc_paths: list[Path],
+        tmp_vrt_dir: Path,
+        lulc_bounds_index: step11.LulcBoundsIndex | None = None,
+        *,
+        gdal_threads: int = 1,
+    ) -> step11.TileProcessResult:
+        nonlocal active_workers, peak_workers
+        assert gdal_threads == 9
+        assert rasterio.env.get_gdal_config("GDAL_NUM_THREADS") == 9
+        with lock:
+            active_workers += 1
+            peak_workers = max(peak_workers, active_workers)
+        barrier.wait(timeout=5)
+        time.sleep({"a": 0.06, "b": 0.03, "c": 0.0}[aef_vrt_path.stem])
+        with lock:
+            active_workers -= 1
+        return step11.TileProcessResult(
+            aef_vrt_path,
+            output_dir / f"{aef_vrt_path.stem}.tif",
+            aef_vrt_path.stem != "b",
+            "done",
+        )
+
+    monkeypatch.setattr(step11, "process_aef_tile", fake_process_aef_tile)
+    previous_gdal_threads = rasterio.env.get_gdal_config("GDAL_NUM_THREADS")
+    result = step11.process_year(
+        2024, step11.ConcurrencyPlan(tile_workers=3, gdal_threads=9)
+    )
+
+    assert peak_workers == 3
+    assert rasterio.env.get_gdal_config("GDAL_NUM_THREADS") == previous_gdal_threads
+    assert result == {"aef_tiles": 3, "lulc_rasters": 0, "written": 2, "skipped": 1}
+
+
+def test_process_year_joins_workers_and_cleans_tmp_after_unexpected_exception(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    output_dir = tmp_path / "LargeImages" / "masked"
+    tmp_dir = output_dir / "_tmp_2024"
+    aef_paths = [tmp_path / "raises.vrt", tmp_path / "finishes.vrt"]
+    barrier = threading.Barrier(2)
+    second_worker_finished = threading.Event()
+    monkeypatch.setattr(step11, "OUTPUT_DIR", output_dir)
+    monkeypatch.setattr(step11, "find_year_aef_vrts", lambda year: aef_paths)
+    monkeypatch.setattr(step11, "find_year_lulc_rasters", lambda year: [])
+    monkeypatch.setattr(step11, "build_lulc_bounds_index", lambda paths: {})
+
+    def fake_process_aef_tile(
+        aef_vrt_path: Path,
+        year: int,
+        lulc_paths: list[Path],
+        tmp_vrt_dir: Path,
+        lulc_bounds_index: step11.LulcBoundsIndex | None = None,
+        *,
+        gdal_threads: int = 1,
+    ) -> step11.TileProcessResult:
+        barrier.wait(timeout=5)
+        if aef_vrt_path.stem == "raises":
+            raise KeyError("unexpected worker failure")
+        time.sleep(0.05)
+        assert tmp_dir.is_dir()
+        second_worker_finished.set()
+        return step11.TileProcessResult(
+            aef_vrt_path, tmp_path / "unused.tif", True, "written"
+        )
+
+    monkeypatch.setattr(step11, "process_aef_tile", fake_process_aef_tile)
+    with pytest.raises(KeyError, match="unexpected worker failure"):
+        step11.process_year(
+            2024, step11.ConcurrencyPlan(tile_workers=2, gdal_threads=1)
+        )
+    assert second_worker_finished.is_set()
+    assert not tmp_dir.exists()
+
+
+def test_process_year_logs_resolved_concurrency_plan(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, caplog: pytest.LogCaptureFixture
+) -> None:
+    monkeypatch.setattr(step11, "OUTPUT_DIR", tmp_path / "LargeImages" / "masked")
+    monkeypatch.setattr(step11, "find_year_aef_vrts", lambda year: [])
+    monkeypatch.setattr(step11, "find_year_lulc_rasters", lambda year: [])
+    monkeypatch.setattr(step11, "build_lulc_bounds_index", lambda paths: {})
+    with (
+        capture_step11_logs(caplog),
+        caplog.at_level(logging.INFO, logger=step11.logger.name),
+    ):
+        step11.process_year(
+            2024, step11.ConcurrencyPlan(tile_workers=3, gdal_threads=7)
+        )
+    assert "tile_workers=3" in caplog.text
+    assert "gdal_threads=7" in caplog.text
+
+
+def test_paths_use_shared_output_and_temporary_directory() -> None:
+    assert step11.OUTPUT_DIR == Path("LargeImages/masked")
+    assert step11.LOG_FILE == step11.OUTPUT_DIR / "step11_build_images.log"
+    assert step11.TMP_DIR_TEMPLATE == "_tmp_{year}"
+
+
+def test_main_resolves_one_plan_and_reuses_it_for_all_years(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    plan = step11.ConcurrencyPlan(tile_workers=8, gdal_threads=8)
+    received: list[tuple[int, step11.ConcurrencyPlan]] = []
+    resolve_calls = 0
+
+    def fake_resolve_concurrency_plan() -> step11.ConcurrencyPlan:
+        nonlocal resolve_calls
+        resolve_calls += 1
+        return plan
+
+    monkeypatch.setattr(step11, "YEARS", (2021, 2022, 2023))
+    monkeypatch.setattr(step11, "configure_file_logging", lambda path: None)
+    monkeypatch.setattr(step11, "validate_global_inputs", lambda: None)
+    monkeypatch.setattr(
+        step11, "resolve_concurrency_plan", fake_resolve_concurrency_plan
+    )
+    monkeypatch.setattr(
+        step11,
+        "process_year",
+        lambda year, concurrency_plan: received.append((year, concurrency_plan)),
+    )
+    step11.main()
+    assert resolve_calls == 1
+    assert [year for year, _ in received] == [2021, 2022, 2023]
+    assert all(received_plan is plan for _, received_plan in received)

@@ -2,8 +2,13 @@ from __future__ import annotations
 
 from pathlib import Path
 from types import SimpleNamespace
+import sys
 
-from datapreparation import step10_download
+PROJECT_ROOT = Path(__file__).resolve().parents[1]
+if str(PROJECT_ROOT) not in sys.path:
+    sys.path.insert(0, str(PROJECT_ROOT))
+
+from datapreparation import step10_download_AEF_LULC as step10_download  # noqa: E402
 
 
 def test_s5cmd_base_command_uses_configured_worker_count(monkeypatch) -> None:
@@ -61,8 +66,7 @@ def test_verify_manifest_treats_size_mismatch_as_warning(
 def test_collect_remote_sizes_preserves_source_uri_keys(monkeypatch) -> None:
     lulc_uri = "s3://io-10m-annual-lulc/30T_2024.tif"
     aef_uri = (
-        "s3://us-west-2.opendata.source.coop/tge-labs/aef/v1/annual/2024/30N/"
-        "tile.tiff"
+        "s3://us-west-2.opendata.source.coop/tge-labs/aef/v1/annual/2024/30N/tile.tiff"
     )
     s5cmd_stdout = "\n".join(
         [
