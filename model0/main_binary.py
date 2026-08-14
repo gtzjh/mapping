@@ -5,7 +5,8 @@
 参考实现：``data_clean2.py`` 中的直接运行 demo。
 输入：``sync/step4_clean/``、``sync/step9_tag_ecoregion/``、``sync/step12_extract/`` 中按年份
 命名的 parquet 文件，以及 ``model0/target_taxon.yaml``。
-输出：``results/<lifeform>/<taxon>/`` 下的模型、预测、图表和指标汇总，及日志文件。
+输出：``results/<lifeform>/<taxon>/`` 下的模型、预测、图表和指标汇总，及包含总体和
+逐年评估指标的日志文件。
 可调参数：下方大写常量用于配置清洗、空间划分、训练和阈值优化；``MODE`` 选择 CPU 或 GPU 训练资源。
 注意：shrub 与 herb 共用一次清洗结果，目标分类群合并时保持顺序并去重。
 """
@@ -49,6 +50,7 @@ STRICT_LIFEFORM_FILTER = True
 
 # 数据加载
 Y_NAME = "label"  # 标签列名
+YEAR_COLUMN = "year"  # 评估日志使用的年份元数据列，不作为模型特征
 SPATIAL_GRID_SIZE = 10_000  # 空间划分投影网格边长（单位：米）
 SPATIAL_CRS = 3035  # 空间划分投影坐标系
 SPATIAL_BUFFER_DISTANCE = 100  # 验证/测试 split 缓冲距离（单位：米）
@@ -361,6 +363,9 @@ def pipeline() -> None:
                             "data": split_data,
                             "y_name": Y_NAME,
                             "decision_threshold": decision_threshold,
+                            "year_values": cleaned_dataset.loc[
+                                split_data.index, YEAR_COLUMN
+                            ],
                             "prediction_csv_path": results_dir
                             / f"{split_name}_predictions.csv",
                             "pr_curve_path": results_dir / f"{split_name}_pr_curve.jpg",

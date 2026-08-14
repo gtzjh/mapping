@@ -30,6 +30,19 @@ class FakePredictor:
         return self.probability_data.loc[data.index]
 
 
+class UnalignedFakePredictor(FakePredictor):
+    def predict_proba(
+        self,
+        data: pd.DataFrame,
+        *,
+        as_multiclass: bool,
+    ) -> pd.DataFrame:
+        self.call_count += 1
+        self.last_data = data
+        assert as_multiclass is True
+        return self.probability_data
+
+
 def _dataset(labels: list[str]) -> pd.DataFrame:
     return pd.DataFrame({"feature": range(len(labels)), "label": labels})
 
@@ -158,6 +171,22 @@ def test_evaluate_rejects_non_path_outputs(argument_name: str) -> None:
         evaluator.evaluate(**evaluate_kwargs)
 
 
+def test_evaluate_rejects_output_paths_resolving_to_same_location(
+    tmp_path: Path,
+) -> None:
+    predictor = FakePredictor(_probabilities([0.8]))
+    evaluator = Evaluator(predictor=predictor, positive_class="target")
+    evaluate_kwargs = _evaluate_kwargs()
+    evaluate_kwargs["prediction_csv_path"] = tmp_path / "nested" / ".." / "same.jpg"
+    evaluate_kwargs["pr_curve_path"] = tmp_path / "same.jpg"
+
+    with pytest.raises(ValueError, match="must resolve to distinct locations"):
+        evaluator.evaluate(**evaluate_kwargs)
+
+    assert predictor.call_count == 0
+    assert not (tmp_path / "same.jpg").exists()
+
+
 def test_evaluate_rejects_empty_data() -> None:
     evaluator = _evaluator(_probabilities([0.8]))
 
@@ -186,6 +215,67 @@ def test_evaluate_rejects_missing_label_column() -> None:
         )
 
 
+def test_evaluate_rejects_missing_true_labels_before_prediction(
+    tmp_path: Path,
+) -> None:
+    predictor = FakePredictor(_probabilities([0.8, 0.2]))
+    evaluator = Evaluator(predictor=predictor, positive_class="target")
+
+    with pytest.raises(ValueError, match="true labels must not contain missing"):
+        evaluator.evaluate(
+            split_name="Test",
+            data=pd.DataFrame({"feature": [0, 1], "label": ["target", None]}),
+            y_name="label",
+            decision_threshold=0.5,
+            prediction_csv_path=tmp_path / "predictions.csv",
+            pr_curve_path=tmp_path / "pr.jpg",
+        )
+
+    assert predictor.call_count == 0
+    assert not any(tmp_path.iterdir())
+
+
+def test_evaluate_rejects_non_series_year_values() -> None:
+    evaluator = _evaluator(_probabilities([0.8]))
+    evaluate_kwargs = _evaluate_kwargs()
+    evaluate_kwargs["year_values"] = [2024]
+
+    with pytest.raises(TypeError, match="year_values must be a pandas Series"):
+        evaluator.evaluate(**evaluate_kwargs)
+
+
+def test_evaluate_rejects_misaligned_year_values() -> None:
+    evaluator = _evaluator(_probabilities([0.8]))
+    evaluate_kwargs = _evaluate_kwargs()
+    evaluate_kwargs["year_values"] = pd.Series([2024], index=[99])
+
+    with pytest.raises(ValueError, match="year_values index must exactly match"):
+        evaluator.evaluate(**evaluate_kwargs)
+
+
+def test_evaluate_silently_skips_yearly_metrics_for_missing_year_values(
+    tmp_path: Path,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    data = _dataset(["target", "background"])
+    evaluator = _evaluator(_probabilities([0.8, 0.2]))
+
+    with caplog.at_level("INFO", logger="model0.evaluator"):
+        result = evaluator.evaluate(
+            split_name="Test",
+            data=data,
+            y_name="label",
+            decision_threshold=0.5,
+            prediction_csv_path=tmp_path / "predictions.csv",
+            pr_curve_path=tmp_path / "pr.jpg",
+            year_values=pd.Series([2024, pd.NA], index=data.index),
+        )
+
+    assert result["accuracy"] == 1.0
+    assert "=== Test Evaluation: Overall ===" in caplog.text
+    assert "=== Test Evaluation: Year" not in caplog.text
+
+
 def test_evaluate_rejects_integer_decision_threshold() -> None:
     evaluator = _evaluator(_probabilities([0.8]))
 
@@ -212,6 +302,85 @@ def test_evaluate_rejects_out_of_range_decision_threshold() -> None:
             prediction_csv_path=Path("predictions.csv"),
             pr_curve_path=Path("pr.jpg"),
         )
+
+
+def test_evaluate_rejects_misaligned_probability_index(tmp_path: Path) -> None:
+    data = _dataset(["target", "background"])
+    data.index = pd.Index([10, 11])
+    probabilities = _probabilities([0.9, 0.1])
+    probabilities.index = pd.Index([11, 10])
+    predictor = UnalignedFakePredictor(probabilities)
+    evaluator = Evaluator(predictor=predictor, positive_class="target")
+
+    with pytest.raises(ValueError, match="index must exactly match data index"):
+        evaluator.evaluate(
+            split_name="Test",
+            data=data,
+            y_name="label",
+            decision_threshold=0.5,
+            prediction_csv_path=tmp_path / "predictions.csv",
+            pr_curve_path=tmp_path / "pr.jpg",
+        )
+
+    assert predictor.call_count == 1
+    assert not any(tmp_path.iterdir())
+
+
+@pytest.mark.parametrize(
+    ("positive_scores", "exception_type", "message"),
+    [
+        (["0.8", "0.2"], TypeError, "must be numeric"),
+        ([0.8, pd.NA], ValueError, "must not contain missing values"),
+        ([0.8, float("inf")], ValueError, "must be finite"),
+        ([-0.1, 0.8], ValueError, "must be between 0.0 and 1.0"),
+        ([0.8, 1.1], ValueError, "must be between 0.0 and 1.0"),
+    ],
+)
+def test_evaluate_rejects_invalid_positive_probabilities(
+    tmp_path: Path,
+    positive_scores: list[object],
+    exception_type: type[Exception],
+    message: str,
+) -> None:
+    predictor = FakePredictor(pd.DataFrame({"target": positive_scores}))
+    evaluator = Evaluator(predictor=predictor, positive_class="target")
+
+    with pytest.raises(exception_type, match=message):
+        evaluator.evaluate(
+            split_name="Test",
+            data=_dataset(["target", "background"]),
+            y_name="label",
+            decision_threshold=0.5,
+            prediction_csv_path=tmp_path / "predictions.csv",
+            pr_curve_path=tmp_path / "pr.jpg",
+        )
+
+    assert predictor.call_count == 1
+    assert not any(tmp_path.iterdir())
+
+
+def test_evaluate_rejects_duplicate_positive_probability_columns(
+    tmp_path: Path,
+) -> None:
+    probabilities = pd.DataFrame(
+        [[0.2, 0.8, 0.7]],
+        columns=["background", "target", "target"],
+    )
+    predictor = FakePredictor(probabilities)
+    evaluator = Evaluator(predictor=predictor, positive_class="target")
+
+    with pytest.raises(ValueError, match="probability column 'target' must be unique"):
+        evaluator.evaluate(
+            split_name="Test",
+            data=_dataset(["target"]),
+            y_name="label",
+            decision_threshold=0.5,
+            prediction_csv_path=tmp_path / "predictions.csv",
+            pr_curve_path=tmp_path / "pr.jpg",
+        )
+
+    assert predictor.call_count == 1
+    assert not any(tmp_path.iterdir())
 
 
 def test_evaluate_saves_prediction_csv(tmp_path: Path) -> None:
@@ -398,6 +567,7 @@ def test_evaluate_returns_result_paths_and_metrics(tmp_path: Path) -> None:
         "precision",
         "recall",
         "f1",
+        "accuracy",
         "pr_baseline",
         "prediction_csv_path",
         "pr_curve_path",
@@ -409,12 +579,13 @@ def test_evaluate_returns_result_paths_and_metrics(tmp_path: Path) -> None:
     assert result["precision"] == pytest.approx(0.5)
     assert result["recall"] == pytest.approx(0.5)
     assert result["f1"] == pytest.approx(0.5)
+    assert result["accuracy"] == pytest.approx(1 / 3)
     assert result["pr_baseline"] == pytest.approx(2 / 3)
     assert result["prediction_csv_path"] == tmp_path / "predictions.csv"
     assert result["pr_curve_path"] == tmp_path / "pr.jpg"
 
 
-def test_evaluate_logs_imbalanced_report_and_metrics(
+def test_evaluate_logs_only_the_requested_overall_metrics(
     tmp_path: Path,
     caplog: pytest.LogCaptureFixture,
 ) -> None:
@@ -438,15 +609,180 @@ def test_evaluate_logs_imbalanced_report_and_metrics(
     ]
     assert len(records) == 1
     log_text = records[0].getMessage()
-    assert "=== Test Evaluation ===" in log_text
-    assert "Decision threshold:" in log_text
-    assert "Samples:" in log_text
-    assert "Positive samples:" in log_text
-    assert "Average precision:" in log_text
-    assert "PR baseline:" in log_text
-    assert "Precision:" in log_text
-    assert "Recall:" in log_text
-    assert "F1:" in log_text
-    assert "avg / total" in log_text
-    assert f"Saved predictions to {tmp_path / 'predictions.csv'}" in log_text
-    assert f"Saved PR curve to {tmp_path / 'pr.jpg'}" in log_text
+    assert log_text == (
+        "=== Test Evaluation: Overall ===\n"
+        "Samples: 4\n"
+        "Positive samples: 2\n"
+        "AP: 0.833333\n"
+        "Pre: 0.666667\n"
+        "Recall: 1.000000\n"
+        "F1: 0.800000\n"
+        "Accuracy: 0.750000"
+    )
+    for removed_content in (
+        "Decision threshold:",
+        "PR baseline:",
+        "Average precision:",
+        "Precision:",
+        "avg / total",
+        "Saved predictions to",
+        "Saved PR curve to",
+    ):
+        assert removed_content not in log_text
+
+
+def test_evaluate_logs_overall_and_single_year_with_identical_metrics(
+    tmp_path: Path,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    data = _dataset(["target", "background", "target", "background"])
+    evaluator = _evaluator(_probabilities([0.9, 0.8, 0.7, 0.1]))
+
+    with caplog.at_level("INFO", logger="model0.evaluator"):
+        evaluator.evaluate(
+            split_name="Test",
+            data=data,
+            y_name="label",
+            decision_threshold=0.5,
+            prediction_csv_path=tmp_path / "predictions.csv",
+            pr_curve_path=tmp_path / "pr.jpg",
+            year_values=pd.Series([2024, 2024, 2024, 2024], index=data.index),
+        )
+
+    log_text = caplog.records[-1].getMessage()
+    overall_block, year_block = log_text.split("\n\n")
+    assert year_block == overall_block.replace("Overall", "Year 2024")
+    assert cast(FakePredictor, evaluator.predictor).call_count == 1
+
+
+def test_evaluate_logs_sorted_year_metrics_from_each_years_rows(
+    tmp_path: Path,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    data = _dataset(["target", "background", "target", "background"])
+    evaluator = _evaluator(_probabilities([0.9, 0.8, 0.7, 0.1]))
+
+    with caplog.at_level("INFO", logger="model0.evaluator"):
+        evaluator.evaluate(
+            split_name="Any split",
+            data=data,
+            y_name="label",
+            decision_threshold=0.5,
+            prediction_csv_path=tmp_path / "predictions.csv",
+            pr_curve_path=tmp_path / "pr.jpg",
+            year_values=pd.Series([2024, 2023, 2024, 2023], index=data.index),
+        )
+
+    log_text = caplog.records[-1].getMessage()
+    overall_block, year_2023_block, year_2024_block = log_text.split("\n\n")
+    assert overall_block.startswith("=== Any split Evaluation: Overall ===")
+    assert year_2023_block == (
+        "=== Any split Evaluation: Year 2023 ===\n"
+        "Samples: 2\n"
+        "Positive samples: 0\n"
+        "AP: 0.000000\n"
+        "Pre: 0.000000\n"
+        "Recall: 0.000000\n"
+        "F1: 0.000000\n"
+        "Accuracy: 0.500000"
+    )
+    assert year_2024_block == (
+        "=== Any split Evaluation: Year 2024 ===\n"
+        "Samples: 2\n"
+        "Positive samples: 2\n"
+        "AP: 1.000000\n"
+        "Pre: 1.000000\n"
+        "Recall: 1.000000\n"
+        "F1: 1.000000\n"
+        "Accuracy: 1.000000"
+    )
+    assert set(tmp_path.iterdir()) == {
+        tmp_path / "predictions.csv",
+        tmp_path / "pr.jpg",
+    }
+
+
+def test_evaluate_uses_fixed_report_keys_for_reserved_positive_class_name(
+    tmp_path: Path,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    data = _dataset(["avg_pre", "background"])
+    evaluator = _evaluator(
+        _probabilities([0.9, 0.1], positive_class="avg_pre"),
+        positive_class="avg_pre",
+    )
+
+    with caplog.at_level("INFO", logger="model0.evaluator"):
+        result = evaluator.evaluate(
+            split_name="Test",
+            data=data,
+            y_name="label",
+            decision_threshold=0.5,
+            prediction_csv_path=tmp_path / "predictions.csv",
+            pr_curve_path=tmp_path / "pr.jpg",
+        )
+
+    assert result["precision"] == 1.0
+    assert result["recall"] == 1.0
+    assert result["f1"] == 1.0
+    assert "Pre: 1.000000" in caplog.records[-1].getMessage()
+
+
+def test_evaluate_returns_overall_metrics_when_years_are_supplied(
+    tmp_path: Path,
+) -> None:
+    data = _dataset(["target", "background", "target", "background"])
+    evaluator = _evaluator(_probabilities([0.9, 0.8, 0.7, 0.1]))
+
+    result = evaluator.evaluate(
+        split_name="Test",
+        data=data,
+        y_name="label",
+        decision_threshold=0.5,
+        prediction_csv_path=tmp_path / "predictions.csv",
+        pr_curve_path=tmp_path / "pr.jpg",
+        year_values=pd.Series([2024, 2023, 2024, 2023], index=data.index),
+    )
+
+    assert result["average_precision"] == pytest.approx(5 / 6)
+    assert result["precision"] == pytest.approx(2 / 3)
+    assert result["recall"] == 1.0
+    assert result["f1"] == pytest.approx(0.8)
+    assert result["accuracy"] == pytest.approx(0.75)
+    assert result["pr_baseline"] == pytest.approx(0.5)
+
+
+@pytest.mark.parametrize(
+    ("year_values", "expected_years"),
+    [
+        ([2024, 2024, 2024, 2024], [2024]),
+        ([2024, 2023, 2024, 2023], [2023, 2024]),
+    ],
+)
+def test_evaluate_logs_aggregate_then_metrics_for_each_year(
+    tmp_path: Path,
+    caplog: pytest.LogCaptureFixture,
+    year_values: list[int],
+    expected_years: list[int],
+) -> None:
+    data = _dataset(["target", "background", "target", "background"])
+    evaluator = _evaluator(_probabilities([0.9, 0.8, 0.7, 0.1]))
+
+    with caplog.at_level("INFO", logger="model0.evaluator"):
+        evaluator.evaluate(
+            split_name="Any split",
+            data=data,
+            y_name="label",
+            decision_threshold=0.5,
+            prediction_csv_path=tmp_path / "predictions.csv",
+            pr_curve_path=tmp_path / "pr.jpg",
+            year_values=pd.Series(year_values, index=data.index),
+        )
+
+    log_text = caplog.records[-1].getMessage()
+    assert [
+        int(line.removeprefix("=== Any split Evaluation: Year ").removesuffix(" ==="))
+        for line in log_text.splitlines()
+        if line.startswith("=== Any split Evaluation: Year ")
+    ] == expected_years
+    assert cast(FakePredictor, evaluator.predictor).call_count == 1

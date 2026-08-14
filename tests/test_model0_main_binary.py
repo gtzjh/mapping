@@ -21,7 +21,12 @@ def _load_main_module(monkeypatch: pytest.MonkeyPatch) -> types.ModuleType:
     calibration_calls: list[dict[str, Any]] = []
     evaluate_calls: list[dict[str, Any]] = []
 
-    cleaned_data = pd.DataFrame({"genus": ["Target genus"] * 200})
+    cleaned_data = pd.DataFrame(
+        {
+            "year": [2023, 2024] * 100,
+            "genus": ["Target genus"] * 200,
+        }
+    )
     train_data = pd.DataFrame(
         {
             "feature": [1, 2, 3],
@@ -168,7 +173,7 @@ def test_pipeline_runs_binary_model_and_persists_calibrated_threshold(
 
     assert len(run_calls) == 1
     run_call = run_calls[0]
-    assert run_call["mode"] == "gpu"
+    assert run_call["mode"] == module.MODE
     assert run_call["random_state"] == 42
     assert run_call["prue"] is True
     assert run_call["predictor_kwargs"]["positive_class"] == "Target genus"
@@ -193,4 +198,12 @@ def test_pipeline_runs_binary_model_and_persists_calibrated_threshold(
         "train",
         "val",
         "test",
+    ]
+    assert all(
+        call["year_values"].index.equals(call["data"].index) for call in evaluate_calls
+    )
+    assert [call["year_values"].tolist() for call in evaluate_calls] == [
+        [2023, 2024, 2023],
+        [2023, 2024],
+        [2023, 2024],
     ]
