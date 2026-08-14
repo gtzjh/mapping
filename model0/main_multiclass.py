@@ -21,7 +21,7 @@ RANDOM_STATE = 42  # 数据切分和模型训练统一使用的随机种子。
 TARGET_LEVEL: Literal["species", "genus"] = "genus"  # 多分类任务使用的分类学目标层级。
 
 # 数据清洗
-YEAR = (2024,)  # 数据清洗年份；设为 None 时不按年份筛选。
+YEAR = (2017, 2018, 2019, 2020, 2021, 2022, 2023, 2024)  # 数据清洗年份；设为 None 时不按年份筛选。
 BOUNDING_BOX: dict[str, float | None] = {  # 地理范围，经纬度单位为度。
     "lon_min": -10.000,
     "lon_max": 40.000,
