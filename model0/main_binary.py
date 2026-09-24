@@ -1,7 +1,7 @@
 """运行 model0 的数据清洗、空间划分、训练与评估流程。
 
 核心流程：从 ``target_taxon.yaml`` 读取目标分类群，按 tree 和 shrub/herb
-两组清洗数据，再逐分类群、逐随机种子进行 CatBoost 代理特征剪枝、训练并汇总评估指标。
+两组清洗数据，再逐分类群、逐随机种子训练并汇总评估指标。
 参考实现：``data_clean2.py`` 中的直接运行 demo。
 输入：``sync/step4_clean/``、``sync/step9_tag_ecoregion/``、``sync/step12_extract/`` 中按年份
 命名的 parquet 文件，以及 ``model0/target_taxon.yaml``。
@@ -26,29 +26,6 @@ from data_loader import load_dataset
 from evaluator import Evaluator
 from models import run_autogluon
 from taxon_config import load_target_taxon
-
-
-def format_year_range(years: object) -> str:
-    """校验年份元组并返回单年或连续年份范围名称。"""
-
-    if (
-        not isinstance(years, tuple)
-        or not years
-        or any(type(year) is not int or year <= 0 for year in years)
-    ):
-        raise ValueError("YEAR must be a non-empty tuple of positive integers.")
-
-    unique_years = sorted(set(years))
-    if any(
-        current != previous + 1
-        for previous, current in zip(unique_years, unique_years[1:])
-    ):
-        raise ValueError("YEAR must contain a continuous range of years.")
-
-    first_year, last_year = unique_years[0], unique_years[-1]
-    if first_year == last_year:
-        return f"{first_year:04d}"
-    return f"{first_year:04d}-{last_year:04d}"
 
 
 RANDOM_STATES = (42,)  # repeated spatial holdout 使用的随机种子。
@@ -102,7 +79,7 @@ MODE_TRAINING_CONFIGS = {  # 各运行模式的 AutoGluon 训练资源与预设�
         "presets": "best_quality_v150",
         "num_cpus": 100,
         "num_gpus": 0,
-        "memory_limit": 300,
+        "memory_limit": 200,
     },
 }
 if MODE not in MODE_TRAINING_CONFIGS:
@@ -118,7 +95,29 @@ THRESHOLD_OPTIMIZED_METRIC = "f1"  # 用来做阈值调优的指标
 
 # 完整运行日志追加写入；单模型日志在每次开始训练前重新创建。
 # 年份校验必须先于结果目录、日志文件创建。
-YEAR_PREFIX = format_year_range(YEAR)
+
+def _format_year_range(years: object) -> str:
+    """校验年份元组并返回单年或连续年份范围名称。"""
+
+    if (
+        not isinstance(years, tuple)
+        or not years
+        or any(type(year) is not int or year <= 0 for year in years)
+    ):
+        raise ValueError("YEAR must be a non-empty tuple of positive integers.")
+
+    unique_years = sorted(set(years))
+    if any(
+        current != previous + 1
+        for previous, current in zip(unique_years, unique_years[1:])
+    ):
+        raise ValueError("YEAR must contain a continuous range of years.")
+
+    first_year, last_year = unique_years[0], unique_years[-1]
+    if first_year == last_year:
+        return f"{first_year:04d}"
+    return f"{first_year:04d}-{last_year:04d}"
+YEAR_PREFIX = _format_year_range(YEAR)
 RESULTS_ROOT.mkdir(parents=True, exist_ok=True)
 _log_file = RESULTS_ROOT / f"{YEAR_PREFIX}-binary-{MODE}.log"
 logging.basicConfig(
@@ -393,7 +392,7 @@ def pipeline() -> None:
                         fit_kwargs,
                         mode=MODE,
                         random_state=seed,
-                        prue=True,
+                        # prue=True,  # CatBoost feature pruning is disabled.
                     )
 
                     # 使用完整验证集通过 AutoGluon 筛选正类决策阈值

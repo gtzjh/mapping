@@ -53,8 +53,8 @@ class FakeTabularPredictor:
         return pd.DataFrame({"model": ["fake"], "score_val": [1.0]})
 
 
-class FakeCatBoostModel:
-    pass
+# class FakeCatBoostModel:
+#     pass
 
 
 def _load_models_module(monkeypatch: pytest.MonkeyPatch) -> types.ModuleType:
@@ -65,24 +65,24 @@ def _load_models_module(monkeypatch: pytest.MonkeyPatch) -> types.ModuleType:
     FakeTabularPredictor.last_instance = None
     autogluon_module = types.ModuleType("autogluon")
     tabular_module = types.ModuleType("autogluon.tabular")
-    models_module = types.ModuleType("autogluon.tabular.models")
-    catboost_module = types.ModuleType("autogluon.tabular.models.catboost")
-    catboost_model_module = types.ModuleType(
-        "autogluon.tabular.models.catboost.catboost_model"
-    )
+    # models_module = types.ModuleType("autogluon.tabular.models")
+    # catboost_module = types.ModuleType("autogluon.tabular.models.catboost")
+    # catboost_model_module = types.ModuleType(
+    #     "autogluon.tabular.models.catboost.catboost_model"
+    # )
     setattr(tabular_module, "TabularPredictor", FakeTabularPredictor)
-    setattr(catboost_model_module, "CatBoostModel", FakeCatBoostModel)
+    # setattr(catboost_model_module, "CatBoostModel", FakeCatBoostModel)
     monkeypatch.setitem(sys.modules, "autogluon", autogluon_module)
     monkeypatch.setitem(sys.modules, "autogluon.tabular", tabular_module)
-    monkeypatch.setitem(sys.modules, "autogluon.tabular.models", models_module)
-    monkeypatch.setitem(
-        sys.modules, "autogluon.tabular.models.catboost", catboost_module
-    )
-    monkeypatch.setitem(
-        sys.modules,
-        "autogluon.tabular.models.catboost.catboost_model",
-        catboost_model_module,
-    )
+    # monkeypatch.setitem(sys.modules, "autogluon.tabular.models", models_module)
+    # monkeypatch.setitem(
+    #     sys.modules, "autogluon.tabular.models.catboost", catboost_module
+    # )
+    # monkeypatch.setitem(
+    #     sys.modules,
+    #     "autogluon.tabular.models.catboost.catboost_model",
+    #     catboost_model_module,
+    # )
     sys.modules.pop("model0.models", None)
     return importlib.import_module("model0.models")
 
@@ -142,74 +142,74 @@ def test_run_autogluon_disables_feature_pruning_by_default(
     assert FakeTabularPredictor.fit_kwargs[0]["feature_prune_kwargs"] is None
 
 
-def test_run_autogluon_enables_catboost_feature_pruning(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    models = cast(Any, _load_models_module(monkeypatch))
-
-    models.run_autogluon(
-        {},
-        {"time_limit": 3_600, "num_cpus": 4, "feature_prune_kwargs": {}},
-        mode="cpu",
-        random_state=42,
-        prue=True,
-    )
-
-    assert FakeTabularPredictor.fit_kwargs[0]["feature_prune_kwargs"] == {
-        "proxy_model_class": FakeCatBoostModel,
-        "feature_prune_time_limit": 7_200,
-        "total_resources": {"num_cpus": 4, "num_gpus": 0},
-        "n_train_subsample": None,
-        "n_fi_subsample": 10_000,
-        "prune_ratio": 0.05,
-        "stopping_round": 3,
-        "max_fits": 5,
-        "force_prune": False,
-        "raise_exception": False,
-    }
-
-
-def test_gpu_mode_propagates_resources_to_feature_pruning(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    models = cast(Any, _load_models_module(monkeypatch))
-
-    models.run_autogluon(
-        {},
-        {"num_cpus": 8, "num_gpus": 1},
-        mode="gpu",
-        random_state=42,
-        prue=True,
-    )
-
-    assert FakeTabularPredictor.fit_kwargs[0]["feature_prune_kwargs"][
-        "total_resources"
-    ] == {"num_cpus": 8, "num_gpus": 1}
+# def test_run_autogluon_enables_catboost_feature_pruning(
+#     monkeypatch: pytest.MonkeyPatch,
+# ) -> None:
+#     models = cast(Any, _load_models_module(monkeypatch))
+#
+#     models.run_autogluon(
+#         {},
+#         {"time_limit": 3_600, "num_cpus": 4, "feature_prune_kwargs": {}},
+#         mode="cpu",
+#         random_state=42,
+#         prue=True,
+#     )
+#
+#     assert FakeTabularPredictor.fit_kwargs[0]["feature_prune_kwargs"] == {
+#         "proxy_model_class": FakeCatBoostModel,
+#         "feature_prune_time_limit": 7_200,
+#         "total_resources": {"num_cpus": 4, "num_gpus": 0},
+#         "n_train_subsample": None,
+#         "n_fi_subsample": 10_000,
+#         "prune_ratio": 0.05,
+#         "stopping_round": 3,
+#         "max_fits": 5,
+#         "force_prune": False,
+#         "raise_exception": False,
+#     }
 
 
-def test_run_autogluon_omits_prune_time_limit_without_total_time_limit(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    models = cast(Any, _load_models_module(monkeypatch))
+# def test_gpu_mode_propagates_resources_to_feature_pruning(
+#     monkeypatch: pytest.MonkeyPatch,
+# ) -> None:
+#     models = cast(Any, _load_models_module(monkeypatch))
+#
+#     models.run_autogluon(
+#         {},
+#         {"num_cpus": 8, "num_gpus": 1},
+#         mode="gpu",
+#         random_state=42,
+#         prue=True,
+#     )
+#
+#     assert FakeTabularPredictor.fit_kwargs[0]["feature_prune_kwargs"][
+#         "total_resources"
+#     ] == {"num_cpus": 8, "num_gpus": 1}
 
-    models.run_autogluon(
-        {}, {"time_limit": None}, mode="cpu", random_state=42, prue=True
-    )
 
-    assert (
-        "feature_prune_time_limit"
-        not in FakeTabularPredictor.fit_kwargs[0]["feature_prune_kwargs"]
-    )
+# def test_run_autogluon_omits_prune_time_limit_without_total_time_limit(
+#     monkeypatch: pytest.MonkeyPatch,
+# ) -> None:
+#     models = cast(Any, _load_models_module(monkeypatch))
+#
+#     models.run_autogluon(
+#         {}, {"time_limit": None}, mode="cpu", random_state=42, prue=True
+#     )
+#
+#     assert (
+#         "feature_prune_time_limit"
+#         not in FakeTabularPredictor.fit_kwargs[0]["feature_prune_kwargs"]
+#     )
 
 
-@pytest.mark.parametrize("prue", [None, 0, 1, "true"])
-def test_run_autogluon_requires_bool_prue(
-    prue: object, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    models = cast(Any, _load_models_module(monkeypatch))
-
-    with pytest.raises(TypeError, match="prue must be a bool"):
-        models.run_autogluon({}, {}, mode="cpu", random_state=42, prue=prue)
+# @pytest.mark.parametrize("prue", [None, 0, 1, "true"])
+# def test_run_autogluon_requires_bool_prue(
+#     prue: object, monkeypatch: pytest.MonkeyPatch
+# ) -> None:
+#     models = cast(Any, _load_models_module(monkeypatch))
+#
+#     with pytest.raises(TypeError, match="prue must be a bool"):
+#         models.run_autogluon({}, {}, mode="cpu", random_state=42, prue=prue)
 
 
 @pytest.mark.parametrize("bad_predictor_kwargs", [None, [], "kwargs"])

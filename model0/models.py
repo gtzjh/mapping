@@ -5,7 +5,7 @@ from copy import deepcopy
 from typing import Any
 
 from autogluon.tabular import TabularPredictor
-from autogluon.tabular.models.catboost.catboost_model import CatBoostModel
+# from autogluon.tabular.models.catboost.catboost_model import CatBoostModel
 
 
 logger = logging.getLogger(__name__)
@@ -28,17 +28,17 @@ DEFAULT_FIT_KWARGS: dict[str, Any] = {
 }
 
 
-FEATURE_PRUNE_KWARGS: dict[str, Any] = {
-    "proxy_model_class": CatBoostModel,
-    "n_train_subsample": None,
-    "n_fi_subsample": 10_000,
-    "prune_ratio": 0.05,
-    "stopping_round": 3,
-    "max_fits": 5,
-    "force_prune": False,
-    "raise_exception": False,
-}
-FEATURE_PRUNE_TIME_LIMIT = 3_600 * 2
+# FEATURE_PRUNE_KWARGS: dict[str, Any] = {
+#     "proxy_model_class": CatBoostModel,
+#     "n_train_subsample": None,
+#     "n_fi_subsample": 10_000,
+#     "prune_ratio": 0.05,
+#     "stopping_round": 3,
+#     "max_fits": 5,
+#     "force_prune": False,
+#     "raise_exception": False,
+# }
+# FEATURE_PRUNE_TIME_LIMIT = 3_600 * 2
 
 
 def _configure_mode_fit_kwargs(fit_kwargs: dict[str, Any], mode: str) -> dict[str, Any]:
@@ -108,7 +108,7 @@ def run_autogluon(
     fit_kwargs: dict[str, Any],
     mode: str,
     random_state: int,
-    prue: bool = False,
+    # prue: bool = False,  # CatBoost feature pruning is disabled.
 ) -> TabularPredictor:
     """Fit an AutoGluon predictor from constructor and fit argument dictionaries."""
 
@@ -118,8 +118,8 @@ def run_autogluon(
         raise TypeError("fit_kwargs must be a dict.")
     if not isinstance(random_state, int) or isinstance(random_state, bool):
         raise TypeError("random_state must be an int.")
-    if not isinstance(prue, bool):
-        raise TypeError("prue must be a bool.")
+    # if not isinstance(prue, bool):
+    #     raise TypeError("prue must be a bool.")
 
     try:
         resolved_predictor_kwargs = deepcopy(DEFAULT_PREDICTOR_KWARGS)
@@ -135,19 +135,20 @@ def run_autogluon(
             "vary_seed_across_folds": True,
         }
         resolved_fit_kwargs = _configure_mode_fit_kwargs(resolved_fit_kwargs, mode)
-        if prue:
-            feature_prune_kwargs = deepcopy(FEATURE_PRUNE_KWARGS)
-            feature_prune_kwargs["total_resources"] = {
-                "num_cpus": resolved_fit_kwargs.get("num_cpus", "auto"),
-                "num_gpus": resolved_fit_kwargs["num_gpus"],
-            }
-            if resolved_fit_kwargs.get("time_limit") is not None:
-                feature_prune_kwargs["feature_prune_time_limit"] = (
-                    FEATURE_PRUNE_TIME_LIMIT
-                )
-            resolved_fit_kwargs["feature_prune_kwargs"] = feature_prune_kwargs
-        else:
-            resolved_fit_kwargs["feature_prune_kwargs"] = None
+        # if prue:
+        #     feature_prune_kwargs = deepcopy(FEATURE_PRUNE_KWARGS)
+        #     feature_prune_kwargs["total_resources"] = {
+        #         "num_cpus": resolved_fit_kwargs.get("num_cpus", "auto"),
+        #         "num_gpus": resolved_fit_kwargs["num_gpus"],
+        #     }
+        #     if resolved_fit_kwargs.get("time_limit") is not None:
+        #         feature_prune_kwargs["feature_prune_time_limit"] = (
+        #             FEATURE_PRUNE_TIME_LIMIT
+        #         )
+        #     resolved_fit_kwargs["feature_prune_kwargs"] = feature_prune_kwargs
+        # else:
+        #     resolved_fit_kwargs["feature_prune_kwargs"] = None
+        resolved_fit_kwargs["feature_prune_kwargs"] = None
         if mode == "gpu":
             resolved_fit_kwargs["refit_full"] = False
             resolved_fit_kwargs["set_best_to_refit_full"] = False

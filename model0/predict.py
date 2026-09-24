@@ -28,12 +28,6 @@ tree 模型只预测 ``LULC=2`` 的像元；shrub/herb 共用 ``shrub_herb`` 模
 双波段 ``float32`` GeoTIFF，Band 1 为二值预测，Band 2 为正类概率，附带精简
 dataset tags。
 
-可配置参数
-----------
-``MODE``、``TARGET_LEVEL``、``MODEL_GROUP``、``TARGET_TAXON``、``SEED``、
-``MODEL_YEARS``、``YEARS``、``INPUT_ROOT``、``PREDICTION_BATCH_SIZE``、
-``OVERWRITE_EXISTING``、``OUTPUT_ROOT``、``MODEL_ROOT``；默认值和说明见下方常量定义。
-
 注意事项
 --------
 1. tile、Window 和预测批次均顺序处理，不构造全图 DataFrame：8192x8192 的 tile 若

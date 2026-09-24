@@ -88,7 +88,7 @@ def _load_main_module(
         fit_kwargs: dict[str, Any],
         mode: str,
         random_state: int,
-        prue: bool = False,
+        # prue: bool = False,  # CatBoost feature pruning is disabled.
     ) -> FakePredictor:
         run_calls.append(
             {
@@ -96,7 +96,7 @@ def _load_main_module(
                 "fit_kwargs": fit_kwargs,
                 "mode": mode,
                 "random_state": random_state,
-                "prue": prue,
+                # "prue": prue,
             }
         )
         return predictor
@@ -231,7 +231,7 @@ def test_pipeline_runs_binary_model_and_persists_calibrated_threshold(
     run_call = run_calls[0]
     assert run_call["mode"] == module.MODE
     assert run_call["random_state"] == 42
-    assert run_call["prue"] is True
+    # assert run_call["prue"] is True
     assert run_call["predictor_kwargs"]["positive_class"] == "Target genus"
     assert run_call["predictor_kwargs"]["path"] == module.MODEL_ROOT / run_name
     assert run_call["predictor_kwargs"]["groups"] == "_spatial_fold"
@@ -349,13 +349,14 @@ def test_run_log_handler_is_removed_after_failure_before_next_seed(
         fit_kwargs: dict[str, Any],
         mode: str,
         random_state: int,
-        prue: bool = False,
+        # prue: bool = False,  # CatBoost feature pruning is disabled.
     ) -> Any:
         if random_state == 42:
             logging.getLogger("fake-autogluon").warning("first-run-marker")
             raise RuntimeError("planned first-run failure")
         logging.getLogger("fake-autogluon").warning("second-run-marker")
-        return original_run(predictor_kwargs, fit_kwargs, mode, random_state, prue)
+        # return original_run(predictor_kwargs, fit_kwargs, mode, random_state, prue)
+        return original_run(predictor_kwargs, fit_kwargs, mode, random_state)
 
     monkeypatch.setattr(module, "run_autogluon", fail_first_run)
     baseline_handlers = tuple(logging.getLogger().handlers)

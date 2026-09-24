@@ -1,6 +1,6 @@
 """独立运行两个 model0 多分类模型组的训练与评估。
 
-乔木模型和灌木/草本组合模型分别进行数据清洗、空间切分、CatBoost 代理特征剪枝、按运行模式训练和评估。
+乔木模型和灌木/草本组合模型分别进行数据清洗、空间切分、按运行模式训练和评估。
 所有随机过程统一使用种子 42；通过 ``MODE`` 选择 CPU 或 GPU 训练资源。模型写入
 ``sync/predictors/<year>-<model_group>-<mode>-seed_<seed>/``，评估产物和单模型日志写入同名
 ``results/`` 子目录，完整运行日志写入 ``results/<year>-multiclass-<mode>.log``。
@@ -18,29 +18,6 @@ from data_clean import Cleaner
 from data_loader import load_multiclass_dataset
 from models import run_autogluon
 from multiclass_evaluator import MulticlassEvaluator
-
-
-def format_year_range(years: object) -> str:
-    """校验年份元组并返回单年或连续年份范围名称。"""
-
-    if (
-        not isinstance(years, tuple)
-        or not years
-        or any(type(year) is not int or year <= 0 for year in years)
-    ):
-        raise ValueError("YEAR must be a non-empty tuple of positive integers.")
-
-    unique_years = sorted(set(years))
-    if any(
-        current != previous + 1
-        for previous, current in zip(unique_years, unique_years[1:])
-    ):
-        raise ValueError("YEAR must contain a continuous range of years.")
-
-    first_year, last_year = unique_years[0], unique_years[-1]
-    if first_year == last_year:
-        return f"{first_year:04d}"
-    return f"{first_year:04d}-{last_year:04d}"
 
 
 RANDOM_STATE = 42  # 数据切分和模型训练统一使用的随机种子。
@@ -115,7 +92,29 @@ MODEL_GROUPS = (  # 模型组名称及 Cleaner 对应的生活型筛选条件。
 
 
 # 年份校验必须先于结果目录、日志文件创建。
-YEAR_PREFIX = format_year_range(YEAR)
+def _format_year_range(years: object) -> str:
+    """校验年份元组并返回单年或连续年份范围名称。"""
+
+    if (
+        not isinstance(years, tuple)
+        or not years
+        or any(type(year) is not int or year <= 0 for year in years)
+    ):
+        raise ValueError("YEAR must be a non-empty tuple of positive integers.")
+
+    unique_years = sorted(set(years))
+    if any(
+        current != previous + 1
+        for previous, current in zip(unique_years, unique_years[1:])
+    ):
+        raise ValueError("YEAR must contain a continuous range of years.")
+
+    first_year, last_year = unique_years[0], unique_years[-1]
+    if first_year == last_year:
+        return f"{first_year:04d}"
+    return f"{first_year:04d}-{last_year:04d}"
+
+YEAR_PREFIX = _format_year_range(YEAR)
 RESULTS_ROOT.mkdir(parents=True, exist_ok=True)
 _log_file = RESULTS_ROOT / f"{YEAR_PREFIX}-multiclass-{MODE}.log"
 logging.basicConfig(
@@ -268,7 +267,7 @@ def pipeline() -> None:
                 fit_kwargs,
                 mode=MODE,
                 random_state=RANDOM_STATE,
-                prue=True,
+                # prue=True,  # CatBoost feature pruning is disabled.
             )
             evaluator = MulticlassEvaluator(predictor=predictor)
             evaluation_datasets = {

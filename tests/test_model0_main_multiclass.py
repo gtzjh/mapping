@@ -83,7 +83,7 @@ def _load_main_module(
         fit_kwargs: dict[str, Any],
         mode: str,
         random_state: int,
-        prue: bool = False,
+        # prue: bool = False,  # CatBoost feature pruning is disabled.
     ) -> FakePredictor:
         run_calls.append(
             {
@@ -91,7 +91,7 @@ def _load_main_module(
                 "fit_kwargs": fit_kwargs,
                 "mode": mode,
                 "random_state": random_state,
-                "prue": prue,
+                # "prue": prue,
             }
         )
         model_dir = cast(Path, predictor_kwargs["path"])
@@ -234,7 +234,7 @@ def test_pipeline_runs_one_multiclass_model_per_group_with_seed_42(
     assert len(run_calls) == 2
     assert all(call["mode"] == module.MODE for call in run_calls)
     assert [call["random_state"] for call in run_calls] == [42, 42]
-    assert all(call["prue"] is True for call in run_calls)
+    # assert all(call["prue"] is True for call in run_calls)
     assert all(
         all(
             call["fit_kwargs"][key] == value

@@ -7,10 +7,10 @@
 
 target_genus:
   tree:
-    - Alnus
+    # - Alnus
     # - Betula
     # - Carpinus
-    - Quercus
+    # - Quercus
     # - Castanea
     - Fagus       # 这个直接用原始数据做就很高精度，可分性很强
     # - Fraxinus
@@ -22,12 +22,12 @@ target_genus:
     # - Coffea
     # - Cryptomeria
     # - Cupressus
-    - Juniperus
+    # - Juniperus
     # - Morus
     # - Olea
     # - Ostrya
     # - Phoenix
-    - Prunus
+    # - Prunus
     # - Syringa
     # - Triplochiton
     # - Vachellia
@@ -36,7 +36,7 @@ target_genus:
     # - Ligustrum
     # - Brassica
   herb:
-    - Artemisia
+    # - Artemisia
     # - Plantago
     # - Chenopodium
     # - Catharanthus
