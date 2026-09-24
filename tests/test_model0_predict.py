@@ -85,7 +85,7 @@ def test_step12_numeric_equivalence():
     norms = np.linalg.norm(expected, axis=1, keepdims=True)
     valid = np.isfinite(norms[:, 0]) & (norms[:, 0] > 0)
     np.testing.assert_array_equal(p.dequantize_aef(raw), expected)
-    normalized, actual_valid = p.prepare_feature_batch(raw)
+    normalized, actual_valid = p.l2_normalize_rows(p.dequantize_aef(raw))
     np.testing.assert_array_equal(actual_valid, valid)
     np.testing.assert_array_equal(normalized[valid], expected[valid] / norms[valid])
     np.testing.assert_array_equal(normalized[~valid], expected[~valid])
@@ -105,7 +105,7 @@ def test_masks_and_nonfinite_rows():
     rows[2, 0] = np.nan
     rows[3, 0] = np.inf
     rows[4, 0] = 1e300
-    _, valid = p.prepare_feature_batch(rows)
+    _, valid = p.l2_normalize_rows(p.dequantize_aef(rows))
     np.testing.assert_array_equal(valid, [True, False, False, False, False])
 
 
@@ -132,7 +132,7 @@ def test_invalid_probabilities_fail_tile(invalid):
     predictor.predict_proba = lambda data, **kwargs: pd.DataFrame(
         {"Fagus": invalid, "background": 0}, index=data.index
     )
-    with pytest.raises(p.TileFailure, match="finite and in"):
+    with pytest.raises(ValueError, match="finite and in"):
         p.process_window(predictor, np.ones((64, 1, 1)), np.array([[2]]), 2, 0.5, 1)
 
 
@@ -147,7 +147,7 @@ def test_probability_dataframe_contract(mutation):
     else:
         result = result.to_numpy()
     predictor.predict_proba = lambda *args, **kwargs: result
-    with pytest.raises(p.TileFailure):
+    with pytest.raises(ValueError):
         p.predict_positive_probability(predictor, np.ones((1, 64)))
 
 
@@ -156,11 +156,11 @@ def test_model_contract():
     assert p.validate_model_contract(predictor, "Fagus") == 0.5
     for threshold in (None, np.nan, np.inf, -0.1, 1.1, True):
         predictor._decision_threshold = threshold
-        with pytest.raises(p.ModelContractError):
+        with pytest.raises(ValueError):
             p.validate_model_contract(predictor, "Fagus")
     predictor._decision_threshold = 0.5
     predictor.features = lambda: list(reversed(p.AEF_BAND_NAMES))
-    with pytest.raises(p.ModelContractError):
+    with pytest.raises(ValueError):
         p.validate_model_contract(predictor, "Fagus")
 
 
@@ -172,7 +172,7 @@ def test_output_contract_and_edges(make_tile, tmp_path):
     )
     assert outcome.written
     with rasterio.open(source) as original, rasterio.open(output) as result:
-        assert len(list(p.iter_block_windows(original))) == 4
+        assert len(list(original.block_windows(1))) == 4
         assert result.count == 2
         assert result.dtypes == ("float32", "float32")
         assert result.nodatavals == (-128.0, -128.0)
@@ -209,7 +209,7 @@ def test_atomic_failure_preserves_existing(make_tile, tmp_path, monkeypatch):
 
     def reject(path):
         assert path.exists()
-        raise p.TileFailure(path, "verification", "deliberate failure")
+        raise p.TileFailure(path, "verification: deliberate failure")
 
     monkeypatch.setattr(p, "verify_output_structure", reject)
     with pytest.raises(p.TileFailure):
@@ -237,9 +237,11 @@ def test_pipeline_failure_isolation(make_tile, tmp_path, monkeypatch):
     )
     assert p.discover_input_tiles(p.INPUT_ROOT, p.YEARS) == [bad, good]
     assert ignored.exists()
-    with pytest.raises(p.PipelineFailure) as error:
+    with pytest.raises(RuntimeError) as error:
         p.pipeline()
-    assert [failure.tile_path for failure in error.value.failures] == [bad]
+    assert "1 tile(s) failed" in str(error.value)
+    assert str(bad) in str(error.value)
+    assert str(good) not in str(error.value)
     assert loaded_model_dirs == [Path("sync/predictors/2022-2023-Fagus-cpu-seed_42")]
     group = p.output_group_dir_name(p.MODE, p.TARGET_TAXON, p.SEED, p.MODEL_YEARS)
     output = p.relative_output_path(good, p.INPUT_ROOT, p.OUTPUT_ROOT, group)
@@ -254,7 +256,7 @@ def test_pipeline_failure_isolation(make_tile, tmp_path, monkeypatch):
 
 
 def test_main_preserves_failure_and_runs_keepalive(monkeypatch):
-    original = p.ConfigError("bad configuration")
+    original = ValueError("bad configuration")
     calls = []
 
     def fail():
@@ -262,7 +264,7 @@ def test_main_preserves_failure_and_runs_keepalive(monkeypatch):
 
     monkeypatch.setattr(p, "pipeline", fail)
     monkeypatch.setattr(p, "run_keepalive_script", calls.append)
-    with pytest.raises(p.ConfigError) as error:
+    with pytest.raises(ValueError) as error:
         p.main()
     assert error.value is original
     assert calls == [80]
@@ -273,7 +275,7 @@ def test_main_preserves_failure_and_runs_keepalive(monkeypatch):
 def test_keepalive_failure_preserves_prediction_status(
     monkeypatch, pipeline_fails, keepalive_error
 ):
-    original = p.ConfigError("prediction failed")
+    original = ValueError("prediction failed")
     calls = []
 
     def pipeline():
@@ -287,7 +289,7 @@ def test_keepalive_failure_preserves_prediction_status(
     monkeypatch.setattr(p, "pipeline", pipeline)
     monkeypatch.setattr(p, "run_keepalive_script", keepalive)
     if pipeline_fails:
-        with pytest.raises(p.ConfigError) as error:
+        with pytest.raises(ValueError) as error:
             p.main()
         assert error.value is original
     else:
@@ -322,7 +324,7 @@ def test_invalid_model_years_fail_before_logging_or_output_creation(
     logging_calls = []
     monkeypatch.setattr(p, "configure_logging", logging_calls.append)
 
-    with pytest.raises(p.ConfigError, match="MODEL_YEARS"):
+    with pytest.raises(ValueError, match="MODEL_YEARS"):
         p.pipeline()
 
     assert logging_calls == []
