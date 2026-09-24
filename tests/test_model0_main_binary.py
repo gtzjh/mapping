@@ -15,7 +15,11 @@ PROJECT_ROOT = Path(__file__).resolve().parents[1]
 MAIN_PATH = PROJECT_ROOT / "model0" / "main_binary.py"
 
 
-def _load_main_module(monkeypatch: pytest.MonkeyPatch) -> types.ModuleType:
+def _load_main_module(
+    monkeypatch: pytest.MonkeyPatch,
+    *,
+    source_path: Path = MAIN_PATH,
+) -> types.ModuleType:
     clean_calls: list[dict[str, object]] = []
     load_calls: list[dict[str, Any]] = []
     run_calls: list[dict[str, Any]] = []
@@ -129,7 +133,7 @@ def _load_main_module(monkeypatch: pytest.MonkeyPatch) -> types.ModuleType:
     monkeypatch.setitem(sys.modules, "taxon_config", taxon_config_module)
 
     spec = importlib.util.spec_from_file_location(
-        "model0_main_binary_under_test", MAIN_PATH
+        "model0_main_binary_under_test", source_path
     )
     assert spec is not None
     assert spec.loader is not None
@@ -145,6 +149,40 @@ def _load_main_module(monkeypatch: pytest.MonkeyPatch) -> types.ModuleType:
     setattr(module, "_test_cleaned_data", cleaned_data)
     setattr(module, "_test_validation_data", validation_data)
     return module
+
+
+def test_year_range_format_and_validation(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.chdir(tmp_path)
+    module = _load_main_module(monkeypatch)
+
+    assert module.YEAR_PREFIX == "2024"
+    assert module.output_name("Target genus", 42) == "2024-Target_genus-cpu-seed_42"
+    assert module.format_year_range((2024, 2022, 2023, 2023)) == "2022-2024"
+    for invalid in (None, (), (0,), (True,), (2020, 2022), [2024]):
+        with pytest.raises(ValueError):
+            module.format_year_range(invalid)
+
+
+@pytest.mark.parametrize("year_assignment", ["None", "(2020, 2022)", "(True,)"])
+def test_invalid_year_fails_before_results_directory_creation(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    year_assignment: str,
+) -> None:
+    monkeypatch.chdir(tmp_path)
+    invalid_script = tmp_path / "main_binary_invalid.py"
+    source = MAIN_PATH.read_text(encoding="utf-8").replace(
+        "YEAR = (2024,)", f"YEAR = {year_assignment}", 1
+    )
+    invalid_script.write_text(source, encoding="utf-8")
+
+    with pytest.raises(ValueError, match="YEAR"):
+        _load_main_module(monkeypatch, source_path=invalid_script)
+
+    assert not (tmp_path / "results").exists()
 
 
 def test_pipeline_runs_binary_model_and_persists_calibrated_threshold(
@@ -163,6 +201,13 @@ def test_pipeline_runs_binary_model_and_persists_calibrated_threshold(
     unrelated_dir = tmp_path / module.MODEL_ROOT / "Other-cpu-seed_42"
     unrelated_dir.mkdir(parents=True)
     (unrelated_dir / "keep.txt").write_text("keep", encoding="utf-8")
+    previous_year_name = "2023-Target_genus-cpu-seed_42"
+    previous_year_model = tmp_path / module.MODEL_ROOT / previous_year_name
+    previous_year_results = tmp_path / module.RESULTS_ROOT / previous_year_name
+    previous_year_model.mkdir(parents=True)
+    previous_year_results.mkdir(parents=True)
+    (previous_year_model / "keep.txt").write_text("keep", encoding="utf-8")
+    (previous_year_results / "keep.txt").write_text("keep", encoding="utf-8")
 
     module.pipeline()
 
@@ -225,10 +270,12 @@ def test_pipeline_runs_binary_model_and_persists_calibrated_threshold(
     )
     assert (results_dir / "log").is_file()
     assert "Starting binary model" in (results_dir / "log").read_text(encoding="utf-8")
-    assert (tmp_path / module.RESULTS_ROOT / "binary-cpu.log").is_file()
+    assert (tmp_path / module.RESULTS_ROOT / "2024-binary-cpu.log").is_file()
     assert not (model_dir / "stale-model.txt").exists()
     assert not (results_dir / "stale-results.txt").exists()
     assert (unrelated_dir / "keep.txt").read_text(encoding="utf-8") == "keep"
+    assert (previous_year_model / "keep.txt").read_text(encoding="utf-8") == "keep"
+    assert (previous_year_results / "keep.txt").read_text(encoding="utf-8") == "keep"
 
 
 def test_pipeline_preserves_outputs_when_data_preparation_fails(

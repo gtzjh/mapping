@@ -2,8 +2,8 @@
 
 乔木模型和灌木/草本组合模型分别进行数据清洗、空间切分、CatBoost 代理特征剪枝、按运行模式训练和评估。
 所有随机过程统一使用种子 42；通过 ``MODE`` 选择 CPU 或 GPU 训练资源。模型写入
-``sync/predictors/<model_group>-<mode>-seed_<seed>/``，评估产物和单模型日志写入同名
-``results/`` 子目录，完整运行日志写入 ``results/multiclass-<mode>.log``。
+``sync/predictors/<year>-<model_group>-<mode>-seed_<seed>/``，评估产物和单模型日志写入同名
+``results/`` 子目录，完整运行日志写入 ``results/<year>-multiclass-<mode>.log``。
 """
 
 from __future__ import annotations
@@ -20,6 +20,29 @@ from models import run_autogluon
 from multiclass_evaluator import MulticlassEvaluator
 
 
+def format_year_range(years: object) -> str:
+    """校验年份元组并返回单年或连续年份范围名称。"""
+
+    if (
+        not isinstance(years, tuple)
+        or not years
+        or any(type(year) is not int or year <= 0 for year in years)
+    ):
+        raise ValueError("YEAR must be a non-empty tuple of positive integers.")
+
+    unique_years = sorted(set(years))
+    if any(
+        current != previous + 1
+        for previous, current in zip(unique_years, unique_years[1:])
+    ):
+        raise ValueError("YEAR must contain a continuous range of years.")
+
+    first_year, last_year = unique_years[0], unique_years[-1]
+    if first_year == last_year:
+        return f"{first_year:04d}"
+    return f"{first_year:04d}-{last_year:04d}"
+
+
 RANDOM_STATE = 42  # 数据切分和模型训练统一使用的随机种子。
 TARGET_LEVEL: Literal["species", "genus"] = "genus"  # 多分类任务使用的分类学目标层级。
 
@@ -33,7 +56,9 @@ YEAR = (
     2022,
     2023,
     2024,
-)  # 数据清洗年份；设为 None 时不按年份筛选。
+)  # 数据清洗年份；必须配置为连续、非空的正整数年份元组。
+
+
 BOUNDING_BOX: dict[str, float | None] = {  # 地理范围，经纬度单位为度。
     "lon_min": -10.000,
     "lon_max": 40.000,
@@ -77,7 +102,6 @@ MODE_TRAINING_CONFIG = MODE_TRAINING_CONFIGS[MODE]  # 当前运行模式解析�
 # 模型、评估产物和完整运行日志的根目录。
 MODEL_ROOT = Path("sync/predictors")
 RESULTS_ROOT = Path("results")
-RESULTS_ROOT.mkdir(parents=True, exist_ok=True)
 
 EVAL_METRIC = "f1_macro"  # AutoGluon 模型选择指标。
 TIME_LIMIT = None  # 单次 AutoGluon fit 的近似总时长上限，单位为秒。
@@ -90,7 +114,10 @@ MODEL_GROUPS = (  # 模型组名称及 Cleaner 对应的生活型筛选条件。
 )
 
 
-_log_file = RESULTS_ROOT / f"multiclass-{MODE}.log"
+# 年份校验必须先于结果目录、日志文件创建。
+YEAR_PREFIX = format_year_range(YEAR)
+RESULTS_ROOT.mkdir(parents=True, exist_ok=True)
+_log_file = RESULTS_ROOT / f"{YEAR_PREFIX}-multiclass-{MODE}.log"
 logging.basicConfig(
     level=logging.INFO,
     format="%(asctime)s %(levelname)s %(message)s",
@@ -106,7 +133,7 @@ logger = logging.getLogger(__name__)
 def output_name(group_name: str) -> str:
     """构造多分类模型和结果目录名。"""
 
-    return f"{group_name}-{MODE}-seed_{RANDOM_STATE}"
+    return f"{YEAR_PREFIX}-{group_name}-{MODE}-seed_{RANDOM_STATE}"
 
 
 def reset_run_directories(model_dir: Path, results_dir: Path) -> logging.FileHandler:

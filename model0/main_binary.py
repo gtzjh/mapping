@@ -5,9 +5,9 @@
 参考实现：``data_clean2.py`` 中的直接运行 demo。
 输入：``sync/step4_clean/``、``sync/step9_tag_ecoregion/``、``sync/step12_extract/`` 中按年份
 命名的 parquet 文件，以及 ``model0/target_taxon.yaml``。
-输出：``sync/predictors/<taxon>-<mode>-seed_<seed>/`` 下的模型，
-``results/<taxon>-<mode>-seed_<seed>/`` 下的预测、图表和单模型日志，以及
-``results/binary-<mode>.log`` 完整运行日志。
+输出：``sync/predictors/<year>-<taxon>-<mode>-seed_<seed>/`` 下的模型，
+``results/<year>-<taxon>-<mode>-seed_<seed>/`` 下的预测、图表和单模型日志，以及
+``results/<year>-binary-<mode>.log`` 完整运行日志。
 可调参数：下方大写常量用于配置清洗、空间划分、训练和阈值优化；``MODE`` 选择 CPU 或 GPU 训练资源。
 注意：shrub 与 herb 共用一次清洗结果，目标分类群合并时保持顺序并去重。
 """
@@ -28,11 +28,36 @@ from models import run_autogluon
 from taxon_config import load_target_taxon
 
 
+def format_year_range(years: object) -> str:
+    """校验年份元组并返回单年或连续年份范围名称。"""
+
+    if (
+        not isinstance(years, tuple)
+        or not years
+        or any(type(year) is not int or year <= 0 for year in years)
+    ):
+        raise ValueError("YEAR must be a non-empty tuple of positive integers.")
+
+    unique_years = sorted(set(years))
+    if any(
+        current != previous + 1
+        for previous, current in zip(unique_years, unique_years[1:])
+    ):
+        raise ValueError("YEAR must contain a continuous range of years.")
+
+    first_year, last_year = unique_years[0], unique_years[-1]
+    if first_year == last_year:
+        return f"{first_year:04d}"
+    return f"{first_year:04d}-{last_year:04d}"
+
+
 RANDOM_STATES = (42,)  # repeated spatial holdout 使用的随机种子。
 TARGET_LEVEL: Literal["species", "genus"] = "genus"  # 目标分类级别
 
 # 数据清洗
-YEAR = (2024,)  # 年份筛选，None 表示不限制
+YEAR = (2024,)  # 年份筛选；必须配置为连续、非空的正整数年份元组。
+
+
 BOUNDING_BOX: dict[str, float | None] = {  # 经纬度边界框筛选，None 表示不限制该方向
     "lon_min": -10.000,
     "lon_max": 40.000,
@@ -65,7 +90,6 @@ MODE = "cpu"  # 运行模式；可设为 "cpu" 或 "gpu"。
 # 模型、评估产物和完整运行日志的根目录。
 MODEL_ROOT = Path("sync/predictors")
 RESULTS_ROOT = Path("results")
-RESULTS_ROOT.mkdir(parents=True, exist_ok=True)
 
 MODE_TRAINING_CONFIGS = {  # 各运行模式的 AutoGluon 训练资源与预设。
     "gpu": {
@@ -93,7 +117,10 @@ THRESHOLD_OPTIMIZED_METRIC = "f1"  # 用来做阈值调优的指标
 
 
 # 完整运行日志追加写入；单模型日志在每次开始训练前重新创建。
-_log_file = RESULTS_ROOT / f"binary-{MODE}.log"
+# 年份校验必须先于结果目录、日志文件创建。
+YEAR_PREFIX = format_year_range(YEAR)
+RESULTS_ROOT.mkdir(parents=True, exist_ok=True)
+_log_file = RESULTS_ROOT / f"{YEAR_PREFIX}-binary-{MODE}.log"
 logging.basicConfig(
     level=logging.INFO,
     format="%(asctime)s %(levelname)s %(message)s",
@@ -109,7 +136,7 @@ logger = logging.getLogger(__name__)
 def output_name(target_taxon: str, seed: int) -> str:
     """构造二分类模型和结果目录名。"""
 
-    return f"{target_taxon.replace(' ', '_')}-{MODE}-seed_{seed}"
+    return f"{YEAR_PREFIX}-{target_taxon.replace(' ', '_')}-{MODE}-seed_{seed}"
 
 
 def reset_run_directories(model_dir: Path, results_dir: Path) -> logging.FileHandler:

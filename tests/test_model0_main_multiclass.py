@@ -19,6 +19,7 @@ def _load_main_module(
     *,
     failing_load: tuple[str, int] | None = None,
     failing_cleanup: tuple[str, int] | None = None,
+    source_path: Path = MAIN_PATH,
 ) -> types.ModuleType:
     cleaner_init_calls: list[dict[str, object]] = []
     clean_calls: list[tuple[int, dict[str, object]]] = []
@@ -94,7 +95,7 @@ def _load_main_module(
             }
         )
         model_dir = cast(Path, predictor_kwargs["path"])
-        group_name = model_dir.name.removesuffix(f"-{mode}-seed_{random_state}")
+        group_name = model_dir.name.split("-")[-3]
         predictor = FakePredictor(
             group_name=group_name,
             seed=random_state,
@@ -146,7 +147,7 @@ def _load_main_module(
     monkeypatch.setitem(sys.modules, "models", models_module)
 
     spec = importlib.util.spec_from_file_location(
-        "model0_main_multiclass_under_test", MAIN_PATH
+        "model0_main_multiclass_under_test", source_path
     )
     assert spec is not None
     assert spec.loader is not None
@@ -160,6 +161,42 @@ def _load_main_module(
     setattr(module, "_test_evaluate_calls", evaluate_calls)
     setattr(module, "_test_predictors", predictors)
     return module
+
+
+def test_year_range_format_and_validation(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.chdir(tmp_path)
+    module = _load_main_module(monkeypatch)
+
+    assert module.YEAR_PREFIX == "2017-2024"
+    assert module.output_name("tree") == "2017-2024-tree-cpu-seed_42"
+    assert module.format_year_range((2024, 2022, 2023, 2023)) == "2022-2024"
+    for invalid in (None, (), (0,), (True,), (2020, 2022), [2024]):
+        with pytest.raises(ValueError):
+            module.format_year_range(invalid)
+
+
+@pytest.mark.parametrize("year_assignment", ["None", "(2020, 2022)", "(True,)"])
+def test_invalid_year_fails_before_results_directory_creation(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    year_assignment: str,
+) -> None:
+    monkeypatch.chdir(tmp_path)
+    invalid_script = tmp_path / "main_multiclass_invalid.py"
+    source = MAIN_PATH.read_text(encoding="utf-8")
+    year_start = source.index("YEAR = (")
+    comment_start = source.index("# 数据清洗年份", year_start)
+    line_end = source.index("\n", comment_start)
+    source = source[:year_start] + f"YEAR = {year_assignment}" + source[line_end:]
+    invalid_script.write_text(source, encoding="utf-8")
+
+    with pytest.raises(ValueError, match="YEAR"):
+        _load_main_module(monkeypatch, source_path=invalid_script)
+
+    assert not (tmp_path / "results").exists()
 
 
 def test_pipeline_runs_one_multiclass_model_per_group_with_seed_42(
@@ -248,7 +285,7 @@ def test_pipeline_runs_one_multiclass_model_per_group_with_seed_42(
             "top_confusion_pairs",
         ):
             assert not (group_dir / f"val_{diagnostic_name}.csv").exists()
-    assert (tmp_path / module.RESULTS_ROOT / "multiclass-cpu.log").is_file()
+    assert (tmp_path / module.RESULTS_ROOT / "2017-2024-multiclass-cpu.log").is_file()
 
 
 def test_pipeline_has_no_binary_taxon_or_threshold_workflow() -> None:
@@ -298,6 +335,13 @@ def test_pipeline_overwrites_existing_named_group_directories(
     results_sentinel = results_dir / "existing-results.txt"
     model_sentinel.write_text("stale", encoding="utf-8")
     results_sentinel.write_text("stale", encoding="utf-8")
+    other_year_name = "2016-2023-tree-cpu-seed_42"
+    other_year_model = module.MODEL_ROOT / other_year_name
+    other_year_results = module.RESULTS_ROOT / other_year_name
+    other_year_model.mkdir(parents=True)
+    other_year_results.mkdir(parents=True)
+    (other_year_model / "keep.txt").write_text("keep", encoding="utf-8")
+    (other_year_results / "keep.txt").write_text("keep", encoding="utf-8")
 
     module.pipeline()
 
@@ -307,6 +351,8 @@ def test_pipeline_overwrites_existing_named_group_directories(
     assert not results_sentinel.exists()
     assert run_calls[0]["predictor_kwargs"]["path"] == module.MODEL_ROOT / run_name
     assert (results_dir / "log").is_file()
+    assert (other_year_model / "keep.txt").read_text(encoding="utf-8") == "keep"
+    assert (other_year_results / "keep.txt").read_text(encoding="utf-8") == "keep"
 
 
 def test_pipeline_skips_group_when_output_cleanup_fails(

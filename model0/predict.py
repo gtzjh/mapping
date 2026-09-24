@@ -27,7 +27,8 @@
   2 或 11）
 * ``TARGET_TAXON = "Fagus"``
 * ``SEED = 42``
-* ``YEARS = (2024,)``
+* ``MODEL_YEARS = (2024,)``（训练模型使用的年份）
+* ``YEARS = (2024,)``（待预测影像年份）
 * ``INPUT_ROOT = Path("LargeImages/masked")``
 * ``PREDICTION_BATCH_SIZE = 100_000``
 * ``OVERWRITE_EXISTING = False``
@@ -36,15 +37,15 @@
 
 模型目录按训练端约定构造为：
 
-``sync/predictors/<taxon>-<mode>-seed_<seed>``
+``sync/predictors/<model_years>-<taxon>-<mode>-seed_<seed>``
 
-模型目录名中的 taxon 按训练端规则将空格替换为下划线；模型类别标签保留原名。
+模型目录名中的训练年份使用单年或连续年份范围，taxon 按训练端规则将空格替换为下划线；模型类别标签保留原名。
 
-预测影像输出目录与模型目录使用相同名称，年份和区块仍分层，以避免不同 zone 下同名
+预测影像输出目录与模型目录使用相同名称，影像年份和区块仍分层，以避免不同 zone 下同名
 tile 相互覆盖：
 
-``LargeImages/predictions/<taxon>-<mode>-seed_<seed>/``
-``<year>/<zone>/<source_stem>.tif``
+``LargeImages/predictions/<model_years>-<taxon>-<mode>-seed_<seed>/``
+``<image_year>/<zone>/<source_stem>.tif``
 
 启动和模型校验
 --------------
@@ -52,7 +53,7 @@ tile 相互覆盖：
 2. 对可信的本项目模型调用 ``TabularPredictor.load``，保留 AutoGluon 默认的 Python 和
    AutoGluon 严格版本匹配；不得加载来源不可信的 pickle 模型。
 3. **不**计算或记录模型目录的 SHA-256 指纹，也不做任何事后指纹比对——模型身份仅由
-   配置的 mode/taxon/seed 决定，加载路径本身已经唯一确定模型。
+   配置的训练年份、mode、taxon 和 seed 决定，加载路径本身已经唯一确定模型。
 4. 模型必须满足以下契约，否则在创建预测栅格前立即失败（这是预测前的前置校验，
    目的是尽早报错，不是事后比对）：
 
@@ -203,7 +204,8 @@ MODEL_GROUP: Literal["tree", "shrub_herb"] = (
 )
 TARGET_TAXON = "Fagus"  # 目标分类群名称，必须与模型的 positive_class 一致。
 SEED = 42  # 训练时使用的随机种子，用于定位模型目录。
-YEARS: tuple[int, ...] = (2024,)  # 需要处理的年份，对应 LargeImages/masked/<year>/。
+MODEL_YEARS: tuple[int, ...] = (2024,)  # 训练模型使用的单年或连续年份范围。
+YEARS: tuple[int, ...] = (2024,)  # 待处理影像年份，对应 LargeImages/masked/<year>/。
 INPUT_ROOT = Path("LargeImages/masked")  # masked 65 波段 TIFF 根目录。
 PREDICTION_BATCH_SIZE = 100_000  # 单个 Window 内每批送入模型的最大候选像元行数。
 OVERWRITE_EXISTING = False  # True 时无条件重新生成并原子替换已有输出。
@@ -235,6 +237,31 @@ logger = logging.getLogger(__name__)  # configure_logging() 负责挂载 handler
 # ---------------------------------------------------------------------------
 class ConfigError(ValueError):
     """模块级配置非法；属于全局失败，在启动阶段直接抛出并停止。"""
+
+
+def format_year_range(years: object) -> str:
+    """校验 MODEL_YEARS 并返回单年或连续年份范围名称。"""
+
+    if (
+        not isinstance(years, tuple)
+        or not years
+        or any(type(year) is not int or year <= 0 for year in years)
+    ):
+        raise ConfigError(
+            "Invalid MODEL_YEARS: expected a non-empty tuple of positive integers."
+        )
+
+    unique_years = sorted(set(years))
+    if any(
+        current != previous + 1
+        for previous, current in zip(unique_years, unique_years[1:])
+    ):
+        raise ConfigError("Invalid MODEL_YEARS: years must form a continuous range.")
+
+    first_year, last_year = unique_years[0], unique_years[-1]
+    if first_year == last_year:
+        return f"{first_year:04d}"
+    return f"{first_year:04d}-{last_year:04d}"
 
 
 class ModelContractError(RuntimeError):
@@ -280,9 +307,11 @@ def validate_config() -> None:
 
     需要校验：MODE 属于 {"cpu","gpu"}；TARGET_LEVEL 属于 {"species","genus"}；
     MODEL_GROUP 属于 MODEL_GROUP_TARGET_LULC 的键；TARGET_TAXON 为非空字符串；
-    SEED 为 int；YEARS 为非空的正整数元组；INPUT_ROOT/OUTPUT_ROOT/MODEL_ROOT 为 Path；
+    SEED 为 int；MODEL_YEARS 为非空、连续的正整数元组；YEARS 为非空的正整数元组；
+    INPUT_ROOT/OUTPUT_ROOT/MODEL_ROOT 为 Path；
     PREDICTION_BATCH_SIZE 为正整数；OVERWRITE_EXISTING 为 bool。
     """
+    format_year_range(MODEL_YEARS)
     checks = (
         (MODE in ("cpu", "gpu"), "MODE"),
         (TARGET_LEVEL in ("species", "genus"), "TARGET_LEVEL"),
@@ -348,17 +377,23 @@ def target_lulc_for_model_group(model_group: str) -> int:
         raise ConfigError(f"Invalid model group: {model_group!r}") from exc
 
 
-def model_dir_for_config(mode: str, taxon: str, seed: int) -> Path:
+def model_dir_for_config(
+    mode: str, taxon: str, seed: int, model_years: tuple[int, ...]
+) -> Path:
     """按二分类训练端规则构造模型目录。"""
 
-    model_name = f"{taxon.replace(' ', '_')}-{mode}-seed_{seed}"
+    year_prefix = format_year_range(model_years)
+    model_name = f"{year_prefix}-{taxon.replace(' ', '_')}-{mode}-seed_{seed}"
     return MODEL_ROOT / model_name
 
 
-def output_group_dir_name(mode: str, taxon: str, seed: int) -> str:
+def output_group_dir_name(
+    mode: str, taxon: str, seed: int, model_years: tuple[int, ...]
+) -> str:
     """构造与模型目录相同的预测影像目录名。"""
 
-    return f"{taxon.replace(' ', '_')}-{mode}-seed_{seed}"
+    year_prefix = format_year_range(model_years)
+    return f"{year_prefix}-{taxon.replace(' ', '_')}-{mode}-seed_{seed}"
 
 
 def relative_output_path(
@@ -785,8 +820,8 @@ def pipeline() -> None:
     """
     validate_config()
     configure_logging(OUTPUT_ROOT / "predict.log")
-    model_dir = model_dir_for_config(MODE, TARGET_TAXON, SEED)
-    group = output_group_dir_name(MODE, TARGET_TAXON, SEED)
+    model_dir = model_dir_for_config(MODE, TARGET_TAXON, SEED, MODEL_YEARS)
+    group = output_group_dir_name(MODE, TARGET_TAXON, SEED, MODEL_YEARS)
     predictor = load_predictor(model_dir)
     threshold = validate_model_contract(predictor, TARGET_TAXON)
     failures = []

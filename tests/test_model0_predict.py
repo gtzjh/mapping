@@ -228,6 +228,7 @@ def test_pipeline_failure_isolation(make_tile, tmp_path, monkeypatch):
     monkeypatch.setattr(p, "INPUT_ROOT", tmp_path / "input")
     monkeypatch.setattr(p, "OUTPUT_ROOT", tmp_path / "output")
     monkeypatch.setattr(p, "YEARS", (2024,))
+    monkeypatch.setattr(p, "MODEL_YEARS", (2022, 2023))
     loaded_model_dirs = []
     monkeypatch.setattr(
         p,
@@ -239,8 +240,8 @@ def test_pipeline_failure_isolation(make_tile, tmp_path, monkeypatch):
     with pytest.raises(p.PipelineFailure) as error:
         p.pipeline()
     assert [failure.tile_path for failure in error.value.failures] == [bad]
-    assert loaded_model_dirs == [Path("sync/predictors/Fagus-cpu-seed_42")]
-    group = p.output_group_dir_name(p.MODE, p.TARGET_TAXON, p.SEED)
+    assert loaded_model_dirs == [Path("sync/predictors/2022-2023-Fagus-cpu-seed_42")]
+    group = p.output_group_dir_name(p.MODE, p.TARGET_TAXON, p.SEED, p.MODEL_YEARS)
     output = p.relative_output_path(good, p.INPUT_ROOT, p.OUTPUT_ROOT, group)
     assert output.is_file()
     assert not p.relative_output_path(bad, p.INPUT_ROOT, p.OUTPUT_ROOT, group).exists()
@@ -295,12 +296,37 @@ def test_keepalive_failure_preserves_prediction_status(
 
 
 def test_species_model_path_matches_training():
-    assert p.model_dir_for_config("cpu", "Fagus sylvatica", 42) == Path(
-        "sync/predictors/Fagus_sylvatica-cpu-seed_42"
+    assert p.model_dir_for_config("cpu", "Fagus sylvatica", 42, (2024,)) == Path(
+        "sync/predictors/2024-Fagus_sylvatica-cpu-seed_42"
     )
-    assert p.output_group_dir_name("cpu", "Fagus sylvatica", 42) == (
-        "Fagus_sylvatica-cpu-seed_42"
+    assert p.model_dir_for_config(
+        "cpu", "Fagus sylvatica", 42, (2023, 2021, 2022)
+    ) == Path("sync/predictors/2021-2023-Fagus_sylvatica-cpu-seed_42")
+    assert p.output_group_dir_name("cpu", "Fagus sylvatica", 42, (2024,)) == (
+        "2024-Fagus_sylvatica-cpu-seed_42"
     )
+    assert (
+        p.output_group_dir_name("cpu", "Fagus sylvatica", 42, (2023, 2021, 2022))
+        == "2021-2023-Fagus_sylvatica-cpu-seed_42"
+    )
+
+
+@pytest.mark.parametrize("invalid", [None, (), (2020, 2022), (True,)])
+def test_invalid_model_years_fail_before_logging_or_output_creation(
+    tmp_path, monkeypatch, invalid
+):
+    monkeypatch.chdir(tmp_path)
+    output_root = tmp_path / "predictions"
+    monkeypatch.setattr(p, "OUTPUT_ROOT", output_root)
+    monkeypatch.setattr(p, "MODEL_YEARS", invalid)
+    logging_calls = []
+    monkeypatch.setattr(p, "configure_logging", logging_calls.append)
+
+    with pytest.raises(p.ConfigError, match="MODEL_YEARS"):
+        p.pipeline()
+
+    assert logging_calls == []
+    assert not output_root.exists()
 
 
 def test_overwrite_empty_tile_removes_stale_output(make_tile, tmp_path):
