@@ -5,13 +5,15 @@
 参考实现：``data_clean2.py`` 中的直接运行 demo。
 输入：``sync/step4_clean/``、``sync/step9_tag_ecoregion/``、``sync/step12_extract/`` 中按年份
 命名的 parquet 文件，以及 ``model0/target_taxon.yaml``。
-输出：``results/<lifeform>/<taxon>/`` 下的模型、预测、图表和指标汇总，及包含总体和
-逐年评估指标的日志文件。
+输出：``sync/predictors/<taxon>-<mode>-seed_<seed>/`` 下的模型，
+``results/<taxon>-<mode>-seed_<seed>/`` 下的预测、图表和单模型日志，以及
+``results/binary-<mode>.log`` 完整运行日志。
 可调参数：下方大写常量用于配置清洗、空间划分、训练和阈值优化；``MODE`` 选择 CPU 或 GPU 训练资源。
 注意：shrub 与 herb 共用一次清洗结果，目标分类群合并时保持顺序并去重。
 """
 
 import logging
+import shutil
 import subprocess
 from pathlib import Path
 from typing import Literal
@@ -60,9 +62,10 @@ TRAIN_GROUP_COL = "_spatial_fold"  # 训练集空间 fold 分组列
 
 # 模型训练
 MODE = "cpu"  # 运行模式；可设为 "cpu" 或 "gpu"。
-# 本轮训练的结果目录
-ROOT_DIR = Path(f"results/binary/{MODE}")
-ROOT_DIR.mkdir(parents=True, exist_ok=True)
+# 模型、评估产物和完整运行日志的根目录。
+MODEL_ROOT = Path("sync/predictors")
+RESULTS_ROOT = Path("results")
+RESULTS_ROOT.mkdir(parents=True, exist_ok=True)
 
 MODE_TRAINING_CONFIGS = {  # 各运行模式的 AutoGluon 训练资源与预设。
     "gpu": {
@@ -89,18 +92,49 @@ TIME_LIMIT = None
 THRESHOLD_OPTIMIZED_METRIC = "f1"  # 用来做阈值调优的指标
 
 
-# 创建日志
-_log_file = ROOT_DIR / "log"
+# 完整运行日志追加写入；单模型日志在每次开始训练前重新创建。
+_log_file = RESULTS_ROOT / f"binary-{MODE}.log"
 logging.basicConfig(
     level=logging.INFO,
     format="%(asctime)s %(levelname)s %(message)s",
     handlers=[
-        logging.FileHandler(_log_file, encoding="utf-8"),
+        logging.FileHandler(_log_file, mode="a", encoding="utf-8"),
         logging.StreamHandler(),
     ],
     force=True,
 )
 logger = logging.getLogger(__name__)
+
+
+def output_name(target_taxon: str, seed: int) -> str:
+    """构造二分类模型和结果目录名。"""
+
+    return f"{target_taxon.replace(' ', '_')}-{MODE}-seed_{seed}"
+
+
+def reset_run_directories(model_dir: Path, results_dir: Path) -> logging.FileHandler:
+    """清空本次模型的精确输出目录并挂载单模型日志。"""
+
+    for output_dir in (model_dir, results_dir):
+        if output_dir.is_symlink() or output_dir.is_file():
+            output_dir.unlink()
+        elif output_dir.exists():
+            shutil.rmtree(output_dir)
+
+    model_dir.parent.mkdir(parents=True, exist_ok=True)
+    results_dir.mkdir(parents=True, exist_ok=True)
+    handler = logging.FileHandler(results_dir / "log", encoding="utf-8")
+    handler.setFormatter(logging.Formatter("%(asctime)s %(levelname)s %(message)s"))
+    logging.getLogger().addHandler(handler)
+    return handler
+
+
+def close_run_log_handler(handler: logging.FileHandler) -> None:
+    """关闭并移除当前模型的日志处理器。"""
+
+    root_logger = logging.getLogger()
+    root_logger.removeHandler(handler)
+    handler.close()
 
 
 def exclude_taxa(
@@ -193,10 +227,6 @@ def pipeline() -> None:
             logger.info(f"Skipping empty target group: lifeform={lifeform}")
             continue
 
-        lifeform_results_dir = ROOT_DIR / (
-            "_".join(lifeform) if isinstance(lifeform, tuple) else lifeform
-        )
-
         # 数据清洗
         cleaner = Cleaner(target_level=TARGET_LEVEL)
         cleaned_dataset = cleaner.clean(
@@ -244,14 +274,18 @@ def pipeline() -> None:
                 )
                 continue
 
-            taxon_results_dir = lifeform_results_dir / str(i.replace(" ", "_"))
             seed_metrics: list[dict[str, float]] = []
 
             # 做不同随机种子的分析
             for seed in RANDOM_STATES:
-                results_dir = taxon_results_dir / f"seed_{seed}"
-                results_dir.mkdir(parents=True, exist_ok=True)
+                model_group = (
+                    "_".join(lifeform) if isinstance(lifeform, tuple) else lifeform
+                )
+                run_name = output_name(i, seed)
+                model_dir = MODEL_ROOT / run_name
+                results_dir = RESULTS_ROOT / run_name
                 current_seed_metric: dict[str, float] = {}
+                run_log_handler: logging.FileHandler | None = None
 
                 try:
                     # 数据划分
@@ -303,12 +337,22 @@ def pipeline() -> None:
                     train_data_for_fit = train_data[
                         [*train_columns, TRAIN_GROUP_COL, Y_NAME]
                     ].copy()
+                    logger.info("Resetting outputs for %s", run_name)
+                    run_log_handler = reset_run_directories(model_dir, results_dir)
+                    logger.info(
+                        "Starting binary model: target=%s, level=%s, group=%s, seed=%s, mode=%s",
+                        i,
+                        TARGET_LEVEL,
+                        model_group,
+                        seed,
+                        MODE,
+                    )
                     predictor_kwargs = {
                         "label": Y_NAME,
                         "eval_metric": EVAL_METRIC,
                         "sample_weight": "balance_weight",
                         "weight_evaluation": False,
-                        "path": results_dir / "autogluon",
+                        "path": model_dir,
                         "positive_class": i,
                         "groups": TRAIN_GROUP_COL,
                     }
@@ -389,9 +433,16 @@ def pipeline() -> None:
                         f"skipping to next run. Error: {type(exc).__name__}: {exc}"
                     )
                     continue
-
-                # 清除多余的文件释放空间；清理失败向外抛出，由 main() 入口层记录。
-                predictor.save_space()
+                else:
+                    # 清理失败向外抛出，由 main() 入口层记录。
+                    try:
+                        predictor.save_space()
+                    except Exception:
+                        logger.exception("Predictor cleanup failed for %s", run_name)
+                        raise
+                finally:
+                    if run_log_handler is not None:
+                        close_run_log_handler(run_log_handler)
 
             # 记录汇总结果
             if len(seed_metrics) > 1:

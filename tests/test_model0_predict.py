@@ -228,15 +228,19 @@ def test_pipeline_failure_isolation(make_tile, tmp_path, monkeypatch):
     monkeypatch.setattr(p, "INPUT_ROOT", tmp_path / "input")
     monkeypatch.setattr(p, "OUTPUT_ROOT", tmp_path / "output")
     monkeypatch.setattr(p, "YEARS", (2024,))
-    monkeypatch.setattr(p, "load_predictor", lambda path: FakePredictor())
+    loaded_model_dirs = []
+    monkeypatch.setattr(
+        p,
+        "load_predictor",
+        lambda path: loaded_model_dirs.append(path) or FakePredictor(),
+    )
     assert p.discover_input_tiles(p.INPUT_ROOT, p.YEARS) == [bad, good]
     assert ignored.exists()
     with pytest.raises(p.PipelineFailure) as error:
         p.pipeline()
     assert [failure.tile_path for failure in error.value.failures] == [bad]
-    group = p.output_group_dir_name(
-        p.MODE, p.TARGET_LEVEL, p.MODEL_GROUP, p.TARGET_TAXON, p.SEED
-    )
+    assert loaded_model_dirs == [Path("sync/predictors/Fagus-cpu-seed_42")]
+    group = p.output_group_dir_name(p.MODE, p.TARGET_TAXON, p.SEED)
     output = p.relative_output_path(good, p.INPUT_ROOT, p.OUTPUT_ROOT, group)
     assert output.is_file()
     assert not p.relative_output_path(bad, p.INPUT_ROOT, p.OUTPUT_ROOT, group).exists()
@@ -291,11 +295,11 @@ def test_keepalive_failure_preserves_prediction_status(
 
 
 def test_species_model_path_matches_training():
-    assert p.model_dir_for_config("cpu", "tree", "Fagus sylvatica", 42) == Path(
-        "results/binary/cpu/tree/Fagus_sylvatica/seed_42/autogluon"
+    assert p.model_dir_for_config("cpu", "Fagus sylvatica", 42) == Path(
+        "sync/predictors/Fagus_sylvatica-cpu-seed_42"
     )
-    assert p.output_group_dir_name("cpu", "species", "tree", "Fagus sylvatica", 42) == (
-        "binary-cpu-species-tree-Fagus sylvatica-seed_42"
+    assert p.output_group_dir_name("cpu", "Fagus sylvatica", 42) == (
+        "Fagus_sylvatica-cpu-seed_42"
     )
 
 

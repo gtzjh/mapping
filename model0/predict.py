@@ -13,8 +13,8 @@
    内存，顺序按 Window 处理是硬约束，不是可选的性能优化。
 3. tree 模型只预测 ``LULC=2`` 的像元；shrub/herb 共用 ``shrub_herb`` 模型组，只预测
    ``LULC=11`` 的像元。不同模型组不得跨训练域预测。
-4. "兼容 CPU 和 GPU"仅指：不论目标模型是在 ``results/binary/cpu`` 还是
-   ``results/binary/gpu`` 下训练出来的，本模块都能正确加载并调用 ``predict_proba``；
+4. "兼容 CPU 和 GPU"仅指：本模块根据 ``MODE`` 从 ``sync/predictors/`` 定位训练模型，
+   并正确加载和调用 ``predict_proba``；
    不做设备检测或 GPU 专属推理加速逻辑（AutoGluon 的加载和推理本身与训练模式无关）。
 
 默认配置
@@ -32,17 +32,18 @@
 * ``PREDICTION_BATCH_SIZE = 100_000``
 * ``OVERWRITE_EXISTING = False``
 * ``OUTPUT_ROOT = Path("LargeImages/predictions")``
+* ``MODEL_ROOT = Path("sync/predictors")``
 
-模型目录按现有训练输出规则构造为：
+模型目录按训练端约定构造为：
 
-``results/binary/<mode>/<model_group>/<taxon>/seed_<seed>/autogluon``
+``sync/predictors/<taxon>-<mode>-seed_<seed>``
 
-其中模型目录内的 taxon 按训练端规则将空格替换为下划线；模型类别标签保留原名。
+模型目录名中的 taxon 按训练端规则将空格替换为下划线；模型类别标签保留原名。
 
-输出目录按模型身份压平为单层目录名（用 ``-`` 连接），年份和区块仍分层，以避免不同
-zone 下同名 tile 相互覆盖：
+预测影像输出目录与模型目录使用相同名称，年份和区块仍分层，以避免不同 zone 下同名
+tile 相互覆盖：
 
-``LargeImages/predictions/binary-<mode>-<target_level>-<model_group>-<taxon>-seed_<seed>/``
+``LargeImages/predictions/<taxon>-<mode>-seed_<seed>/``
 ``<year>/<zone>/<source_stem>.tif``
 
 启动和模型校验
@@ -51,7 +52,7 @@ zone 下同名 tile 相互覆盖：
 2. 对可信的本项目模型调用 ``TabularPredictor.load``，保留 AutoGluon 默认的 Python 和
    AutoGluon 严格版本匹配；不得加载来源不可信的 pickle 模型。
 3. **不**计算或记录模型目录的 SHA-256 指纹，也不做任何事后指纹比对——模型身份仅由
-   配置的 mode/taxon/seed/model_group 决定，加载路径本身已经唯一确定模型。
+   配置的 mode/taxon/seed 决定，加载路径本身已经唯一确定模型。
 4. 模型必须满足以下契约，否则在创建预测栅格前立即失败（这是预测前的前置校验，
    目的是尽早报错，不是事后比对）：
 
@@ -196,7 +197,7 @@ from rasterio.windows import Window
 MODE: Literal["cpu", "gpu"] = (
     "cpu"  # 目标模型训练时使用的资源模式，仅用于定位模型目录。
 )
-TARGET_LEVEL: Literal["species", "genus"] = "genus"  # 目标分类层级，用于输出目录命名。
+TARGET_LEVEL: Literal["species", "genus"] = "genus"  # 目标分类层级，用于数据集 tags。
 MODEL_GROUP: Literal["tree", "shrub_herb"] = (
     "tree"  # 模型组，决定目标 LULC 类别 2 或 11。
 )
@@ -207,6 +208,7 @@ INPUT_ROOT = Path("LargeImages/masked")  # masked 65 波段 TIFF 根目录。
 PREDICTION_BATCH_SIZE = 100_000  # 单个 Window 内每批送入模型的最大候选像元行数。
 OVERWRITE_EXISTING = False  # True 时无条件重新生成并原子替换已有输出。
 OUTPUT_ROOT = Path("LargeImages/predictions")  # 预测输出根目录。
+MODEL_ROOT = Path("sync/predictors")  # 已训练二分类模型根目录。
 
 # ---------------------------------------------------------------------------
 # 固定契约常量；需与训练侧（Step12、main_binary.py）保持一致，不随意修改。
@@ -278,7 +280,7 @@ def validate_config() -> None:
 
     需要校验：MODE 属于 {"cpu","gpu"}；TARGET_LEVEL 属于 {"species","genus"}；
     MODEL_GROUP 属于 MODEL_GROUP_TARGET_LULC 的键；TARGET_TAXON 为非空字符串；
-    SEED 为 int；YEARS 为非空的正整数元组；INPUT_ROOT/OUTPUT_ROOT 为 Path；
+    SEED 为 int；YEARS 为非空的正整数元组；INPUT_ROOT/OUTPUT_ROOT/MODEL_ROOT 为 Path；
     PREDICTION_BATCH_SIZE 为正整数；OVERWRITE_EXISTING 为 bool。
     """
     checks = (
@@ -302,6 +304,7 @@ def validate_config() -> None:
         ),
         (isinstance(INPUT_ROOT, Path), "INPUT_ROOT"),
         (isinstance(OUTPUT_ROOT, Path), "OUTPUT_ROOT"),
+        (isinstance(MODEL_ROOT, Path), "MODEL_ROOT"),
         (
             type(PREDICTION_BATCH_SIZE) is int and PREDICTION_BATCH_SIZE > 0,
             "PREDICTION_BATCH_SIZE",
@@ -345,30 +348,17 @@ def target_lulc_for_model_group(model_group: str) -> int:
         raise ConfigError(f"Invalid model group: {model_group!r}") from exc
 
 
-def model_dir_for_config(mode: str, model_group: str, taxon: str, seed: int) -> Path:
-    """按现有训练输出规则构造模型目录路径。
+def model_dir_for_config(mode: str, taxon: str, seed: int) -> Path:
+    """按二分类训练端规则构造模型目录。"""
 
-    返回 ``results/binary/<mode>/<model_group>/<taxon>/seed_<seed>/autogluon``。
-    目录中的 taxon 按 main_binary.py 规则将空格替换为下划线，类别标签不变。
-    """
-    return (
-        Path("results/binary")
-        / mode
-        / model_group
-        / taxon.replace(" ", "_")
-        / f"seed_{seed}"
-        / "autogluon"
-    )
+    model_name = f"{taxon.replace(' ', '_')}-{mode}-seed_{seed}"
+    return MODEL_ROOT / model_name
 
 
-def output_group_dir_name(
-    mode: str, target_level: str, model_group: str, taxon: str, seed: int
-) -> str:
-    """构造压平后的输出模型身份目录名（用 "-" 连接，不产生多级子目录）。
+def output_group_dir_name(mode: str, taxon: str, seed: int) -> str:
+    """构造与模型目录相同的预测影像目录名。"""
 
-    返回形如 ``binary-<mode>-<target_level>-<model_group>-<taxon>-seed_<seed>``。
-    """
-    return f"binary-{mode}-{target_level}-{model_group}-{taxon}-seed_{seed}"
+    return f"{taxon.replace(' ', '_')}-{mode}-seed_{seed}"
 
 
 def relative_output_path(
@@ -795,8 +785,8 @@ def pipeline() -> None:
     """
     validate_config()
     configure_logging(OUTPUT_ROOT / "predict.log")
-    model_dir = model_dir_for_config(MODE, MODEL_GROUP, TARGET_TAXON, SEED)
-    group = output_group_dir_name(MODE, TARGET_LEVEL, MODEL_GROUP, TARGET_TAXON, SEED)
+    model_dir = model_dir_for_config(MODE, TARGET_TAXON, SEED)
+    group = output_group_dir_name(MODE, TARGET_TAXON, SEED)
     predictor = load_predictor(model_dir)
     threshold = validate_model_contract(predictor, TARGET_TAXON)
     failures = []

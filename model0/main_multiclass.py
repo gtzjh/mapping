@@ -1,12 +1,15 @@
 """独立运行两个 model0 多分类模型组的训练与评估。
 
 乔木模型和灌木/草本组合模型分别进行数据清洗、空间切分、CatBoost 代理特征剪枝、按运行模式训练和评估。
-所有随机过程统一使用种子 42；通过 ``MODE`` 选择 CPU 或 GPU 训练资源，结果写入 ``results/<target_level>/``。
+所有随机过程统一使用种子 42；通过 ``MODE`` 选择 CPU 或 GPU 训练资源。模型写入
+``sync/predictors/<model_group>-<mode>-seed_<seed>/``，评估产物和单模型日志写入同名
+``results/`` 子目录，完整运行日志写入 ``results/multiclass-<mode>.log``。
 """
 
 from __future__ import annotations
 
 import logging
+import shutil
 import subprocess
 from pathlib import Path
 from typing import Literal
@@ -21,7 +24,16 @@ RANDOM_STATE = 42  # 数据切分和模型训练统一使用的随机种子。
 TARGET_LEVEL: Literal["species", "genus"] = "genus"  # 多分类任务使用的分类学目标层级。
 
 # 数据清洗
-YEAR = (2017, 2018, 2019, 2020, 2021, 2022, 2023, 2024)  # 数据清洗年份；设为 None 时不按年份筛选。
+YEAR = (
+    2017,
+    2018,
+    2019,
+    2020,
+    2021,
+    2022,
+    2023,
+    2024,
+)  # 数据清洗年份；设为 None 时不按年份筛选。
 BOUNDING_BOX: dict[str, float | None] = {  # 地理范围，经纬度单位为度。
     "lon_min": -10.000,
     "lon_max": 40.000,
@@ -62,8 +74,10 @@ if MODE not in MODE_TRAINING_CONFIGS:
     raise ValueError("MODE must be either 'cpu' or 'gpu'.")
 MODE_TRAINING_CONFIG = MODE_TRAINING_CONFIGS[MODE]  # 当前运行模式解析后的训练配置。
 
-ROOT_DIR = Path(f"results/multiclass/{MODE}")  # 多分类实验的输出根目录。
-ROOT_DIR.mkdir(parents=True, exist_ok=True)
+# 模型、评估产物和完整运行日志的根目录。
+MODEL_ROOT = Path("sync/predictors")
+RESULTS_ROOT = Path("results")
+RESULTS_ROOT.mkdir(parents=True, exist_ok=True)
 
 EVAL_METRIC = "f1_macro"  # AutoGluon 模型选择指标。
 TIME_LIMIT = None  # 单次 AutoGluon fit 的近似总时长上限，单位为秒。
@@ -76,17 +90,48 @@ MODEL_GROUPS = (  # 模型组名称及 Cleaner 对应的生活型筛选条件。
 )
 
 
-_log_file = ROOT_DIR / "log"
+_log_file = RESULTS_ROOT / f"multiclass-{MODE}.log"
 logging.basicConfig(
     level=logging.INFO,
     format="%(asctime)s %(levelname)s %(message)s",
     handlers=[
-        logging.FileHandler(_log_file, encoding="utf-8"),
+        logging.FileHandler(_log_file, mode="a", encoding="utf-8"),
         logging.StreamHandler(),
     ],
     force=True,
 )
 logger = logging.getLogger(__name__)
+
+
+def output_name(group_name: str) -> str:
+    """构造多分类模型和结果目录名。"""
+
+    return f"{group_name}-{MODE}-seed_{RANDOM_STATE}"
+
+
+def reset_run_directories(model_dir: Path, results_dir: Path) -> logging.FileHandler:
+    """清空本次模型的精确输出目录并挂载单模型日志。"""
+
+    for output_dir in (model_dir, results_dir):
+        if output_dir.is_symlink() or output_dir.is_file():
+            output_dir.unlink()
+        elif output_dir.exists():
+            shutil.rmtree(output_dir)
+
+    model_dir.parent.mkdir(parents=True, exist_ok=True)
+    results_dir.mkdir(parents=True, exist_ok=True)
+    handler = logging.FileHandler(results_dir / "log", encoding="utf-8")
+    handler.setFormatter(logging.Formatter("%(asctime)s %(levelname)s %(message)s"))
+    logging.getLogger().addHandler(handler)
+    return handler
+
+
+def close_run_log_handler(handler: logging.FileHandler) -> None:
+    """关闭并移除当前模型的日志处理器。"""
+
+    root_logger = logging.getLogger()
+    root_logger.removeHandler(handler)
+    handler.close()
 
 
 '''
@@ -136,9 +181,12 @@ def pipeline() -> None:
             strict_lifeform_filter=STRICT_LIFEFORM_FILTER,
         )
 
+        run_name = output_name(group_name)
+        model_dir = MODEL_ROOT / run_name
+        results_dir = RESULTS_ROOT / run_name
+        run_log_handler: logging.FileHandler | None = None
+
         try:
-            results_dir = ROOT_DIR / TARGET_LEVEL / group_name
-            results_dir.mkdir(parents=True, exist_ok=False)
             dataset_bundle = load_multiclass_dataset(
                 dataset=cleaned_dataset,
                 target_level=TARGET_LEVEL,
@@ -164,12 +212,22 @@ def pipeline() -> None:
             train_data_for_fit = train_data[
                 [*train_columns, TRAIN_GROUP_COL, Y_NAME]
             ].copy()
+
+            logger.info("Resetting outputs for %s", run_name)
+            run_log_handler = reset_run_directories(model_dir, results_dir)
+            logger.info(
+                "Starting multiclass model: group=%s, target_level=%s, seed=%s, mode=%s",
+                group_name,
+                TARGET_LEVEL,
+                RANDOM_STATE,
+                MODE,
+            )
             predictor_kwargs = {
                 "label": Y_NAME,
                 "eval_metric": EVAL_METRIC,
                 "sample_weight": "balance_weight",
                 "weight_evaluation": False,
-                "path": results_dir / "autogluon",
+                "path": model_dir,
                 "positive_class": None,
                 "groups": TRAIN_GROUP_COL,
             }
@@ -224,6 +282,9 @@ def pipeline() -> None:
                     type(exc).__name__,
                     exc,
                 )
+        finally:
+            if run_log_handler is not None:
+                close_run_log_handler(run_log_handler)
 
 
 def main() -> None:

@@ -93,9 +93,10 @@ def _load_main_module(
                 "prue": prue,
             }
         )
-        results_dir = cast(Path, predictor_kwargs["path"]).parent
+        model_dir = cast(Path, predictor_kwargs["path"])
+        group_name = model_dir.name.removesuffix(f"-{mode}-seed_{random_state}")
         predictor = FakePredictor(
-            group_name=results_dir.name,
+            group_name=group_name,
             seed=random_state,
         )
         predictors.append(predictor)
@@ -194,7 +195,7 @@ def test_pipeline_runs_one_multiclass_model_per_group_with_seed_42(
         call["train_fold_count"] == module.TRAIN_FOLD_COUNT for call in load_calls
     )
     assert len(run_calls) == 2
-    assert all(call["mode"] == "gpu" for call in run_calls)
+    assert all(call["mode"] == module.MODE for call in run_calls)
     assert [call["random_state"] for call in run_calls] == [42, 42]
     assert all(call["prue"] is True for call in run_calls)
     assert all(
@@ -226,11 +227,15 @@ def test_pipeline_runs_one_multiclass_model_per_group_with_seed_42(
     assert {call["split_name"] for call in evaluate_calls} == {"train", "test"}
 
     for group_name in ("tree", "shrub_herb"):
-        group_dir = tmp_path / module.ROOT_DIR / module.TARGET_LEVEL / group_name
-        assert not (group_dir / "metrics_summary.csv").exists()
-        assert not (group_dir / "metrics.csv").exists()
-        assert not (group_dir / "class_distribution.csv").exists()
-        assert not (group_dir / "seed_42").exists()
+        run_name = module.output_name(group_name)
+        group_dir = tmp_path / module.RESULTS_ROOT / run_name
+        model_dir = module.MODEL_ROOT / run_name
+        assert all(
+            call["predictor_kwargs"]["path"] != group_dir / "autogluon"
+            for call in run_calls
+        )
+        assert any(call["predictor_kwargs"]["path"] == model_dir for call in run_calls)
+        assert (group_dir / "log").is_file()
         for split_name in ("train", "test"):
             assert (group_dir / f"{split_name}_predictions.csv").exists()
             assert (group_dir / f"{split_name}_per_class_metrics.csv").exists()
@@ -243,6 +248,7 @@ def test_pipeline_runs_one_multiclass_model_per_group_with_seed_42(
             "top_confusion_pairs",
         ):
             assert not (group_dir / f"val_{diagnostic_name}.csv").exists()
+    assert (tmp_path / module.RESULTS_ROOT / "multiclass-cpu.log").is_file()
 
 
 def test_pipeline_has_no_binary_taxon_or_threshold_workflow() -> None:
@@ -268,75 +274,68 @@ def test_pipeline_isolates_group_failure(
     run_calls = cast(list[dict[str, Any]], module._test_run_calls)
     assert len(run_calls) == 1
 
-    result_root = tmp_path / module.ROOT_DIR / module.TARGET_LEVEL
+    results_root = tmp_path / module.RESULTS_ROOT
     evaluate_calls = cast(list[dict[str, Any]], module._test_evaluate_calls)
     assert len(evaluate_calls) == 2
-    assert not (result_root / "tree" / "metrics_summary.csv").exists()
-    assert not (result_root / "shrub_herb" / "metrics_summary.csv").exists()
-    assert not (result_root / "tree" / "metrics.csv").exists()
-    assert not (result_root / "shrub_herb" / "metrics.csv").exists()
-    assert (result_root / "shrub_herb" / "test_predictions.csv").exists()
+    tree_dir = results_root / module.output_name("tree")
+    shrub_dir = results_root / module.output_name("shrub_herb")
+    assert not tree_dir.exists()
+    assert (shrub_dir / "test_predictions.csv").exists()
 
 
-def test_pipeline_rejects_existing_group_directory_and_continues_to_next_group(
+def test_pipeline_overwrites_existing_named_group_directories(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     monkeypatch.chdir(tmp_path)
     module = _load_main_module(monkeypatch)
-    existing_group_dir = tmp_path / module.ROOT_DIR / module.TARGET_LEVEL / "tree"
-    existing_group_dir.mkdir(parents=True)
-    sentinel_path = existing_group_dir / "existing.txt"
-    sentinel_path.write_text("preserve", encoding="utf-8")
+    run_name = module.output_name("tree")
+    model_dir = tmp_path / module.MODEL_ROOT / run_name
+    results_dir = tmp_path / module.RESULTS_ROOT / run_name
+    model_dir.mkdir(parents=True)
+    results_dir.mkdir(parents=True)
+    model_sentinel = model_dir / "existing-model.txt"
+    results_sentinel = results_dir / "existing-results.txt"
+    model_sentinel.write_text("stale", encoding="utf-8")
+    results_sentinel.write_text("stale", encoding="utf-8")
 
     module.pipeline()
 
-    load_calls = cast(list[dict[str, Any]], module._test_load_calls)
-    assert [call["random_state"] for call in load_calls] == [42]
-    result_root = tmp_path / module.ROOT_DIR / module.TARGET_LEVEL
-    assert sentinel_path.read_text(encoding="utf-8") == "preserve"
-    assert not (result_root / "tree" / "metrics_summary.csv").exists()
-    assert not (result_root / "shrub_herb" / "metrics_summary.csv").exists()
-    assert not (existing_group_dir / "metrics.csv").exists()
-    assert not (result_root / "shrub_herb" / "metrics.csv").exists()
-    assert (result_root / "shrub_herb" / "test_predictions.csv").exists()
-
-
-def test_pipeline_isolates_group_directory_setup_failure(
-    tmp_path: Path,
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    monkeypatch.chdir(tmp_path)
-    module = _load_main_module(monkeypatch)
-    failed_group_dir = module.ROOT_DIR / module.TARGET_LEVEL / "tree"
-    original_mkdir = Path.mkdir
-
-    def fail_one_group_mkdir(
-        path: Path,
-        mode: int = 0o777,
-        parents: bool = False,
-        exist_ok: bool = False,
-    ) -> None:
-        if path == failed_group_dir:
-            raise OSError("planned group directory failure")
-        original_mkdir(path, mode=mode, parents=parents, exist_ok=exist_ok)
-
-    monkeypatch.setattr(Path, "mkdir", fail_one_group_mkdir)
-
-    module.pipeline()
-
-    load_calls = cast(list[dict[str, Any]], module._test_load_calls)
     run_calls = cast(list[dict[str, Any]], module._test_run_calls)
-    assert len(load_calls) == 1
-    assert len(run_calls) == 1
-    assert [call["random_state"] for call in load_calls] == [42]
+    assert len(run_calls) == 2
+    assert not model_sentinel.exists()
+    assert not results_sentinel.exists()
+    assert run_calls[0]["predictor_kwargs"]["path"] == module.MODEL_ROOT / run_name
+    assert (results_dir / "log").is_file()
 
-    result_root = tmp_path / module.ROOT_DIR / module.TARGET_LEVEL
-    assert not (tmp_path / failed_group_dir).exists()
-    assert not (result_root / "tree" / "metrics_summary.csv").exists()
-    assert not (result_root / "shrub_herb" / "metrics_summary.csv").exists()
-    assert not (result_root / "shrub_herb" / "metrics.csv").exists()
-    assert (result_root / "shrub_herb" / "test_predictions.csv").exists()
+
+def test_pipeline_skips_group_when_output_cleanup_fails(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.chdir(tmp_path)
+    module = _load_main_module(monkeypatch)
+    run_name = module.output_name("tree")
+    model_dir = module.MODEL_ROOT / run_name
+    model_dir.mkdir(parents=True)
+    sentinel_path = model_dir / "existing-model.txt"
+    sentinel_path.write_text("keep", encoding="utf-8")
+    original_rmtree = module.shutil.rmtree
+
+    def fail_tree_cleanup(path: Path, *args: object, **kwargs: object) -> None:
+        if path == model_dir:
+            raise OSError("planned output cleanup failure")
+        original_rmtree(path, *args, **kwargs)
+
+    monkeypatch.setattr(module.shutil, "rmtree", fail_tree_cleanup)
+    module.pipeline()
+
+    run_calls = cast(list[dict[str, Any]], module._test_run_calls)
+    assert len(run_calls) == 1
+    assert run_calls[0]["predictor_kwargs"][
+        "path"
+    ] == module.MODEL_ROOT / module.output_name("shrub_herb")
+    assert sentinel_path.read_text(encoding="utf-8") == "keep"
 
 
 def test_cleanup_failure_keeps_completed_seed_successful(
@@ -355,11 +354,9 @@ def test_cleanup_failure_keeps_completed_seed_successful(
         if predictor.group_name == "tree" and predictor.seed == 42
     )
     assert failed_cleanup_predictor.save_space_calls == 1
-    result_root = tmp_path / module.ROOT_DIR / module.TARGET_LEVEL
-    assert not (result_root / "tree" / "metrics_summary.csv").exists()
-    assert not (result_root / "tree" / "metrics.csv").exists()
-    assert not (result_root / "shrub_herb" / "metrics.csv").exists()
-    assert (result_root / "tree" / "test_predictions.csv").exists()
+    result_root = tmp_path / module.RESULTS_ROOT / module.output_name("tree")
+    assert not (result_root / "metrics_summary.csv").exists()
+    assert (result_root / "test_predictions.csv").exists()
 
 
 def test_failed_run_does_not_write_metrics_files(
@@ -376,11 +373,10 @@ def test_failed_run_does_not_write_metrics_files(
 
     module.pipeline()
 
-    result_root = tmp_path / module.ROOT_DIR / module.TARGET_LEVEL
+    result_root = tmp_path / module.RESULTS_ROOT
     for group_name in ("tree", "shrub_herb"):
-        group_dir = result_root / group_name
-        assert not (group_dir / "metrics_summary.csv").exists()
-        assert not (group_dir / "metrics.csv").exists()
+        group_dir = result_root / module.output_name(group_name)
+        assert not group_dir.exists()
 
 
 def test_main_runs_keepalive_script_after_pipeline_failure(

@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import importlib.util
+import logging
 import sys
 import types
 from pathlib import Path
@@ -152,6 +153,16 @@ def test_pipeline_runs_binary_model_and_persists_calibrated_threshold(
 ) -> None:
     monkeypatch.chdir(tmp_path)
     module = _load_main_module(monkeypatch)
+    run_name = module.output_name("Target genus", 42)
+    model_dir = tmp_path / module.MODEL_ROOT / run_name
+    results_dir = tmp_path / module.RESULTS_ROOT / run_name
+    model_dir.mkdir(parents=True)
+    (model_dir / "stale-model.txt").write_text("stale", encoding="utf-8")
+    results_dir.mkdir(parents=True)
+    (results_dir / "stale-results.txt").write_text("stale", encoding="utf-8")
+    unrelated_dir = tmp_path / module.MODEL_ROOT / "Other-cpu-seed_42"
+    unrelated_dir.mkdir(parents=True)
+    (unrelated_dir / "keep.txt").write_text("keep", encoding="utf-8")
 
     module.pipeline()
 
@@ -177,6 +188,7 @@ def test_pipeline_runs_binary_model_and_persists_calibrated_threshold(
     assert run_call["random_state"] == 42
     assert run_call["prue"] is True
     assert run_call["predictor_kwargs"]["positive_class"] == "Target genus"
+    assert run_call["predictor_kwargs"]["path"] == module.MODEL_ROOT / run_name
     assert run_call["predictor_kwargs"]["groups"] == "_spatial_fold"
     assert all(
         run_call["fit_kwargs"][key] == value
@@ -207,3 +219,135 @@ def test_pipeline_runs_binary_model_and_persists_calibrated_threshold(
         [2023, 2024],
         [2023, 2024],
     ]
+    assert all(
+        call["prediction_csv_path"].parent == module.RESULTS_ROOT / run_name
+        for call in evaluate_calls
+    )
+    assert (results_dir / "log").is_file()
+    assert "Starting binary model" in (results_dir / "log").read_text(encoding="utf-8")
+    assert (tmp_path / module.RESULTS_ROOT / "binary-cpu.log").is_file()
+    assert not (model_dir / "stale-model.txt").exists()
+    assert not (results_dir / "stale-results.txt").exists()
+    assert (unrelated_dir / "keep.txt").read_text(encoding="utf-8") == "keep"
+
+
+def test_pipeline_preserves_outputs_when_data_preparation_fails(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.chdir(tmp_path)
+    module = _load_main_module(monkeypatch)
+    run_name = module.output_name("Target genus", 42)
+    model_dir = tmp_path / module.MODEL_ROOT / run_name
+    results_dir = tmp_path / module.RESULTS_ROOT / run_name
+    model_dir.mkdir(parents=True)
+    results_dir.mkdir(parents=True)
+    model_sentinel = model_dir / "existing-model.txt"
+    results_sentinel = results_dir / "existing-results.txt"
+    model_sentinel.write_text("keep", encoding="utf-8")
+    results_sentinel.write_text("keep", encoding="utf-8")
+
+    def fail_data_preparation(**_kwargs: object) -> None:
+        raise RuntimeError("planned split failure")
+
+    monkeypatch.setattr(module, "load_dataset", fail_data_preparation)
+    module.pipeline()
+
+    assert not module._test_run_calls
+    assert model_sentinel.read_text(encoding="utf-8") == "keep"
+    assert results_sentinel.read_text(encoding="utf-8") == "keep"
+
+
+def test_pipeline_skips_fit_when_output_cleanup_fails(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.chdir(tmp_path)
+    module = _load_main_module(monkeypatch)
+    run_name = module.output_name("Target genus", 42)
+    model_dir = module.MODEL_ROOT / run_name
+    results_dir = module.RESULTS_ROOT / run_name
+    model_dir.mkdir(parents=True)
+    results_dir.mkdir(parents=True)
+    model_sentinel = model_dir / "existing-model.txt"
+    results_sentinel = results_dir / "existing-results.txt"
+    model_sentinel.write_text("keep", encoding="utf-8")
+    results_sentinel.write_text("keep", encoding="utf-8")
+    original_rmtree = module.shutil.rmtree
+
+    def fail_model_cleanup(path: Path, *args: object, **kwargs: object) -> None:
+        if path == model_dir:
+            raise OSError("planned output cleanup failure")
+        original_rmtree(path, *args, **kwargs)
+
+    monkeypatch.setattr(module.shutil, "rmtree", fail_model_cleanup)
+    module.pipeline()
+
+    assert not module._test_run_calls
+    assert model_sentinel.read_text(encoding="utf-8") == "keep"
+    assert results_sentinel.read_text(encoding="utf-8") == "keep"
+
+
+def test_run_log_handler_is_removed_after_failure_before_next_seed(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.chdir(tmp_path)
+    module = _load_main_module(monkeypatch)
+    module.RANDOM_STATES = (42, 43)
+    original_run = module.run_autogluon
+
+    def fail_first_run(
+        predictor_kwargs: dict[str, Any],
+        fit_kwargs: dict[str, Any],
+        mode: str,
+        random_state: int,
+        prue: bool = False,
+    ) -> Any:
+        if random_state == 42:
+            logging.getLogger("fake-autogluon").warning("first-run-marker")
+            raise RuntimeError("planned first-run failure")
+        logging.getLogger("fake-autogluon").warning("second-run-marker")
+        return original_run(predictor_kwargs, fit_kwargs, mode, random_state, prue)
+
+    monkeypatch.setattr(module, "run_autogluon", fail_first_run)
+    baseline_handlers = tuple(logging.getLogger().handlers)
+
+    module.pipeline()
+
+    first_log = (
+        tmp_path / module.RESULTS_ROOT / module.output_name("Target genus", 42) / "log"
+    )
+    second_log = (
+        tmp_path / module.RESULTS_ROOT / module.output_name("Target genus", 43) / "log"
+    )
+    assert "first-run-marker" in first_log.read_text(encoding="utf-8")
+    second_log_text = second_log.read_text(encoding="utf-8")
+    assert "second-run-marker" in second_log_text
+    assert "first-run-marker" not in second_log_text
+    assert tuple(logging.getLogger().handlers) == baseline_handlers
+
+
+def test_low_sample_skip_preserves_previous_outputs(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.chdir(tmp_path)
+    module = _load_main_module(monkeypatch)
+    module.MINIMUM_TARGET_RECORDS = 201
+    run_name = module.output_name("Target genus", 42)
+    model_dir = tmp_path / module.MODEL_ROOT / run_name
+    results_dir = tmp_path / module.RESULTS_ROOT / run_name
+    model_dir.mkdir(parents=True)
+    results_dir.mkdir(parents=True)
+    model_sentinel = model_dir / "existing-model.txt"
+    results_sentinel = results_dir / "existing-results.txt"
+    model_sentinel.write_text("keep", encoding="utf-8")
+    results_sentinel.write_text("keep", encoding="utf-8")
+
+    module.pipeline()
+
+    assert not module._test_load_calls
+    assert not module._test_run_calls
+    assert model_sentinel.read_text(encoding="utf-8") == "keep"
+    assert results_sentinel.read_text(encoding="utf-8") == "keep"
