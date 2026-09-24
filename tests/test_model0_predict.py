@@ -1,0 +1,329 @@
+"""Synthetic-only inference tests; Step12's formula is reproduced inline."""
+
+import importlib.util
+import sys
+from pathlib import Path
+
+import numpy as np
+import pandas as pd
+import pytest
+import rasterio
+from rasterio.transform import from_origin
+
+# Load by file path so the prescribed `pytest` executable needs no PYTHONPATH.
+spec = importlib.util.spec_from_file_location(
+    "model0_predict_under_test",
+    Path(__file__).resolve().parents[1] / "model0/predict.py",
+)
+p = importlib.util.module_from_spec(spec)
+sys.modules[spec.name] = p
+spec.loader.exec_module(p)
+
+
+class FakePredictor:
+    problem_type = "binary"
+    class_labels = ["Fagus", "background"]
+    positive_class = "Fagus"
+    _decision_threshold = 0.5
+
+    def __init__(self):
+        self.batch_lengths = []
+
+    def features(self):
+        return list(p.AEF_BAND_NAMES)
+
+    def predict_proba(self, data, *, as_multiclass):
+        assert as_multiclass is True
+        assert tuple(data.columns) == p.AEF_BAND_NAMES
+        assert np.isfinite(data.to_numpy()).all()
+        np.testing.assert_allclose(np.linalg.norm(data, axis=1), 1)
+        self.batch_lengths.append(len(data))
+        scores = np.where(data.iloc[:, 0] > 0, 0.75, 0.5)
+        # Deliberately return the positive class first: no positional assumption.
+        return pd.DataFrame(
+            {"Fagus": scores, "background": 1 - scores}, index=data.index
+        )
+
+
+@pytest.fixture
+def make_tile(tmp_path):
+    def make(name="2024/zone/tile.tif", *, lulc=2, zero=False):
+        path = tmp_path / "input" / name
+        path.parent.mkdir(parents=True, exist_ok=True)
+        values = np.ones((65, 19, 21), dtype=np.int8)
+        if zero:
+            values[:64] = 0
+        values[64] = lulc
+        with rasterio.open(
+            path,
+            "w",
+            driver="GTiff",
+            width=21,
+            height=19,
+            count=65,
+            dtype="int8",
+            nodata=-128,
+            crs="EPSG:4326",
+            transform=from_origin(10, 40, 0.01, 0.01),
+            tiled=True,
+            blockxsize=16,
+            blockysize=16,
+        ) as dataset:
+            dataset.write(values)
+            dataset.descriptions = (*p.AEF_BAND_NAMES, "LULC")
+        return path
+
+    return make
+
+
+def test_step12_numeric_equivalence():
+    raw = np.random.default_rng(42).integers(-127, 128, size=(100, 64), dtype=np.int8)
+    raw[0] = 0
+    # Independent pandas calculation matching step12_extract.py:203-231.
+    frame = pd.DataFrame(raw).astype("float64")
+    expected = (((frame / 127.5) ** 2) * np.sign(frame)).to_numpy()
+    norms = np.linalg.norm(expected, axis=1, keepdims=True)
+    valid = np.isfinite(norms[:, 0]) & (norms[:, 0] > 0)
+    np.testing.assert_array_equal(p.dequantize_aef(raw), expected)
+    normalized, actual_valid = p.prepare_feature_batch(raw)
+    np.testing.assert_array_equal(actual_valid, valid)
+    np.testing.assert_array_equal(normalized[valid], expected[valid] / norms[valid])
+    np.testing.assert_array_equal(normalized[~valid], expected[~valid])
+    assert normalized.dtype == np.float64
+
+
+def test_masks_and_nonfinite_rows():
+    aef = np.ones((64, 2, 3))
+    aef[5, 0, 0] = -128
+    lulc = np.array([[2, 11, -128], [2, 2, 2]])
+    np.testing.assert_array_equal(
+        p.candidate_pixel_mask(aef, lulc, 2),
+        [[False, False, False], [True, True, True]],
+    )
+    rows = np.ones((5, 64))
+    rows[1] = 0
+    rows[2, 0] = np.nan
+    rows[3, 0] = np.inf
+    rows[4, 0] = 1e300
+    _, valid = p.prepare_feature_batch(rows)
+    np.testing.assert_array_equal(valid, [True, False, False, False, False])
+
+
+def test_window_threshold_and_positions():
+    aef = np.ones((64, 2, 4))
+    lulc = np.array([[2, 11, 2, 2], [2, -128, 2, 2]])
+    aef[:, 0, 0] = -1  # Exactly threshold -> zero.
+    aef[3, 0, 2] = -128
+    aef[:, 1, 0] = 0
+    aef[0, 1, 2] = np.nan
+    predictor = FakePredictor()
+    binary, probability = p.process_window(predictor, aef, lulc, 2, 0.5, 2)
+    np.testing.assert_array_equal(binary, [[0, -128, -128, 1], [-128, -128, -128, 1]])
+    np.testing.assert_array_equal(
+        probability, [[0.5, -128, -128, 0.75], [-128, -128, -128, 0.75]]
+    )
+    assert binary.dtype == probability.dtype == np.float32
+    assert max(predictor.batch_lengths) <= 2
+
+
+@pytest.mark.parametrize("invalid", [np.nan, np.inf, -0.1, 1.1])
+def test_invalid_probabilities_fail_tile(invalid):
+    predictor = FakePredictor()
+    predictor.predict_proba = lambda data, **kwargs: pd.DataFrame(
+        {"Fagus": invalid, "background": 0}, index=data.index
+    )
+    with pytest.raises(p.TileFailure, match="finite and in"):
+        p.process_window(predictor, np.ones((64, 1, 1)), np.array([[2]]), 2, 0.5, 1)
+
+
+@pytest.mark.parametrize("mutation", ["index", "columns", "array"])
+def test_probability_dataframe_contract(mutation):
+    predictor = FakePredictor()
+    result = pd.DataFrame({"Fagus": [0.5], "background": [0.5]})
+    if mutation == "index":
+        result.index = [1]
+    elif mutation == "columns":
+        result.columns = ["Fagus", "Fagus"]
+    else:
+        result = result.to_numpy()
+    predictor.predict_proba = lambda *args, **kwargs: result
+    with pytest.raises(p.TileFailure):
+        p.predict_positive_probability(predictor, np.ones((1, 64)))
+
+
+def test_model_contract():
+    predictor = FakePredictor()
+    assert p.validate_model_contract(predictor, "Fagus") == 0.5
+    for threshold in (None, np.nan, np.inf, -0.1, 1.1, True):
+        predictor._decision_threshold = threshold
+        with pytest.raises(p.ModelContractError):
+            p.validate_model_contract(predictor, "Fagus")
+    predictor._decision_threshold = 0.5
+    predictor.features = lambda: list(reversed(p.AEF_BAND_NAMES))
+    with pytest.raises(p.ModelContractError):
+        p.validate_model_contract(predictor, "Fagus")
+
+
+def test_output_contract_and_edges(make_tile, tmp_path):
+    source = make_tile()
+    output = tmp_path / "output.tif"
+    outcome = p.process_tile(
+        source, FakePredictor(), 2, 0.5, output, {"target_taxon": "Fagus"}, False
+    )
+    assert outcome.written
+    with rasterio.open(source) as original, rasterio.open(output) as result:
+        assert len(list(p.iter_block_windows(original))) == 4
+        assert result.count == 2
+        assert result.dtypes == ("float32", "float32")
+        assert result.nodatavals == (-128.0, -128.0)
+        assert result.descriptions == ("binary_prediction", "positive_probability")
+        assert result.crs == original.crs
+        assert result.transform == original.transform
+        assert result.bounds == original.bounds
+        assert result.shape == original.shape
+        assert result.profile["tiled"]
+        assert result.block_shapes == [(1024, 1024)] * 2
+        assert result.compression.value == "ZSTD"
+        assert result.tags(ns="IMAGE_STRUCTURE")["PREDICTOR"] == "3"
+        assert result.tags()["target_taxon"] == "Fagus"
+        np.testing.assert_array_equal(result.read(1), np.ones(result.shape))
+        np.testing.assert_array_equal(result.read(2), np.full(result.shape, 0.75))
+    assert p.build_output_profile(original.profile)["BIGTIFF"] == "IF_SAFER"
+    assert not list(tmp_path.glob("*.tmp.tif"))
+
+
+@pytest.mark.parametrize("zero,lulc", [(True, 2), (False, 11)])
+def test_no_valid_pixels_does_not_publish(make_tile, tmp_path, zero, lulc):
+    source = make_tile(zero=zero, lulc=lulc)
+    output = tmp_path / "output.tif"
+    outcome = p.process_tile(source, FakePredictor(), 2, 0.5, output, {}, False)
+    assert not outcome.written
+    assert not output.exists()
+    assert not output.with_suffix(".tmp.tif").exists()
+
+
+def test_atomic_failure_preserves_existing(make_tile, tmp_path, monkeypatch):
+    source = make_tile()
+    output = tmp_path / "output.tif"
+    output.write_bytes(b"existing output")
+
+    def reject(path):
+        assert path.exists()
+        raise p.TileFailure(path, "verification", "deliberate failure")
+
+    monkeypatch.setattr(p, "verify_output_structure", reject)
+    with pytest.raises(p.TileFailure):
+        p.process_tile(source, FakePredictor(), 2, 0.5, output, {}, True)
+    assert output.read_bytes() == b"existing output"
+    assert not output.with_suffix(".tmp.tif").exists()
+    assert not p.process_tile(
+        source, FakePredictor(), 2, 0.5, output, {}, False
+    ).written
+
+
+def test_pipeline_failure_isolation(make_tile, tmp_path, monkeypatch):
+    bad = make_tile("2024/zone/a_bad.tif", lulc=9)
+    good = make_tile("2024/zone/b_good.tif")
+    ignored = make_tile("2024/zone/c.tmp.tif")
+    monkeypatch.setattr(p, "INPUT_ROOT", tmp_path / "input")
+    monkeypatch.setattr(p, "OUTPUT_ROOT", tmp_path / "output")
+    monkeypatch.setattr(p, "YEARS", (2024,))
+    monkeypatch.setattr(p, "load_predictor", lambda path: FakePredictor())
+    assert p.discover_input_tiles(p.INPUT_ROOT, p.YEARS) == [bad, good]
+    assert ignored.exists()
+    with pytest.raises(p.PipelineFailure) as error:
+        p.pipeline()
+    assert [failure.tile_path for failure in error.value.failures] == [bad]
+    group = p.output_group_dir_name(
+        p.MODE, p.TARGET_LEVEL, p.MODEL_GROUP, p.TARGET_TAXON, p.SEED
+    )
+    output = p.relative_output_path(good, p.INPUT_ROOT, p.OUTPUT_ROOT, group)
+    assert output.is_file()
+    assert not p.relative_output_path(bad, p.INPUT_ROOT, p.OUTPUT_ROOT, group).exists()
+    assert not list(p.OUTPUT_ROOT.rglob("*.tmp.tif"))
+    log = (p.OUTPUT_ROOT / "predict.log").read_text()
+    assert str(bad) in log
+    assert "written=1 skipped=0 failed=1" in log
+    with rasterio.open(output) as result:
+        assert result.tags()["source_tile_path"] == "2024/zone/b_good.tif"
+
+
+def test_main_preserves_failure_and_runs_keepalive(monkeypatch):
+    original = p.ConfigError("bad configuration")
+    calls = []
+
+    def fail():
+        raise original
+
+    monkeypatch.setattr(p, "pipeline", fail)
+    monkeypatch.setattr(p, "run_keepalive_script", calls.append)
+    with pytest.raises(p.ConfigError) as error:
+        p.main()
+    assert error.value is original
+    assert calls == [80]
+
+
+@pytest.mark.parametrize("pipeline_fails", [False, True])
+@pytest.mark.parametrize("keepalive_error", [KeyboardInterrupt, RuntimeError])
+def test_keepalive_failure_preserves_prediction_status(
+    monkeypatch, pipeline_fails, keepalive_error
+):
+    original = p.ConfigError("prediction failed")
+    calls = []
+
+    def pipeline():
+        if pipeline_fails:
+            raise original
+
+    def keepalive(minutes):
+        calls.append(minutes)
+        raise keepalive_error()
+
+    monkeypatch.setattr(p, "pipeline", pipeline)
+    monkeypatch.setattr(p, "run_keepalive_script", keepalive)
+    if pipeline_fails:
+        with pytest.raises(p.ConfigError) as error:
+            p.main()
+        assert error.value is original
+    else:
+        p.main()
+    assert calls == [80]
+
+
+def test_species_model_path_matches_training():
+    assert p.model_dir_for_config("cpu", "tree", "Fagus sylvatica", 42) == Path(
+        "results/binary/cpu/tree/Fagus_sylvatica/seed_42/autogluon"
+    )
+    assert p.output_group_dir_name("cpu", "species", "tree", "Fagus sylvatica", 42) == (
+        "binary-cpu-species-tree-Fagus sylvatica-seed_42"
+    )
+
+
+def test_overwrite_empty_tile_removes_stale_output(make_tile, tmp_path):
+    source = make_tile(zero=True)
+    output = tmp_path / "output.tif"
+    output.write_bytes(b"old predictions")
+    outcome = p.process_tile(source, FakePredictor(), 2, 0.5, output, {}, True)
+    assert not outcome.written
+    assert outcome.skip_reason == "no valid target pixels"
+    assert not output.exists()
+    assert not output.with_suffix(".tmp.tif").exists()
+
+
+def test_empty_tile_cleanup_failure_preserves_existing(
+    make_tile, tmp_path, monkeypatch
+):
+    source = make_tile(zero=True)
+    output = tmp_path / "output.tif"
+    output.write_bytes(b"old predictions")
+    original_unlink = Path.unlink
+
+    def fail_temp_unlink(path, *args, **kwargs):
+        if path == output.with_suffix(".tmp.tif"):
+            raise OSError("deliberate cleanup failure")
+        return original_unlink(path, *args, **kwargs)
+
+    monkeypatch.setattr(Path, "unlink", fail_temp_unlink)
+    with pytest.raises(p.TileFailure, match="cleanup failure"):
+        p.process_tile(source, FakePredictor(), 2, 0.5, output, {}, True)
+    assert output.read_bytes() == b"old predictions"
