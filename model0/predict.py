@@ -41,8 +41,8 @@ tree 模型只预测 ``LULC=2`` 的像元；shrub/herb 共用 ``shrub_herb`` 模
    失败都清理临时文件，不破坏已有正式输出。
 5. ``OVERWRITE_EXISTING=False`` 时只检查输出是否已存在，不比对空间元数据或模型
    身份；配置、模型加载或模型契约错误属于全局失败，单个 tile 失败仅记录后继续。
-6. ``LOG_LEVEL`` 默认为 ``logging.INFO``；改为 ``logging.DEBUG`` 后，目标函数的
-   START/END 会同时写入终端和 ``OUTPUT_ROOT/predict.log``；END 仅表示函数退出，不代表成功。
+6. ``LOG_LEVEL`` 默认为 ``logging.INFO``；目标函数的 START/END 以 INFO 级别记录，
+   默认同时写入终端和 ``OUTPUT_ROOT/predict.log``；END 仅表示函数退出，不代表成功。
 7. ``PERSIST_MAX_MEMORY`` 是 AutoGluon 判断模型能否驻留时使用的可用内存比例估算阈值，
    默认 0.4；persist 后查询实际驻留模型并记录名称，无模型驻留时记录警告并继续从磁盘加载；
    persist 调用异常仍作为全局错误向上抛出。
@@ -84,7 +84,7 @@ PERSIST_MAX_MEMORY = 0.4  # AutoGluon 驻留模型估算内存占可用内存的
 OVERWRITE_EXISTING = False  # True 时无条件重新生成并原子替换已有输出。
 OUTPUT_ROOT = Path("LargeImages/predictions")  # 预测输出根目录。
 MODEL_ROOT = Path("sync/predictors")  # 已训练二分类模型根目录。
-LOG_LEVEL = logging.INFO  # 日志级别；设为 DEBUG 可记录函数起止。
+LOG_LEVEL = logging.INFO  # 日志级别；默认记录函数起止。
 
 # ---------------------------------------------------------------------------
 # 固定契约常量；需与训练侧（Step12、main_binary.py）保持一致，不随意修改。
@@ -111,11 +111,11 @@ logger = logging.getLogger(__name__)  # configure_logging() 负责挂载 handler
 def log_function(func):
     @wraps(func)
     def wrapper(*args, **kwargs):
-        logger.debug("START %s", func.__name__)
+        logger.info("START %s", func.__name__)
         try:
             return func(*args, **kwargs)
         finally:
-            logger.debug("END %s", func.__name__)
+            logger.info("END %s", func.__name__)
 
     return wrapper
 

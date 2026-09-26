@@ -349,8 +349,9 @@ def test_pipeline_empty_tile_logs_skip_to_file_and_console(
     console_text = capsys.readouterr().err
     assert log_text.count("no valid target pixels") == 1
     assert console_text.count("no valid target pixels") == 1
-    assert "window" not in log_text.lower()
-    assert "window" not in console_text.lower()
+    for text in (log_text, console_text):
+        assert "INFO START process_window" in text
+        assert "INFO END process_window" in text
     assert "written=0 skipped=1 failed=0" in log_text
 
 
