@@ -816,31 +816,25 @@ def pipeline() -> None:
 def run_keepalive_script(minutes: int) -> None:
     """执行 ``bash ./run.sh <minutes>``，防止云服务器在预测结束后长期空转。
 
-    与 main_binary.py/main_multiclass.py 的约定一致：无论 pipeline() 成功或
-    失败都要调用；该脚本人工停止后才会返回。
+    与 main_binary.py/main_multiclass.py 的约定一致：pipeline() 完成或报错时
+    调用，手动中断时不调用；该脚本人工停止后才会返回。
     """
     repo_root = Path(__file__).resolve().parent.parent
     subprocess.run(["bash", "./run.sh", str(minutes)], check=True, cwd=repo_root)
 
 
 def main() -> None:
-    """模块直接运行的入口：调用 pipeline()，无论成败都执行 run_keepalive_script(80)，
-    并在保活脚本返回后保持原有的预测成功/失败状态（不吞掉 pipeline() 的异常）。
+    """模块直接运行的入口：pipeline() 完成或报错后执行 run_keepalive_script(80)；
+    手动中断（KeyboardInterrupt）不属于 Exception，会直接退出，不启动保活。
     """
     try:
         pipeline()
-    except BaseException:
+    except Exception:
         logger.exception("Prediction failed")
-        raise
     else:
         logger.info("Prediction completed successfully")
-    finally:
-        try:
-            run_keepalive_script(80)
-        except BaseException:
-            logger.exception(
-                "Keepalive stopped or failed; preserving prediction status"
-            )
+
+    run_keepalive_script(80)
 
 
 if __name__ == "__main__":
