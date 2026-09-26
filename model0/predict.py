@@ -104,8 +104,8 @@ READ_WINDOW_SIZE = (
 PREDICTION_BATCH_SIZE = (
     1_048_576  # 每批送入模型的最大候选像元行数；1024x1024 即每个 Window 一批。
 )
-TILE_WORKERS = 8  # 并行处理 tile 的 spawn 进程数；1 时在主进程内顺序处理。
-THREADS_PER_WORKER = 8  # 每个 worker 的推理线程数；建议与 TILE_WORKERS 乘积不超过 64。
+TILE_WORKERS = 16  # 并行处理 tile 的 spawn 进程数；1 时在主进程内顺序处理。
+THREADS_PER_WORKER = 6  # 每个 worker 的推理线程数；建议与 TILE_WORKERS 乘积不超过 64。
 PERSIST_MAX_MEMORY = 0.4  # AutoGluon 驻留模型估算内存占可用内存的比例阈值。
 OVERWRITE_EXISTING = False  # True 时无条件重新生成并原子替换已有输出。
 OUTPUT_ROOT = Path("LargeImages/predictions")  # 预测输出根目录。
