@@ -327,6 +327,7 @@ def test_pipeline_failure_isolation(
     monkeypatch.setattr(p, "INPUT_ROOT", tmp_path / "input")
     monkeypatch.setattr(p, "OUTPUT_ROOT", tmp_path / "output")
     monkeypatch.setattr(p, "YEARS", (2024,))
+    monkeypatch.setattr(p, "UTM_ZONES", None)
     monkeypatch.setattr(p, "MODEL_YEARS", (2022, 2023))
     monkeypatch.setattr(p, "READ_WINDOW_SIZE", 16)
     loaded_model_dirs = []
@@ -364,6 +365,7 @@ def test_pipeline_empty_tile_logs_skip_to_file_and_console(
     monkeypatch.setattr(p, "INPUT_ROOT", tmp_path / "input")
     monkeypatch.setattr(p, "OUTPUT_ROOT", tmp_path / "output")
     monkeypatch.setattr(p, "YEARS", (2024,))
+    monkeypatch.setattr(p, "UTM_ZONES", None)
     monkeypatch.setattr(p, "load_predictor", lambda _: FakePredictor())
     monkeypatch.setattr(p, "READ_WINDOW_SIZE", 16)
 

@@ -11,7 +11,7 @@ tree 模型只预测 ``LULC=2`` 的像元；shrub/herb 共用 ``shrub_herb`` 模
 --------
 1. 校验配置 -> 配置日志 -> 加载模型并校验模型契约（problem_type、特征顺序、类别、
    positive_class、decision_threshold）-> 将 best 模型及其依赖驻留内存。
-2. 按年份发现输入 tile，逐个顺序处理：打开并校验源栅格结构，按边长
+2. 按年份和 UTM_ZONES 筛选输入 tile，逐个顺序处理：打开并校验源栅格结构，按边长
    ``READ_WINDOW_SIZE`` 的 Window 顺序读取（默认 8192，即整张 tile 一次读入），
    提取候选像元并复刻 Step12 的反量化与 L2 归一化，分批调用
    ``predict_proba``，每批最多处理 ``PREDICTION_BATCH_SIZE`` 个候选像元，
@@ -21,7 +21,8 @@ tree 模型只预测 ``LULC=2`` 的像元；shrub/herb 共用 ``shrub_herb`` 模
 
 输入
 ----
-``INPUT_ROOT/<year>/**/*.tif``：65 波段 ``int8`` GeoTIFF，前 64 个波段为 ``A00``-
+``INPUT_ROOT/<year>/<zone>/**/*.tif``：65 波段 ``int8`` GeoTIFF；zone 由 UTM_ZONES
+筛选，前 64 个波段为 ``A00``-
 ``A63`` AEF 特征，第 65 波段为 ``LULC``，统一 nodata。
 
 输出
@@ -85,6 +86,9 @@ TARGET_TAXON = "Fagus"  # 目标分类群名称，必须与模型的 positive_cl
 SEED = 42  # 训练时使用的随机种子，用于定位模型目录。
 MODEL_YEARS: tuple[int, ...] = (2024,)  # 训练模型使用的单年或连续年份范围。
 YEARS: tuple[int, ...] = (2024,)  # 待处理影像年份，对应 LargeImages/masked/<year>/。
+UTM_ZONES: tuple[str, ...] | None = (
+    "33N",
+)  # 输入UTM区；None处理全部分区，可选多个区。
 INPUT_ROOT = Path("LargeImages/masked")  # masked 65 波段 TIFF 根目录。
 READ_WINDOW_SIZE = (
     8192  # 读取 Window 边长（像元）；8192 即整张 tile 一次读入，1024 为原生 block。
@@ -183,7 +187,7 @@ class TileOutcome:
 # 配置解析与日志
 # ---------------------------------------------------------------------------
 def validate_config() -> None:
-    """校验本模块全部大写常量的取值范围，非法时抛出 ValueError。
+    """校验本模块配置项的取值范围，非法时抛出 ValueError。
 
     需要校验：MODE 属于 {"cpu","gpu"}；TARGET_LEVEL 属于 {"species","genus"}；
     MODEL_GROUP 属于 MODEL_GROUP_TARGET_LULC 的键；TARGET_TAXON 为非空且可安全作为
@@ -341,17 +345,29 @@ def validate_model_contract(predictor: TabularPredictor, target_taxon: str) -> f
 # 输入发现
 # ---------------------------------------------------------------------------
 @log_function
-def discover_input_tiles(input_root: Path, years: Sequence[int]) -> list[Path]:
-    """按年份排序递归查找 ``input_root/<year>/**/*.tif``，忽略 ``*.tmp.tif``。
+def discover_input_tiles(
+    input_root: Path,
+    years: Sequence[int],
+    utm_zones: tuple[str, ...] | None = None,
+) -> list[Path]:
+    """按年份递归查找 TIFF，可选按年份目录下的首层UTM区目录筛选。
 
-    对相同输入和配置必须返回稳定顺序（按年份、再按路径排序）。
+    忽略 ``*.tmp.tif``；None 表示不筛选UTM区。返回顺序按年份、再按路径排序。
     """
-    return [
-        path
-        for year in sorted(set(years))
-        for path in sorted((input_root / str(year)).rglob("*.tif"))
-        if not path.name.endswith(".tmp.tif")
-    ]
+    selected_zones = set(utm_zones) if utm_zones is not None else None
+    tiles = []
+    for year in sorted(set(years)):
+        year_root = input_root / str(year)
+        for path in sorted(year_root.rglob("*.tif")):
+            if path.name.endswith(".tmp.tif"):
+                continue
+            relative_parts = path.relative_to(year_root).parts
+            if selected_zones is not None and (
+                not relative_parts or relative_parts[0] not in selected_zones
+            ):
+                continue
+            tiles.append(path)
+    return tiles
 
 
 # ---------------------------------------------------------------------------
@@ -737,8 +753,9 @@ def pipeline() -> None:
     """本次运行的顶层预测流程；只负责预测，不处理保活脚本。
 
     流程：validate_config -> configure_logging -> 解析模型目录与输出目录身份 ->
-    load_predictor -> validate_model_contract -> persist best model -> discover_input_tiles ->
-    逐 tile 调用 process_tile，捕获 TileFailure 记录后继续；全部 tile 处理完成后，
+    load_predictor -> validate_model_contract -> persist best model -> 按 YEARS 和
+    UTM_ZONES 发现输入 tile -> 逐 tile 调用 process_tile，捕获 TileFailure 记录后继续；
+    全部 tile 处理完成后，
     若存在任何 TileFailure，汇总并抛出 RuntimeError；否则正常返回。
     """
     validate_config()
@@ -775,7 +792,7 @@ def pipeline() -> None:
         model_dir=model_dir,
         source_tile_path=INPUT_ROOT,
     )
-    for tile in discover_input_tiles(INPUT_ROOT, YEARS):
+    for tile in discover_input_tiles(INPUT_ROOT, YEARS, UTM_ZONES):
         output = relative_output_path(tile, INPUT_ROOT, OUTPUT_ROOT, group)
         tags = {
             **base_tags,
