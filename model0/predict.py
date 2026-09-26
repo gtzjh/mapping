@@ -25,8 +25,9 @@ tree 模型只预测 ``LULC=2`` 的像元；shrub/herb 共用 ``shrub_herb`` 模
 输出
 ----
 ``OUTPUT_ROOT/<model_years>-<taxon>-<mode>-seed_<seed>/<image_year>/<zone>/<stem>.tif``：
-双波段 ``float32`` GeoTIFF，Band 1 为二值预测，Band 2 为正类概率，附带精简
-dataset tags。
+双波段 ``int16`` GeoTIFF，Band 1 为二值预测，Band 2 为正类概率编码
+``np.rint(p * 10000)``。读取方须先按 ``nodata=-32768`` 排除无效像元，再用
+``p = raw / 10000`` 还原概率；输出附带精简 dataset tags。
 
 注意事项
 --------
@@ -85,7 +86,9 @@ AEF_BAND_NAMES: tuple[str, ...] = tuple(
 )  # A00-A63。
 LULC_BAND_NAME = "LULC"  # 第 65 波段名称。
 SOURCE_NODATA = -128  # 输入 TIFF 的 AEF/LULC 波段统一 nodata。
-OUTPUT_NODATA = -128.0  # 输出双波段 GeoTIFF 统一 nodata。
+OUTPUT_DTYPE = "int16"  # 输出双波段 GeoTIFF 的存储类型。
+OUTPUT_NODATA = -32768  # 输出双波段 GeoTIFF 统一 nodata。
+PROBABILITY_SCALE_FACTOR = 10000  # 概率编码倍率，编码整数除以此值还原概率。
 AEF_DEQUANTIZATION_SCALE = 127.5  # Step12 反量化缩放常数。
 MODEL_GROUP_TARGET_LULC = {
     "tree": 2,
@@ -439,9 +442,9 @@ def binarize_probability(
     """按训练阶段的严格规则将正类概率二值化。
 
     规则为 ``probability > decision_threshold``；概率恰好等于阈值时必须判为 0。
-    返回形状与 probability 相同的 float64 数组（取值 0.0 或 1.0）。
+    返回形状与 probability 相同的 int16 数组（取值 0 或 1）。
     """
-    return (probability > decision_threshold).astype(np.float64)
+    return (probability > decision_threshold).astype(np.int16)
 
 
 # ---------------------------------------------------------------------------
@@ -460,13 +463,14 @@ def process_window(
     先调用 candidate_pixel_mask 得到候选像元，再按 batch_size 分批调用
     dequantize_aef / l2_normalize_rows / predict_positive_probability /
     binarize_probability，并把结果按候选像元的原二维位置写回；非候选像元和零范数
-    像元保持 OUTPUT_NODATA；非有限或越界概率导致 ValueError。返回数组形状均与
-    lulc_window 相同、dtype 为 float32。batch_size 只来自已校验的
+    像元保持 OUTPUT_NODATA；非有限或越界概率导致 ValueError。二值结果使用 int16，
+    概率在验证和阈值判断后按 ``np.rint(scores * PROBABILITY_SCALE_FACTOR)`` 编码，
+    返回数组形状均与 lulc_window 相同、dtype 为 int16。batch_size 只来自已校验的
     PREDICTION_BATCH_SIZE，不再重复校验。
     """
     validate_lulc_window_values(lulc_window)
-    binary = np.full(lulc_window.shape, OUTPUT_NODATA, dtype=np.float32)
-    probability = np.full_like(binary, OUTPUT_NODATA)
+    binary = np.full(lulc_window.shape, OUTPUT_NODATA, dtype=np.int16)
+    probability = np.full(lulc_window.shape, OUTPUT_NODATA, dtype=np.int16)
     indices = np.flatnonzero(candidate_pixel_mask(aef_window, lulc_window, target_lulc))
     raw = aef_window.reshape(AEF_BAND_COUNT, -1)
     for start in range(0, len(indices), batch_size):
@@ -476,8 +480,10 @@ def process_window(
             continue
         scores = predict_positive_probability(predictor, features[valid])
         positions = batch_indices[valid]
-        probability.ravel()[positions] = scores
         binary.ravel()[positions] = binarize_probability(scores, decision_threshold)
+        probability.ravel()[positions] = np.rint(
+            scores * PROBABILITY_SCALE_FACTOR
+        ).astype(np.int16)
     return binary, probability
 
 
@@ -487,8 +493,8 @@ def process_window(
 def build_output_profile(source_profile: dict) -> dict:
     """由源栅格 profile 构造输出 GeoTIFF 的 rasterio profile。
 
-    继承 CRS、transform、width、height；固定为 2 波段 float32、nodata
-    OUTPUT_NODATA、``OUTPUT_BLOCK_SIZE`` tiled、压缩 zstd、predictor=3、
+    继承 CRS、transform、width、height；固定为 2 波段 int16、nodata
+    OUTPUT_NODATA、``OUTPUT_BLOCK_SIZE`` tiled、压缩 ZSTD、predictor=2、
     BIGTIFF=IF_SAFER。
     """
     return {
@@ -498,13 +504,13 @@ def build_output_profile(source_profile: dict) -> dict:
         "width": source_profile["width"],
         "height": source_profile["height"],
         "count": 2,
-        "dtype": "float32",
+        "dtype": OUTPUT_DTYPE,
         "nodata": OUTPUT_NODATA,
         "tiled": True,
         "blockxsize": OUTPUT_BLOCK_SIZE,
         "blockysize": OUTPUT_BLOCK_SIZE,
         "compress": "zstd",
-        "predictor": 3,
+        "predictor": 2,
         "BIGTIFF": "IF_SAFER",
     }
 
@@ -534,7 +540,7 @@ def build_dataset_tags(
 
 
 def verify_output_structure(output_path: Path) -> None:
-    """重新打开输出 GeoTIFF，校验波段数、dtype、nodata、band description 是否符合契约。
+    """重新打开输出 GeoTIFF，校验编码、压缩、缩放和 band description 契约。
 
     仅在临时文件写完、关闭后、原子替换之前调用；不满足时抛出 TileFailure，
     由调用方负责清理临时文件。
@@ -543,11 +549,19 @@ def verify_output_structure(output_path: Path) -> None:
         with rasterio.open(output_path) as dataset:
             if (
                 dataset.count != 2
-                or dataset.dtypes != ("float32", "float32")
+                or dataset.dtypes != (OUTPUT_DTYPE, OUTPUT_DTYPE)
                 or dataset.nodatavals != (OUTPUT_NODATA, OUTPUT_NODATA)
+                or dataset.scales != (1, 1 / PROBABILITY_SCALE_FACTOR)
+                or dataset.offsets != (0, 0)
                 or dataset.descriptions != ("binary_prediction", "positive_probability")
             ):
                 raise ValueError("output bands do not satisfy the GeoTIFF contract")
+            image_structure = dataset.tags(ns="IMAGE_STRUCTURE")
+            if (
+                image_structure.get("COMPRESSION") != "ZSTD"
+                or image_structure.get("PREDICTOR") != "2"
+            ):
+                raise ValueError("output compression tags do not satisfy the contract")
     except Exception as exc:
         raise TileFailure(output_path, f"output structure: {exc}") from exc
 
@@ -591,7 +605,13 @@ def process_tile(
                 tmp_path, "w", **build_output_profile(source.profile)
             ) as output:
                 output.descriptions = ("binary_prediction", "positive_probability")
-                output.update_tags(**dataset_tags)
+                output.scales = (1, 1 / PROBABILITY_SCALE_FACTOR)
+                output.offsets = (0, 0)
+                output.update_tags(
+                    **dataset_tags,
+                    probability_scale_factor=str(PROBABILITY_SCALE_FACTOR),
+                    probability_valid_range=f"0 {PROBABILITY_SCALE_FACTOR}",
+                )
                 for _, window in source.block_windows(1):
                     values = source.read(window=window)
                     binary, probability = process_window(

@@ -76,6 +76,18 @@ def make_tile(tmp_path):
     return make
 
 
+@pytest.fixture
+def clean_predict_logger():
+    original_propagate = p.logger.propagate
+    try:
+        yield
+    finally:
+        for handler in list(p.logger.handlers):
+            p.logger.removeHandler(handler)
+            handler.close()
+        p.logger.propagate = original_propagate
+
+
 def test_step12_numeric_equivalence():
     raw = np.random.default_rng(42).integers(-127, 128, size=(100, 64), dtype=np.int8)
     raw[0] = 0
@@ -118,12 +130,52 @@ def test_window_threshold_and_positions():
     aef[0, 1, 2] = np.nan
     predictor = FakePredictor()
     binary, probability = p.process_window(predictor, aef, lulc, 2, 0.5, 2)
-    np.testing.assert_array_equal(binary, [[0, -128, -128, 1], [-128, -128, -128, 1]])
     np.testing.assert_array_equal(
-        probability, [[0.5, -128, -128, 0.75], [-128, -128, -128, 0.75]]
+        binary,
+        [
+            [0, p.OUTPUT_NODATA, p.OUTPUT_NODATA, 1],
+            [p.OUTPUT_NODATA, p.OUTPUT_NODATA, p.OUTPUT_NODATA, 1],
+        ],
     )
-    assert binary.dtype == probability.dtype == np.float32
+    np.testing.assert_array_equal(
+        probability,
+        [
+            [5000, p.OUTPUT_NODATA, p.OUTPUT_NODATA, 7500],
+            [p.OUTPUT_NODATA, p.OUTPUT_NODATA, p.OUTPUT_NODATA, 7500],
+        ],
+    )
+    assert binary.dtype == probability.dtype == np.int16
     assert max(predictor.batch_lengths) <= 2
+
+
+def test_probability_encoding_and_raw_threshold(monkeypatch):
+    scores = np.array([0.0, 1.0, 0.123456, 0.75001, 0.50002])
+    monkeypatch.setattr(p, "predict_positive_probability", lambda *_: scores)
+    aef = np.ones((64, 1, len(scores)))
+    lulc = np.full((1, len(scores)), 2)
+
+    binary, probability = p.process_window(
+        FakePredictor(), aef, lulc, 2, 0.50001, len(scores)
+    )
+
+    np.testing.assert_array_equal(binary, [[0, 1, 0, 1, 1]])
+    np.testing.assert_array_equal(probability, [[0, 10000, 1235, 7500, 5000]])
+    assert binary.dtype == probability.dtype == np.int16
+    # 0.50002 rounds to 0.5, but the binary decision uses the raw 0.50002 score.
+    assert probability[0, -1] / p.PROBABILITY_SCALE_FACTOR <= 0.50001
+    assert binary[0, -1] == 1
+
+
+def test_probability_round_trip_error_bound(monkeypatch):
+    scores = np.random.default_rng(42).random(20_000)
+    monkeypatch.setattr(p, "predict_positive_probability", lambda *_: scores)
+    aef = np.ones((64, 1, len(scores)))
+    lulc = np.full((1, len(scores)), 2)
+
+    _, encoded = p.process_window(FakePredictor(), aef, lulc, 2, 0.5, len(scores))
+
+    restored = encoded.astype(np.float64) / p.PROBABILITY_SCALE_FACTOR
+    assert np.max(np.abs(restored - scores)) <= 0.00005
 
 
 @pytest.mark.parametrize("invalid", [np.nan, np.inf, -0.1, 1.1])
@@ -173,9 +225,13 @@ def test_output_contract_and_edges(make_tile, tmp_path):
     assert outcome.written
     with rasterio.open(source) as original, rasterio.open(output) as result:
         assert len(list(original.block_windows(1))) == 4
+        assert original.dtypes == ("int8",) * 65
+        assert original.nodata == -128
         assert result.count == 2
-        assert result.dtypes == ("float32", "float32")
-        assert result.nodatavals == (-128.0, -128.0)
+        assert result.dtypes == ("int16", "int16")
+        assert result.nodatavals == (p.OUTPUT_NODATA, p.OUTPUT_NODATA)
+        assert result.scales == (1, 1 / p.PROBABILITY_SCALE_FACTOR)
+        assert result.offsets == (0, 0)
         assert result.descriptions == ("binary_prediction", "positive_probability")
         assert result.crs == original.crs
         assert result.transform == original.transform
@@ -184,10 +240,13 @@ def test_output_contract_and_edges(make_tile, tmp_path):
         assert result.profile["tiled"]
         assert result.block_shapes == [(1024, 1024)] * 2
         assert result.compression.value == "ZSTD"
-        assert result.tags(ns="IMAGE_STRUCTURE")["PREDICTOR"] == "3"
+        assert result.tags(ns="IMAGE_STRUCTURE")["PREDICTOR"] == "2"
         assert result.tags()["target_taxon"] == "Fagus"
+        assert result.tags()["probability_scale_factor"] == "10000"
+        assert result.tags()["probability_valid_range"] == "0 10000"
         np.testing.assert_array_equal(result.read(1), np.ones(result.shape))
-        np.testing.assert_array_equal(result.read(2), np.full(result.shape, 0.75))
+        np.testing.assert_array_equal(result.read(2), np.full(result.shape, 7500))
+        assert result.read(2).dtype == np.int16
     assert p.build_output_profile(original.profile)["BIGTIFF"] == "IF_SAFER"
     assert not list(tmp_path.glob("*.tmp.tif"))
 
@@ -221,7 +280,9 @@ def test_atomic_failure_preserves_existing(make_tile, tmp_path, monkeypatch):
     ).written
 
 
-def test_pipeline_failure_isolation(make_tile, tmp_path, monkeypatch):
+def test_pipeline_failure_isolation(
+    make_tile, tmp_path, monkeypatch, clean_predict_logger
+):
     bad = make_tile("2024/zone/a_bad.tif", lulc=9)
     good = make_tile("2024/zone/b_good.tif")
     ignored = make_tile("2024/zone/c.tmp.tif")
@@ -253,6 +314,34 @@ def test_pipeline_failure_isolation(make_tile, tmp_path, monkeypatch):
     assert "written=1 skipped=0 failed=1" in log
     with rasterio.open(output) as result:
         assert result.tags()["source_tile_path"] == "2024/zone/b_good.tif"
+
+
+def test_pipeline_empty_tile_logs_skip_to_file_and_console(
+    make_tile, tmp_path, monkeypatch, capsys, clean_predict_logger
+):
+    empty = make_tile("2024/zone/empty.tif", zero=True)
+    monkeypatch.setattr(p, "INPUT_ROOT", tmp_path / "input")
+    monkeypatch.setattr(p, "OUTPUT_ROOT", tmp_path / "output")
+    monkeypatch.setattr(p, "YEARS", (2024,))
+    monkeypatch.setattr(p, "load_predictor", lambda _: FakePredictor())
+
+    p.pipeline()
+
+    output = p.relative_output_path(
+        empty,
+        p.INPUT_ROOT,
+        p.OUTPUT_ROOT,
+        p.output_group_dir_name(p.MODE, p.TARGET_TAXON, p.SEED, p.MODEL_YEARS),
+    )
+    assert not output.exists()
+    assert not output.with_name(f"{output.stem}.tmp.tif").exists()
+    log_text = (p.OUTPUT_ROOT / "predict.log").read_text()
+    console_text = capsys.readouterr().err
+    assert log_text.count("no valid target pixels") == 1
+    assert console_text.count("no valid target pixels") == 1
+    assert "window" not in log_text.lower()
+    assert "window" not in console_text.lower()
+    assert "written=0 skipped=1 failed=0" in log_text
 
 
 def test_main_preserves_failure_and_runs_keepalive(monkeypatch):
