@@ -322,6 +322,8 @@ def test_pipeline_failure_isolation(
     log = (p.OUTPUT_ROOT / "predict.log").read_text()
     assert str(bad) in log
     assert "written=1 skipped=0 failed=1" in log
+    assert "Window row_off=0 col_off=0 total=256 predicted=256 skipped=0 (0.0%)" in log
+    assert "Window row_off=16 col_off=16 total=15 predicted=15 skipped=0 (0.0%)" in log
     with rasterio.open(output) as result:
         assert result.tags()["source_tile_path"] == "2024/zone/b_good.tif"
 
@@ -353,6 +355,8 @@ def test_pipeline_empty_tile_logs_skip_to_file_and_console(
         assert "INFO START process_window" in text
         assert "INFO END process_window" in text
     assert "written=0 skipped=1 failed=0" in log_text
+    assert log_text.count("INFO Window row_off=") == 4
+    assert "total=256 predicted=0 skipped=256 (100.0%)" in log_text
 
 
 def test_main_preserves_failure_and_runs_keepalive(monkeypatch):

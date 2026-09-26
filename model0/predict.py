@@ -43,6 +43,8 @@ tree 模型只预测 ``LULC=2`` 的像元；shrub/herb 共用 ``shrub_herb`` 模
    身份；配置、模型加载或模型契约错误属于全局失败，单个 tile 失败仅记录后继续。
 6. ``LOG_LEVEL`` 默认为 ``logging.INFO``；目标函数的 START/END 以 INFO 级别记录，
    默认同时写入终端和 ``OUTPUT_ROOT/predict.log``；END 仅表示函数退出，不代表成功。
+   每个 Window 另记一条 INFO：窗口偏移、总像元、已预测像元、跳过像元及占比、
+   ``process_window`` 耗时与吞吐（已预测像元/秒），用于区分推理速度与跳过比例。
 7. ``PERSIST_MAX_MEMORY`` 是 AutoGluon 判断模型能否驻留时使用的可用内存比例估算阈值，
    默认 0.4；persist 后查询实际驻留模型并记录名称，无模型驻留时记录警告并继续从磁盘加载；
    persist 调用异常仍作为全局错误向上抛出。
@@ -53,6 +55,7 @@ from __future__ import annotations
 import logging
 import os
 import subprocess
+import time
 from functools import wraps
 from numbers import Real
 from dataclasses import dataclass
@@ -653,6 +656,7 @@ def process_tile(
                 )
                 for _, window in source.block_windows(1):
                     values = source.read(window=window)
+                    started = time.perf_counter()
                     binary, probability = process_window(
                         predictor,
                         values[:AEF_BAND_COUNT],
@@ -661,7 +665,24 @@ def process_tile(
                         decision_threshold,
                         PREDICTION_BATCH_SIZE,
                     )
-                    has_predictions |= bool(np.any(probability != OUTPUT_NODATA))
+                    elapsed = time.perf_counter() - started
+                    # 已预测像元即概率非 nodata 的像元；其余为非候选或零范数跳过。
+                    total = probability.size
+                    predicted = int(np.count_nonzero(probability != OUTPUT_NODATA))
+                    skipped = total - predicted
+                    logger.info(
+                        "Window row_off=%d col_off=%d total=%d predicted=%d "
+                        "skipped=%d (%.1f%%) elapsed=%.3fs throughput=%.0f px/s",
+                        window.row_off,
+                        window.col_off,
+                        total,
+                        predicted,
+                        skipped,
+                        100 * skipped / total,
+                        elapsed,
+                        predicted / elapsed if elapsed > 0 else 0.0,
+                    )
+                    has_predictions |= predicted > 0
                     output.write(binary, 1, window=window)
                     output.write(probability, 2, window=window)
         if not has_predictions:
