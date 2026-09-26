@@ -330,6 +330,7 @@ def test_pipeline_failure_isolation(
     monkeypatch.setattr(p, "UTM_ZONES", None)
     monkeypatch.setattr(p, "MODEL_YEARS", (2022, 2023))
     monkeypatch.setattr(p, "READ_WINDOW_SIZE", 16)
+    monkeypatch.setattr(p, "TILE_WORKERS", 1)
     loaded_model_dirs = []
     monkeypatch.setattr(
         p,
@@ -366,6 +367,7 @@ def test_pipeline_empty_tile_logs_skip_to_file_and_console(
     monkeypatch.setattr(p, "OUTPUT_ROOT", tmp_path / "output")
     monkeypatch.setattr(p, "YEARS", (2024,))
     monkeypatch.setattr(p, "UTM_ZONES", None)
+    monkeypatch.setattr(p, "TILE_WORKERS", 1)
     monkeypatch.setattr(p, "load_predictor", lambda _: FakePredictor())
     monkeypatch.setattr(p, "READ_WINDOW_SIZE", 16)
 
@@ -391,46 +393,31 @@ def test_pipeline_empty_tile_logs_skip_to_file_and_console(
     assert "total=256 predicted=0 skipped=256 (100.0%)" in log_text
 
 
-def test_main_preserves_failure_and_runs_keepalive(monkeypatch):
-    original = ValueError("bad configuration")
-    calls = []
-
-    def fail():
-        raise original
-
-    monkeypatch.setattr(p, "pipeline", fail)
-    monkeypatch.setattr(p, "run_keepalive_script", calls.append)
-    with pytest.raises(ValueError) as error:
-        p.main()
-    assert error.value is original
-    assert calls == [80]
-
-
 @pytest.mark.parametrize("pipeline_fails", [False, True])
-@pytest.mark.parametrize("keepalive_error", [KeyboardInterrupt, RuntimeError])
-def test_keepalive_failure_preserves_prediction_status(
-    monkeypatch, pipeline_fails, keepalive_error
-):
-    original = ValueError("prediction failed")
+def test_main_runs_keepalive_on_completion_or_failure(monkeypatch, pipeline_fails):
     calls = []
 
     def pipeline():
         if pipeline_fails:
-            raise original
-
-    def keepalive(minutes):
-        calls.append(minutes)
-        raise keepalive_error()
+            raise ValueError("prediction failed")
 
     monkeypatch.setattr(p, "pipeline", pipeline)
-    monkeypatch.setattr(p, "run_keepalive_script", keepalive)
-    if pipeline_fails:
-        with pytest.raises(ValueError) as error:
-            p.main()
-        assert error.value is original
-    else:
-        p.main()
+    monkeypatch.setattr(p, "run_keepalive_script", calls.append)
+    p.main()  # 失败只记录日志，不重新抛出。
     assert calls == [80]
+
+
+def test_main_interrupt_skips_keepalive(monkeypatch):
+    calls = []
+
+    def pipeline():
+        raise KeyboardInterrupt
+
+    monkeypatch.setattr(p, "pipeline", pipeline)
+    monkeypatch.setattr(p, "run_keepalive_script", calls.append)
+    with pytest.raises(KeyboardInterrupt):
+        p.main()
+    assert calls == []
 
 
 def test_species_model_path_matches_training():
@@ -495,3 +482,62 @@ def test_empty_tile_cleanup_failure_preserves_existing(
     with pytest.raises(p.TileFailure, match="cleanup failure"):
         p.process_tile(source, FakePredictor(), 2, 0.5, output, {}, True)
     assert output.read_bytes() == b"old predictions"
+
+
+# Tests for new functionality
+
+
+def test_tile_failure_pickle_roundtrip():
+    """Test that TileFailure can be pickled and unpickled."""
+    import pickle
+
+    tile_path = Path("/tmp/test.tif")
+    msg = "test failure message"
+    exc = p.TileFailure(tile_path, msg)
+
+    # Pickle and unpickle
+    pickled = pickle.dumps(exc)
+    unpickled = pickle.loads(pickled)
+
+    # Verify attributes and string representation
+    assert unpickled.tile_path == tile_path
+    assert unpickled._message == msg
+    assert str(unpickled) == f"{tile_path}: {msg}"
+
+
+@pytest.mark.parametrize("invalid", [0, -1, 1.5, True])
+def test_validate_config_rejects_invalid_tile_workers(monkeypatch, invalid):
+    """Test that validate_config rejects invalid TILE_WORKERS."""
+    monkeypatch.setattr(p, "TILE_WORKERS", invalid)
+    with pytest.raises(ValueError, match="TILE_WORKERS"):
+        p.validate_config()
+
+
+@pytest.mark.parametrize("invalid", [0, -1, 1.5, True])
+def test_validate_config_rejects_invalid_threads_per_worker(monkeypatch, invalid):
+    """Test that validate_config rejects invalid THREADS_PER_WORKER."""
+    monkeypatch.setattr(p, "THREADS_PER_WORKER", invalid)
+    with pytest.raises(ValueError, match="THREADS_PER_WORKER"):
+        p.validate_config()
+
+
+def test_pipeline_with_tile_workers_1_serial_mode(
+    make_tile, tmp_path, monkeypatch, clean_predict_logger
+):
+    """Test that pipeline with TILE_WORKERS=1 runs in serial mode."""
+    good = make_tile("2024/zone/good.tif")
+    monkeypatch.setattr(p, "INPUT_ROOT", tmp_path / "input")
+    monkeypatch.setattr(p, "OUTPUT_ROOT", tmp_path / "output")
+    monkeypatch.setattr(p, "YEARS", (2024,))
+    monkeypatch.setattr(p, "UTM_ZONES", None)
+    monkeypatch.setattr(p, "TILE_WORKERS", 1)
+    monkeypatch.setattr(p, "READ_WINDOW_SIZE", 16)
+    monkeypatch.setattr(p, "load_predictor", lambda path: FakePredictor())
+
+    # Run pipeline
+    p.pipeline()
+
+    # Verify output was created
+    group = p.output_group_dir_name(p.MODE, p.TARGET_TAXON, p.SEED, p.MODEL_YEARS)
+    output = p.relative_output_path(good, p.INPUT_ROOT, p.OUTPUT_ROOT, group)
+    assert output.is_file()

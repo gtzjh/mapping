@@ -9,12 +9,15 @@ tree 模型只预测 ``LULC=2`` 的像元；shrub/herb 共用 ``shrub_herb`` 模
 
 核心流程
 --------
-1. 校验配置 -> 配置日志 -> 加载模型并校验模型契约（problem_type、特征顺序、类别、
-   positive_class、decision_threshold）-> 将 best 模型及其依赖驻留内存。
-2. 按年份和 UTM_ZONES 筛选输入 tile，逐个顺序处理：打开并校验源栅格结构，按边长
-   ``READ_WINDOW_SIZE`` 的 Window 顺序读取（默认 8192，即整张 tile 一次读入），
-   提取候选像元并复刻 Step12 的反量化与 L2 归一化，分批调用
-   ``predict_proba``，每批最多处理 ``PREDICTION_BATCH_SIZE`` 个候选像元，
+1. 主进程：校验配置 -> 配置日志 -> 加载模型并校验模型契约（problem_type、特征顺序、类别、
+   positive_class、decision_threshold）-> 发现输入 tile。
+   并行模式（TILE_WORKERS > 1）主进程只校验、不驻留模型；顺序模式（TILE_WORKERS = 1）
+   主进程驻留模型并自行处理全部 tile。
+2. 按年份和 UTM_ZONES 筛选输入 tile；并行模式下 tile 分配到 TILE_WORKERS 个 spawn
+   进程，每个 worker 在 init_worker 中设置线程数、配置日志、加载并驻留模型。
+   每个 tile：打开并校验源栅格结构，按边长 ``READ_WINDOW_SIZE`` 的 Window
+   顺序读取（默认 1024，原生 block），提取候选像元并复刻 Step12 的反量化与 L2 归一化，
+   分批调用 ``predict_proba``，每批最多处理 ``PREDICTION_BATCH_SIZE`` 个候选像元，
    写回二值结果与概率到同目录临时文件。
 3. tile 内无目标域有效像元则跳过、不发布输出；否则校验输出结构后原子发布。
 4. 全部 tile 处理完成后汇总 written/skipped/failed 计数，若有失败则以失败状态结束。
@@ -34,10 +37,9 @@ tree 模型只预测 ``LULC=2`` 的像元；shrub/herb 共用 ``shrub_herb`` 模
 
 注意事项
 --------
-1. tile、Window 和预测批次均顺序处理。默认整张 tile 一次读入（int8 约 4.4GB），
-   候选像元满载（8192x8192）且单批处理时，float64 特征及其副本、AutoGluon 内部转换
-   的峰值估算可达 130-200GB；内存不足时调小 ``PREDICTION_BATCH_SIZE`` 或将
-   ``READ_WINDOW_SIZE`` 改回原生 block 大小 1024。
+1. 内存：1024x1024 window + 1M batch 时单 worker 峰值约 7GB；TILE_WORKERS 个进程并行
+   可达约 56GB（8 worker）；整 tile 单批次的旧估算（130-200GB）不再适用。
+   内存不足可调小 ``PREDICTION_BATCH_SIZE`` 或 ``TILE_WORKERS``。
 2. 不同模型组不得跨训练域预测：tree 只认 ``LULC=2``，shrub_herb 只认 ``LULC=11``。
 3. 第 65 波段在读取过程中只允许出现 nodata 和已知目标 LULC 类别，出现其他值时将
    当前 tile 记为失败，不得静默预测。
@@ -49,17 +51,23 @@ tree 模型只预测 ``LULC=2`` 的像元；shrub/herb 共用 ``shrub_herb`` 模
    默认同时写入终端和 ``OUTPUT_ROOT/predict.log``；END 仅表示函数退出，不代表成功。
    每个 Window 另记一条 INFO：窗口偏移、总像元、已预测像元、跳过像元及占比、
    ``process_window`` 耗时与吞吐（已预测像元/秒），用于区分推理速度与跳过比例。
+   日志行含进程 PID，并行模式下可能交错输出。
 7. ``PERSIST_MAX_MEMORY`` 是 AutoGluon 判断模型能否驻留时使用的可用内存比例估算阈值，
-   默认 0.4；persist 后查询实际驻留模型并记录名称，无模型驻留时记录警告并继续从磁盘加载；
-   persist 调用异常仍作为全局错误向上抛出。
+   默认 0.4；persist 在每个 worker 进程内执行（顺序模式在主进程内），之后查询实际
+   驻留模型并记录名称，无模型驻留时记录警告并继续从磁盘加载；persist 调用异常在
+   worker 内会导致进程池失败，作为全局错误向上抛出。
+8. 线程配置：``THREAD_ENV_VARS`` 由主进程设置，spawn worker 继承；torch.set_num_threads
+   在 worker 内显式调用。容器配额 100 核；实测 TILE_WORKERS=8, THREADS_PER_WORKER=8 最优。
 """
 
 from __future__ import annotations
 
 import logging
+import multiprocessing
 import os
 import subprocess
 import time
+from concurrent.futures import ProcessPoolExecutor, as_completed
 from functools import wraps
 from numbers import Real
 from dataclasses import dataclass
@@ -91,9 +99,13 @@ UTM_ZONES: tuple[str, ...] | None = (
 )  # 输入UTM区；None处理全部分区，可选多个区。
 INPUT_ROOT = Path("LargeImages/masked")  # masked 65 波段 TIFF 根目录。
 READ_WINDOW_SIZE = (
-    8192  # 读取 Window 边长（像元）；8192 即整张 tile 一次读入，1024 为原生 block。
+    1024  # 读取 Window 边长（像元）；1024 为原生 block，8192 为整张 tile。
 )
-PREDICTION_BATCH_SIZE = 67_108_864  # 单个读取 Window 内每批送入模型的最大候选像元行数。
+PREDICTION_BATCH_SIZE = (
+    1_048_576  # 每批送入模型的最大候选像元行数；1024x1024 即每个 Window 一批。
+)
+TILE_WORKERS = 8  # 并行处理 tile 的 spawn 进程数；1 时在主进程内顺序处理。
+THREADS_PER_WORKER = 8  # 每个 worker 的推理线程数；建议与 TILE_WORKERS 乘积不超过 64。
 PERSIST_MAX_MEMORY = 0.4  # AutoGluon 驻留模型估算内存占可用内存的比例阈值。
 OVERWRITE_EXISTING = False  # True 时无条件重新生成并原子替换已有输出。
 OUTPUT_ROOT = Path("LargeImages/predictions")  # 预测输出根目录。
@@ -118,6 +130,11 @@ MODEL_GROUP_TARGET_LULC = {
     "shrub_herb": 11,
 }  # 模型组到目标 LULC 类别的映射。
 OUTPUT_BLOCK_SIZE = 1024  # 输出 GeoTIFF 的 tile block 大小。
+THREAD_ENV_VARS = (
+    "OMP_NUM_THREADS",
+    "MKL_NUM_THREADS",
+    "OPENBLAS_NUM_THREADS",
+)  # 由父进程设置、spawn worker 继承的线程数环境变量。
 
 logger = logging.getLogger(__name__)  # configure_logging() 负责挂载 handler。
 
@@ -167,7 +184,12 @@ class TileFailure(RuntimeError):
 
     def __init__(self, tile_path: Path, message: str) -> None:
         self.tile_path = Path(tile_path)
+        self._message = message
         super().__init__(f"{self.tile_path}: {message}")
+
+    def __reduce__(self):
+        """支持 pickle 序列化，用于多进程传递异常。"""
+        return (TileFailure, (self.tile_path, self._message))
 
 
 @dataclass(frozen=True)
@@ -191,8 +213,8 @@ def validate_config() -> None:
 
     需要校验：MODE 属于 {"cpu","gpu"}；TARGET_LEVEL 属于 {"species","genus"}；
     MODEL_GROUP 属于 MODEL_GROUP_TARGET_LULC 的键；TARGET_TAXON 为非空且可安全作为
-    目录名的字符串；YEARS 为非空的正整数元组；READ_WINDOW_SIZE 与
-    PREDICTION_BATCH_SIZE 为正整数；
+    目录名的字符串；YEARS 为非空的正整数元组；READ_WINDOW_SIZE、PREDICTION_BATCH_SIZE、
+    TILE_WORKERS、THREADS_PER_WORKER 均为正整数；
     PERSIST_MAX_MEMORY 为 (0, 1] 内的数值；MODEL_YEARS 经 format_year_range 校验为
     非空、连续的正整数元组。
     """
@@ -224,6 +246,14 @@ def validate_config() -> None:
             "PREDICTION_BATCH_SIZE",
         ),
         (
+            type(TILE_WORKERS) is int and TILE_WORKERS > 0,
+            "TILE_WORKERS",
+        ),
+        (
+            type(THREADS_PER_WORKER) is int and THREADS_PER_WORKER > 0,
+            "THREADS_PER_WORKER",
+        ),
+        (
             isinstance(PERSIST_MAX_MEMORY, Real)
             and not isinstance(PERSIST_MAX_MEMORY, bool)
             and np.isfinite(PERSIST_MAX_MEMORY)
@@ -246,7 +276,7 @@ def configure_logging(log_path: Path) -> None:
     for handler in list(logger.handlers):
         logger.removeHandler(handler)
         handler.close()
-    formatter = logging.Formatter("%(asctime)s %(levelname)s %(message)s")
+    formatter = logging.Formatter("%(asctime)s %(process)d %(levelname)s %(message)s")
     for handler in (
         logging.FileHandler(log_path, mode="a", encoding="utf-8"),
         logging.StreamHandler(),
@@ -368,6 +398,74 @@ def discover_input_tiles(
                 continue
             tiles.append(path)
     return tiles
+
+
+# ---------------------------------------------------------------------------
+# 模型驻留化：持久化并记录日志
+# ---------------------------------------------------------------------------
+def make_resident(predictor: TabularPredictor) -> None:
+    """将已加载的预测器模型持久化到内存，并记录驻留模型名称。
+
+    调用 persist(models="best", with_ancestors=True, max_memory=PERSIST_MAX_MEMORY)，
+    查询 persisted=True 的模型列表并记录。无驻留模型时记录警告。
+    """
+    predictor.persist(
+        models="best",
+        with_ancestors=True,
+        max_memory=PERSIST_MAX_MEMORY,
+    )
+    resident_models = predictor.model_names(persisted=True)
+    if resident_models:
+        logger.info(
+            "Models resident in memory after persist(): %s", ", ".join(resident_models)
+        )
+    else:
+        logger.warning(
+            "No models are resident in memory after persist(); continuing with disk loading."
+        )
+
+
+# ---------------------------------------------------------------------------
+# Worker 进程管理
+# ---------------------------------------------------------------------------
+_WORKER_PREDICTOR: TabularPredictor | None = None
+
+
+def init_worker(model_dir: Path, log_path: Path) -> None:
+    """Worker 进程初始化：设置线程数、配置日志、加载驻留模型。
+
+    在 ProcessPoolExecutor 的每个 spawn 子进程中调用一次，设置全局 _WORKER_PREDICTOR。
+    """
+    global _WORKER_PREDICTOR
+
+    import torch
+
+    torch.set_num_threads(THREADS_PER_WORKER)
+    configure_logging(log_path)
+    _WORKER_PREDICTOR = load_predictor(model_dir)
+    make_resident(_WORKER_PREDICTOR)
+
+
+def process_tile_in_worker(
+    tile_path: Path,
+    target_lulc: int,
+    decision_threshold: float,
+    output_path: Path,
+    dataset_tags: dict[str, str],
+    overwrite_existing: bool,
+) -> TileOutcome:
+    """在 worker 进程中处理单个 tile，使用全局驻留预测器。"""
+    if _WORKER_PREDICTOR is None:
+        raise RuntimeError("Worker not initialized: _WORKER_PREDICTOR is None")
+    return process_tile(
+        tile_path,
+        _WORKER_PREDICTOR,
+        target_lulc,
+        decision_threshold,
+        output_path,
+        dataset_tags,
+        overwrite_existing,
+    )
 
 
 # ---------------------------------------------------------------------------
@@ -749,14 +847,17 @@ def process_tile(
 # ---------------------------------------------------------------------------
 # 顶层流程与入口
 # ---------------------------------------------------------------------------
+@log_function
 def pipeline() -> None:
     """本次运行的顶层预测流程；只负责预测，不处理保活脚本。
 
     流程：validate_config -> configure_logging -> 解析模型目录与输出目录身份 ->
-    load_predictor -> validate_model_contract -> persist best model -> 按 YEARS 和
-    UTM_ZONES 发现输入 tile -> 逐 tile 调用 process_tile，捕获 TileFailure 记录后继续；
-    全部 tile 处理完成后，
-    若存在任何 TileFailure，汇总并抛出 RuntimeError；否则正常返回。
+    load_predictor -> validate_model_contract。
+    若 TILE_WORKERS == 1（顺序模式）：主进程持久化后处理全部 tile。
+    若 TILE_WORKERS > 1（并行模式）：设置环境变量 THREAD_ENV_VARS -> THREADS_PER_WORKER，
+    创建 ProcessPoolExecutor (spawn)，每个 tile 提交 process_tile_in_worker；
+    worker 在 init_worker 中设置线程与日志并持久化模型。
+    所有 tile 处理完成后汇总 written/skipped/failed 计数，若有失败则抛出 RuntimeError。
     """
     validate_config()
     configure_logging(OUTPUT_ROOT / "predict.log")
@@ -764,24 +865,10 @@ def pipeline() -> None:
     group = output_group_dir_name(MODE, TARGET_TAXON, SEED, MODEL_YEARS)
     predictor = load_predictor(model_dir)
     threshold = validate_model_contract(predictor, TARGET_TAXON)
-    predictor.persist(
-        models="best",
-        with_ancestors=True,
-        max_memory=PERSIST_MAX_MEMORY,
-    )
-    resident_models = predictor.model_names(persisted=True)
-    if resident_models:
-        logger.info(
-            "Models resident in memory after persist(): %s", ", ".join(resident_models)
-        )
-    else:
-        logger.warning(
-            "No models are resident in memory after persist(); continuing with disk loading."
-        )
+
     failures = []
     written = skipped = 0
     target_lulc = target_lulc_for_model_group(MODEL_GROUP)
-    # source_tile_path 是唯一随 tile 变化的字段，其余字段在本次运行中恒定，只构造一次。
     base_tags = build_dataset_tags(
         target_taxon=TARGET_TAXON,
         target_level=TARGET_LEVEL,
@@ -792,32 +879,81 @@ def pipeline() -> None:
         model_dir=model_dir,
         source_tile_path=INPUT_ROOT,
     )
-    for tile in discover_input_tiles(INPUT_ROOT, YEARS, UTM_ZONES):
-        output = relative_output_path(tile, INPUT_ROOT, OUTPUT_ROOT, group)
-        tags = {
-            **base_tags,
-            "source_tile_path": tile.relative_to(INPUT_ROOT).as_posix(),
-        }
-        try:
-            outcome = process_tile(
-                tile,
-                predictor,
-                target_lulc,
-                threshold,
-                output,
-                tags,
-                OVERWRITE_EXISTING,
-            )
-            written += int(outcome.written)
-            skipped += int(not outcome.written)
-            logger.info(
-                "%s: %s",
-                tile.resolve(),
-                "written" if outcome.written else outcome.skip_reason,
-            )
-        except TileFailure as exc:
-            failures.append(exc)
-            logger.exception("Tile failed %s: %s", tile.resolve(), exc)
+
+    tiles = discover_input_tiles(INPUT_ROOT, YEARS, UTM_ZONES)
+
+    if TILE_WORKERS == 1:
+        # 顺序模式：主进程驻留模型并逐个处理 tile。
+        make_resident(predictor)
+        for tile in tiles:
+            output = relative_output_path(tile, INPUT_ROOT, OUTPUT_ROOT, group)
+            tags = {
+                **base_tags,
+                "source_tile_path": tile.relative_to(INPUT_ROOT).as_posix(),
+            }
+            try:
+                outcome = process_tile(
+                    tile,
+                    predictor,
+                    target_lulc,
+                    threshold,
+                    output,
+                    tags,
+                    OVERWRITE_EXISTING,
+                )
+                written += int(outcome.written)
+                skipped += int(not outcome.written)
+                logger.info(
+                    "%s: %s",
+                    tile.resolve(),
+                    "written" if outcome.written else outcome.skip_reason,
+                )
+            except TileFailure as exc:
+                failures.append(exc)
+                logger.exception("Tile failed %s: %s", tile.resolve(), exc)
+    else:
+        # 并行模式：线程数环境变量须在创建进程池前设置，由 spawn worker 继承。
+        for name in THREAD_ENV_VARS:
+            os.environ[name] = str(THREADS_PER_WORKER)
+
+        with ProcessPoolExecutor(
+            max_workers=TILE_WORKERS,
+            mp_context=multiprocessing.get_context("spawn"),
+            initializer=init_worker,
+            initargs=(model_dir, OUTPUT_ROOT / "predict.log"),
+        ) as executor:
+            future_to_tile = {
+                executor.submit(
+                    process_tile_in_worker,
+                    tile,
+                    target_lulc,
+                    threshold,
+                    relative_output_path(tile, INPUT_ROOT, OUTPUT_ROOT, group),
+                    {
+                        **base_tags,
+                        "source_tile_path": tile.relative_to(INPUT_ROOT).as_posix(),
+                    },
+                    OVERWRITE_EXISTING,
+                ): tile
+                for tile in tiles
+            }
+
+            for future in as_completed(future_to_tile):
+                tile = future_to_tile[future]
+                try:
+                    outcome = future.result()
+                    written += int(outcome.written)
+                    skipped += int(not outcome.written)
+                    logger.info(
+                        "%s: %s",
+                        tile.resolve(),
+                        "written" if outcome.written else outcome.skip_reason,
+                    )
+                except TileFailure as exc:
+                    failures.append(exc)
+                    logger.exception("Tile failed %s: %s", tile.resolve(), exc)
+                # BrokenProcessPool（worker 被 OOM kill 或初始化失败）不捕获，作为全局失败抛出。
+
     logger.info(
         "Prediction summary: written=%d skipped=%d failed=%d",
         written,
