@@ -40,6 +40,8 @@ tree 模型只预测 ``LULC=2`` 的像元；shrub/herb 共用 ``shrub_herb`` 模
    失败都清理临时文件，不破坏已有正式输出。
 5. ``OVERWRITE_EXISTING=False`` 时只检查输出是否已存在，不比对空间元数据或模型
    身份；配置、模型加载或模型契约错误属于全局失败，单个 tile 失败仅记录后继续。
+6. ``LOG_LEVEL`` 默认为 ``logging.INFO``；改为 ``logging.DEBUG`` 后，目标函数的
+   START/END 会同时写入终端和 ``OUTPUT_ROOT/predict.log``；END 仅表示函数退出，不代表成功。
 """
 
 from __future__ import annotations
@@ -47,6 +49,7 @@ from __future__ import annotations
 import logging
 import os
 import subprocess
+from functools import wraps
 from numbers import Real
 from dataclasses import dataclass
 from pathlib import Path
@@ -76,6 +79,7 @@ PREDICTION_BATCH_SIZE = 100_000  # 单个 Window 内每批送入模型的最大�
 OVERWRITE_EXISTING = False  # True 时无条件重新生成并原子替换已有输出。
 OUTPUT_ROOT = Path("LargeImages/predictions")  # 预测输出根目录。
 MODEL_ROOT = Path("sync/predictors")  # 已训练二分类模型根目录。
+LOG_LEVEL = logging.INFO  # 日志级别；设为 DEBUG 可记录函数起止。
 
 # ---------------------------------------------------------------------------
 # 固定契约常量；需与训练侧（Step12、main_binary.py）保持一致，不随意修改。
@@ -97,6 +101,18 @@ MODEL_GROUP_TARGET_LULC = {
 OUTPUT_BLOCK_SIZE = 1024  # 输出 GeoTIFF 的 tile block 大小。
 
 logger = logging.getLogger(__name__)  # configure_logging() 负责挂载 handler。
+
+
+def log_function(func):
+    @wraps(func)
+    def wrapper(*args, **kwargs):
+        logger.debug("START %s", func.__name__)
+        try:
+            return func(*args, **kwargs)
+        finally:
+            logger.debug("END %s", func.__name__)
+
+    return wrapper
 
 
 # ---------------------------------------------------------------------------
@@ -205,7 +221,7 @@ def configure_logging(log_path: Path) -> None:
     ):
         handler.setFormatter(formatter)
         logger.addHandler(handler)
-    logger.setLevel(logging.INFO)
+    logger.setLevel(LOG_LEVEL)
     logger.propagate = False
 
 
@@ -252,6 +268,7 @@ def relative_output_path(
 # ---------------------------------------------------------------------------
 # 模型加载与契约校验
 # ---------------------------------------------------------------------------
+@log_function
 def load_predictor(model_dir: Path) -> TabularPredictor:
     """调用 TabularPredictor.load 加载模型；不做设备检测或 GPU 专属配置。
 
@@ -261,6 +278,7 @@ def load_predictor(model_dir: Path) -> TabularPredictor:
     return TabularPredictor.load(str(model_dir))
 
 
+@log_function
 def validate_model_contract(predictor: TabularPredictor, target_taxon: str) -> float:
     """校验已加载模型是否满足推理前置契约，返回训练时保存的 decision_threshold。
 
@@ -294,6 +312,7 @@ def validate_model_contract(predictor: TabularPredictor, target_taxon: str) -> f
 # ---------------------------------------------------------------------------
 # 输入发现
 # ---------------------------------------------------------------------------
+@log_function
 def discover_input_tiles(input_root: Path, years: Sequence[int]) -> list[Path]:
     """按年份排序递归查找 ``input_root/<year>/**/*.tif``，忽略 ``*.tmp.tif``。
 
@@ -361,6 +380,7 @@ def validate_lulc_window_values(lulc_window: np.ndarray) -> None:
 # 像元级纯函数：反量化、归一化、掩膜、预测、二值化
 # 这些函数不访问文件或全局状态，便于单独编写数值测试。
 # ---------------------------------------------------------------------------
+@log_function
 def dequantize_aef(raw_rows: np.ndarray) -> np.ndarray:
     """复现 Step12 的反量化公式：``sign(raw) * (raw / 127.5) ** 2``。
 
@@ -373,6 +393,7 @@ def dequantize_aef(raw_rows: np.ndarray) -> np.ndarray:
         return np.sign(raw) * (raw / AEF_DEQUANTIZATION_SCALE) ** 2
 
 
+@log_function
 def l2_normalize_rows(values: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
     """对反量化后的向量按行做 L2 归一化。
 
@@ -388,6 +409,7 @@ def l2_normalize_rows(values: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
     return normalized, valid
 
 
+@log_function
 def candidate_pixel_mask(
     aef_window: np.ndarray, lulc_window: np.ndarray, target_lulc: int
 ) -> np.ndarray:
@@ -401,6 +423,7 @@ def candidate_pixel_mask(
     return np.all(aef_window != SOURCE_NODATA, axis=0) & (lulc_window == target_lulc)
 
 
+@log_function
 def predict_positive_probability(
     predictor: TabularPredictor, features: np.ndarray
 ) -> np.ndarray:
@@ -450,6 +473,7 @@ def binarize_probability(
 # ---------------------------------------------------------------------------
 # Window 级编排：把上面的纯函数组合起来处理一个 Window
 # ---------------------------------------------------------------------------
+@log_function
 def process_window(
     predictor: TabularPredictor,
     aef_window: np.ndarray,
@@ -539,6 +563,7 @@ def build_dataset_tags(
     }
 
 
+@log_function
 def verify_output_structure(output_path: Path) -> None:
     """重新打开输出 GeoTIFF，校验编码、压缩、缩放和 band description 契约。
 
@@ -569,6 +594,7 @@ def verify_output_structure(output_path: Path) -> None:
 # ---------------------------------------------------------------------------
 # 单 tile 编排：串联结构校验、逐 Window 处理、原子发布
 # ---------------------------------------------------------------------------
+@log_function
 def process_tile(
     tile_path: Path,
     predictor: TabularPredictor,
