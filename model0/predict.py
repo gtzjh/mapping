@@ -10,10 +10,11 @@ tree 模型只预测 ``LULC=2`` 的像元；shrub/herb 共用 ``shrub_herb`` 模
 核心流程
 --------
 1. 校验配置 -> 配置日志 -> 加载模型并校验模型契约（problem_type、特征顺序、类别、
-   positive_class、decision_threshold）。
+   positive_class、decision_threshold）-> 将 best 模型及其依赖驻留内存。
 2. 按年份发现输入 tile，逐个顺序处理：打开并校验源栅格结构，按 band 1 原生 block
    window 顺序读取，提取候选像元并复刻 Step12 的反量化与 L2 归一化，分批调用
-   ``predict_proba``，写回二值结果与概率到同目录临时文件。
+   ``predict_proba``，每批最多处理 ``PREDICTION_BATCH_SIZE`` 个候选像元，
+   写回二值结果与概率到同目录临时文件。
 3. tile 内无目标域有效像元则跳过、不发布输出；否则校验输出结构后原子发布。
 4. 全部 tile 处理完成后汇总 written/skipped/failed 计数，若有失败则以失败状态结束。
 
@@ -42,6 +43,9 @@ tree 模型只预测 ``LULC=2`` 的像元；shrub/herb 共用 ``shrub_herb`` 模
    身份；配置、模型加载或模型契约错误属于全局失败，单个 tile 失败仅记录后继续。
 6. ``LOG_LEVEL`` 默认为 ``logging.INFO``；改为 ``logging.DEBUG`` 后，目标函数的
    START/END 会同时写入终端和 ``OUTPUT_ROOT/predict.log``；END 仅表示函数退出，不代表成功。
+7. ``PERSIST_MAX_MEMORY`` 是 AutoGluon 判断模型能否驻留时使用的可用内存比例估算阈值，
+   默认 0.4；persist 后查询实际驻留模型并记录名称，无模型驻留时记录警告并继续从磁盘加载；
+   persist 调用异常仍作为全局错误向上抛出。
 """
 
 from __future__ import annotations
@@ -75,7 +79,8 @@ SEED = 42  # 训练时使用的随机种子，用于定位模型目录。
 MODEL_YEARS: tuple[int, ...] = (2024,)  # 训练模型使用的单年或连续年份范围。
 YEARS: tuple[int, ...] = (2024,)  # 待处理影像年份，对应 LargeImages/masked/<year>/。
 INPUT_ROOT = Path("LargeImages/masked")  # masked 65 波段 TIFF 根目录。
-PREDICTION_BATCH_SIZE = 100_000  # 单个 Window 内每批送入模型的最大候选像元行数。
+PREDICTION_BATCH_SIZE = 1_048_576  # 单个原生 Window 内每批送入模型的最大候选像元行数。
+PERSIST_MAX_MEMORY = 0.4  # AutoGluon 驻留模型估算内存占可用内存的比例阈值。
 OVERWRITE_EXISTING = False  # True 时无条件重新生成并原子替换已有输出。
 OUTPUT_ROOT = Path("LargeImages/predictions")  # 预测输出根目录。
 MODEL_ROOT = Path("sync/predictors")  # 已训练二分类模型根目录。
@@ -173,7 +178,8 @@ def validate_config() -> None:
     需要校验：MODE 属于 {"cpu","gpu"}；TARGET_LEVEL 属于 {"species","genus"}；
     MODEL_GROUP 属于 MODEL_GROUP_TARGET_LULC 的键；TARGET_TAXON 为非空且可安全作为
     目录名的字符串；YEARS 为非空的正整数元组；PREDICTION_BATCH_SIZE 为正整数；
-    MODEL_YEARS 经 format_year_range 校验为非空、连续的正整数元组。
+    PERSIST_MAX_MEMORY 为 (0, 1] 内的数值；MODEL_YEARS 经 format_year_range 校验为
+    非空、连续的正整数元组。
     """
     format_year_range(MODEL_YEARS)
     checks = (
@@ -197,6 +203,13 @@ def validate_config() -> None:
         (
             type(PREDICTION_BATCH_SIZE) is int and PREDICTION_BATCH_SIZE > 0,
             "PREDICTION_BATCH_SIZE",
+        ),
+        (
+            isinstance(PERSIST_MAX_MEMORY, Real)
+            and not isinstance(PERSIST_MAX_MEMORY, bool)
+            and np.isfinite(PERSIST_MAX_MEMORY)
+            and 0 < PERSIST_MAX_MEMORY <= 1,
+            "PERSIST_MAX_MEMORY",
         ),
     )
     for valid, name in checks:
@@ -676,7 +689,7 @@ def pipeline() -> None:
     """本次运行的顶层预测流程；只负责预测，不处理保活脚本。
 
     流程：validate_config -> configure_logging -> 解析模型目录与输出目录身份 ->
-    load_predictor -> validate_model_contract -> discover_input_tiles ->
+    load_predictor -> validate_model_contract -> persist best model -> discover_input_tiles ->
     逐 tile 调用 process_tile，捕获 TileFailure 记录后继续；全部 tile 处理完成后，
     若存在任何 TileFailure，汇总并抛出 RuntimeError；否则正常返回。
     """
@@ -686,6 +699,20 @@ def pipeline() -> None:
     group = output_group_dir_name(MODE, TARGET_TAXON, SEED, MODEL_YEARS)
     predictor = load_predictor(model_dir)
     threshold = validate_model_contract(predictor, TARGET_TAXON)
+    predictor.persist(
+        models="best",
+        with_ancestors=True,
+        max_memory=PERSIST_MAX_MEMORY,
+    )
+    resident_models = predictor.model_names(persisted=True)
+    if resident_models:
+        logger.info(
+            "Models resident in memory after persist(): %s", ", ".join(resident_models)
+        )
+    else:
+        logger.warning(
+            "No models are resident in memory after persist(); continuing with disk loading."
+        )
     failures = []
     written = skipped = 0
     target_lulc = target_lulc_for_model_group(MODEL_GROUP)

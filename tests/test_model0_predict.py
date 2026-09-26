@@ -32,6 +32,16 @@ class FakePredictor:
     def features(self):
         return list(p.AEF_BAND_NAMES)
 
+    def persist(self, *, models, with_ancestors, max_memory):
+        assert models == "best"
+        assert with_ancestors is True
+        assert max_memory == p.PERSIST_MAX_MEMORY
+        return ["FakeModel"]
+
+    def model_names(self, *, persisted):
+        assert persisted is True
+        return ["FakeModel"]
+
     def predict_proba(self, data, *, as_multiclass):
         assert as_multiclass is True
         assert tuple(data.columns) == p.AEF_BAND_NAMES
