@@ -11,8 +11,9 @@ tree 模型只预测 ``LULC=2`` 的像元；shrub/herb 共用 ``shrub_herb`` 模
 --------
 1. 校验配置 -> 配置日志 -> 加载模型并校验模型契约（problem_type、特征顺序、类别、
    positive_class、decision_threshold）-> 将 best 模型及其依赖驻留内存。
-2. 按年份发现输入 tile，逐个顺序处理：打开并校验源栅格结构，按 band 1 原生 block
-   window 顺序读取，提取候选像元并复刻 Step12 的反量化与 L2 归一化，分批调用
+2. 按年份发现输入 tile，逐个顺序处理：打开并校验源栅格结构，按边长
+   ``READ_WINDOW_SIZE`` 的 Window 顺序读取（默认 8192，即整张 tile 一次读入），
+   提取候选像元并复刻 Step12 的反量化与 L2 归一化，分批调用
    ``predict_proba``，每批最多处理 ``PREDICTION_BATCH_SIZE`` 个候选像元，
    写回二值结果与概率到同目录临时文件。
 3. tile 内无目标域有效像元则跳过、不发布输出；否则校验输出结构后原子发布。
@@ -32,8 +33,10 @@ tree 模型只预测 ``LULC=2`` 的像元；shrub/herb 共用 ``shrub_herb`` 模
 
 注意事项
 --------
-1. tile、Window 和预测批次均顺序处理，不构造全图 DataFrame：8192x8192 的 tile 若
-   反量化后一次性读入 float64 会占用约 34GB 内存，顺序按 Window 处理是硬约束。
+1. tile、Window 和预测批次均顺序处理。默认整张 tile 一次读入（int8 约 4.4GB），
+   候选像元满载（8192x8192）且单批处理时，float64 特征及其副本、AutoGluon 内部转换
+   的峰值估算可达 130-200GB；内存不足时调小 ``PREDICTION_BATCH_SIZE`` 或将
+   ``READ_WINDOW_SIZE`` 改回原生 block 大小 1024。
 2. 不同模型组不得跨训练域预测：tree 只认 ``LULC=2``，shrub_herb 只认 ``LULC=11``。
 3. 第 65 波段在读取过程中只允许出现 nodata 和已知目标 LULC 类别，出现其他值时将
    当前 tile 记为失败，不得静默预测。
@@ -66,6 +69,7 @@ import numpy as np
 import pandas as pd
 import rasterio
 from autogluon.tabular import TabularPredictor
+from rasterio.windows import Window
 
 # ---------------------------------------------------------------------------
 # 用户可调配置；集中在此处，实现时不得散落到函数内部。
@@ -82,7 +86,10 @@ SEED = 42  # 训练时使用的随机种子，用于定位模型目录。
 MODEL_YEARS: tuple[int, ...] = (2024,)  # 训练模型使用的单年或连续年份范围。
 YEARS: tuple[int, ...] = (2024,)  # 待处理影像年份，对应 LargeImages/masked/<year>/。
 INPUT_ROOT = Path("LargeImages/masked")  # masked 65 波段 TIFF 根目录。
-PREDICTION_BATCH_SIZE = 1_048_576  # 单个原生 Window 内每批送入模型的最大候选像元行数。
+READ_WINDOW_SIZE = (
+    8192  # 读取 Window 边长（像元）；8192 即整张 tile 一次读入，1024 为原生 block。
+)
+PREDICTION_BATCH_SIZE = 67_108_864  # 单个读取 Window 内每批送入模型的最大候选像元行数。
 PERSIST_MAX_MEMORY = 0.4  # AutoGluon 驻留模型估算内存占可用内存的比例阈值。
 OVERWRITE_EXISTING = False  # True 时无条件重新生成并原子替换已有输出。
 OUTPUT_ROOT = Path("LargeImages/predictions")  # 预测输出根目录。
@@ -180,7 +187,8 @@ def validate_config() -> None:
 
     需要校验：MODE 属于 {"cpu","gpu"}；TARGET_LEVEL 属于 {"species","genus"}；
     MODEL_GROUP 属于 MODEL_GROUP_TARGET_LULC 的键；TARGET_TAXON 为非空且可安全作为
-    目录名的字符串；YEARS 为非空的正整数元组；PREDICTION_BATCH_SIZE 为正整数；
+    目录名的字符串；YEARS 为非空的正整数元组；READ_WINDOW_SIZE 与
+    PREDICTION_BATCH_SIZE 为正整数；
     PERSIST_MAX_MEMORY 为 (0, 1] 内的数值；MODEL_YEARS 经 format_year_range 校验为
     非空、连续的正整数元组。
     """
@@ -202,6 +210,10 @@ def validate_config() -> None:
             and bool(YEARS)
             and all(type(year) is int and year > 0 for year in YEARS),
             "YEARS",
+        ),
+        (
+            type(READ_WINDOW_SIZE) is int and READ_WINDOW_SIZE > 0,
+            "READ_WINDOW_SIZE",
         ),
         (
             type(PREDICTION_BATCH_SIZE) is int and PREDICTION_BATCH_SIZE > 0,
@@ -610,6 +622,20 @@ def verify_output_structure(output_path: Path) -> None:
 # ---------------------------------------------------------------------------
 # 单 tile 编排：串联结构校验、逐 Window 处理、原子发布
 # ---------------------------------------------------------------------------
+def read_windows(width: int, height: int) -> list[Window]:
+    """按行优先顺序把 tile 切分为边长 READ_WINDOW_SIZE 的读取 Window，边缘自动截断。"""
+    return [
+        Window(
+            col_off,
+            row_off,
+            min(READ_WINDOW_SIZE, width - col_off),
+            min(READ_WINDOW_SIZE, height - row_off),
+        )
+        for row_off in range(0, height, READ_WINDOW_SIZE)
+        for col_off in range(0, width, READ_WINDOW_SIZE)
+    ]
+
+
 @log_function
 def process_tile(
     tile_path: Path,
@@ -654,7 +680,7 @@ def process_tile(
                     probability_scale_factor=str(PROBABILITY_SCALE_FACTOR),
                     probability_valid_range=f"0 {PROBABILITY_SCALE_FACTOR}",
                 )
-                for _, window in source.block_windows(1):
+                for window in read_windows(source.width, source.height):
                     values = source.read(window=window)
                     started = time.perf_counter()
                     binary, probability = process_window(
@@ -683,6 +709,7 @@ def process_tile(
                         predicted / elapsed if elapsed > 0 else 0.0,
                     )
                     has_predictions |= predicted > 0
+                    del values  # 释放源数据后再写出，降低整 tile 模式的内存峰值。
                     output.write(binary, 1, window=window)
                     output.write(probability, 2, window=window)
         if not has_predictions:

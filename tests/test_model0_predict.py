@@ -226,6 +226,34 @@ def test_model_contract():
         p.validate_model_contract(predictor, "Fagus")
 
 
+def test_read_windows_cover_tile_without_overlap(monkeypatch):
+    monkeypatch.setattr(p, "READ_WINDOW_SIZE", 8)
+    windows = p.read_windows(21, 19)
+    assert len(windows) == 9
+    covered = np.zeros((19, 21), dtype=int)
+    for window in windows:
+        covered[
+            window.row_off : window.row_off + window.height,
+            window.col_off : window.col_off + window.width,
+        ] += 1
+    np.testing.assert_array_equal(covered, 1)
+    monkeypatch.setattr(p, "READ_WINDOW_SIZE", 8192)
+    assert [(w.width, w.height) for w in p.read_windows(21, 19)] == [(21, 19)]
+
+
+@pytest.mark.parametrize("window_size", [8, 8192])
+def test_window_size_does_not_change_output(
+    make_tile, tmp_path, monkeypatch, window_size
+):
+    monkeypatch.setattr(p, "READ_WINDOW_SIZE", window_size)
+    output = tmp_path / "output.tif"
+    predictor = FakePredictor()
+    p.process_tile(make_tile(), predictor, 2, 0.5, output, {}, False)
+    assert sum(predictor.batch_lengths) == 19 * 21
+    with rasterio.open(output) as result:
+        np.testing.assert_array_equal(result.read(2), np.full((19, 21), 7500))
+
+
 def test_output_contract_and_edges(make_tile, tmp_path):
     source = make_tile()
     output = tmp_path / "output.tif"
@@ -300,6 +328,7 @@ def test_pipeline_failure_isolation(
     monkeypatch.setattr(p, "OUTPUT_ROOT", tmp_path / "output")
     monkeypatch.setattr(p, "YEARS", (2024,))
     monkeypatch.setattr(p, "MODEL_YEARS", (2022, 2023))
+    monkeypatch.setattr(p, "READ_WINDOW_SIZE", 16)
     loaded_model_dirs = []
     monkeypatch.setattr(
         p,
@@ -336,6 +365,7 @@ def test_pipeline_empty_tile_logs_skip_to_file_and_console(
     monkeypatch.setattr(p, "OUTPUT_ROOT", tmp_path / "output")
     monkeypatch.setattr(p, "YEARS", (2024,))
     monkeypatch.setattr(p, "load_predictor", lambda _: FakePredictor())
+    monkeypatch.setattr(p, "READ_WINDOW_SIZE", 16)
 
     p.pipeline()
 
