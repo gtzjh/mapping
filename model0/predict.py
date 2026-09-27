@@ -59,10 +59,10 @@ READ_WINDOW_SIZE = (
 PREDICTION_BATCH_SIZE = (
     1_048_576  # 每批送入模型的最大候选像元行数；1024x1024 即每个 Window 一批。
 )
-TILE_WORKERS = 32  # 并行处理 tile 的 spawn 进程数；为 1 时也使用单个 spawn worker。
-THREADS_PER_WORKER = 6  # 每个 worker 的推理线程数；
+TILE_WORKERS = 20  # 并行处理 tile 的 spawn 进程数；为 1 时也使用单个 spawn worker。
+THREADS_PER_WORKER = 5  # 每个 worker 的推理线程数；
 GDAL_CACHEMAX_MB = (
-    10240  # 每个进程的 GDAL 块缓存上限（MB），默认 10240；内存不足时调小。
+    1024  # 每个进程的 GDAL 块缓存上限（MB），默认 10240；内存不足时调小。
 )
 PERSIST_MAX_MEMORY = 0.4  # AutoGluon 驻留模型估算内存占可用内存的比例阈值。
 OVERWRITE_EXISTING = False  # True 时无条件重新生成并原子替换已有输出。
