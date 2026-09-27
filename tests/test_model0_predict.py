@@ -448,6 +448,29 @@ def test_species_model_path_matches_training():
     )
 
 
+@pytest.mark.parametrize(
+    ("source_relative", "expected_relative"),
+    [
+        ("2024/33N/tile.tif", "33N/tile.tif"),
+        ("2024/33N/subdir/tile.tif", "33N/subdir/tile.tif"),
+        ("2024/33N/2024/nested/tile.tif", "33N/2024/nested/tile.tif"),
+    ],
+)
+def test_relative_output_path_omits_only_source_year(
+    tmp_path, source_relative, expected_relative
+):
+    input_root = tmp_path / "input"
+    output_root = tmp_path / "predictions"
+    group = "2024-Fagus-cpu-seed_42"
+
+    output = p.relative_output_path(
+        input_root / source_relative, input_root, output_root, group
+    )
+
+    assert output == output_root / group / expected_relative
+    assert not output_root.exists()
+
+
 @pytest.mark.parametrize("invalid", [None, (), (2020, 2022), (True,)])
 def test_invalid_model_years_fail_before_logging_or_output_creation(
     tmp_path, monkeypatch, invalid

@@ -2,53 +2,62 @@
 
 用途
 ----
-每次运行只加载一个明确的 taxon/seed/``MODEL_GROUP`` 二分类模型，处理配置年份下的
+每次运行使用由 MODEL_YEARS、TARGET_TAXON、MODE、SEED 定位的一个二分类模型，处理配置年份下的
 全部输入 tile；不支持多分类、模型自动发现、多个 taxon 合并、seed 集成或命令行参数。
 tree 模型只预测 ``LULC=2`` 的像元；shrub/herb 共用 ``shrub_herb`` 模型组，只预测
-``LULC=11`` 的像元，不同模型组不得跨训练域预测。
+``LULC=11`` 的像元。MODEL_GROUP 仅决定目标 LULC 并写入 tags，不参与模型路径定位；
+代码不校验模型训练域，需由使用者确保模型与目标域匹配。
 
 核心流程
 --------
-1. 主进程：校验配置 -> 配置日志 -> 加载模型并校验模型契约（problem_type、特征顺序、类别、
+1. 主进程：校验配置 -> 解析输出目录身份并配置同名日志 -> 加载模型并校验模型契约（problem_type、特征顺序、类别、
    positive_class、decision_threshold）-> 发现输入 tile。
-   并行模式（TILE_WORKERS > 1）主进程只校验、不驻留模型；顺序模式（TILE_WORKERS = 1）
+   并行模式（TILE_WORKERS > 1）主进程加载并校验模型，但不调用 persist；顺序模式（TILE_WORKERS = 1）
    主进程驻留模型并自行处理全部 tile。
 2. 按年份和 UTM_ZONES 筛选输入 tile；并行模式下 tile 分配到 TILE_WORKERS 个 spawn
    进程，每个 worker 在 init_worker 中设置线程数、配置日志、加载并驻留模型。
    每个 tile：打开并校验源栅格结构，按边长 ``READ_WINDOW_SIZE`` 的 Window
-   顺序读取（默认 1024，原生 block），提取候选像元并复刻 Step12 的反量化与 L2 归一化，
+   按行优先顺序读取（当前边长 1024，边缘自动截断，不按源栅格原生 block 划分）。
+   候选像元须满足目标 LULC 且 64 个 AEF 波段均非 nodata；复刻 Step12 的反量化
+   与 L2 归一化，仅对范数有限且大于零的像元预测；
    分批调用 ``predict_proba``，每批最多处理 ``PREDICTION_BATCH_SIZE`` 个候选像元，
    写回二值结果与概率到同目录临时文件。
-3. tile 内无目标域有效像元则跳过、不发布输出；否则校验输出结构后原子发布。
-4. 全部 tile 处理完成后汇总 written/skipped/failed 计数，若有失败则以失败状态结束。
+3. tile 内无有效预测像元则跳过、不发布输出；覆盖模式下同时删除已有正式输出。
+   否则校验输出结构后原子发布。
+4. 正常走完 tile 循环后汇总 written/skipped/failed 计数，若有 tile 失败则抛出异常；
+   模型初始化或进程池等全局异常直接向上抛出，不保证输出最终汇总。
 
 输入
 ----
 ``INPUT_ROOT/<year>/<zone>/**/*.tif``：65 波段 ``int8`` GeoTIFF；zone 由 UTM_ZONES
-筛选，前 64 个波段为 ``A00``-
-``A63`` AEF 特征，第 65 波段为 ``LULC``，统一 nodata。
+筛选，前 64 个波段为 ``A00``-``A63`` AEF 特征，第 65 波段为 ``LULC``，
+波段描述须与这些名称一致，统一 nodata=-128。
 
 输出
 ----
-``OUTPUT_ROOT/<model_years>-<taxon>-<mode>-seed_<seed>/<image_year>/<zone>/<stem>.tif``：
-双波段 ``int16`` GeoTIFF，Band 1 为二值预测，Band 2 为正类概率编码
+``OUTPUT_ROOT/<model_years>-<taxon>-<mode>-seed_<seed>/<zone>/<原有子目录>/<stem>.tif``：
+移除输入路径中的年份层，保留其后全部目录层级；不同输入年份若具有相同的后续相对路径，
+会映射到同一个输出文件。双波段 ``int16`` GeoTIFF，Band 1 为二值预测：正类概率严格大于模型保存的
+decision_threshold 时为 1，等于或小于阈值时为 0；Band 2 为正类概率编码
 ``np.rint(p * 10000)``。读取方须先按 ``nodata=-32768`` 排除无效像元，再用
 ``p = raw / 10000`` 还原概率；输出附带精简 dataset tags。
 
 注意事项
 --------
-1. 内存：1024x1024 window + 1M batch 时单 worker 峰值约 7GB；TILE_WORKERS 个进程并行
-   可达约 56GB（8 worker）；整 tile 单批次的旧估算（130-200GB）不再适用。
-   内存不足可调小 ``PREDICTION_BATCH_SIZE`` 或 ``TILE_WORKERS``。
+1. 内存受模型、窗口大小、预测批量和进程数共同影响，各 worker 独立加载模型。
+   内存不足可减小 READ_WINDOW_SIZE、PREDICTION_BATCH_SIZE 或 TILE_WORKERS；
+   具体峰值需在目标环境实测。
 2. 不同模型组不得跨训练域预测：tree 只认 ``LULC=2``，shrub_herb 只认 ``LULC=11``。
-3. 第 65 波段在读取过程中只允许出现 nodata 和已知目标 LULC 类别，出现其他值时将
-   当前 tile 记为失败，不得静默预测。
-4. 输出仅先写入同目录临时文件，关闭并校验结构后才用 ``os.replace`` 原子发布；任何
-   失败都清理临时文件，不破坏已有正式输出。
+3. 第 65 波段只允许 -128（nodata）、2、11；仅当前模型组对应类别参与预测，
+   另一类别跳过，出现其他值则当前 tile 失败。
+4. 输出仅先写入同目录临时文件，关闭并校验结构后才用 ``os.replace`` 原子发布；发布前
+   处理失败会尝试清理临时文件并保留旧正式输出；覆盖模式下无有效预测像元时，
+   则主动删除旧正式输出。
 5. ``OVERWRITE_EXISTING=False`` 时只检查输出是否已存在，不比对空间元数据或模型
    身份；配置、模型加载或模型契约错误属于全局失败，单个 tile 失败仅记录后继续。
 6. ``LOG_LEVEL`` 默认为 ``logging.INFO``；目标函数的 START/END 以 INFO 级别记录，
-   默认同时写入终端和 ``OUTPUT_ROOT/predict.log``；END 仅表示函数退出，不代表成功。
+   默认同时写入终端和 ``OUTPUT_ROOT/<model_years>-<taxon>-<mode>-seed_<seed>.log``，
+   日志位于同名结果目录旁，主进程与 worker 共用并追加写入；END 仅表示函数退出，不代表成功。
    每个 Window 另记一条 INFO：窗口偏移、总像元、已预测像元、跳过像元及占比、
    ``process_window`` 耗时与吞吐（已预测像元/秒），用于区分推理速度与跳过比例。
    日志行含进程 PID，并行模式下可能交错输出。
@@ -56,8 +65,9 @@ tree 模型只预测 ``LULC=2`` 的像元；shrub/herb 共用 ``shrub_herb`` 模
    默认 0.4；persist 在每个 worker 进程内执行（顺序模式在主进程内），之后查询实际
    驻留模型并记录名称，无模型驻留时记录警告并继续从磁盘加载；persist 调用异常在
    worker 内会导致进程池失败，作为全局错误向上抛出。
-8. 线程配置：``THREAD_ENV_VARS`` 由主进程设置，spawn worker 继承；torch.set_num_threads
-   在 worker 内显式调用。容器配额 100 核；实测 TILE_WORKERS=8, THREADS_PER_WORKER=8 最优。
+8. 线程设置仅在并行模式执行：THREAD_ENV_VARS 由主进程设置，spawn worker 继承，
+   worker 内显式调用 torch.set_num_threads；顺序模式不显式设置线程数。
+   当前 TILE_WORKERS=16、THREADS_PER_WORKER=6，性能需在目标环境实测。
 """
 
 from __future__ import annotations
@@ -320,10 +330,12 @@ def relative_output_path(
 ) -> Path:
     """由源 tile 相对 input_root 的路径（<year>/<zone>/<stem>.tif）计算输出路径。
 
-    返回 ``output_root/group_dir_name/<year>/<zone>/<stem>.tif``；不创建目录、
+    模型年份即待预测年份，移除源路径首层年份，保留其余目录层级。
+    返回 ``output_root/group_dir_name/<zone>/<stem>.tif``；不创建目录、
     不检查是否已存在。
     """
-    return output_root / group_dir_name / tile_path.relative_to(input_root)
+    relative_parts = tile_path.relative_to(input_root).parts
+    return output_root / group_dir_name / Path(*relative_parts[1:])
 
 
 # ---------------------------------------------------------------------------
@@ -850,8 +862,8 @@ def process_tile(
 def pipeline() -> None:
     """本次运行的顶层预测流程。
 
-    流程：validate_config -> configure_logging -> 解析模型目录与输出目录身份 ->
-    load_predictor -> validate_model_contract。
+    流程：validate_config -> 解析输出目录身份并确定同名日志路径 -> configure_logging ->
+    解析模型目录 -> load_predictor -> validate_model_contract。
     若 TILE_WORKERS == 1（顺序模式）：主进程持久化后处理全部 tile。
     若 TILE_WORKERS > 1（并行模式）：设置环境变量 THREAD_ENV_VARS -> THREADS_PER_WORKER，
     创建 ProcessPoolExecutor (spawn)，每个 tile 提交 process_tile_in_worker；
@@ -859,9 +871,10 @@ def pipeline() -> None:
     所有 tile 处理完成后汇总 written/skipped/failed 计数，若有失败则抛出 RuntimeError。
     """
     validate_config()
-    configure_logging(OUTPUT_ROOT / "predict.log")
-    model_dir = model_dir_for_config(MODE, TARGET_TAXON, SEED, MODEL_YEARS)
     group = output_group_dir_name(MODE, TARGET_TAXON, SEED, MODEL_YEARS)
+    log_path = OUTPUT_ROOT / f"{group}.log"
+    configure_logging(log_path)
+    model_dir = model_dir_for_config(MODE, TARGET_TAXON, SEED, MODEL_YEARS)
     predictor = load_predictor(model_dir)
     threshold = validate_model_contract(predictor, TARGET_TAXON)
 
@@ -919,7 +932,7 @@ def pipeline() -> None:
             max_workers=TILE_WORKERS,
             mp_context=multiprocessing.get_context("spawn"),
             initializer=init_worker,
-            initargs=(model_dir, OUTPUT_ROOT / "predict.log"),
+            initargs=(model_dir, log_path),
         ) as executor:
             future_to_tile = {
                 executor.submit(
