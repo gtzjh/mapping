@@ -2,6 +2,7 @@
 
 import importlib.util
 import sys
+from concurrent.futures import Future
 from pathlib import Path
 
 import numpy as np
@@ -57,6 +58,12 @@ class FakePredictor:
         return pd.DataFrame(
             {"Fagus": scores, "background": 1 - scores}, index=data.index
         )
+
+
+@pytest.fixture(autouse=True)
+def input_root(tmp_path, monkeypatch):
+    # process_tile derives the source_tile_path tag relative to INPUT_ROOT.
+    monkeypatch.setattr(p, "INPUT_ROOT", tmp_path / "input")
 
 
 @pytest.fixture
@@ -202,21 +209,6 @@ def test_invalid_probabilities_fail_tile(invalid):
         p.process_window(predictor, np.ones((64, 1, 1)), np.array([[2]]), 2, 0.5, 1)
 
 
-@pytest.mark.parametrize("mutation", ["index", "columns", "array"])
-def test_probability_dataframe_contract(mutation):
-    predictor = FakePredictor()
-    result = pd.DataFrame({"Fagus": [0.5], "background": [0.5]})
-    if mutation == "index":
-        result.index = [1]
-    elif mutation == "columns":
-        result.columns = ["Fagus", "Fagus"]
-    else:
-        result = result.to_numpy()
-    predictor.predict_proba = lambda *args, **kwargs: result
-    with pytest.raises(ValueError):
-        p.predict_positive_probability(predictor, np.ones((1, 64)))
-
-
 def test_model_contract():
     predictor = FakePredictor()
     assert p.validate_model_contract(predictor, "Fagus") == 0.5
@@ -308,11 +300,10 @@ def test_atomic_failure_preserves_existing(make_tile, tmp_path, monkeypatch):
     output = tmp_path / "output.tif"
     output.write_bytes(b"existing output")
 
-    def reject(path):
-        assert path.exists()
-        raise p.TileFailure(path, "verification: deliberate failure")
+    def reject(*args):
+        raise OSError("deliberate failure")
 
-    monkeypatch.setattr(p, "verify_output_structure", reject)
+    monkeypatch.setattr(p.os, "replace", reject)
     with pytest.raises(p.TileFailure):
         p.process_tile(source, FakePredictor(), 2, 0.5, output, {}, True)
     assert output.read_bytes() == b"existing output"
@@ -320,6 +311,34 @@ def test_atomic_failure_preserves_existing(make_tile, tmp_path, monkeypatch):
     assert not p.process_tile(
         source, FakePredictor(), 2, 0.5, output, {}, False
     ).written
+
+
+class FakeExecutor:
+    """In-process stand-in for ProcessPoolExecutor(spawn, initializer=...).
+
+    Runs the initializer synchronously on construction and executes submitted
+    work synchronously, wrapping the outcome in a real concurrent.futures.Future
+    so p.as_completed works unmodified.
+    """
+
+    def __init__(self, max_workers, mp_context=None, initializer=None, initargs=()):
+        self.max_workers = max_workers
+        if initializer is not None:
+            initializer(*initargs)
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *exc_info):
+        return False
+
+    def submit(self, fn, *args, **kwargs):
+        future = Future()
+        try:
+            future.set_result(fn(*args, **kwargs))
+        except BaseException as exc:  # noqa: BLE001 - mirrors real worker behavior
+            future.set_exception(exc)
+        return future
 
 
 def test_pipeline_failure_isolation(
@@ -335,6 +354,7 @@ def test_pipeline_failure_isolation(
     monkeypatch.setattr(p, "MODEL_YEARS", (2022, 2023))
     monkeypatch.setattr(p, "READ_WINDOW_SIZE", 16)
     monkeypatch.setattr(p, "TILE_WORKERS", 1)
+    monkeypatch.setattr(p, "ProcessPoolExecutor", FakeExecutor)
     loaded_model_dirs = []
     monkeypatch.setattr(
         p,
@@ -348,17 +368,19 @@ def test_pipeline_failure_isolation(
     assert "1 tile(s) failed" in str(error.value)
     assert str(bad) in str(error.value)
     assert str(good) not in str(error.value)
-    assert loaded_model_dirs == [Path("sync/predictors/2022-2023-Fagus-cpu-seed_42")]
+    model_dir = Path("sync/predictors/2022-2023-Fagus-cpu-seed_42")
+    # Called once in the main process (contract validation) and once per
+    # spawn worker (init_worker), both against the same model_dir.
+    assert loaded_model_dirs == [model_dir, model_dir]
     group = p.output_group_dir_name(p.MODE, p.TARGET_TAXON, p.SEED, p.MODEL_YEARS)
     output = p.relative_output_path(good, p.INPUT_ROOT, p.OUTPUT_ROOT, group)
     assert output.is_file()
     assert not p.relative_output_path(bad, p.INPUT_ROOT, p.OUTPUT_ROOT, group).exists()
     assert not list(p.OUTPUT_ROOT.rglob("*.tmp.tif"))
-    log = (p.OUTPUT_ROOT / "predict.log").read_text()
+    log = (p.OUTPUT_ROOT / f"{group}.log").read_text()
     assert str(bad) in log
     assert "written=1 skipped=0 failed=1" in log
-    assert "Window row_off=0 col_off=0 total=256 predicted=256 skipped=0 (0.0%)" in log
-    assert "Window row_off=16 col_off=16 total=15 predicted=15 skipped=0 (0.0%)" in log
+    assert f"{good.resolve()}: written" in log
     with rasterio.open(output) as result:
         assert result.tags()["source_tile_path"] == "2024/zone/b_good.tif"
 
@@ -372,6 +394,7 @@ def test_pipeline_empty_tile_logs_skip_to_file_and_console(
     monkeypatch.setattr(p, "YEARS", (2024,))
     monkeypatch.setattr(p, "UTM_ZONES", None)
     monkeypatch.setattr(p, "TILE_WORKERS", 1)
+    monkeypatch.setattr(p, "ProcessPoolExecutor", FakeExecutor)
     monkeypatch.setattr(p, "load_predictor", lambda _: FakePredictor())
     monkeypatch.setattr(p, "READ_WINDOW_SIZE", 16)
 
@@ -385,16 +408,13 @@ def test_pipeline_empty_tile_logs_skip_to_file_and_console(
     )
     assert not output.exists()
     assert not output.with_name(f"{output.stem}.tmp.tif").exists()
-    log_text = (p.OUTPUT_ROOT / "predict.log").read_text()
+    group = p.output_group_dir_name(p.MODE, p.TARGET_TAXON, p.SEED, p.MODEL_YEARS)
+    log_text = (p.OUTPUT_ROOT / f"{group}.log").read_text()
     console_text = capsys.readouterr().err
     assert log_text.count("no valid target pixels") == 1
     assert console_text.count("no valid target pixels") == 1
-    for text in (log_text, console_text):
-        assert "INFO START process_window" in text
-        assert "INFO END process_window" in text
+    assert f"{empty.resolve()}: no valid target pixels" in log_text
     assert "written=0 skipped=1 failed=0" in log_text
-    assert log_text.count("INFO Window row_off=") == 4
-    assert "total=256 predicted=0 skipped=256 (100.0%)" in log_text
 
 
 def test_main_returns_on_completion(monkeypatch):
@@ -433,10 +453,10 @@ def test_main_propagates_interrupt(monkeypatch):
 
 
 def test_species_model_path_matches_training():
-    assert p.model_dir_for_config("cpu", "Fagus sylvatica", 42, (2024,)) == Path(
-        "sync/predictors/2024-Fagus_sylvatica-cpu-seed_42"
-    )
-    assert p.model_dir_for_config(
+    assert p.MODEL_ROOT / p.output_group_dir_name(
+        "cpu", "Fagus sylvatica", 42, (2024,)
+    ) == Path("sync/predictors/2024-Fagus_sylvatica-cpu-seed_42")
+    assert p.MODEL_ROOT / p.output_group_dir_name(
         "cpu", "Fagus sylvatica", 42, (2023, 2021, 2022)
     ) == Path("sync/predictors/2021-2023-Fagus_sylvatica-cpu-seed_42")
     assert p.output_group_dir_name("cpu", "Fagus sylvatica", 42, (2024,)) == (
@@ -500,25 +520,6 @@ def test_overwrite_empty_tile_removes_stale_output(make_tile, tmp_path):
     assert not output.with_suffix(".tmp.tif").exists()
 
 
-def test_empty_tile_cleanup_failure_preserves_existing(
-    make_tile, tmp_path, monkeypatch
-):
-    source = make_tile(zero=True)
-    output = tmp_path / "output.tif"
-    output.write_bytes(b"old predictions")
-    original_unlink = Path.unlink
-
-    def fail_temp_unlink(path, *args, **kwargs):
-        if path == output.with_suffix(".tmp.tif"):
-            raise OSError("deliberate cleanup failure")
-        return original_unlink(path, *args, **kwargs)
-
-    monkeypatch.setattr(Path, "unlink", fail_temp_unlink)
-    with pytest.raises(p.TileFailure, match="cleanup failure"):
-        p.process_tile(source, FakePredictor(), 2, 0.5, output, {}, True)
-    assert output.read_bytes() == b"old predictions"
-
-
 # Tests for new functionality
 
 
@@ -556,10 +557,10 @@ def test_validate_config_rejects_invalid_threads_per_worker(monkeypatch, invalid
         p.validate_config()
 
 
-def test_pipeline_with_tile_workers_1_serial_mode(
+def test_pipeline_with_tile_workers_1_single_worker(
     make_tile, tmp_path, monkeypatch, clean_predict_logger
 ):
-    """Test that pipeline with TILE_WORKERS=1 runs in serial mode."""
+    """TILE_WORKERS=1 still goes through a (fake) single spawn worker."""
     good = make_tile("2024/zone/good.tif")
     monkeypatch.setattr(p, "INPUT_ROOT", tmp_path / "input")
     monkeypatch.setattr(p, "OUTPUT_ROOT", tmp_path / "output")
@@ -567,6 +568,7 @@ def test_pipeline_with_tile_workers_1_serial_mode(
     monkeypatch.setattr(p, "UTM_ZONES", None)
     monkeypatch.setattr(p, "TILE_WORKERS", 1)
     monkeypatch.setattr(p, "READ_WINDOW_SIZE", 16)
+    monkeypatch.setattr(p, "ProcessPoolExecutor", FakeExecutor)
     monkeypatch.setattr(p, "load_predictor", lambda path: FakePredictor())
 
     # Run pipeline
@@ -576,3 +578,45 @@ def test_pipeline_with_tile_workers_1_serial_mode(
     group = p.output_group_dir_name(p.MODE, p.TARGET_TAXON, p.SEED, p.MODEL_YEARS)
     output = p.relative_output_path(good, p.INPUT_ROOT, p.OUTPUT_ROOT, group)
     assert output.is_file()
+
+
+def test_tile_failure_message_contains_path_once(tmp_path):
+    """process_tile wraps a bad-source-metadata failure without duplicating the path."""
+    bad = tmp_path / "bad.tif"
+    with rasterio.open(
+        bad,
+        "w",
+        driver="GTiff",
+        width=2,
+        height=2,
+        count=1,
+        dtype="int8",
+        nodata=-128,
+        crs="EPSG:4326",
+        transform=from_origin(10, 40, 0.01, 0.01),
+    ) as dataset:
+        dataset.write(np.zeros((1, 2, 2), dtype=np.int8))
+
+    with pytest.raises(p.TileFailure) as error:
+        p.process_tile(bad, FakePredictor(), 2, 0.5, bad.with_suffix(".out.tif"), {}, False)
+    message = str(error.value)
+    assert "source metadata:" in message
+    assert message.count(str(bad)) == 1
+
+
+def test_l2_normalize_rows_is_in_place():
+    values = np.ones((3, 64), dtype=np.float64)
+    normalized, valid = p.l2_normalize_rows(values)
+    assert normalized is values
+    assert valid.all()
+
+
+def test_process_tile_tags_source_tile_path_relative_to_input_root(
+    make_tile, tmp_path, monkeypatch
+):
+    monkeypatch.setattr(p, "INPUT_ROOT", tmp_path / "input")
+    source = make_tile("2024/zone/tile.tif")
+    output = tmp_path / "output.tif"
+    p.process_tile(source, FakePredictor(), 2, 0.5, output, {}, False)
+    with rasterio.open(output) as result:
+        assert result.tags()["source_tile_path"] == "2024/zone/tile.tif"

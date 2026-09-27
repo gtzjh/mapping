@@ -11,11 +11,9 @@ tree 模型只预测 ``LULC=2`` 的像元；shrub/herb 共用 ``shrub_herb`` 模
 核心流程
 --------
 1. 主进程：校验配置 -> 解析输出目录身份并配置同名日志 -> 加载模型并校验模型契约（problem_type、特征顺序、类别、
-   positive_class、decision_threshold）-> 发现输入 tile。
-   并行模式（TILE_WORKERS > 1）主进程加载并校验模型，但不调用 persist；顺序模式（TILE_WORKERS = 1）
-   主进程驻留模型并自行处理全部 tile。
-2. 按年份和 UTM_ZONES 筛选输入 tile；并行模式下 tile 分配到 TILE_WORKERS 个 spawn
-   进程，每个 worker 在 init_worker 中设置线程数、配置日志、加载并驻留模型。
+   positive_class、decision_threshold）后释放模型 -> 发现输入 tile。主进程不驻留模型。
+2. 按年份和 UTM_ZONES 筛选输入 tile，分配到 TILE_WORKERS 个 spawn 进程（为 1 时也使用
+   单个 spawn worker）；每个 worker 在 init_worker 中设置线程数、配置日志、加载并驻留模型。
    每个 tile：打开并校验源栅格结构，按边长 ``READ_WINDOW_SIZE`` 的 Window
    按行优先顺序读取（当前边长 1024，边缘自动截断，不按源栅格原生 block 划分）。
    候选像元须满足目标 LULC 且 64 个 AEF 波段均非 nodata；复刻 Step12 的反量化
@@ -23,7 +21,7 @@ tree 模型只预测 ``LULC=2`` 的像元；shrub/herb 共用 ``shrub_herb`` 模
    分批调用 ``predict_proba``，每批最多处理 ``PREDICTION_BATCH_SIZE`` 个候选像元，
    写回二值结果与概率到同目录临时文件。
 3. tile 内无有效预测像元则跳过、不发布输出；覆盖模式下同时删除已有正式输出。
-   否则校验输出结构后原子发布。
+   否则原子发布。
 4. 正常走完 tile 循环后汇总 written/skipped/failed 计数，若有 tile 失败则抛出异常；
    模型初始化或进程池等全局异常直接向上抛出，不保证输出最终汇总。
 
@@ -50,24 +48,22 @@ decision_threshold 时为 1，等于或小于阈值时为 0；Band 2 为正类�
 2. 不同模型组不得跨训练域预测：tree 只认 ``LULC=2``，shrub_herb 只认 ``LULC=11``。
 3. 第 65 波段只允许 -128（nodata）、2、11；仅当前模型组对应类别参与预测，
    另一类别跳过，出现其他值则当前 tile 失败。
-4. 输出仅先写入同目录临时文件，关闭并校验结构后才用 ``os.replace`` 原子发布；发布前
+4. 输出仅先写入同目录临时文件，关闭后才用 ``os.replace`` 原子发布；发布前
    处理失败会尝试清理临时文件并保留旧正式输出；覆盖模式下无有效预测像元时，
    则主动删除旧正式输出。
 5. ``OVERWRITE_EXISTING=False`` 时只检查输出是否已存在，不比对空间元数据或模型
    身份；配置、模型加载或模型契约错误属于全局失败，单个 tile 失败仅记录后继续。
-6. ``LOG_LEVEL`` 默认为 ``logging.INFO``；目标函数的 START/END 以 INFO 级别记录，
-   默认同时写入终端和 ``OUTPUT_ROOT/<model_years>-<taxon>-<mode>-seed_<seed>.log``，
-   日志位于同名结果目录旁，主进程与 worker 共用并追加写入；END 仅表示函数退出，不代表成功。
-   每个 Window 另记一条 INFO：窗口偏移、总像元、已预测像元、跳过像元及占比、
-   ``process_window`` 耗时与吞吐（已预测像元/秒），用于区分推理速度与跳过比例。
-   日志行含进程 PID，并行模式下可能交错输出。
+6. ``LOG_LEVEL`` 默认为 ``logging.INFO``；pipeline、模型加载与契约校验、输入发现的
+   START/END 以 INFO 级别记录，END 仅表示函数退出，不代表成功。每个 tile 另记一条结果
+   （written 或跳过原因）及耗时。日志默认同时写入终端和
+   ``OUTPUT_ROOT/<model_years>-<taxon>-<mode>-seed_<seed>.log``，位于同名结果目录旁，
+   主进程与 worker 共用并追加写入；日志行含进程 PID，可能交错输出。
 7. ``PERSIST_MAX_MEMORY`` 是 AutoGluon 判断模型能否驻留时使用的可用内存比例估算阈值，
-   默认 0.4；persist 在每个 worker 进程内执行（顺序模式在主进程内），之后查询实际
-   驻留模型并记录名称，无模型驻留时记录警告并继续从磁盘加载；persist 调用异常在
-   worker 内会导致进程池失败，作为全局错误向上抛出。
-8. 线程设置仅在并行模式执行：THREAD_ENV_VARS 由主进程设置，spawn worker 继承，
-   worker 内显式调用 torch.set_num_threads；顺序模式不显式设置线程数。
-   当前 TILE_WORKERS=16、THREADS_PER_WORKER=6，性能需在目标环境实测。
+   默认 0.4；persist 在每个 worker 进程内执行，之后查询实际驻留模型并记录名称，
+   无模型驻留时记录警告并继续从磁盘加载；persist 调用异常会导致进程池失败，
+   作为全局错误向上抛出。
+8. 线程配置：THREAD_ENV_VARS 由主进程设置，spawn worker 继承；worker 内显式调用
+   torch.set_num_threads。当前 TILE_WORKERS=16、THREADS_PER_WORKER=6，以云服务器实测为准。
 """
 
 from __future__ import annotations
@@ -77,9 +73,9 @@ import multiprocessing
 import os
 import time
 from concurrent.futures import ProcessPoolExecutor, as_completed
+from dataclasses import dataclass, replace
 from functools import wraps
 from numbers import Real
-from dataclasses import dataclass
 from pathlib import Path
 from typing import Literal, Sequence
 
@@ -161,7 +157,7 @@ def log_function(func):
 
 
 # ---------------------------------------------------------------------------
-# 异常类型：区分“全局失败（立即停止，使用内置异常）”和“单 tile 失败（记录后继续）”。
+# 配置解析与日志
 # ---------------------------------------------------------------------------
 def format_year_range(years: object) -> str:
     """校验 MODEL_YEARS 并返回单年或连续年份范围名称。"""
@@ -188,6 +184,9 @@ def format_year_range(years: object) -> str:
     return f"{first_year:04d}-{last_year:04d}"
 
 
+# ---------------------------------------------------------------------------
+# 异常与结果类型：全局失败使用内置异常立即停止；单 tile 失败用 TileFailure 记录后继续。
+# ---------------------------------------------------------------------------
 class TileFailure(RuntimeError):
     """单个 tile 处理失败；携带路径和原因，由 pipeline 循环捕获、记录后继续下一个 tile。"""
 
@@ -206,17 +205,14 @@ class TileOutcome:
     """单个 tile 的处理结果，用于日志汇总；不携带像素数据。"""
 
     tile_path: Path
-    output_path: Path
     skip_reason: str | None  # 为 None 表示已发布正式输出；否则记录跳过原因。
+    elapsed: float = 0.0  # tile 处理耗时（秒），由 process_tile_in_worker 填写。
 
     @property
     def written(self) -> bool:
         return self.skip_reason is None
 
 
-# ---------------------------------------------------------------------------
-# 配置解析与日志
-# ---------------------------------------------------------------------------
 def validate_config() -> None:
     """校验本模块配置项的取值范围，非法时抛出 ValueError。
 
@@ -299,27 +295,10 @@ def configure_logging(log_path: Path) -> None:
 # ---------------------------------------------------------------------------
 # 模型与输出路径解析
 # ---------------------------------------------------------------------------
-def target_lulc_for_model_group(model_group: str) -> int:
-    """将 MODEL_GROUP（"tree"/"shrub_herb"）解析为对应的目标 LULC 类别（2/11）。
-
-    MODEL_GROUP 已在 validate_config() 中校验属于 MODEL_GROUP_TARGET_LULC 的键，
-    此处直接查表。
-    """
-    return MODEL_GROUP_TARGET_LULC[model_group]
-
-
-def model_dir_for_config(
-    mode: str, taxon: str, seed: int, model_years: tuple[int, ...]
-) -> Path:
-    """按二分类训练端规则构造模型目录，与预测输出目录同名。"""
-
-    return MODEL_ROOT / output_group_dir_name(mode, taxon, seed, model_years)
-
-
 def output_group_dir_name(
     mode: str, taxon: str, seed: int, model_years: tuple[int, ...]
 ) -> str:
-    """构造与模型目录相同的预测影像目录名。"""
+    """构造预测影像目录名，与二分类训练端的模型目录名（MODEL_ROOT 下）相同。"""
 
     year_prefix = format_year_range(model_years)
     return f"{year_prefix}-{taxon.replace(' ', '_')}-{mode}-seed_{seed}"
@@ -412,20 +391,33 @@ def discover_input_tiles(
 
 
 # ---------------------------------------------------------------------------
-# 模型驻留化：持久化并记录日志
+# Worker 进程管理
 # ---------------------------------------------------------------------------
-def make_resident(predictor: TabularPredictor) -> None:
-    """将已加载的预测器模型持久化到内存，并记录驻留模型名称。
+_WORKER_PREDICTOR: TabularPredictor | None = None
 
-    调用 persist(models="best", with_ancestors=True, max_memory=PERSIST_MAX_MEMORY)，
-    查询 persisted=True 的模型列表并记录。无驻留模型时记录警告。
+
+def init_worker(model_dir: Path, log_path: Path) -> None:
+    """Worker 进程初始化：设置线程数、配置日志、加载并驻留模型。
+
+    在 ProcessPoolExecutor 的每个 spawn 子进程中调用一次，设置全局 _WORKER_PREDICTOR。
+    流程：torch.set_num_threads(THREADS_PER_WORKER) -> configure_logging(log_path) ->
+    load_predictor(model_dir) -> persist(models="best", with_ancestors=True,
+    max_memory=PERSIST_MAX_MEMORY) -> 查询 model_names(persisted=True)：非空时 INFO
+    记录驻留模型名称，为空时 WARNING 并继续从磁盘加载。persist 异常直接向上抛出。
     """
-    predictor.persist(
+    global _WORKER_PREDICTOR
+
+    import torch
+
+    torch.set_num_threads(THREADS_PER_WORKER)
+    configure_logging(log_path)
+    _WORKER_PREDICTOR = load_predictor(model_dir)
+    _WORKER_PREDICTOR.persist(
         models="best",
         with_ancestors=True,
         max_memory=PERSIST_MAX_MEMORY,
     )
-    resident_models = predictor.model_names(persisted=True)
+    resident_models = _WORKER_PREDICTOR.model_names(persisted=True)
     if resident_models:
         logger.info(
             "Models resident in memory after persist(): %s", ", ".join(resident_models)
@@ -436,27 +428,6 @@ def make_resident(predictor: TabularPredictor) -> None:
         )
 
 
-# ---------------------------------------------------------------------------
-# Worker 进程管理
-# ---------------------------------------------------------------------------
-_WORKER_PREDICTOR: TabularPredictor | None = None
-
-
-def init_worker(model_dir: Path, log_path: Path) -> None:
-    """Worker 进程初始化：设置线程数、配置日志、加载驻留模型。
-
-    在 ProcessPoolExecutor 的每个 spawn 子进程中调用一次，设置全局 _WORKER_PREDICTOR。
-    """
-    global _WORKER_PREDICTOR
-
-    import torch
-
-    torch.set_num_threads(THREADS_PER_WORKER)
-    configure_logging(log_path)
-    _WORKER_PREDICTOR = load_predictor(model_dir)
-    make_resident(_WORKER_PREDICTOR)
-
-
 def process_tile_in_worker(
     tile_path: Path,
     target_lulc: int,
@@ -465,10 +436,16 @@ def process_tile_in_worker(
     dataset_tags: dict[str, str],
     overwrite_existing: bool,
 ) -> TileOutcome:
-    """在 worker 进程中处理单个 tile，使用全局驻留预测器。"""
+    """在 worker 进程中处理单个 tile，使用全局驻留预测器，并记录整个 tile 的耗时。
+
+    _WORKER_PREDICTOR 为 None 时抛出 RuntimeError（未初始化，属于全局错误）；否则用
+    time.perf_counter 计时调用 process_tile，返回 elapsed 已填写的 TileOutcome
+    （dataclasses.replace）。TileFailure 原样向上抛出。
+    """
     if _WORKER_PREDICTOR is None:
         raise RuntimeError("Worker not initialized: _WORKER_PREDICTOR is None")
-    return process_tile(
+    started = time.perf_counter()
+    outcome = process_tile(
         tile_path,
         _WORKER_PREDICTOR,
         target_lulc,
@@ -477,6 +454,7 @@ def process_tile_in_worker(
         dataset_tags,
         overwrite_existing,
     )
+    return replace(outcome, elapsed=time.perf_counter() - started)
 
 
 # ---------------------------------------------------------------------------
@@ -487,34 +465,36 @@ def validate_source_metadata(dataset: rasterio.io.DatasetReader) -> None:
 
     要求：65 个 int8 波段，统一 nodata SOURCE_NODATA；前 64 个 band description
     严格等于 AEF_BAND_NAMES，第 65 个等于 LULC_BAND_NAME；CRS、transform、
-    width、height、bounds 均存在且有效。不满足时抛出 TileFailure。
+    width、height、bounds 均存在且有效。不满足时抛出 ValueError（消息以
+    "source metadata: " 开头），由 process_tile 统一附加 tile 路径。
     """
-    try:
-        if dataset.count != AEF_BAND_COUNT + 1 or any(
-            dtype != "int8" for dtype in dataset.dtypes
-        ):
-            raise ValueError("source must contain 65 int8 bands")
-        if any(value != SOURCE_NODATA for value in dataset.nodatavals):
-            raise ValueError("source nodata must be -128 for every band")
-        if dataset.descriptions != (*AEF_BAND_NAMES, LULC_BAND_NAME):
-            raise ValueError("source band descriptions do not match A00-A63/LULC")
-        transform = dataset.transform
-        bounds = dataset.bounds
-        determinant = transform.a * transform.e - transform.b * transform.d
-        if (
-            dataset.crs is None
-            or dataset.width <= 0
-            or dataset.height <= 0
-            or not np.isfinite(tuple(transform)).all()
-            or determinant == 0
-            or bounds.left >= bounds.right
-            or bounds.bottom >= bounds.top
-        ):
-            raise ValueError("invalid CRS, dimensions, transform or bounds")
-        if len(set(dataset.block_shapes)) != 1:
-            raise ValueError("source bands must share block layout")
-    except Exception as exc:
-        raise TileFailure(Path(dataset.name), f"source metadata: {exc}") from exc
+    if dataset.count != AEF_BAND_COUNT + 1 or any(
+        dtype != "int8" for dtype in dataset.dtypes
+    ):
+        raise ValueError("source metadata: source must contain 65 int8 bands")
+    if any(value != SOURCE_NODATA for value in dataset.nodatavals):
+        raise ValueError("source metadata: source nodata must be -128 for every band")
+    if dataset.descriptions != (*AEF_BAND_NAMES, LULC_BAND_NAME):
+        raise ValueError(
+            "source metadata: source band descriptions do not match A00-A63/LULC"
+        )
+    transform = dataset.transform
+    bounds = dataset.bounds
+    determinant = transform.a * transform.e - transform.b * transform.d
+    if (
+        dataset.crs is None
+        or dataset.width <= 0
+        or dataset.height <= 0
+        or not np.isfinite(tuple(transform)).all()
+        or determinant == 0
+        or bounds.left >= bounds.right
+        or bounds.bottom >= bounds.top
+    ):
+        raise ValueError(
+            "source metadata: invalid CRS, dimensions, transform or bounds"
+        )
+    if len(set(dataset.block_shapes)) != 1:
+        raise ValueError("source metadata: source bands must share block layout")
 
 
 def validate_lulc_window_values(lulc_window: np.ndarray) -> None:
@@ -530,10 +510,9 @@ def validate_lulc_window_values(lulc_window: np.ndarray) -> None:
 
 
 # ---------------------------------------------------------------------------
-# 像元级纯函数：反量化、归一化、掩膜、预测、二值化
+# 像元级纯函数：反量化、归一化、掩膜、预测
 # 这些函数不访问文件或全局状态，便于单独编写数值测试。
 # ---------------------------------------------------------------------------
-@log_function
 def dequantize_aef(raw_rows: np.ndarray) -> np.ndarray:
     """复现 Step12 的反量化公式：``sign(raw) * (raw / 127.5) ** 2``。
 
@@ -546,23 +525,21 @@ def dequantize_aef(raw_rows: np.ndarray) -> np.ndarray:
         return np.sign(raw) * (raw / AEF_DEQUANTIZATION_SCALE) ** 2
 
 
-@log_function
 def l2_normalize_rows(values: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
-    """对反量化后的向量按行做 L2 归一化。
+    """对反量化后的 float64 向量按行做原地 L2 归一化，不复制输入。
 
-    返回 (normalized, valid_mask)：normalized 形状与 values 相同（无效行保持
-    原始未归一化值，由调用方结合 valid_mask 丢弃）；valid_mask 形状为 (n,)，
-    标记该行范数是否有限且大于 0。
+    values 须为 float64 的 (n, 64) 数组（dequantize_aef 的新建输出），会被原地修改。
+    返回 (values, valid_mask)：第一个元素即传入的同一数组，有效行已除以范数，无效行
+    保持原值，由调用方结合 valid_mask 丢弃；valid_mask 形状为 (n,)，标记该行范数
+    是否有限且大于 0。
     """
-    normalized = np.array(values, dtype=np.float64, copy=True)
     with np.errstate(over="ignore", invalid="ignore"):
-        norms = np.linalg.norm(normalized, axis=1)
+        norms = np.linalg.norm(values, axis=1)
     valid = np.isfinite(norms) & (norms > 0)
-    normalized[valid] /= norms[valid, None]
-    return normalized, valid
+    values[valid] /= norms[valid, None]
+    return values, valid
 
 
-@log_function
 def candidate_pixel_mask(
     aef_window: np.ndarray, lulc_window: np.ndarray, target_lulc: int
 ) -> np.ndarray:
@@ -576,57 +553,33 @@ def candidate_pixel_mask(
     return np.all(aef_window != SOURCE_NODATA, axis=0) & (lulc_window == target_lulc)
 
 
-@log_function
 def predict_positive_probability(
     predictor: TabularPredictor, features: np.ndarray
 ) -> np.ndarray:
     """对一批特征调用 predict_proba，返回正类概率。
 
-    需要以 AEF_BAND_NAMES 为列名和顺序构造 DataFrame 后调用
-    ``predictor.predict_proba(data, as_multiclass=True)``；返回值形状为 (n,)，
-    每个概率必须是 [0, 1] 内的有限值；出现异常时抛出 ValueError，由 process_tile
-    捕获并附加真实 tile 路径。
+    以 AEF_BAND_NAMES 为列名和顺序构造 DataFrame 后调用
+    ``predictor.predict_proba(data, as_multiclass=True)``，取 positive_class 列转为
+    float64，返回形状 (n,)。仅校验概率为 [0, 1] 内的有限值，不满足时抛出 ValueError
+    （消息以 "prediction: " 开头）；类别与列名已由 validate_model_contract 保证，
+    不再校验返回格式，AutoGluon 自身的异常原样抛出，由 process_tile 统一附加 tile 路径。
     """
-    try:
-        data = pd.DataFrame(features, columns=AEF_BAND_NAMES)
-        result = predictor.predict_proba(data, as_multiclass=True)
-        if not isinstance(result, pd.DataFrame) or not result.index.equals(data.index):
-            raise ValueError("probabilities must be a DataFrame with matching index")
-        if len(result.columns) != len(predictor.class_labels) or set(
-            result.columns
-        ) != set(predictor.class_labels):
-            raise ValueError("probability columns must match class_labels")
-        scores = result[predictor.positive_class]
-        if not pd.api.types.is_numeric_dtype(
-            scores.dtype
-        ) or pd.api.types.is_complex_dtype(scores.dtype):
-            raise ValueError("positive probabilities must be real numeric values")
-        probabilities = scores.to_numpy(dtype=np.float64)
-        if (
-            not np.isfinite(probabilities).all()
-            or ((probabilities < 0) | (probabilities > 1)).any()
-        ):
-            raise ValueError("positive probabilities must be finite and in [0, 1]")
-        return probabilities
-    except Exception as exc:
-        raise ValueError(f"prediction: {exc}") from exc
-
-
-def binarize_probability(
-    probability: np.ndarray, decision_threshold: float
-) -> np.ndarray:
-    """按训练阶段的严格规则将正类概率二值化。
-
-    规则为 ``probability > decision_threshold``；概率恰好等于阈值时必须判为 0。
-    返回形状与 probability 相同的 int16 数组（取值 0 或 1）。
-    """
-    return (probability > decision_threshold).astype(np.int16)
+    data = pd.DataFrame(features, columns=AEF_BAND_NAMES)
+    result = predictor.predict_proba(data, as_multiclass=True)
+    probabilities = result[predictor.positive_class].to_numpy(dtype=np.float64)
+    if (
+        not np.isfinite(probabilities).all()
+        or ((probabilities < 0) | (probabilities > 1)).any()
+    ):
+        raise ValueError(
+            "prediction: positive probabilities must be finite and in [0, 1]"
+        )
+    return probabilities
 
 
 # ---------------------------------------------------------------------------
 # Window 级编排：把上面的纯函数组合起来处理一个 Window
 # ---------------------------------------------------------------------------
-@log_function
 def process_window(
     predictor: TabularPredictor,
     aef_window: np.ndarray,
@@ -637,11 +590,12 @@ def process_window(
 ) -> tuple[np.ndarray, np.ndarray]:
     """处理单个 Window，返回该 Window 对应的 (binary, probability) 两个二维数组。
 
-    先调用 candidate_pixel_mask 得到候选像元，再按 batch_size 分批调用
-    dequantize_aef / l2_normalize_rows / predict_positive_probability /
-    binarize_probability，并把结果按候选像元的原二维位置写回；非候选像元和零范数
-    像元保持 OUTPUT_NODATA；非有限或越界概率导致 ValueError。二值结果使用 int16，
-    概率在验证和阈值判断后按 ``np.rint(scores * PROBABILITY_SCALE_FACTOR)`` 编码，
+    先调用 validate_lulc_window_values 与 candidate_pixel_mask 得到候选像元，再按
+    batch_size 分批调用 dequantize_aef / l2_normalize_rows /
+    predict_positive_probability，并把结果按候选像元的原二维位置写回；非候选像元和
+    零范数像元保持 OUTPUT_NODATA；非有限或越界概率导致 ValueError。
+    二值化内联：``scores > decision_threshold``（严格大于，概率恰好等于阈值判为 0），
+    结果为 int16 的 0/1；概率按 ``np.rint(scores * PROBABILITY_SCALE_FACTOR)`` 编码。
     返回数组形状均与 lulc_window 相同、dtype 为 int16。batch_size 只来自已校验的
     PREDICTION_BATCH_SIZE，不再重复校验。
     """
@@ -657,7 +611,8 @@ def process_window(
             continue
         scores = predict_positive_probability(predictor, features[valid])
         positions = batch_indices[valid]
-        binary.ravel()[positions] = binarize_probability(scores, decision_threshold)
+        # 严格大于阈值才判为正类：概率恰好等于阈值时判为 0。
+        binary.ravel()[positions] = (scores > decision_threshold).astype(np.int16)
         probability.ravel()[positions] = np.rint(
             scores * PROBABILITY_SCALE_FACTOR
         ).astype(np.int16)
@@ -665,7 +620,7 @@ def process_window(
 
 
 # ---------------------------------------------------------------------------
-# 输出 profile、tags 与原子发布
+# 输出 profile 与 tags
 # ---------------------------------------------------------------------------
 def build_output_profile(source_profile: dict) -> dict:
     """由源栅格 profile 构造输出 GeoTIFF 的 rasterio profile。
@@ -701,9 +656,11 @@ def build_dataset_tags(
     positive_class: str,
     decision_threshold: float,
     model_dir: Path,
-    source_tile_path: Path,
 ) -> dict[str, str]:
-    """构造输出 GeoTIFF 的精简 dataset tags（不含模型指纹、不含 schema 版本号）。"""
+    """构造输出 GeoTIFF 的精简运行级 dataset tags（不含模型指纹、不含 schema 版本号）。
+
+    tile 级的 source_tile_path 由 process_tile 写 tags 时补充。
+    """
     return {
         "target_taxon": target_taxon,
         "target_level": target_level,
@@ -712,36 +669,7 @@ def build_dataset_tags(
         "positive_class": positive_class,
         "decision_threshold": str(decision_threshold),
         "model_dir": Path(os.path.relpath(model_dir)).as_posix(),
-        "source_tile_path": source_tile_path.relative_to(INPUT_ROOT).as_posix(),
     }
-
-
-@log_function
-def verify_output_structure(output_path: Path) -> None:
-    """重新打开输出 GeoTIFF，校验编码、压缩、缩放和 band description 契约。
-
-    仅在临时文件写完、关闭后、原子替换之前调用；不满足时抛出 TileFailure，
-    由调用方负责清理临时文件。
-    """
-    try:
-        with rasterio.open(output_path) as dataset:
-            if (
-                dataset.count != 2
-                or dataset.dtypes != (OUTPUT_DTYPE, OUTPUT_DTYPE)
-                or dataset.nodatavals != (OUTPUT_NODATA, OUTPUT_NODATA)
-                or dataset.scales != (1, 1 / PROBABILITY_SCALE_FACTOR)
-                or dataset.offsets != (0, 0)
-                or dataset.descriptions != ("binary_prediction", "positive_probability")
-            ):
-                raise ValueError("output bands do not satisfy the GeoTIFF contract")
-            image_structure = dataset.tags(ns="IMAGE_STRUCTURE")
-            if (
-                image_structure.get("COMPRESSION") != "ZSTD"
-                or image_structure.get("PREDICTOR") != "2"
-            ):
-                raise ValueError("output compression tags do not satisfy the contract")
-    except Exception as exc:
-        raise TileFailure(output_path, f"output structure: {exc}") from exc
 
 
 # ---------------------------------------------------------------------------
@@ -761,7 +689,6 @@ def read_windows(width: int, height: int) -> list[Window]:
     ]
 
 
-@log_function
 def process_tile(
     tile_path: Path,
     predictor: TabularPredictor,
@@ -771,25 +698,33 @@ def process_tile(
     dataset_tags: dict[str, str],
     overwrite_existing: bool,
 ) -> TileOutcome:
-    """处理单个输入 tile，返回处理结果；任何步骤失败均抛出 TileFailure。
+    """处理单个输入 tile，返回处理结果（elapsed 保持默认值）；任何步骤失败均抛出 TileFailure。
 
-    流程：若 overwrite_existing=False 且 output_path 已存在则直接返回跳过结果；
-    否则打开并校验源栅格结构，逐 Window 调用 process_window（期间校验 LULC 取值
-    合法性），把结果写入同目录临时文件；若整个 tile 没有任何有效预测像元，清理临时
-    文件并返回跳过结果，不发布任何输出（覆盖模式同时移除旧正式输出）；否则关闭临时文件、调用
-    verify_output_structure 校验、原子替换为正式输出，返回已写入结果。
+    流程：
+    1. 在 try 之前：若 overwrite_existing=False 且 output_path 已存在，直接返回
+       "output already exists" 跳过结果，不触碰任何文件。
+    2. 打开源栅格 -> validate_source_metadata -> 创建输出目录 -> 以
+       build_output_profile 打开同目录临时文件 ``<stem>.tmp.tif``，设置
+       descriptions=("binary_prediction", "positive_probability")、
+       scales=(1, 1/PROBABILITY_SCALE_FACTOR)、offsets=(0, 0)，写入 dataset_tags 与
+       source_tile_path（tile_path 相对 INPUT_ROOT 的 posix 路径）、
+       probability_scale_factor、probability_valid_range 标签。
+    3. 逐 read_windows 读取、调用 process_window（batch_size=PREDICTION_BATCH_SIZE），
+       释放源数据后写入两个波段；has_predictions 以 ``(probability != OUTPUT_NODATA).any()``
+       累积。不记录逐 Window 日志。
+    4. 无有效预测像元：覆盖模式下删除旧正式输出，返回 "no valid target pixels"；
+       否则 ``os.replace`` 原子发布，返回已写入结果。
+    5. finally 是唯一清理临时文件的地方（存在则删除，删除失败只记录 exception 日志）。
 
-    除 validate_source_metadata/verify_output_structure 已经携带真实路径抛出的
-    TileFailure 外，本函数是唯一负责把其余校验（如 validate_lulc_window_values、
-    predict_positive_probability 抛出的 ValueError）附加真实 tile_path
-    的地方。
+    本函数是唯一把异常（validate_source_metadata、validate_lulc_window_values、
+    predict_positive_probability 等抛出的异常）包装为 TileFailure(tile_path, str(exc))
+    的地方，异常消息中路径只出现一次。
     """
+    if not overwrite_existing and output_path.exists():
+        return TileOutcome(tile_path, "output already exists")
+
     tmp_path = output_path.with_name(f"{output_path.stem}.tmp.tif")
-    cleanup_tmp = False
     try:
-        if not overwrite_existing and output_path.exists():
-            return TileOutcome(tile_path, output_path, "output already exists")
-        cleanup_tmp = True
         with rasterio.open(tile_path) as source:
             validate_source_metadata(source)
             output_path.parent.mkdir(parents=True, exist_ok=True)
@@ -802,12 +737,12 @@ def process_tile(
                 output.offsets = (0, 0)
                 output.update_tags(
                     **dataset_tags,
+                    source_tile_path=tile_path.relative_to(INPUT_ROOT).as_posix(),
                     probability_scale_factor=str(PROBABILITY_SCALE_FACTOR),
                     probability_valid_range=f"0 {PROBABILITY_SCALE_FACTOR}",
                 )
                 for window in read_windows(source.width, source.height):
                     values = source.read(window=window)
-                    started = time.perf_counter()
                     binary, probability = process_window(
                         predictor,
                         values[:AEF_BAND_COUNT],
@@ -816,39 +751,20 @@ def process_tile(
                         decision_threshold,
                         PREDICTION_BATCH_SIZE,
                     )
-                    elapsed = time.perf_counter() - started
-                    # 已预测像元即概率非 nodata 的像元；其余为非候选或零范数跳过。
-                    total = probability.size
-                    predicted = int(np.count_nonzero(probability != OUTPUT_NODATA))
-                    skipped = total - predicted
-                    logger.info(
-                        "Window row_off=%d col_off=%d total=%d predicted=%d "
-                        "skipped=%d (%.1f%%) elapsed=%.3fs throughput=%.0f px/s",
-                        window.row_off,
-                        window.col_off,
-                        total,
-                        predicted,
-                        skipped,
-                        100 * skipped / total,
-                        elapsed,
-                        predicted / elapsed if elapsed > 0 else 0.0,
-                    )
-                    has_predictions |= predicted > 0
+                    has_predictions |= bool((probability != OUTPUT_NODATA).any())
                     del values  # 释放源数据后再写出，降低整 tile 模式的内存峰值。
                     output.write(binary, 1, window=window)
                     output.write(probability, 2, window=window)
         if not has_predictions:
-            tmp_path.unlink()
             if overwrite_existing:
                 output_path.unlink(missing_ok=True)
-            return TileOutcome(tile_path, output_path, "no valid target pixels")
-        verify_output_structure(tmp_path)
+            return TileOutcome(tile_path, "no valid target pixels")
         os.replace(tmp_path, output_path)
-        return TileOutcome(tile_path, output_path, None)
+        return TileOutcome(tile_path, None)
     except Exception as exc:
         raise TileFailure(tile_path, str(exc)) from exc
     finally:
-        if cleanup_tmp and tmp_path.exists():
+        if tmp_path.exists():
             try:
                 tmp_path.unlink()
             except OSError:
@@ -860,111 +776,82 @@ def process_tile(
 # ---------------------------------------------------------------------------
 @log_function
 def pipeline() -> None:
-    """本次运行的顶层预测流程。
+    """本次运行的顶层预测流程（仅 spawn 并行模式；TILE_WORKERS=1 时使用单个 worker）。
 
-    流程：validate_config -> 解析输出目录身份并确定同名日志路径 -> configure_logging ->
-    解析模型目录 -> load_predictor -> validate_model_contract。
-    若 TILE_WORKERS == 1（顺序模式）：主进程持久化后处理全部 tile。
-    若 TILE_WORKERS > 1（并行模式）：设置环境变量 THREAD_ENV_VARS -> THREADS_PER_WORKER，
-    创建 ProcessPoolExecutor (spawn)，每个 tile 提交 process_tile_in_worker；
-    worker 在 init_worker 中设置线程与日志并持久化模型。
-    所有 tile 处理完成后汇总 written/skipped/failed 计数，若有失败则抛出 RuntimeError。
+    流程：validate_config -> 解析输出目录身份 group 并确定同名日志路径 ->
+    configure_logging -> model_dir = MODEL_ROOT / group -> load_predictor ->
+    validate_model_contract 取得阈值与 positive_class 后 ``del predictor``（主进程不驻留）->
+    target_lulc = MODEL_GROUP_TARGET_LULC[MODEL_GROUP] -> build_dataset_tags ->
+    discover_input_tiles -> 设置 THREAD_ENV_VARS 为 THREADS_PER_WORKER ->
+    创建 ProcessPoolExecutor(max_workers=TILE_WORKERS, spawn, initializer=init_worker,
+    initargs=(model_dir, log_path))，每个 tile 提交 process_tile_in_worker
+    （输出路径由 relative_output_path 计算）-> as_completed 收集：成功时计数并 INFO
+    记录 ``"<tile.resolve()>: written|<skip_reason> (<elapsed>s)"``，TileFailure 时
+    记录 exception 并加入失败列表；BrokenProcessPool 等其他异常不捕获，作为全局失败抛出。
+    最后 INFO 汇总 written/skipped/failed，若有失败则抛出 RuntimeError。
     """
     validate_config()
     group = output_group_dir_name(MODE, TARGET_TAXON, SEED, MODEL_YEARS)
     log_path = OUTPUT_ROOT / f"{group}.log"
     configure_logging(log_path)
-    model_dir = model_dir_for_config(MODE, TARGET_TAXON, SEED, MODEL_YEARS)
+    model_dir = MODEL_ROOT / group
     predictor = load_predictor(model_dir)
     threshold = validate_model_contract(predictor, TARGET_TAXON)
+    positive_class = predictor.positive_class
+    del predictor  # 主进程不驻留模型，仅用于契约校验。
 
-    failures = []
-    written = skipped = 0
-    target_lulc = target_lulc_for_model_group(MODEL_GROUP)
-    base_tags = build_dataset_tags(
+    target_lulc = MODEL_GROUP_TARGET_LULC[MODEL_GROUP]
+    dataset_tags = build_dataset_tags(
         target_taxon=TARGET_TAXON,
         target_level=TARGET_LEVEL,
         model_group=MODEL_GROUP,
         seed=SEED,
-        positive_class=predictor.positive_class,
+        positive_class=positive_class,
         decision_threshold=threshold,
         model_dir=model_dir,
-        source_tile_path=INPUT_ROOT,
     )
-
     tiles = discover_input_tiles(INPUT_ROOT, YEARS, UTM_ZONES)
 
-    if TILE_WORKERS == 1:
-        # 顺序模式：主进程驻留模型并逐个处理 tile。
-        make_resident(predictor)
-        for tile in tiles:
-            output = relative_output_path(tile, INPUT_ROOT, OUTPUT_ROOT, group)
-            tags = {
-                **base_tags,
-                "source_tile_path": tile.relative_to(INPUT_ROOT).as_posix(),
-            }
+    for name in THREAD_ENV_VARS:
+        os.environ[name] = str(THREADS_PER_WORKER)
+
+    failures = []
+    written = skipped = 0
+    with ProcessPoolExecutor(
+        max_workers=TILE_WORKERS,
+        mp_context=multiprocessing.get_context("spawn"),
+        initializer=init_worker,
+        initargs=(model_dir, log_path),
+    ) as executor:
+        future_to_tile = {
+            executor.submit(
+                process_tile_in_worker,
+                tile,
+                target_lulc,
+                threshold,
+                relative_output_path(tile, INPUT_ROOT, OUTPUT_ROOT, group),
+                dataset_tags,
+                OVERWRITE_EXISTING,
+            ): tile
+            for tile in tiles
+        }
+
+        for future in as_completed(future_to_tile):
+            tile = future_to_tile[future]
             try:
-                outcome = process_tile(
-                    tile,
-                    predictor,
-                    target_lulc,
-                    threshold,
-                    output,
-                    tags,
-                    OVERWRITE_EXISTING,
-                )
+                outcome = future.result()
                 written += int(outcome.written)
                 skipped += int(not outcome.written)
                 logger.info(
-                    "%s: %s",
+                    "%s: %s (%.1fs)",
                     tile.resolve(),
                     "written" if outcome.written else outcome.skip_reason,
+                    outcome.elapsed,
                 )
             except TileFailure as exc:
                 failures.append(exc)
                 logger.exception("Tile failed %s: %s", tile.resolve(), exc)
-    else:
-        # 并行模式：线程数环境变量须在创建进程池前设置，由 spawn worker 继承。
-        for name in THREAD_ENV_VARS:
-            os.environ[name] = str(THREADS_PER_WORKER)
-
-        with ProcessPoolExecutor(
-            max_workers=TILE_WORKERS,
-            mp_context=multiprocessing.get_context("spawn"),
-            initializer=init_worker,
-            initargs=(model_dir, log_path),
-        ) as executor:
-            future_to_tile = {
-                executor.submit(
-                    process_tile_in_worker,
-                    tile,
-                    target_lulc,
-                    threshold,
-                    relative_output_path(tile, INPUT_ROOT, OUTPUT_ROOT, group),
-                    {
-                        **base_tags,
-                        "source_tile_path": tile.relative_to(INPUT_ROOT).as_posix(),
-                    },
-                    OVERWRITE_EXISTING,
-                ): tile
-                for tile in tiles
-            }
-
-            for future in as_completed(future_to_tile):
-                tile = future_to_tile[future]
-                try:
-                    outcome = future.result()
-                    written += int(outcome.written)
-                    skipped += int(not outcome.written)
-                    logger.info(
-                        "%s: %s",
-                        tile.resolve(),
-                        "written" if outcome.written else outcome.skip_reason,
-                    )
-                except TileFailure as exc:
-                    failures.append(exc)
-                    logger.exception("Tile failed %s: %s", tile.resolve(), exc)
-                # BrokenProcessPool（worker 被 OOM kill 或初始化失败）不捕获，作为全局失败抛出。
+            # BrokenProcessPool（worker 被 OOM kill 或初始化失败）不捕获，作为全局失败抛出。
 
     logger.info(
         "Prediction summary: written=%d skipped=%d failed=%d",
