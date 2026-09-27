@@ -3,6 +3,7 @@
 - 输入为 INPUT_ROOT 下按年份和分区存放的 65 波段 GeoTIFF。
 - 校验模型后并行处理影像，筛选目标类别像元、归一化特征并预测。
 - 输出至 OUTPUT_ROOT 下的模型对应目录，为含二值结果和正类概率的双波段 GeoTIFF。
+- 预测成功或发生普通异常后，从项目根目录运行 run.sh 80 持续占用 CPU；启动前清理继承的线程限制。
 - MODEL_GROUP 决定目标 LULC 类别；使用前须确认模型训练域与之匹配。
 - 不同输入年份的相同后续路径会映射到同一输出文件，须核对 YEARS 和覆盖设置。
 """
@@ -12,6 +13,7 @@ from __future__ import annotations
 import logging
 import multiprocessing
 import os
+import subprocess
 import time
 from concurrent.futures import ProcessPoolExecutor, as_completed
 from dataclasses import dataclass, replace
@@ -67,6 +69,7 @@ OVERWRITE_EXISTING = False  # True 时无条件重新生成并原子替换已有
 OUTPUT_ROOT = Path("LargeImages/predictions")  # 预测输出根目录。
 MODEL_ROOT = Path("sync/predictors")  # 已训练二分类模型根目录。
 LOG_LEVEL = logging.INFO  # 日志级别；默认 INFO。
+KEEPALIVE_CORES = 80  # 预测结束后 run.sh 持续占用的 CPU 核数，默认 80。
 
 # ---------------------------------------------------------------------------
 # 固定契约常量；需与训练侧（Step12、main_binary.py）保持一致，不随意修改。
@@ -99,7 +102,7 @@ logger = logging.getLogger(__name__)  # configure_logging() 负责挂载 handler
 # 配置解析与日志
 # ---------------------------------------------------------------------------
 def format_year_range(years: object) -> str:
-    """- 校验模型年份，并生成单年或连续年份范围名称。"""
+    """校验模型年份，并生成单年或连续年份范围名称。"""
 
     if (
         not isinstance(years, tuple)
@@ -153,7 +156,7 @@ class TileOutcome:
 
 
 def validate_config() -> None:
-    """- 校验模块配置；配置无效时抛出 ValueError。"""
+    """校验模块配置；配置无效时抛出 ValueError。"""
     format_year_range(MODEL_YEARS)
     checks = (
         (MODE in ("cpu", "gpu"), "MODE"),
@@ -204,7 +207,7 @@ def validate_config() -> None:
 
 
 def configure_logging(log_path: Path) -> None:
-    """- 将日志同时写入终端和指定文件，并向文件追加内容。"""
+    """将日志同时写入终端和指定文件，并向文件追加内容。"""
     log_path.parent.mkdir(parents=True, exist_ok=True)
     for handler in list(logger.handlers):
         logger.removeHandler(handler)
@@ -226,7 +229,7 @@ def configure_logging(log_path: Path) -> None:
 def output_group_dir_name(
     mode: str, taxon: str, seed: int, model_years: tuple[int, ...]
 ) -> str:
-    """- 按模型身份生成与训练端一致的目录名称。"""
+    """按模型身份生成与训练端一致的目录名称。"""
 
     year_prefix = format_year_range(model_years)
     return f"{year_prefix}-{taxon.replace(' ', '_')}-{mode}-seed_{seed}"
@@ -235,7 +238,7 @@ def output_group_dir_name(
 def relative_output_path(
     tile_path: Path, input_root: Path, output_root: Path, group_dir_name: str
 ) -> Path:
-    """- 移除输入路径的首层年份，将剩余目录层级接到模型输出目录下。"""
+    """移除输入路径的首层年份，将剩余目录层级接到模型输出目录下。"""
     relative_parts = tile_path.relative_to(input_root).parts
     return output_root / group_dir_name / Path(*relative_parts[1:])
 
@@ -244,12 +247,12 @@ def relative_output_path(
 # 模型加载与契约校验
 # ---------------------------------------------------------------------------
 def load_predictor(model_dir: Path) -> TabularPredictor:
-    """- 从指定目录加载已训练的预测模型。"""
+    """从指定目录加载已训练的预测模型。"""
     return TabularPredictor.load(str(model_dir))
 
 
 def validate_model_contract(predictor: TabularPredictor, target_taxon: str) -> float:
-    """- 校验二分类模型的特征、类别和阈值是否符合推理要求。"""
+    """校验二分类模型的特征、类别和阈值是否符合推理要求。"""
     if predictor.problem_type != "binary":
         raise ValueError("problem_type must be binary")
     if tuple(predictor.features()) != AEF_BAND_NAMES:
@@ -280,7 +283,7 @@ def discover_input_tiles(
     years: Sequence[int],
     utm_zones: tuple[str, ...] | None = None,
 ) -> list[Path]:
-    """- 按年份查找影像，可按分区筛选，并忽略临时文件。"""
+    """按年份查找影像，可按分区筛选，并忽略临时文件。"""
     selected_zones = set(utm_zones) if utm_zones is not None else None
     tiles = []
     for year in sorted(set(years)):
@@ -304,7 +307,7 @@ _WORKER_PREDICTOR: TabularPredictor | None = None
 
 
 def init_worker(model_dir: Path, log_path: Path) -> None:
-    """- 初始化子进程的线程、日志和预测模型，并尝试驻留模型。"""
+    """初始化子进程的线程、日志和预测模型，并尝试驻留模型。"""
     global _WORKER_PREDICTOR
 
     import torch
@@ -332,7 +335,7 @@ def process_tile_in_worker(
     dataset_tags: dict[str, str],
     overwrite_existing: bool,
 ) -> TileOutcome:
-    """- 在子进程中处理一幅影像，并记录处理耗时。"""
+    """在子进程中处理一幅影像，并记录处理耗时。"""
     if _WORKER_PREDICTOR is None:
         raise RuntimeError("Worker not initialized: _WORKER_PREDICTOR is None")
     started = time.perf_counter()
@@ -352,7 +355,7 @@ def process_tile_in_worker(
 # 源栅格结构校验（tile 级，失败仅影响当前 tile）
 # ---------------------------------------------------------------------------
 def validate_source_metadata(dataset: rasterio.io.DatasetReader) -> None:
-    """- 校验输入影像的波段结构、缺失值和空间元数据。"""
+    """校验输入影像的波段结构、缺失值和空间元数据。"""
     if dataset.count != AEF_BAND_COUNT + 1 or any(
         dtype != "int8" for dtype in dataset.dtypes
     ):
@@ -383,7 +386,7 @@ def validate_source_metadata(dataset: rasterio.io.DatasetReader) -> None:
 
 
 def validate_lulc_window_values(lulc_window: np.ndarray) -> None:
-    """- 校验窗口中的 LULC 值是否只含允许的类别和缺失值。"""
+    """校验窗口中的 LULC 值是否只含允许的类别和缺失值。"""
     allowed = (SOURCE_NODATA, *MODEL_GROUP_TARGET_LULC.values())
     invalid = np.unique(lulc_window[~np.isin(lulc_window, allowed)])
     if invalid.size:
@@ -395,14 +398,14 @@ def validate_lulc_window_values(lulc_window: np.ndarray) -> None:
 # 这些函数不访问文件或全局状态，便于单独编写数值测试。
 # ---------------------------------------------------------------------------
 def dequantize_aef(raw_rows: np.ndarray) -> np.ndarray:
-    """- 按训练阶段的规则对 AEF 特征反量化。"""
+    """按训练阶段的规则对 AEF 特征反量化。"""
     raw = np.asarray(raw_rows, dtype=np.float64)
     with np.errstate(over="ignore", invalid="ignore"):
         return np.sign(raw) * (raw / AEF_DEQUANTIZATION_SCALE) ** 2
 
 
 def l2_normalize_rows(values: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
-    """- 对范数有限且非零的行原地进行 L2 归一化，并标记有效行。"""
+    """对范数有限且非零的行原地进行 L2 归一化，并标记有效行。"""
     with np.errstate(over="ignore", invalid="ignore"):
         norms = np.linalg.norm(values, axis=1)
     valid = np.isfinite(norms) & (norms > 0)
@@ -413,14 +416,14 @@ def l2_normalize_rows(values: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
 def candidate_pixel_mask(
     aef_window: np.ndarray, lulc_window: np.ndarray, target_lulc: int
 ) -> np.ndarray:
-    """- 筛选目标 LULC 类别且所有 AEF 特征均非缺失的像元。"""
+    """筛选目标 LULC 类别且所有 AEF 特征均非缺失的像元。"""
     return np.all(aef_window != SOURCE_NODATA, axis=0) & (lulc_window == target_lulc)
 
 
 def predict_positive_probability(
     predictor: TabularPredictor, features: np.ndarray
 ) -> np.ndarray:
-    """- 调用模型预测正类概率，并校验概率范围。"""
+    """调用模型预测正类概率，并校验概率范围。"""
     data = pd.DataFrame(features, columns=AEF_BAND_NAMES)
     result = predictor.predict_proba(data, as_multiclass=True)
     probabilities = result[predictor.positive_class].to_numpy(dtype=np.float64)
@@ -445,7 +448,7 @@ def process_window(
     decision_threshold: float,
     batch_size: int,
 ) -> tuple[np.ndarray, np.ndarray]:
-    """- 对窗口内的目标像元分批预测，生成二值结果和概率图。"""
+    """对窗口内的目标像元分批预测，生成二值结果和概率图。"""
     validate_lulc_window_values(lulc_window)
     binary = np.full(lulc_window.shape, OUTPUT_NODATA, dtype=np.int16)
     probability = np.full(lulc_window.shape, OUTPUT_NODATA, dtype=np.int16)
@@ -470,7 +473,7 @@ def process_window(
 # 输出 profile 与 tags
 # ---------------------------------------------------------------------------
 def build_output_profile(source_profile: dict) -> dict:
-    """- 根据输入影像的空间信息构造双波段输出配置。"""
+    """根据输入影像的空间信息构造双波段输出配置。"""
     return {
         "driver": "GTiff",
         "crs": source_profile["crs"],
@@ -499,7 +502,7 @@ def build_dataset_tags(
     decision_threshold: float,
     model_dir: Path,
 ) -> dict[str, str]:
-    """- 生成记录模型和预测目标的影像标签。"""
+    """生成记录模型和预测目标的影像标签。"""
     return {
         "target_taxon": target_taxon,
         "target_level": target_level,
@@ -515,7 +518,7 @@ def build_dataset_tags(
 # 单 tile 编排：串联结构校验、逐 Window 处理、原子发布
 # ---------------------------------------------------------------------------
 def read_windows(width: int, height: int) -> list[Window]:
-    """- 按行优先顺序切分读取窗口，并截断边缘窗口。"""
+    """按行优先顺序切分读取窗口，并截断边缘窗口。"""
     return [
         Window(
             col_off,
@@ -537,7 +540,7 @@ def process_tile(
     dataset_tags: dict[str, str],
     overwrite_existing: bool,
 ) -> TileOutcome:
-    """- 校验并逐窗口处理单幅影像；未启用覆盖时跳过已有输出。
+    """校验并逐窗口处理单幅影像；未启用覆盖时跳过已有输出。
     - 使用同目录临时文件原子发布结果；覆盖模式下，无有效预测像元时删除旧输出。
     - 将处理错误包装为含影像路径的 TileFailure。
     """
@@ -596,7 +599,7 @@ def process_tile(
 # 顶层流程与入口
 # ---------------------------------------------------------------------------
 def pipeline() -> None:
-    """- 校验配置和模型，发现输入影像，并行预测并汇总处理结果。"""
+    """校验配置和模型，发现输入影像，并行预测并汇总处理结果。"""
     validate_config()
     group = output_group_dir_name(MODE, TARGET_TAXON, SEED, MODEL_YEARS)
     log_path = OUTPUT_ROOT / f"{group}.log"
@@ -670,14 +673,25 @@ def pipeline() -> None:
 
 
 def main() -> None:
-    """- 运行预测流程，并记录成功或失败结果。"""
+    """记录预测结果；成功或普通异常后，以独立环境启动保活脚本。"""
     try:
         pipeline()
     except Exception:
         logger.exception("Prediction failed")
-        raise
     else:
         logger.info("Prediction completed successfully")
+
+    run_env = os.environ.copy()
+    for name in (*THREAD_ENV_VARS, "OMP_THREAD_LIMIT"):
+        run_env.pop(name, None)
+
+    repo_root = Path(__file__).resolve().parent.parent
+    subprocess.run(
+        ["bash", "./run.sh", str(KEEPALIVE_CORES)],
+        check=True,
+        cwd=repo_root,
+        env=run_env,
+    )
 
 
 if __name__ == "__main__":

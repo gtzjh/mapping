@@ -420,28 +420,83 @@ def test_pipeline_empty_tile_logs_skip_to_file_and_console(
 
 def test_main_returns_on_completion(monkeypatch):
     calls = []
+    for name in (*p.THREAD_ENV_VARS, "OMP_THREAD_LIMIT"):
+        monkeypatch.setenv(name, "6")
+    monkeypatch.setenv("GDAL_CACHEMAX", "123")
+    parent_env = os.environ.copy()
+    monkeypatch.setattr(p, "KEEPALIVE_CORES", 17)
 
     def pipeline():
         calls.append("pipeline")
 
+    def run(args, *, check, cwd, env):
+        calls.append("run.sh")
+        assert args == ["bash", "./run.sh", "17"]
+        assert check is True
+        assert cwd == Path(p.__file__).resolve().parent.parent
+        assert env is not os.environ
+        assert env["GDAL_CACHEMAX"] == "123"
+        assert all(name not in env for name in (*p.THREAD_ENV_VARS, "OMP_THREAD_LIMIT"))
+
     monkeypatch.setattr(p, "pipeline", pipeline)
+    monkeypatch.setattr(p.subprocess, "run", run)
     assert p.main() is None
-    assert calls == ["pipeline"]
+    assert calls == ["pipeline", "run.sh"]
+    assert os.environ == parent_env
 
 
-def test_main_logs_and_propagates_failure(monkeypatch):
+def test_main_logs_failure_then_runs_keepalive(monkeypatch):
+    calls = []
     errors = []
-    error = ValueError("prediction failed")
 
     def pipeline():
-        raise error
+        calls.append("pipeline")
+        raise ValueError("prediction failed")
+
+    def run(args, *, check, cwd, env):
+        calls.append("run.sh")
+        assert args == ["bash", "./run.sh", str(p.KEEPALIVE_CORES)]
+        assert check is True
+        assert cwd == Path(p.__file__).resolve().parent.parent
+        assert isinstance(env, dict)
 
     monkeypatch.setattr(p, "pipeline", pipeline)
     monkeypatch.setattr(p.logger, "exception", errors.append)
-    with pytest.raises(ValueError, match="prediction failed") as exc_info:
-        p.main()
-    assert exc_info.value is error
+    monkeypatch.setattr(p.subprocess, "run", run)
+    assert p.main() is None
+    assert calls == ["pipeline", "run.sh"]
     assert errors == ["Prediction failed"]
+
+
+def test_main_keepalive_accepts_missing_thread_variables(monkeypatch):
+    for name in (*p.THREAD_ENV_VARS, "OMP_THREAD_LIMIT"):
+        monkeypatch.delenv(name, raising=False)
+    monkeypatch.setenv("KEEPALIVE_TEST_SENTINEL", "preserved")
+    monkeypatch.setattr(p, "pipeline", lambda: None)
+    received = []
+
+    def run(args, *, check, cwd, env):
+        received.append(env)
+
+    monkeypatch.setattr(p.subprocess, "run", run)
+    p.main()
+
+    assert len(received) == 1
+    assert received[0]["KEEPALIVE_TEST_SENTINEL"] == "preserved"
+    assert all(
+        name not in received[0] for name in (*p.THREAD_ENV_VARS, "OMP_THREAD_LIMIT")
+    )
+
+
+def test_main_propagates_keepalive_failure(monkeypatch):
+    monkeypatch.setattr(p, "pipeline", lambda: None)
+
+    def run(args, *, check, cwd, env):
+        raise RuntimeError("keepalive failed")
+
+    monkeypatch.setattr(p.subprocess, "run", run)
+    with pytest.raises(RuntimeError, match="keepalive failed"):
+        p.main()
 
 
 def test_main_propagates_interrupt(monkeypatch):
@@ -449,6 +504,11 @@ def test_main_propagates_interrupt(monkeypatch):
         raise KeyboardInterrupt
 
     monkeypatch.setattr(p, "pipeline", pipeline)
+    monkeypatch.setattr(
+        p.subprocess,
+        "run",
+        lambda *args, **kwargs: pytest.fail("run.sh must not start after interrupt"),
+    )
     with pytest.raises(KeyboardInterrupt):
         p.main()
 
@@ -630,7 +690,9 @@ def test_tile_failure_message_contains_path_once(tmp_path):
         dataset.write(np.zeros((1, 2, 2), dtype=np.int8))
 
     with pytest.raises(p.TileFailure) as error:
-        p.process_tile(bad, FakePredictor(), 2, 0.5, bad.with_suffix(".out.tif"), {}, False)
+        p.process_tile(
+            bad, FakePredictor(), 2, 0.5, bad.with_suffix(".out.tif"), {}, False
+        )
     message = str(error.value)
     assert "source metadata:" in message
     assert message.count(str(bad)) == 1
