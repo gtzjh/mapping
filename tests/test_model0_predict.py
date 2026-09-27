@@ -1,6 +1,7 @@
 """Synthetic-only inference tests; Step12's formula is reproduced inline."""
 
 import importlib.util
+import os
 import sys
 from concurrent.futures import Future
 from pathlib import Path
@@ -557,6 +558,14 @@ def test_validate_config_rejects_invalid_threads_per_worker(monkeypatch, invalid
         p.validate_config()
 
 
+@pytest.mark.parametrize("invalid", [0, -1, 1.5, True, None])
+def test_validate_config_rejects_invalid_gdal_cachemax_mb(monkeypatch, invalid):
+    """Test that validate_config rejects invalid GDAL_CACHEMAX_MB."""
+    monkeypatch.setattr(p, "GDAL_CACHEMAX_MB", invalid)
+    with pytest.raises(ValueError, match="GDAL_CACHEMAX_MB"):
+        p.validate_config()
+
+
 def test_pipeline_with_tile_workers_1_single_worker(
     make_tile, tmp_path, monkeypatch, clean_predict_logger
 ):
@@ -578,6 +587,29 @@ def test_pipeline_with_tile_workers_1_single_worker(
     group = p.output_group_dir_name(p.MODE, p.TARGET_TAXON, p.SEED, p.MODEL_YEARS)
     output = p.relative_output_path(good, p.INPUT_ROOT, p.OUTPUT_ROOT, group)
     assert output.is_file()
+
+
+def test_pipeline_sets_gdal_cachemax_env(
+    make_tile, tmp_path, monkeypatch, clean_predict_logger
+):
+    """pipeline() exports GDAL_CACHEMAX from GDAL_CACHEMAX_MB before spawning workers."""
+    make_tile("2024/zone/good.tif")
+    monkeypatch.delenv("GDAL_CACHEMAX", raising=False)
+    for name in p.THREAD_ENV_VARS:
+        monkeypatch.delenv(name, raising=False)
+    monkeypatch.setattr(p, "INPUT_ROOT", tmp_path / "input")
+    monkeypatch.setattr(p, "OUTPUT_ROOT", tmp_path / "output")
+    monkeypatch.setattr(p, "YEARS", (2024,))
+    monkeypatch.setattr(p, "UTM_ZONES", None)
+    monkeypatch.setattr(p, "TILE_WORKERS", 1)
+    monkeypatch.setattr(p, "READ_WINDOW_SIZE", 16)
+    monkeypatch.setattr(p, "GDAL_CACHEMAX_MB", 123)
+    monkeypatch.setattr(p, "ProcessPoolExecutor", FakeExecutor)
+    monkeypatch.setattr(p, "load_predictor", lambda path: FakePredictor())
+
+    p.pipeline()
+
+    assert os.environ["GDAL_CACHEMAX"] == "123"
 
 
 def test_tile_failure_message_contains_path_once(tmp_path):

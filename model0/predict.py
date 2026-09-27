@@ -42,8 +42,8 @@ decision_threshold 时为 1，等于或小于阈值时为 0；Band 2 为正类�
 
 注意事项
 --------
-1. 内存受模型、窗口大小、预测批量和进程数共同影响，各 worker 独立加载模型。
-   内存不足可减小 READ_WINDOW_SIZE、PREDICTION_BATCH_SIZE 或 TILE_WORKERS；
+1. 内存受模型、窗口大小、预测批量、进程数和 GDAL 块缓存共同影响，各 worker 独立加载模型。
+   内存不足可减小 READ_WINDOW_SIZE、PREDICTION_BATCH_SIZE、TILE_WORKERS 或 GDAL_CACHEMAX_MB；
    具体峰值需在目标环境实测。
 2. 不同模型组不得跨训练域预测：tree 只认 ``LULC=2``，shrub_herb 只认 ``LULC=11``。
 3. 第 65 波段只允许 -128（nodata）、2、11；仅当前模型组对应类别参与预测，
@@ -62,8 +62,9 @@ decision_threshold 时为 1，等于或小于阈值时为 0；Band 2 为正类�
    默认 0.4；persist 在每个 worker 进程内执行，之后查询实际驻留模型并记录名称，
    无模型驻留时记录警告并继续从磁盘加载；persist 调用异常会导致进程池失败，
    作为全局错误向上抛出。
-8. 线程配置：THREAD_ENV_VARS 由主进程设置，spawn worker 继承；worker 内显式调用
-   torch.set_num_threads。当前 TILE_WORKERS=16、THREADS_PER_WORKER=6，以云服务器实测为准。
+8. 线程与缓存配置：THREAD_ENV_VARS 与 GDAL_CACHEMAX 环境变量由主进程设置，spawn worker
+   继承；worker 内显式调用 torch.set_num_threads。当前 TILE_WORKERS=32、
+   THREADS_PER_WORKER=6、GDAL_CACHEMAX_MB=10240，以云服务器实测为准。
 """
 
 from __future__ import annotations
@@ -110,8 +111,9 @@ READ_WINDOW_SIZE = (
 PREDICTION_BATCH_SIZE = (
     1_048_576  # 每批送入模型的最大候选像元行数；1024x1024 即每个 Window 一批。
 )
-TILE_WORKERS = 24  # 并行处理 tile 的 spawn 进程数；1 时在主进程内顺序处理。
+TILE_WORKERS = 32  # 并行处理 tile 的 spawn 进程数；为 1 时也使用单个 spawn worker。
 THREADS_PER_WORKER = 6  # 每个 worker 的推理线程数；
+GDAL_CACHEMAX_MB = 10240  # 每个进程的 GDAL 块缓存上限（MB），默认 10240；内存不足时调小。
 PERSIST_MAX_MEMORY = 0.4  # AutoGluon 驻留模型估算内存占可用内存的比例阈值。
 OVERWRITE_EXISTING = False  # True 时无条件重新生成并原子替换已有输出。
 OUTPUT_ROOT = Path("LargeImages/predictions")  # 预测输出根目录。
@@ -220,7 +222,7 @@ def validate_config() -> None:
     需要校验：MODE 属于 {"cpu","gpu"}；TARGET_LEVEL 属于 {"species","genus"}；
     MODEL_GROUP 属于 MODEL_GROUP_TARGET_LULC 的键；TARGET_TAXON 为非空且可安全作为
     目录名的字符串；YEARS 为非空的正整数元组；READ_WINDOW_SIZE、PREDICTION_BATCH_SIZE、
-    TILE_WORKERS、THREADS_PER_WORKER 均为正整数；
+    TILE_WORKERS、THREADS_PER_WORKER、GDAL_CACHEMAX_MB 均为正整数；
     PERSIST_MAX_MEMORY 为 (0, 1] 内的数值；MODEL_YEARS 经 format_year_range 校验为
     非空、连续的正整数元组。
     """
@@ -259,6 +261,7 @@ def validate_config() -> None:
             type(THREADS_PER_WORKER) is int and THREADS_PER_WORKER > 0,
             "THREADS_PER_WORKER",
         ),
+        (type(GDAL_CACHEMAX_MB) is int and GDAL_CACHEMAX_MB > 0, "GDAL_CACHEMAX_MB"),
         (
             isinstance(PERSIST_MAX_MEMORY, Real)
             and not isinstance(PERSIST_MAX_MEMORY, bool)
@@ -783,7 +786,8 @@ def pipeline() -> None:
     configure_logging -> model_dir = MODEL_ROOT / group -> load_predictor ->
     validate_model_contract 取得阈值与 positive_class 后 ``del predictor``（主进程不驻留）->
     target_lulc = MODEL_GROUP_TARGET_LULC[MODEL_GROUP] -> build_dataset_tags ->
-    discover_input_tiles -> 设置 THREAD_ENV_VARS 为 THREADS_PER_WORKER ->
+    discover_input_tiles -> 设置 THREAD_ENV_VARS 为 THREADS_PER_WORKER、GDAL_CACHEMAX 为
+    GDAL_CACHEMAX_MB ->
     创建 ProcessPoolExecutor(max_workers=TILE_WORKERS, spawn, initializer=init_worker,
     initargs=(model_dir, log_path))，每个 tile 提交 process_tile_in_worker
     （输出路径由 relative_output_path 计算）-> as_completed 收集：成功时计数并 INFO
@@ -815,6 +819,7 @@ def pipeline() -> None:
 
     for name in THREAD_ENV_VARS:
         os.environ[name] = str(THREADS_PER_WORKER)
+    os.environ["GDAL_CACHEMAX"] = str(GDAL_CACHEMAX_MB)
 
     failures = []
     written = skipped = 0
