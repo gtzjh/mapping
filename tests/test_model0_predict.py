@@ -17,7 +17,11 @@ spec = importlib.util.spec_from_file_location(
 )
 p = importlib.util.module_from_spec(spec)
 sys.modules[spec.name] = p
-spec.loader.exec_module(p)
+sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "model0"))
+try:
+    spec.loader.exec_module(p)
+finally:
+    sys.path.pop(0)
 
 
 class FakePredictor:
@@ -393,31 +397,39 @@ def test_pipeline_empty_tile_logs_skip_to_file_and_console(
     assert "total=256 predicted=0 skipped=256 (100.0%)" in log_text
 
 
-@pytest.mark.parametrize("pipeline_fails", [False, True])
-def test_main_runs_keepalive_on_completion_or_failure(monkeypatch, pipeline_fails):
+def test_main_returns_on_completion(monkeypatch):
     calls = []
 
     def pipeline():
-        if pipeline_fails:
-            raise ValueError("prediction failed")
+        calls.append("pipeline")
 
     monkeypatch.setattr(p, "pipeline", pipeline)
-    monkeypatch.setattr(p, "run_keepalive_script", calls.append)
-    p.main()  # 失败只记录日志，不重新抛出。
-    assert calls == [80]
+    assert p.main() is None
+    assert calls == ["pipeline"]
 
 
-def test_main_interrupt_skips_keepalive(monkeypatch):
-    calls = []
+def test_main_logs_and_propagates_failure(monkeypatch):
+    errors = []
+    error = ValueError("prediction failed")
 
+    def pipeline():
+        raise error
+
+    monkeypatch.setattr(p, "pipeline", pipeline)
+    monkeypatch.setattr(p.logger, "exception", errors.append)
+    with pytest.raises(ValueError, match="prediction failed") as exc_info:
+        p.main()
+    assert exc_info.value is error
+    assert errors == ["Prediction failed"]
+
+
+def test_main_propagates_interrupt(monkeypatch):
     def pipeline():
         raise KeyboardInterrupt
 
     monkeypatch.setattr(p, "pipeline", pipeline)
-    monkeypatch.setattr(p, "run_keepalive_script", calls.append)
     with pytest.raises(KeyboardInterrupt):
         p.main()
-    assert calls == []
 
 
 def test_species_model_path_matches_training():

@@ -65,7 +65,6 @@ from __future__ import annotations
 import logging
 import multiprocessing
 import os
-import subprocess
 import time
 from concurrent.futures import ProcessPoolExecutor, as_completed
 from functools import wraps
@@ -849,7 +848,7 @@ def process_tile(
 # ---------------------------------------------------------------------------
 @log_function
 def pipeline() -> None:
-    """本次运行的顶层预测流程；只负责预测，不处理保活脚本。
+    """本次运行的顶层预测流程。
 
     流程：validate_config -> configure_logging -> 解析模型目录与输出目录身份 ->
     load_predictor -> validate_model_contract。
@@ -966,28 +965,15 @@ def pipeline() -> None:
         )
 
 
-def run_keepalive_script(minutes: int) -> None:
-    """执行 ``bash ./run.sh <minutes>``，防止云服务器在预测结束后长期空转。
-
-    与 main_binary.py/main_multiclass.py 的约定一致：pipeline() 完成或报错时
-    调用，手动中断时不调用；该脚本人工停止后才会返回。
-    """
-    repo_root = Path(__file__).resolve().parent.parent
-    subprocess.run(["bash", "./run.sh", str(minutes)], check=True, cwd=repo_root)
-
-
 def main() -> None:
-    """模块直接运行的入口：pipeline() 完成或报错后执行 run_keepalive_script(80)；
-    手动中断（KeyboardInterrupt）不属于 Exception，会直接退出，不启动保活。
-    """
+    """模块直接运行的入口：预测完成后退出，失败时记录日志并抛出异常。"""
     try:
         pipeline()
     except Exception:
         logger.exception("Prediction failed")
+        raise
     else:
         logger.info("Prediction completed successfully")
-
-    run_keepalive_script(80)
 
 
 if __name__ == "__main__":
