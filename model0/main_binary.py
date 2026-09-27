@@ -5,9 +5,8 @@
 参考实现：``data_clean2.py`` 中的直接运行 demo。
 输入：``sync/step4_clean/``、``sync/step9_tag_ecoregion/``、``sync/step12_extract/`` 中按年份
 命名的 parquet 文件，以及 ``model0/target_taxon.yaml``。
-输出：``sync/predictors/<year>-<taxon>-<mode>-seed_<seed>/`` 下的模型，
-``results/<year>-<taxon>-<mode>-seed_<seed>/`` 下的预测、图表和单模型日志，以及
-``results/<year>-binary-<mode>.log`` 完整运行日志。
+输出：``sync/predictors/<year>-<taxon>-<mode>-seed_<seed>/`` 下的模型、
+预测、图表和单模型日志，以及 ``sync/predictors/<year>-binary-<mode>.log`` 完整运行日志。
 可调参数：下方大写常量用于配置清洗、空间划分、训练和阈值优化；``MODE`` 选择 CPU 或 GPU 训练资源。
 注意：shrub 与 herb 共用一次清洗结果，目标分类群合并时保持顺序并去重。
 """
@@ -66,7 +65,6 @@ TRAIN_GROUP_COL = "_spatial_fold"  # 训练集空间 fold 分组列
 MODE = "cpu"  # 运行模式；可设为 "cpu" 或 "gpu"。
 # 模型、评估产物和完整运行日志的根目录。
 MODEL_ROOT = Path("sync/predictors")
-RESULTS_ROOT = Path("results")
 
 MODE_TRAINING_CONFIGS = {  # 各运行模式的 AutoGluon 训练资源与预设。
     "gpu": {
@@ -94,7 +92,8 @@ THRESHOLD_OPTIMIZED_METRIC = "f1"  # 用来做阈值调优的指标
 
 
 # 完整运行日志追加写入；单模型日志在每次开始训练前重新创建。
-# 年份校验必须先于结果目录、日志文件创建。
+# 年份校验必须先于模型根目录、日志文件创建。
+
 
 def _format_year_range(years: object) -> str:
     """校验年份元组并返回单年或连续年份范围名称。"""
@@ -117,9 +116,11 @@ def _format_year_range(years: object) -> str:
     if first_year == last_year:
         return f"{first_year:04d}"
     return f"{first_year:04d}-{last_year:04d}"
+
+
 YEAR_PREFIX = _format_year_range(YEAR)
-RESULTS_ROOT.mkdir(parents=True, exist_ok=True)
-_log_file = RESULTS_ROOT / f"{YEAR_PREFIX}-binary-{MODE}.log"
+MODEL_ROOT.mkdir(parents=True, exist_ok=True)
+_log_file = MODEL_ROOT / f"{YEAR_PREFIX}-binary-{MODE}.log"
 logging.basicConfig(
     level=logging.INFO,
     format="%(asctime)s %(levelname)s %(message)s",
@@ -133,23 +134,21 @@ logger = logging.getLogger(__name__)
 
 
 def output_name(target_taxon: str, seed: int) -> str:
-    """构造二分类模型和结果目录名。"""
+    """构造二分类模型及评估产物的目录名。"""
 
     return f"{YEAR_PREFIX}-{target_taxon.replace(' ', '_')}-{MODE}-seed_{seed}"
 
 
-def reset_run_directories(model_dir: Path, results_dir: Path) -> logging.FileHandler:
-    """清空本次模型的精确输出目录并挂载单模型日志。"""
+def reset_run_directories(model_dir: Path) -> logging.FileHandler:
+    """仅重建本次模型目录，并将评估共用的单模型日志挂载到该目录。"""
 
-    for output_dir in (model_dir, results_dir):
-        if output_dir.is_symlink() or output_dir.is_file():
-            output_dir.unlink()
-        elif output_dir.exists():
-            shutil.rmtree(output_dir)
+    if model_dir.is_symlink() or model_dir.is_file():
+        model_dir.unlink()
+    elif model_dir.exists():
+        shutil.rmtree(model_dir)
 
-    model_dir.parent.mkdir(parents=True, exist_ok=True)
-    results_dir.mkdir(parents=True, exist_ok=True)
-    handler = logging.FileHandler(results_dir / "log", encoding="utf-8")
+    model_dir.mkdir(parents=True, exist_ok=True)
+    handler = logging.FileHandler(model_dir / "log", encoding="utf-8")
     handler.setFormatter(logging.Formatter("%(asctime)s %(levelname)s %(message)s"))
     logging.getLogger().addHandler(handler)
     return handler
@@ -309,7 +308,6 @@ def pipeline() -> None:
                 )
                 run_name = output_name(i, seed)
                 model_dir = MODEL_ROOT / run_name
-                results_dir = RESULTS_ROOT / run_name
                 current_seed_metric: dict[str, float] = {}
                 run_log_handler: logging.FileHandler | None = None
 
@@ -364,7 +362,7 @@ def pipeline() -> None:
                         [*train_columns, TRAIN_GROUP_COL, Y_NAME]
                     ].copy()
                     logger.info("Resetting outputs for %s", run_name)
-                    run_log_handler = reset_run_directories(model_dir, results_dir)
+                    run_log_handler = reset_run_directories(model_dir)
                     logger.info(
                         "Starting binary model: target=%s, level=%s, group=%s, seed=%s, mode=%s",
                         i,
@@ -436,9 +434,9 @@ def pipeline() -> None:
                             "year_values": cleaned_dataset.loc[
                                 split_data.index, YEAR_COLUMN
                             ],
-                            "prediction_csv_path": results_dir
+                            "prediction_csv_path": model_dir
                             / f"{split_name}_predictions.csv",
-                            "pr_curve_path": results_dir / f"{split_name}_pr_curve.jpg",
+                            "pr_curve_path": model_dir / f"{split_name}_pr_curve.jpg",
                         }
 
                         result = evaluator.evaluate(**evaluation_kwargs)

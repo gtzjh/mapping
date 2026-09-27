@@ -172,14 +172,14 @@ def test_year_range_format_and_validation(
 
     assert module.YEAR_PREFIX == "2017-2024"
     assert module.output_name("tree") == "2017-2024-tree-cpu-seed_42"
-    assert module.format_year_range((2024, 2022, 2023, 2023)) == "2022-2024"
+    assert module._format_year_range((2024, 2022, 2023, 2023)) == "2022-2024"
     for invalid in (None, (), (0,), (True,), (2020, 2022), [2024]):
         with pytest.raises(ValueError):
-            module.format_year_range(invalid)
+            module._format_year_range(invalid)
 
 
 @pytest.mark.parametrize("year_assignment", ["None", "(2020, 2022)", "(True,)"])
-def test_invalid_year_fails_before_results_directory_creation(
+def test_invalid_year_fails_before_model_root_creation(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
     year_assignment: str,
@@ -196,6 +196,7 @@ def test_invalid_year_fails_before_results_directory_creation(
     with pytest.raises(ValueError, match="YEAR"):
         _load_main_module(monkeypatch, source_path=invalid_script)
 
+    assert not (tmp_path / "sync" / "predictors").exists()
     assert not (tmp_path / "results").exists()
 
 
@@ -265,7 +266,7 @@ def test_pipeline_runs_one_multiclass_model_per_group_with_seed_42(
 
     for group_name in ("tree", "shrub_herb"):
         run_name = module.output_name(group_name)
-        group_dir = tmp_path / module.RESULTS_ROOT / run_name
+        group_dir = tmp_path / module.MODEL_ROOT / run_name
         model_dir = module.MODEL_ROOT / run_name
         assert all(
             call["predictor_kwargs"]["path"] != group_dir / "autogluon"
@@ -285,7 +286,8 @@ def test_pipeline_runs_one_multiclass_model_per_group_with_seed_42(
             "top_confusion_pairs",
         ):
             assert not (group_dir / f"val_{diagnostic_name}.csv").exists()
-    assert (tmp_path / module.RESULTS_ROOT / "2017-2024-multiclass-cpu.log").is_file()
+    assert (tmp_path / module.MODEL_ROOT / "2017-2024-multiclass-cpu.log").is_file()
+    assert not (tmp_path / "results").exists()
 
 
 def test_pipeline_has_no_binary_taxon_or_threshold_workflow() -> None:
@@ -311,11 +313,11 @@ def test_pipeline_isolates_group_failure(
     run_calls = cast(list[dict[str, Any]], module._test_run_calls)
     assert len(run_calls) == 1
 
-    results_root = tmp_path / module.RESULTS_ROOT
+    model_root = tmp_path / module.MODEL_ROOT
     evaluate_calls = cast(list[dict[str, Any]], module._test_evaluate_calls)
     assert len(evaluate_calls) == 2
-    tree_dir = results_root / module.output_name("tree")
-    shrub_dir = results_root / module.output_name("shrub_herb")
+    tree_dir = model_root / module.output_name("tree")
+    shrub_dir = model_root / module.output_name("shrub_herb")
     assert not tree_dir.exists()
     assert (shrub_dir / "test_predictions.csv").exists()
 
@@ -328,16 +330,16 @@ def test_pipeline_overwrites_existing_named_group_directories(
     module = _load_main_module(monkeypatch)
     run_name = module.output_name("tree")
     model_dir = tmp_path / module.MODEL_ROOT / run_name
-    results_dir = tmp_path / module.RESULTS_ROOT / run_name
+    historical_results_dir = tmp_path / "results" / run_name
     model_dir.mkdir(parents=True)
-    results_dir.mkdir(parents=True)
+    historical_results_dir.mkdir(parents=True)
     model_sentinel = model_dir / "existing-model.txt"
-    results_sentinel = results_dir / "existing-results.txt"
+    results_sentinel = historical_results_dir / "existing-results.txt"
     model_sentinel.write_text("stale", encoding="utf-8")
     results_sentinel.write_text("stale", encoding="utf-8")
     other_year_name = "2016-2023-tree-cpu-seed_42"
     other_year_model = module.MODEL_ROOT / other_year_name
-    other_year_results = module.RESULTS_ROOT / other_year_name
+    other_year_results = Path("results") / other_year_name
     other_year_model.mkdir(parents=True)
     other_year_results.mkdir(parents=True)
     (other_year_model / "keep.txt").write_text("keep", encoding="utf-8")
@@ -348,9 +350,11 @@ def test_pipeline_overwrites_existing_named_group_directories(
     run_calls = cast(list[dict[str, Any]], module._test_run_calls)
     assert len(run_calls) == 2
     assert not model_sentinel.exists()
-    assert not results_sentinel.exists()
+    assert results_sentinel.read_text(encoding="utf-8") == "stale"
     assert run_calls[0]["predictor_kwargs"]["path"] == module.MODEL_ROOT / run_name
-    assert (results_dir / "log").is_file()
+    assert (model_dir / "log").is_file()
+    assert (model_dir / "test_predictions.csv").is_file()
+    assert (tmp_path / module.MODEL_ROOT / "2017-2024-multiclass-cpu.log").is_file()
     assert (other_year_model / "keep.txt").read_text(encoding="utf-8") == "keep"
     assert (other_year_results / "keep.txt").read_text(encoding="utf-8") == "keep"
 
@@ -400,7 +404,7 @@ def test_cleanup_failure_keeps_completed_seed_successful(
         if predictor.group_name == "tree" and predictor.seed == 42
     )
     assert failed_cleanup_predictor.save_space_calls == 1
-    result_root = tmp_path / module.RESULTS_ROOT / module.output_name("tree")
+    result_root = tmp_path / module.MODEL_ROOT / module.output_name("tree")
     assert not (result_root / "metrics_summary.csv").exists()
     assert (result_root / "test_predictions.csv").exists()
 
@@ -419,7 +423,7 @@ def test_failed_run_does_not_write_metrics_files(
 
     module.pipeline()
 
-    result_root = tmp_path / module.RESULTS_ROOT
+    result_root = tmp_path / module.MODEL_ROOT
     for group_name in ("tree", "shrub_herb"):
         group_dir = result_root / module.output_name(group_name)
         assert not group_dir.exists()

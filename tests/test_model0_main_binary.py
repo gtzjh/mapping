@@ -110,6 +110,8 @@ def _load_main_module(
 
         def evaluate(self, **kwargs: Any) -> dict[str, object]:
             evaluate_calls.append(dict(kwargs))
+            cast(Path, kwargs["prediction_csv_path"]).touch()
+            cast(Path, kwargs["pr_curve_path"]).touch()
             return {"f1": 0.5, "split_name": kwargs["split_name"]}
 
     def fake_load_target_taxon(level: str) -> dict[str, tuple[str, ...]]:
@@ -160,14 +162,14 @@ def test_year_range_format_and_validation(
 
     assert module.YEAR_PREFIX == "2024"
     assert module.output_name("Target genus", 42) == "2024-Target_genus-cpu-seed_42"
-    assert module.format_year_range((2024, 2022, 2023, 2023)) == "2022-2024"
+    assert module._format_year_range((2024, 2022, 2023, 2023)) == "2022-2024"
     for invalid in (None, (), (0,), (True,), (2020, 2022), [2024]):
         with pytest.raises(ValueError):
-            module.format_year_range(invalid)
+            module._format_year_range(invalid)
 
 
 @pytest.mark.parametrize("year_assignment", ["None", "(2020, 2022)", "(True,)"])
-def test_invalid_year_fails_before_results_directory_creation(
+def test_invalid_year_fails_before_model_root_creation(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
     year_assignment: str,
@@ -182,6 +184,7 @@ def test_invalid_year_fails_before_results_directory_creation(
     with pytest.raises(ValueError, match="YEAR"):
         _load_main_module(monkeypatch, source_path=invalid_script)
 
+    assert not (tmp_path / "sync" / "predictors").exists()
     assert not (tmp_path / "results").exists()
 
 
@@ -193,17 +196,17 @@ def test_pipeline_runs_binary_model_and_persists_calibrated_threshold(
     module = _load_main_module(monkeypatch)
     run_name = module.output_name("Target genus", 42)
     model_dir = tmp_path / module.MODEL_ROOT / run_name
-    results_dir = tmp_path / module.RESULTS_ROOT / run_name
+    historical_results_dir = tmp_path / "results" / run_name
     model_dir.mkdir(parents=True)
     (model_dir / "stale-model.txt").write_text("stale", encoding="utf-8")
-    results_dir.mkdir(parents=True)
-    (results_dir / "stale-results.txt").write_text("stale", encoding="utf-8")
+    historical_results_dir.mkdir(parents=True)
+    (historical_results_dir / "keep.txt").write_text("keep", encoding="utf-8")
     unrelated_dir = tmp_path / module.MODEL_ROOT / "Other-cpu-seed_42"
     unrelated_dir.mkdir(parents=True)
     (unrelated_dir / "keep.txt").write_text("keep", encoding="utf-8")
     previous_year_name = "2023-Target_genus-cpu-seed_42"
     previous_year_model = tmp_path / module.MODEL_ROOT / previous_year_name
-    previous_year_results = tmp_path / module.RESULTS_ROOT / previous_year_name
+    previous_year_results = tmp_path / "results" / previous_year_name
     previous_year_model.mkdir(parents=True)
     previous_year_results.mkdir(parents=True)
     (previous_year_model / "keep.txt").write_text("keep", encoding="utf-8")
@@ -265,14 +268,19 @@ def test_pipeline_runs_binary_model_and_persists_calibrated_threshold(
         [2023, 2024],
     ]
     assert all(
-        call["prediction_csv_path"].parent == module.RESULTS_ROOT / run_name
+        call["prediction_csv_path"].parent == module.MODEL_ROOT / run_name
+        and call["pr_curve_path"].parent == module.MODEL_ROOT / run_name
         for call in evaluate_calls
     )
-    assert (results_dir / "log").is_file()
-    assert "Starting binary model" in (results_dir / "log").read_text(encoding="utf-8")
-    assert (tmp_path / module.RESULTS_ROOT / "2024-binary-cpu.log").is_file()
+    for split_name in ("train", "val", "test"):
+        assert (model_dir / f"{split_name}_predictions.csv").is_file()
+        assert (model_dir / f"{split_name}_pr_curve.jpg").is_file()
+    assert (model_dir / "log").is_file()
+    assert "Starting binary model" in (model_dir / "log").read_text(encoding="utf-8")
+    assert (tmp_path / module.MODEL_ROOT / "2024-binary-cpu.log").is_file()
     assert not (model_dir / "stale-model.txt").exists()
-    assert not (results_dir / "stale-results.txt").exists()
+    assert (historical_results_dir / "keep.txt").read_text(encoding="utf-8") == "keep"
+    assert not (tmp_path / "results" / "2024-binary-cpu.log").exists()
     assert (unrelated_dir / "keep.txt").read_text(encoding="utf-8") == "keep"
     assert (previous_year_model / "keep.txt").read_text(encoding="utf-8") == "keep"
     assert (previous_year_results / "keep.txt").read_text(encoding="utf-8") == "keep"
@@ -286,11 +294,11 @@ def test_pipeline_preserves_outputs_when_data_preparation_fails(
     module = _load_main_module(monkeypatch)
     run_name = module.output_name("Target genus", 42)
     model_dir = tmp_path / module.MODEL_ROOT / run_name
-    results_dir = tmp_path / module.RESULTS_ROOT / run_name
+    historical_results_dir = tmp_path / "results" / run_name
     model_dir.mkdir(parents=True)
-    results_dir.mkdir(parents=True)
+    historical_results_dir.mkdir(parents=True)
     model_sentinel = model_dir / "existing-model.txt"
-    results_sentinel = results_dir / "existing-results.txt"
+    results_sentinel = historical_results_dir / "existing-results.txt"
     model_sentinel.write_text("keep", encoding="utf-8")
     results_sentinel.write_text("keep", encoding="utf-8")
 
@@ -313,11 +321,11 @@ def test_pipeline_skips_fit_when_output_cleanup_fails(
     module = _load_main_module(monkeypatch)
     run_name = module.output_name("Target genus", 42)
     model_dir = module.MODEL_ROOT / run_name
-    results_dir = module.RESULTS_ROOT / run_name
+    historical_results_dir = Path("results") / run_name
     model_dir.mkdir(parents=True)
-    results_dir.mkdir(parents=True)
+    historical_results_dir.mkdir(parents=True)
     model_sentinel = model_dir / "existing-model.txt"
-    results_sentinel = results_dir / "existing-results.txt"
+    results_sentinel = historical_results_dir / "existing-results.txt"
     model_sentinel.write_text("keep", encoding="utf-8")
     results_sentinel.write_text("keep", encoding="utf-8")
     original_rmtree = module.shutil.rmtree
@@ -364,15 +372,17 @@ def test_run_log_handler_is_removed_after_failure_before_next_seed(
     module.pipeline()
 
     first_log = (
-        tmp_path / module.RESULTS_ROOT / module.output_name("Target genus", 42) / "log"
+        tmp_path / module.MODEL_ROOT / module.output_name("Target genus", 42) / "log"
     )
     second_log = (
-        tmp_path / module.RESULTS_ROOT / module.output_name("Target genus", 43) / "log"
+        tmp_path / module.MODEL_ROOT / module.output_name("Target genus", 43) / "log"
     )
     assert "first-run-marker" in first_log.read_text(encoding="utf-8")
     second_log_text = second_log.read_text(encoding="utf-8")
     assert "second-run-marker" in second_log_text
     assert "first-run-marker" not in second_log_text
+    assert (tmp_path / module.MODEL_ROOT / "2024-binary-cpu.log").is_file()
+    assert not (tmp_path / "results").exists()
     assert tuple(logging.getLogger().handlers) == baseline_handlers
 
 
@@ -385,11 +395,11 @@ def test_low_sample_skip_preserves_previous_outputs(
     module.MINIMUM_TARGET_RECORDS = 201
     run_name = module.output_name("Target genus", 42)
     model_dir = tmp_path / module.MODEL_ROOT / run_name
-    results_dir = tmp_path / module.RESULTS_ROOT / run_name
+    historical_results_dir = tmp_path / "results" / run_name
     model_dir.mkdir(parents=True)
-    results_dir.mkdir(parents=True)
+    historical_results_dir.mkdir(parents=True)
     model_sentinel = model_dir / "existing-model.txt"
-    results_sentinel = results_dir / "existing-results.txt"
+    results_sentinel = historical_results_dir / "existing-results.txt"
     model_sentinel.write_text("keep", encoding="utf-8")
     results_sentinel.write_text("keep", encoding="utf-8")
 

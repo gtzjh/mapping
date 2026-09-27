@@ -1,9 +1,9 @@
 """独立运行两个 model0 多分类模型组的训练与评估。
 
 乔木模型和灌木/草本组合模型分别进行数据清洗、空间切分、按运行模式训练和评估。
-所有随机过程统一使用种子 42；通过 ``MODE`` 选择 CPU 或 GPU 训练资源。模型写入
-``sync/predictors/<year>-<model_group>-<mode>-seed_<seed>/``，评估产物和单模型日志写入同名
-``results/`` 子目录，完整运行日志写入 ``results/<year>-multiclass-<mode>.log``。
+所有随机过程统一使用种子 42；通过 ``MODE`` 选择 CPU 或 GPU 训练资源。模型、评估产物
+和单模型日志写入 ``sync/predictors/<year>-<model_group>-<mode>-seed_<seed>/``，完整运行日志
+写入 ``sync/predictors/<year>-multiclass-<mode>.log``。
 """
 
 from __future__ import annotations
@@ -78,7 +78,6 @@ MODE_TRAINING_CONFIG = MODE_TRAINING_CONFIGS[MODE]  # 当前运行模式解析�
 
 # 模型、评估产物和完整运行日志的根目录。
 MODEL_ROOT = Path("sync/predictors")
-RESULTS_ROOT = Path("results")
 
 EVAL_METRIC = "f1_macro"  # AutoGluon 模型选择指标。
 TIME_LIMIT = None  # 单次 AutoGluon fit 的近似总时长上限，单位为秒。
@@ -91,7 +90,7 @@ MODEL_GROUPS = (  # 模型组名称及 Cleaner 对应的生活型筛选条件。
 )
 
 
-# 年份校验必须先于结果目录、日志文件创建。
+# 年份校验必须先于模型根目录、日志文件创建。
 def _format_year_range(years: object) -> str:
     """校验年份元组并返回单年或连续年份范围名称。"""
 
@@ -114,9 +113,10 @@ def _format_year_range(years: object) -> str:
         return f"{first_year:04d}"
     return f"{first_year:04d}-{last_year:04d}"
 
+
 YEAR_PREFIX = _format_year_range(YEAR)
-RESULTS_ROOT.mkdir(parents=True, exist_ok=True)
-_log_file = RESULTS_ROOT / f"{YEAR_PREFIX}-multiclass-{MODE}.log"
+MODEL_ROOT.mkdir(parents=True, exist_ok=True)
+_log_file = MODEL_ROOT / f"{YEAR_PREFIX}-multiclass-{MODE}.log"
 logging.basicConfig(
     level=logging.INFO,
     format="%(asctime)s %(levelname)s %(message)s",
@@ -130,23 +130,21 @@ logger = logging.getLogger(__name__)
 
 
 def output_name(group_name: str) -> str:
-    """构造多分类模型和结果目录名。"""
+    """构造多分类模型及评估产物的目录名。"""
 
     return f"{YEAR_PREFIX}-{group_name}-{MODE}-seed_{RANDOM_STATE}"
 
 
-def reset_run_directories(model_dir: Path, results_dir: Path) -> logging.FileHandler:
-    """清空本次模型的精确输出目录并挂载单模型日志。"""
+def reset_run_directories(model_dir: Path) -> logging.FileHandler:
+    """仅重建本次模型目录，并将评估共用的单模型日志挂载到该目录。"""
 
-    for output_dir in (model_dir, results_dir):
-        if output_dir.is_symlink() or output_dir.is_file():
-            output_dir.unlink()
-        elif output_dir.exists():
-            shutil.rmtree(output_dir)
+    if model_dir.is_symlink() or model_dir.is_file():
+        model_dir.unlink()
+    elif model_dir.exists():
+        shutil.rmtree(model_dir)
 
-    model_dir.parent.mkdir(parents=True, exist_ok=True)
-    results_dir.mkdir(parents=True, exist_ok=True)
-    handler = logging.FileHandler(results_dir / "log", encoding="utf-8")
+    model_dir.mkdir(parents=True, exist_ok=True)
+    handler = logging.FileHandler(model_dir / "log", encoding="utf-8")
     handler.setFormatter(logging.Formatter("%(asctime)s %(levelname)s %(message)s"))
     logging.getLogger().addHandler(handler)
     return handler
@@ -209,7 +207,6 @@ def pipeline() -> None:
 
         run_name = output_name(group_name)
         model_dir = MODEL_ROOT / run_name
-        results_dir = RESULTS_ROOT / run_name
         run_log_handler: logging.FileHandler | None = None
 
         try:
@@ -240,7 +237,7 @@ def pipeline() -> None:
             ].copy()
 
             logger.info("Resetting outputs for %s", run_name)
-            run_log_handler = reset_run_directories(model_dir, results_dir)
+            run_log_handler = reset_run_directories(model_dir)
             logger.info(
                 "Starting multiclass model: group=%s, target_level=%s, seed=%s, mode=%s",
                 group_name,
@@ -279,12 +276,12 @@ def pipeline() -> None:
                     split_name=split_name,
                     data=split_data,
                     y_name=Y_NAME,
-                    prediction_csv_path=results_dir / f"{split_name}_predictions.csv",
-                    per_class_csv_path=results_dir
+                    prediction_csv_path=model_dir / f"{split_name}_predictions.csv",
+                    per_class_csv_path=model_dir
                     / f"{split_name}_per_class_metrics.csv",
-                    confusion_matrix_csv_path=results_dir
+                    confusion_matrix_csv_path=model_dir
                     / f"{split_name}_confusion_matrix.csv",
-                    top_confusion_pairs_csv_path=results_dir
+                    top_confusion_pairs_csv_path=model_dir
                     / f"{split_name}_top_confusion_pairs.csv",
                 )
 

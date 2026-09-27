@@ -100,7 +100,8 @@ SEED = 42  # 训练时使用的随机种子，用于定位模型目录。
 MODEL_YEARS: tuple[int, ...] = (2024,)  # 训练模型使用的单年或连续年份范围。
 YEARS: tuple[int, ...] = (2024,)  # 待处理影像年份，对应 LargeImages/masked/<year>/。
 UTM_ZONES: tuple[str, ...] | None = (
-    "33N",
+   "29N", "30N", "31N", "32N", "34N", "35N", "36N", "37N",
+   # "33N",
 )  # 输入UTM区；None处理全部分区，可选多个区。
 INPUT_ROOT = Path("LargeImages/masked")  # masked 65 波段 TIFF 根目录。
 READ_WINDOW_SIZE = (
@@ -109,8 +110,8 @@ READ_WINDOW_SIZE = (
 PREDICTION_BATCH_SIZE = (
     1_048_576  # 每批送入模型的最大候选像元行数；1024x1024 即每个 Window 一批。
 )
-TILE_WORKERS = 16  # 并行处理 tile 的 spawn 进程数；1 时在主进程内顺序处理。
-THREADS_PER_WORKER = 6  # 每个 worker 的推理线程数；建议与 TILE_WORKERS 乘积不超过 64。
+TILE_WORKERS = 24  # 并行处理 tile 的 spawn 进程数；1 时在主进程内顺序处理。
+THREADS_PER_WORKER = 6  # 每个 worker 的推理线程数；
 PERSIST_MAX_MEMORY = 0.4  # AutoGluon 驻留模型估算内存占可用内存的比例阈值。
 OVERWRITE_EXISTING = False  # True 时无条件重新生成并原子替换已有输出。
 OUTPUT_ROOT = Path("LargeImages/predictions")  # 预测输出根目录。
