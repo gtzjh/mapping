@@ -184,9 +184,6 @@ def test_year_range_format_and_validation(
     module = _load_main_module(monkeypatch)
 
     assert module.YEAR == (2020, 2021, 2022, 2023)
-    assert module.output_name("Target genus", 42, year=2020) == (
-        "2020-Target_genus-cpu-seed_42"
-    )
     assert module._format_year_range((2024, 2022, 2023, 2023)) == "2022-2024"
     for invalid in (None, (), (0,), (True,), (2020, 2022), [2024]):
         with pytest.raises(ValueError):
@@ -232,7 +229,7 @@ def test_pipeline_runs_binary_model_and_persists_calibrated_threshold(
 ) -> None:
     monkeypatch.chdir(tmp_path)
     module = _load_main_module(monkeypatch)
-    run_name = module.output_name("Target genus", 42, year=2024)
+    run_name = "2024-Target_genus-cpu-seed_42"
     model_dir = tmp_path / module.MODEL_ROOT / run_name
     historical_results_dir = tmp_path / "results" / run_name
     model_dir.mkdir(parents=True)
@@ -336,7 +333,7 @@ def test_pipeline_preserves_outputs_when_data_preparation_fails(
 ) -> None:
     monkeypatch.chdir(tmp_path)
     module = _load_main_module(monkeypatch)
-    run_name = module.output_name("Target genus", 42, year=2024)
+    run_name = "2024-Target_genus-cpu-seed_42"
     model_dir = tmp_path / module.MODEL_ROOT / run_name
     historical_results_dir = tmp_path / "results" / run_name
     model_dir.mkdir(parents=True)
@@ -363,7 +360,7 @@ def test_pipeline_skips_fit_when_output_cleanup_fails(
 ) -> None:
     monkeypatch.chdir(tmp_path)
     module = _load_main_module(monkeypatch)
-    run_name = module.output_name("Target genus", 42, year=2024)
+    run_name = "2024-Target_genus-cpu-seed_42"
     model_dir = module.MODEL_ROOT / run_name
     historical_results_dir = Path("results") / run_name
     model_dir.mkdir(parents=True)
@@ -439,7 +436,7 @@ def test_low_sample_skip_preserves_previous_outputs(
     monkeypatch.chdir(tmp_path)
     module = _load_main_module(monkeypatch)
     module.MINIMUM_TARGET_RECORDS = 201
-    run_name = module.output_name("Target genus", 42, year=2024)
+    run_name = "2024-Target_genus-cpu-seed_42"
     model_dir = tmp_path / module.MODEL_ROOT / run_name
     historical_results_dir = tmp_path / "results" / run_name
     model_dir.mkdir(parents=True)
@@ -490,8 +487,7 @@ def test_main_trains_four_years_in_order_with_single_run_log(
     evaluate_calls = cast(list[dict[str, Any]], module._test_evaluate_calls)
     assert [call["year"] for call in clean_calls] == [(year,) for year in years]
     assert [call["predictor_kwargs"]["path"] for call in run_calls] == [
-        module.MODEL_ROOT / module.output_name("Target genus", 42, year=year)
-        for year in years
+        module.MODEL_ROOT / f"{year:04d}-Target_genus-cpu-seed_42" for year in years
     ]
     assert [call["year_values_snapshot"] for call in evaluate_calls] == [
         [year] * split_size for year in years for split_size in (3, 2, 2)
@@ -500,7 +496,7 @@ def test_main_trains_four_years_in_order_with_single_run_log(
     run_log = tmp_path / module.MODEL_ROOT / "2020-2023-binary-cpu.log"
     log_text = run_log.read_text(encoding="utf-8")
     for year in years:
-        run_name = module.output_name("Target genus", 42, year=year)
+        run_name = f"{year:04d}-Target_genus-cpu-seed_42"
         model_dir = tmp_path / module.MODEL_ROOT / run_name
         assert (model_dir / "test_predictions.csv").is_file()
         assert f"Resetting outputs for {run_name}" in log_text
@@ -548,7 +544,9 @@ def test_main_continues_after_annual_failure_and_shuts_down_once(
 
     # All four years append to the single combined run log.
     run_log_text = (
-        tmp_path / module.MODEL_ROOT / f"{module._format_year_range(module.YEAR)}-binary-{module.MODE}.log"
+        tmp_path
+        / module.MODEL_ROOT
+        / f"{module._format_year_range(module.YEAR)}-binary-{module.MODE}.log"
     ).read_text(encoding="utf-8")
     for year in (2020, 2021, 2022, 2023):
         assert f"annual-marker-{year}" in run_log_text

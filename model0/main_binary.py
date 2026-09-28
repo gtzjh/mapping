@@ -116,23 +116,7 @@ def _format_year_range(years: object) -> str:
 
 logger = logging.getLogger(__name__)
 
-
-def output_name(target_taxon: str, seed: int, *, year: int) -> str:
-    """构造二分类模型及评估产物的目录名。"""
-
-    return f"{year:04d}-{target_taxon.replace(' ', '_')}-{MODE}-seed_{seed}"
-
-
-def reset_run_directories(model_dir: Path) -> None:
-    """仅重建本次模型目录。"""
-
-    if model_dir.is_symlink() or model_dir.is_file():
-        model_dir.unlink()
-    elif model_dir.exists():
-        shutil.rmtree(model_dir)
-    model_dir.mkdir(parents=True, exist_ok=True)
-
-
+'''
 def exclude_taxa(
     target_level: Literal["species", "genus"],
 ) -> tuple[str, ...] | None:
@@ -160,6 +144,7 @@ def exclude_taxa(
         if normalized_taxon not in normalized_taxa:
             normalized_taxa.append(normalized_taxon)
     return tuple(normalized_taxa) or None
+'''
 
 
 def pipeline(year: int) -> None:
@@ -179,19 +164,13 @@ def pipeline(year: int) -> None:
     )
 
     for lifeform, target_taxa in target_groups:
-        if not target_taxa:
-            logger.info(
-                "Skipping empty target group: year=%s, lifeform=%s", year, lifeform
-            )
-            continue
-
         # 数据清洗
         cleaner = Cleaner(target_level=TARGET_LEVEL)
         cleaned_dataset = cleaner.clean(
             year=(year,),
             bounding_box=BOUNDING_BOX,
             lifeform=lifeform,
-            exclude_taxa=exclude_taxa(TARGET_LEVEL),
+            # exclude_taxa=exclude_taxa(TARGET_LEVEL),
             max_coordinate_uncertainty_in_meters=MAX_COORDINATE_UNCERTAINTY_IN_METERS,
             minimum_records=MINIMUM_RECORDS,
             strict_lifeform_filter=STRICT_LIFEFORM_FILTER,
@@ -223,24 +202,12 @@ def pipeline(year: int) -> None:
             )
             """
 
-            # 正样本过少时不执行负样本抽样和后续模型训练。
-            target_record_count = int((cleaned_dataset[TARGET_LEVEL] == i).sum())
-            if target_record_count < MINIMUM_TARGET_RECORDS:
-                logger.warning(
-                    "Skipping %s (%s): %s records is less than %s",
-                    i,
-                    TARGET_LEVEL,
-                    target_record_count,
-                    MINIMUM_TARGET_RECORDS,
-                )
-                continue
-
             # 做不同随机种子的分析
             for seed in RANDOM_STATES:
                 model_group = (
                     "_".join(lifeform) if isinstance(lifeform, tuple) else lifeform
                 )
-                run_name = output_name(i, seed, year=year)
+                run_name = f"{year:04d}-{i.replace(' ', '_')}-{MODE}-seed_{seed}"
                 model_dir = MODEL_ROOT / run_name
 
                 # 数据准备与目录重置失败时保留旧产物，跳到下一次运行。
@@ -275,15 +242,18 @@ def pipeline(year: int) -> None:
                     train_data_for_fit = train_data[
                         [*train_columns, TRAIN_GROUP_COL, Y_NAME]
                     ].copy()
-                    logger.info("Resetting outputs for %s", run_name)
-                    reset_run_directories(model_dir)
+                    logger.info(f"Resetting outputs for {run_name}")
+
+                    # 清空并重建本次运行的模型目录，避免旧模型和结果与新产物混杂。
+                    if model_dir.is_symlink() or model_dir.is_file():
+                        model_dir.unlink()
+                    elif model_dir.exists():
+                        shutil.rmtree(model_dir)
+                    model_dir.mkdir(parents=True, exist_ok=True)
+
                 except Exception:
                     logger.exception(
-                        "Data preparation failed: year=%s, %s=%s, seed=%s",
-                        year,
-                        TARGET_LEVEL,
-                        i,
-                        seed,
+                        f"Data preparation failed: year={year}, {TARGET_LEVEL}={i}, seed={seed}"
                     )
                     continue
 
@@ -307,13 +277,7 @@ def pipeline(year: int) -> None:
                         )
                     )
                     logger.info(
-                        "Starting binary model: year=%s, target=%s, level=%s, group=%s, seed=%s, mode=%s",
-                        year,
-                        i,
-                        TARGET_LEVEL,
-                        model_group,
-                        seed,
-                        MODE,
+                        f"Starting binary model: year={year}, target={i}, level={TARGET_LEVEL}, group={model_group}, seed={seed}, mode={MODE}"
                     )
                     predictor_kwargs = {
                         "label": Y_NAME,
@@ -349,9 +313,7 @@ def pipeline(year: int) -> None:
                     predictor.set_decision_threshold(decision_threshold)
                     predictor.save()
                     logger.info(
-                        "Selected decision threshold: %s: %.6f",
-                        THRESHOLD_OPTIMIZED_METRIC,
-                        decision_threshold,
+                        f"Selected decision threshold: {THRESHOLD_OPTIMIZED_METRIC}: {decision_threshold:.6f}"
                     )
 
                     # 使用筛选后的阈值评估
@@ -367,7 +329,7 @@ def pipeline(year: int) -> None:
                     for split_name, split_data in evaluation_datasets.items():
                         if split_name not in {"train", "val"} and split_data.empty:
                             logger.warning(
-                                "Skipping empty evaluation split: %s", split_name
+                                f"Skipping empty evaluation split: {split_name}"
                             )
                             continue
 
@@ -385,18 +347,14 @@ def pipeline(year: int) -> None:
                         )
                 except Exception:
                     logger.exception(
-                        "Run failed: year=%s, %s=%s, seed=%s",
-                        year,
-                        TARGET_LEVEL,
-                        i,
-                        seed,
+                        f"Run failed: year={year}, {TARGET_LEVEL}={i}, seed={seed}"
                     )
                     continue
 
                 # 清理失败向外抛出，由 main() 记录并终止当年流程。
                 predictor.save_space()
 
-            logger.info("%s Finished %s %s\n", "-" * 40, i, "-" * 40)
+            logger.info(f"{'-' * 40} Finished {i} {'-' * 40}\n")
 
 
 def main() -> None:
@@ -417,7 +375,7 @@ def main() -> None:
             try:
                 pipeline(year)
             except Exception:
-                logger.exception("Annual binary pipeline failed: year=%s", year)
+                logger.exception(f"Annual binary pipeline failed: year={year}")
     finally:
         # 实验结束以后，就要启动脚本确保实例在运行，以免被关停
         repo_root = Path(__file__).resolve().parent.parent
