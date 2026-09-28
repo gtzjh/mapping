@@ -184,7 +184,7 @@ def test_year_range_format_and_validation(
     monkeypatch.chdir(tmp_path)
     module = _load_main_module(monkeypatch)
 
-    assert module.YEAR == (2019, 2020, 2021, 2022, 2023, (2019, 2020, 2021))
+    assert module.YEAR == (2020, 2021, 2022, 2023, (2020, 2021, 2022, 2023, 2024))
     assert module._format_year_range((2024, 2022, 2023, 2023)) == "2022-2024"
     for invalid in (None, (), (0,), (True,), (2020, 2022), [2024]):
         with pytest.raises(ValueError):

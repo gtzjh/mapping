@@ -1,9 +1,12 @@
 """独立运行两个 model0 多分类模型组的训练与评估。
 
-乔木模型和灌木/草本组合模型分别进行数据清洗、空间切分、按运行模式训练和评估。
-所有随机过程统一使用种子 42；通过 ``MODE`` 选择 CPU 或 GPU 训练资源。模型、评估产物
-和单模型日志写入 ``sync/predictors/<year>-<model_group>-<mode>-seed_<seed>/``，完整运行日志
-写入 ``sync/predictors/<year>-multiclass-<mode>.log``。
+按 ``YEAR`` 配置的单年或连续多年任务依次独立运行；每个任务内，乔木模型和灌木/草本
+组合模型分别进行数据清洗、空间切分、按运行模式训练和评估。
+所有随机过程统一使用种子 42；通过 ``MODE`` 选择 CPU 或 GPU 训练资源。模型和评估产物
+写入 ``sync/predictors/<年份范围>-<model_group>-<mode>-seed_<seed>/``，整次运行的日志追加写入
+``sync/predictors/<全部任务年份范围>-multiclass-<mode>.log``。
+注意：任务按配置顺序去重执行；某任务或模型组失败后继续后续运行，
+全部任务结束后运行 ``bash ./run.sh 80``。
 """
 
 from __future__ import annotations
@@ -24,16 +27,15 @@ RANDOM_STATE = 42  # 数据切分和模型训练统一使用的随机种子。
 TARGET_LEVEL: Literal["species", "genus"] = "genus"  # 多分类任务使用的分类学目标层级。
 
 # 数据清洗
+# 年份任务序列：每项为单年整数或连续年份元组，按顺序独立训练；全部任务年份并集须连续。
 YEAR = (
-    2017,
-    2018,
-    2019,
     2020,
     2021,
     2022,
     2023,
     2024,
-)  # 数据清洗年份；必须配置为连续、非空的正整数年份元组。
+    (2020, 2021, 2022, 2023, 2024),
+)
 
 
 BOUNDING_BOX: dict[str, float | None] = {  # 地理范围，经纬度单位为度。
@@ -90,7 +92,6 @@ MODEL_GROUPS = (  # 模型组名称及 Cleaner 对应的生活型筛选条件。
 )
 
 
-# 年份校验必须先于模型根目录、日志文件创建。
 def _format_year_range(years: object) -> str:
     """校验年份元组并返回单年或连续年份范围名称。"""
 
@@ -114,56 +115,18 @@ def _format_year_range(years: object) -> str:
     return f"{first_year:04d}-{last_year:04d}"
 
 
-YEAR_PREFIX = _format_year_range(YEAR)
-MODEL_ROOT.mkdir(parents=True, exist_ok=True)
-_log_file = MODEL_ROOT / f"{YEAR_PREFIX}-multiclass-{MODE}.log"
-logging.basicConfig(
-    level=logging.INFO,
-    format="%(asctime)s %(levelname)s %(message)s",
-    handlers=[
-        logging.FileHandler(_log_file, mode="a", encoding="utf-8"),
-        logging.StreamHandler(),
-    ],
-    force=True,
-)
-logger = logging.getLogger(__name__)
+logger = logging.getLogger(__name__)  # main() 负责挂载 handler。
 
 
-def output_name(group_name: str) -> str:
-    """构造多分类模型及评估产物的目录名。"""
-
-    return f"{YEAR_PREFIX}-{group_name}-{MODE}-seed_{RANDOM_STATE}"
-
-
-def reset_run_directories(model_dir: Path) -> logging.FileHandler:
-    """仅重建本次模型目录，并将评估共用的单模型日志挂载到该目录。"""
-
-    if model_dir.is_symlink() or model_dir.is_file():
-        model_dir.unlink()
-    elif model_dir.exists():
-        shutil.rmtree(model_dir)
-
-    model_dir.mkdir(parents=True, exist_ok=True)
-    handler = logging.FileHandler(model_dir / "log", encoding="utf-8")
-    handler.setFormatter(logging.Formatter("%(asctime)s %(levelname)s %(message)s"))
-    logging.getLogger().addHandler(handler)
-    return handler
-
-
-def close_run_log_handler(handler: logging.FileHandler) -> None:
-    """关闭并移除当前模型的日志处理器。"""
-
-    root_logger = logging.getLogger()
-    root_logger.removeHandler(handler)
-    handler.close()
-
-
-def pipeline() -> None:
-    """清洗、训练并评估两个多分类模型组。"""
+def pipeline(year: int | tuple[int, ...]) -> None:
+    """对单年或连续多年任务清洗、训练并评估两个多分类模型组。"""
+    # 将单年任务转为元组，复用 _format_year_range 校验及生成输出名称。
+    years = (year,) if type(year) is int else year
+    year_name = _format_year_range(years)
     for group_name, lifeform in MODEL_GROUPS:
         cleaner = Cleaner(target_level=TARGET_LEVEL)
         cleaned_dataset = cleaner.clean(
-            year=YEAR,
+            year=years,
             bounding_box=BOUNDING_BOX,
             lifeform=lifeform,
             # exclude_taxa=load_exclude_taxon(TARGET_LEVEL),
@@ -172,9 +135,8 @@ def pipeline() -> None:
             strict_lifeform_filter=STRICT_LIFEFORM_FILTER,
         )
 
-        run_name = output_name(group_name)
+        run_name = f"{year_name}-{group_name}-{MODE}-seed_{RANDOM_STATE}"
         model_dir = MODEL_ROOT / run_name
-        run_log_handler: logging.FileHandler | None = None
 
         try:
             dataset_bundle = load_multiclass_dataset(
@@ -203,14 +165,17 @@ def pipeline() -> None:
                 [*train_columns, TRAIN_GROUP_COL, Y_NAME]
             ].copy()
 
-            logger.info("Resetting outputs for %s", run_name)
-            run_log_handler = reset_run_directories(model_dir)
+            logger.info(f"Resetting outputs for {run_name}")
+
+            # 清空并重建本次运行的模型目录，避免旧模型和结果与新产物混杂。
+            if model_dir.is_symlink() or model_dir.is_file():
+                model_dir.unlink()
+            elif model_dir.exists():
+                shutil.rmtree(model_dir)
+            model_dir.mkdir(parents=True, exist_ok=True)
+
             logger.info(
-                "Starting multiclass model: group=%s, target_level=%s, seed=%s, mode=%s",
-                group_name,
-                TARGET_LEVEL,
-                RANDOM_STATE,
-                MODE,
+                f"Starting multiclass model: year={year_name}, group={group_name}, level={TARGET_LEVEL}, seed={RANDOM_STATE}, mode={MODE}"
             )
             predictor_kwargs = {
                 "label": Y_NAME,
@@ -252,41 +217,49 @@ def pipeline() -> None:
                     / f"{split_name}_top_confusion_pairs.csv",
                 )
 
-        except Exception as exc:
+            predictor.save_space()
+
+        except Exception:
             logger.exception(
-                "多分类流程失败：group=%s，seed=%s；将继续处理下一个模型组。错误：%s: %s",
-                group_name,
-                RANDOM_STATE,
-                type(exc).__name__,
-                exc,
+                f"Run failed: year={year_name}, group={group_name}, seed={RANDOM_STATE}"
             )
-        else:
-            try:
-                predictor.save_space()
-            except Exception as exc:
-                logger.exception(
-                    "Predictor 清理失败：group=%s，seed=%s；"
-                    "保留已完成的结果并继续处理下一个模型组。错误：%s: %s",
-                    group_name,
-                    RANDOM_STATE,
-                    type(exc).__name__,
-                    exc,
-                )
-        finally:
-            if run_log_handler is not None:
-                close_run_log_handler(run_log_handler)
 
 
 def main() -> None:
     """运行处理流程，并在结束后保持主机实例运行。"""
 
+    # YEAR 外层为任务序列；校验每个任务后汇总年份命名日志，按配置顺序去重执行。
     try:
-        pipeline()
-    except Exception as exc:
-        logger.exception("主流程失败：%s: %s", type(exc).__name__, exc)
-
-    repo_root = Path(__file__).resolve().parent.parent
-    subprocess.run(["bash", "./run.sh", "80"], check=True, cwd=repo_root)
+        MODEL_ROOT.mkdir(parents=True, exist_ok=True)
+        if not isinstance(YEAR, tuple) or not YEAR:
+            raise ValueError("YEAR must be a non-empty tuple of year tasks.")
+        all_years = []
+        for year in YEAR:
+            years = (year,) if type(year) is int else year
+            _format_year_range(years)
+            all_years.extend(years)
+        log_path = (
+            MODEL_ROOT / f"{_format_year_range(tuple(all_years))}-multiclass-{MODE}.log"
+        )
+        logging.basicConfig(
+            level=logging.INFO,
+            format="%(asctime)s %(levelname)s %(message)s",
+            handlers=[
+                logging.StreamHandler(),
+                logging.FileHandler(log_path, mode="a", encoding="utf-8"),
+            ],
+            force=True,  # 依赖模块导入时已挂载 handler，需要替换
+        )
+        # 某任务失败只记录，继续下一任务。
+        for year in dict.fromkeys(YEAR):
+            try:
+                pipeline(year)
+            except Exception:
+                logger.exception(f"Annual multiclass pipeline failed: year={year}")
+    finally:
+        # 实验结束以后，就要启动脚本确保实例在运行，以免被关停
+        repo_root = Path(__file__).resolve().parent.parent
+        subprocess.run(["bash", "./run.sh", "80"], check=True, cwd=repo_root)
 
 
 if __name__ == "__main__":
