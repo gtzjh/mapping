@@ -154,10 +154,26 @@ def _load_main_module(
                 "top_confusion_pairs_csv_path": kwargs["top_confusion_pairs_csv_path"],
             }
 
+    target_taxon_calls: list[str] = []
+    target_taxon_by_lifeform = {
+        "tree": ("Beech",),
+        "shrub": ("Grass",),
+        "herb": ("Heather", "Grass"),
+    }
+
+    def fake_load_target_taxon(level: str) -> dict[str, tuple[str, ...]]:
+        target_taxon_calls.append(level)
+        return target_taxon_by_lifeform
+
     data_clean_module = types.ModuleType("data_clean")
     data_loader_module = types.ModuleType("data_loader")
     evaluator_module = types.ModuleType("multiclass_evaluator")
     models_module = types.ModuleType("models")
+    taxon_config_module = types.ModuleType("taxon_config")
+    setattr(
+        taxon_config_module, "load_exclude_taxon", lambda level: ("Excluded",)
+    )
+    setattr(taxon_config_module, "load_target_taxon", fake_load_target_taxon)
     setattr(data_clean_module, "Cleaner", FakeCleaner)
     setattr(data_loader_module, "load_multiclass_dataset", fake_load_multiclass_dataset)
     setattr(evaluator_module, "MulticlassEvaluator", FakeMulticlassEvaluator)
@@ -166,6 +182,7 @@ def _load_main_module(
     monkeypatch.setitem(sys.modules, "data_loader", data_loader_module)
     monkeypatch.setitem(sys.modules, "multiclass_evaluator", evaluator_module)
     monkeypatch.setitem(sys.modules, "models", models_module)
+    monkeypatch.setitem(sys.modules, "taxon_config", taxon_config_module)
 
     spec = importlib.util.spec_from_file_location(
         "model0_main_multiclass_under_test", source_path
@@ -174,6 +191,12 @@ def _load_main_module(
     assert spec.loader is not None
     module = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(module)
+    # Pin both groups so group-isolation tests do not depend on the experiment config.
+    setattr(
+        module,
+        "MODEL_GROUPS",
+        (("tree", "tree"), ("shrub_herb", ("shrub", "herb"))),
+    )
 
     setattr(module, "_test_cleaner_init_calls", cleaner_init_calls)
     setattr(module, "_test_clean_calls", clean_calls)
@@ -181,11 +204,49 @@ def _load_main_module(
     setattr(module, "_test_run_calls", run_calls)
     setattr(module, "_test_evaluate_calls", evaluate_calls)
     setattr(module, "_test_predictors", predictors)
+    setattr(module, "_test_target_taxon_calls", target_taxon_calls)
     return module
 
 
 def _run_name(module: types.ModuleType, year_name: str, group_name: str) -> str:
     return f"{year_name}-{group_name}-{module.MODE}-seed_{module.RANDOM_STATE}"
+
+
+def test_group_target_taxa_reads_single_lifeform(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+) -> None:
+    monkeypatch.chdir(tmp_path)
+    module = _load_main_module(monkeypatch)
+    mapping = {"tree": ("Beech",), "shrub": ("Grass",), "herb": ("Heather", "Grass")}
+
+    assert module._group_target_taxa("tree", mapping) == ("Beech",)
+
+
+def test_group_target_taxa_merges_multiple_lifeforms_preserving_order_and_dedup(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+) -> None:
+    monkeypatch.chdir(tmp_path)
+    module = _load_main_module(monkeypatch)
+    mapping = {"tree": ("Beech",), "shrub": ("Grass",), "herb": ("Heather", "Grass")}
+
+    assert module._group_target_taxa(("shrub", "herb"), mapping) == (
+        "Grass",
+        "Heather",
+    )
+
+
+def test_group_target_taxa_missing_key_returns_empty_tuple(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+) -> None:
+    monkeypatch.chdir(tmp_path)
+    module = _load_main_module(monkeypatch)
+    mapping = {"tree": ("Beech",)}
+
+    assert module._group_target_taxa("shrub", mapping) == ()
+    assert module._group_target_taxa(("shrub", "herb"), mapping) == ()
 
 
 def test_year_range_format_and_validation(
@@ -195,7 +256,6 @@ def test_year_range_format_and_validation(
     monkeypatch.chdir(tmp_path)
     module = _load_main_module(monkeypatch)
 
-    assert module.YEAR == (2020, 2021, 2022, 2023, 2024, (2020, 2021, 2022, 2023, 2024))
     assert module._format_year_range((2024, 2022, 2023, 2023)) == "2022-2024"
     for invalid in (None, (), (0,), (True,), (2020, 2022), [2024]):
         with pytest.raises(ValueError):
@@ -282,12 +342,19 @@ def test_pipeline_runs_one_multiclass_model_per_group_with_seed_42(
         ("shrub", "herb"),
     ]
     assert all(call[1]["year"] == (2020,) for call in clean_calls)
+    assert all(call[1]["exclude_taxa"] == ("Excluded",) for call in clean_calls)
     assert all(
         call[1]["minimum_records"] == module.MINIMUM_CLASS_RECORDS
         for call in clean_calls
     )
     assert len(load_calls) == 2
     assert [call["random_state"] for call in load_calls] == [42, 42]
+    target_taxon_calls = cast(list[str], module._test_target_taxon_calls)
+    assert target_taxon_calls == ["genus"]
+    assert [call["target_taxa"] for call in load_calls] == [
+        ("Beech",),
+        ("Grass", "Heather"),
+    ]
     assert all("minimum_class_grid_count" not in call for call in load_calls)
     assert all("validation_size" not in call for call in load_calls)
     assert all(
@@ -350,15 +417,12 @@ def test_pipeline_runs_one_multiclass_model_per_group_with_seed_42(
     assert not (tmp_path / "results").exists()
 
 
-def test_pipeline_has_no_binary_taxon_or_threshold_workflow() -> None:
+def test_pipeline_has_no_threshold_or_sparse_workflow() -> None:
     source = MAIN_PATH.read_text(encoding="utf-8")
 
-    assert "target_taxon.yaml" not in source
-    assert "load_target_taxon" not in source
     assert ".sparse(" not in source
     assert "calibrate_decision_threshold" not in source
     assert "decision_threshold" not in source
-    assert "background" not in source
 
 
 def test_pipeline_isolates_group_failure(
@@ -573,7 +637,19 @@ def test_main_writes_run_log_and_no_per_model_log(
 
     module.main()
 
-    run_log_path = tmp_path / module.MODEL_ROOT / "2020-2024-multiclass-cpu.log"
+    all_years = [
+        year
+        for task in module.YEAR
+        for year in ((task,) if isinstance(task, int) else task)
+    ]
+    run_log_path = (
+        tmp_path
+        / module.MODEL_ROOT
+        / (
+            f"{module._format_year_range(tuple(all_years))}"
+            f"-multiclass-{module.MODE}.log"
+        )
+    )
     assert run_log_path.is_file()
     assert run_log_path.read_text(encoding="utf-8").strip() != ""
 
@@ -652,7 +728,9 @@ def test_main_runs_tasks_in_config_order_with_dedup_and_single_run_log(
     module.main()
 
     assert tasks_seen == [2022, (2020, 2021, 2022), 2020]
-    run_log_path = tmp_path / module.MODEL_ROOT / "2020-2022-multiclass-cpu.log"
+    run_log_path = (
+        tmp_path / module.MODEL_ROOT / f"2020-2022-multiclass-{module.MODE}.log"
+    )
     log_text = run_log_path.read_text(encoding="utf-8")
     assert "task-marker-2022" in log_text
     assert "task-marker-(2020, 2021, 2022)" in log_text
@@ -693,7 +771,9 @@ def test_main_continues_after_one_task_fails(
     module.main()
 
     assert years_seen == [2020, 2021, 2022, 2023]
-    run_log_path = tmp_path / module.MODEL_ROOT / "2020-2023-multiclass-cpu.log"
+    run_log_path = (
+        tmp_path / module.MODEL_ROOT / f"2020-2023-multiclass-{module.MODE}.log"
+    )
     log_text = run_log_path.read_text(encoding="utf-8")
     for year in (2020, 2021, 2022, 2023):
         assert f"annual-marker-{year}" in log_text

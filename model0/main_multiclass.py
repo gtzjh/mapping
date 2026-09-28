@@ -1,7 +1,9 @@
-"""独立运行两个 model0 多分类模型组的训练与评估。
+"""独立运行 model0 多分类模型组的训练与评估。
 
-按 ``YEAR`` 配置的单年或连续多年任务依次独立运行；每个任务内，乔木模型和灌木/草本
-组合模型分别进行数据清洗、空间切分、按运行模式训练和评估。
+按 ``YEAR`` 配置的单年或连续多年任务依次独立运行；每个任务内，``MODEL_GROUPS`` 中的
+各模型组分别进行数据清洗、空间切分、按运行模式训练和评估。
+清洗时按 ``TARGET_LEVEL`` 剔除 ``model0/exclude_taxon.yaml`` 中列出的分类；标签按
+``model0/target_taxon.yaml`` 中该组生活型的目标清单生成，目标各自一类，其余合并为 ``background``。
 所有随机过程统一使用种子 42；通过 ``MODE`` 选择 CPU 或 GPU 训练资源。模型和评估产物
 写入 ``sync/predictors/<年份范围>-<model_group>-<mode>-seed_<seed>/``，整次运行的日志追加写入
 ``sync/predictors/<全部任务年份范围>-multiclass-<mode>.log``。
@@ -21,6 +23,7 @@ from data_clean import Cleaner
 from data_loader import load_multiclass_dataset
 from models import run_autogluon
 from multiclass_evaluator import MulticlassEvaluator
+from taxon_config import load_exclude_taxon, load_target_taxon
 
 
 RANDOM_STATE = 42  # 数据切分和模型训练统一使用的随机种子。
@@ -28,14 +31,7 @@ TARGET_LEVEL: Literal["species", "genus"] = "genus"  # 多分类任务使用的�
 
 # 数据清洗
 # 年份任务序列：每项为单年整数或连续年份元组，按顺序独立训练；全部任务年份并集须连续。
-YEAR = (
-    2020,
-    2021,
-    2022,
-    2023,
-    2024,
-    (2020, 2021, 2022, 2023, 2024),
-)
+YEAR = (2024,)
 
 
 BOUNDING_BOX: dict[str, float | None] = {  # 地理范围，经纬度单位为度。
@@ -59,7 +55,7 @@ TRAIN_GROUP_COL = "_spatial_fold"  # 仅用于训练的空间分组列。
 
 
 # 训练
-MODE = "cpu"  # 运行模式；可设为 "cpu" 或 "gpu"。
+MODE = "gpu"  # 运行模式；可设为 "cpu" 或 "gpu"。
 MODE_TRAINING_CONFIGS = {  # 各运行模式的 AutoGluon 训练资源与预设。
     "gpu": {
         "presets": "extreme_quality",
@@ -88,8 +84,24 @@ TIME_LIMIT = None  # 单次 AutoGluon fit 的近似总时长上限，单位为�
 # 分组
 MODEL_GROUPS = (  # 模型组名称及 Cleaner 对应的生活型筛选条件。
     ("tree", "tree"),
-    ("shrub_herb", ("shrub", "herb")),
+    # ("shrub_herb", ("shrub", "herb")),
 )
+
+
+def _group_target_taxa(
+    lifeform: str | tuple[str, ...],
+    target_taxa_by_lifeform: dict[str, tuple[str, ...]],
+) -> tuple[str, ...]:
+    """按模型组生活型合并 target_taxon.yaml 中的目标清单，保持顺序并去重。
+
+    ``"tree"`` 读取 ``tree`` 键；``("shrub", "herb")`` 依次读取 ``shrub`` 和 ``herb``；
+    缺失的键视为空清单。
+    """
+    lifeforms = (lifeform,) if isinstance(lifeform, str) else lifeform
+    merged = ()
+    for key in lifeforms:
+        merged += target_taxa_by_lifeform.get(key, ())
+    return tuple(dict.fromkeys(merged))
 
 
 def _format_year_range(years: object) -> str:
@@ -123,13 +135,15 @@ def pipeline(year: int | tuple[int, ...]) -> None:
     # 将单年任务转为元组，复用 _format_year_range 校验及生成输出名称。
     years = (year,) if type(year) is int else year
     year_name = _format_year_range(years)
+    target_taxa_by_lifeform = load_target_taxon(TARGET_LEVEL)
     for group_name, lifeform in MODEL_GROUPS:
+        target_taxa = _group_target_taxa(lifeform, target_taxa_by_lifeform)
         cleaner = Cleaner(target_level=TARGET_LEVEL)
         cleaned_dataset = cleaner.clean(
             year=years,
             bounding_box=BOUNDING_BOX,
             lifeform=lifeform,
-            # exclude_taxa=load_exclude_taxon(TARGET_LEVEL),
+            exclude_taxa=load_exclude_taxon(TARGET_LEVEL),
             max_coordinate_uncertainty_in_meters=MAX_COORDINATE_UNCERTAINTY_IN_METERS,
             minimum_records=MINIMUM_CLASS_RECORDS,
             strict_lifeform_filter=STRICT_LIFEFORM_FILTER,
@@ -142,6 +156,7 @@ def pipeline(year: int | tuple[int, ...]) -> None:
             dataset_bundle = load_multiclass_dataset(
                 dataset=cleaned_dataset,
                 target_level=TARGET_LEVEL,
+                target_taxa=target_taxa,
                 spatial_grid_size=SPATIAL_GRID_SIZE,
                 spatial_crs=SPATIAL_CRS,
                 spatial_buffer_distance=SPATIAL_BUFFER_DISTANCE,

@@ -5,7 +5,7 @@
    - species：目标物种→种名，其余→background
    - genus：目标属→属名，其余→background
    - family：目标科→科名，其余→background
-   - 多分类：直接使用选定分类层级的值，不创建 background 类
+   - 多分类：未指定目标时直接使用选定分类层级的值；指定目标时目标各自一类，其余→background
 3. 二分类依次划分训练/测试和训练/验证，多分类只划分一次训练/测试
 4. 多分类训练集固定生成空间 fold，并同步删除只覆盖 0 或 1 个训练 fold 的类别
 5. 可选输出训练集空间分组列，供 AutoGluon 分组 bagging 使用
@@ -268,14 +268,32 @@ def _split_labeled_dataset(
     return loaded_dataset, fold_assignment
 
 
-def _validate_multiclass_labels(dataset: pd.DataFrame) -> pd.Index:
+def _create_multiclass_labels(
+    dataset: pd.DataFrame,
+    target_level: TargetLevel,
+    target_taxa: tuple[str, ...] | None,
+) -> pd.DataFrame:
+    """Label per taxon, or targets plus ``background`` when targets are given.
+
+    ``None`` delegates to ``create_multiclass_y_label``; otherwise delegates to
+    ``create_y_label`` with ``target_taxa``.
+    """
+    if target_taxa is None:
+        return create_multiclass_y_label(dataset, target_level)
+    return create_y_label(dataset, target_level, target_taxa)
+
+
+def _validate_multiclass_labels(
+    dataset: pd.DataFrame, *, allow_background: bool = False
+) -> pd.Index:
+    """Validate multiclass labels; ``background`` is rejected unless allowed."""
     labels = dataset[LABEL_COLUMN]
     if labels.isna().any():
         raise ValueError("Multiclass labels must not contain missing values.")
     blank_mask = labels.map(lambda value: isinstance(value, str) and not value.strip())
     if blank_mask.any():
         raise ValueError("Multiclass labels must not contain blank values.")
-    if labels.eq(BACKGROUND_LABEL).any():
+    if not allow_background and labels.eq(BACKGROUND_LABEL).any():
         raise ValueError(f"Multiclass labels must not contain {BACKGROUND_LABEL!r}.")
 
     classes = pd.Index(labels.unique())
@@ -454,12 +472,14 @@ def load_multiclass_dataset(
     train_fold_count: int = DEFAULT_MULTICLASS_TRAIN_FOLD_COUNT,
     train_group_col: str | None = None,
     random_state: int = 42,
+    target_taxa: tuple[str, ...] | None = None,
 ) -> dict[str, pd.DataFrame]:
     """Build one spatially isolated multiclass train/test split.
 
-    Labels are copied directly from ``target_level``. Training folds are always
-    assigned once. Classes occurring in fewer than two training folds are removed
-    from both splits based only on training-fold coverage; folds are not reassigned
+    Without ``target_taxa``, labels are copied directly from ``target_level``.
+    With ``target_taxa``, each target taxon keeps its own label and all other rows
+    become ``background``. Training folds are always assigned once. Classes
+    occurring in fewer than two training folds are removed from both splits based only on training-fold coverage; folds are not reassigned
     after filtering.
 
     Args:
@@ -472,6 +492,8 @@ def load_multiclass_dataset(
         train_fold_count: Required number of nonempty training folds, default 10.
         train_group_col: Optional output column containing training fold identifiers.
         random_state: Random seed passed to splitting and fold assignment.
+        target_taxa: Optional target taxa at ``target_level``; non-target rows are
+            merged into ``background``. ``None`` keeps one class per taxon.
 
     Returns:
         A ``train``/``test`` mapping. Both contain features and ``label``; ``train``
@@ -481,8 +503,10 @@ def load_multiclass_dataset(
         ValueError: If final splits, classes, alignment, or fold coverage violate
             the multiclass contract.
     """
-    dataset = create_multiclass_y_label(dataset, target_level)
-    input_classes = _validate_multiclass_labels(dataset)
+    dataset = _create_multiclass_labels(dataset, target_level, target_taxa)
+    input_classes = _validate_multiclass_labels(
+        dataset, allow_background=target_taxa is not None
+    )
     splitter = _build_spatial_splitter(
         spatial_grid_size=spatial_grid_size,
         spatial_crs=spatial_crs,

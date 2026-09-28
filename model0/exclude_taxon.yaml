@@ -5,7 +5,6 @@ genus:
   - Aesculus
   - Amelanchier
   - Arbutus
-  - Betula
   - Carpinus
   - Castanea
   - Cornus
@@ -21,7 +20,6 @@ genus:
   - Picea
   - Pinus
   - Pistacia
-  - Populus
   - Rhododendron
   - Robinia
   - Salix
@@ -36,7 +34,11 @@ genus:
   - Erica
   - Pseudotsuga
   - Paulownia
-  
+  # 2024 GPU 多分类混淆分析：Fagus/Betula/Populus/Alnus 的主要混淆属
+  - Quercus
+  - Prunus
+  - Juniperus
+
   # Shrub and herb
   # Stage1 for Artemisia
   - Trifolium
