@@ -277,6 +277,10 @@ def test_gpu_mode_fits_realtabpfn_then_refits_best(
     assert FakeTabularPredictor.fit_kwargs[0]["set_best_to_refit_full"] is False
     assert FakeTabularPredictor.fit_kwargs[0]["excluded_model_types"] == [
         "AG_AUTOMM",
+        "CAT",
+        "RF",
+        "XT",
+        "KNN",
         "GBM",
         "GBM_PREP",
     ]

@@ -20,7 +20,8 @@ if not logging.getLogger().handlers:
 DEFAULT_PREDICTOR_KWARGS: dict[str, Any] = {"verbosity": 1}
 
 DEFAULT_FIT_KWARGS: dict[str, Any] = {
-    "excluded_model_types": ["AG_AUTOMM"],
+    # CAT/RF/XT/KNN 推理时不受 OMP/torch 线程限制，排除以便多进程推理控制线程数。
+    "excluded_model_types": ["AG_AUTOMM", "CAT", "RF", "XT", "KNN"],
     "fit_strategy": "sequential",
     "keep_only_best": False,
     "refit_full": "best",
