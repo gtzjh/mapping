@@ -5,16 +5,16 @@ genus:
   - Aesculus
   - Amelanchier
   - Arbutus
-  - Carpinus
-  - Castanea
+  # - Carpinus
+  # - Castanea
   - Cornus
-  - Corylus
+  # - Corylus
   - Crataegus
   - Euonymus
   - Frangula
   - Fraxinus
   - Ilex
-  - Juglans
+  # - Juglans
   - Larix
   - Malus
   - Picea
@@ -34,8 +34,7 @@ genus:
   - Erica
   - Pseudotsuga
   - Paulownia
-  # 2024 GPU 多分类混淆分析：Fagus/Betula/Populus/Alnus 的主要混淆属
-  - Quercus
+  # - Quercus
   - Prunus
   - Juniperus
 
