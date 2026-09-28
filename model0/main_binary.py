@@ -1,16 +1,17 @@
 """运行 model0 的数据清洗、空间划分、训练与评估流程。
 
-核心流程：按配置年份逐年独立运行。从 ``target_taxon.yaml`` 读取目标分类群，
-每年按 tree 和 shrub/herb 两组清洗数据，再逐分类群、逐随机种子训练并汇总评估指标。
+核心流程：按配置的单年或连续多年任务独立运行。从 ``target_taxon.yaml`` 读取目标分类群，
+每个任务按 tree 和 shrub/herb 两组清洗数据，再逐分类群、逐随机种子训练并汇总评估指标。
 参考实现：``data_clean2.py`` 中的直接运行 demo。
 输入：``sync/step4_clean/``、``sync/step9_tag_ecoregion/``、``sync/step12_extract/`` 中按年份
-命名的 parquet 文件，以及 ``model0/target_taxon.yaml``。
-输出：``sync/predictors/<year>-<taxon>-<mode>-seed_<seed>/`` 下的模型、
+命名的 parquet 文件，以及 ``model0/target_taxon.yaml``；启用剔除时另读 ``model0/exclude_taxon.yaml``。
+输出：``sync/predictors/<年份范围>-<taxon>-<mode>-seed_<seed>/`` 下的模型、
 预测和图表，以及 ``sync/predictors/<年份范围>-binary-<mode>.log`` 整次运行的追加日志。
-可调参数：``YEAR`` 指定连续年份元组；其余大写常量配置清洗、空间划分、训练和阈值优化；
+可调参数：``YEAR`` 指定由单年整数或连续年份元组组成的非空任务元组；
+其余大写常量配置清洗、空间划分、训练和阈值优化；
 ``MODE`` 选择 CPU 或 GPU 训练资源。
-注意：shrub 与 herb 共用当年的一次清洗结果，目标分类群合并时保持顺序并去重；
-某年失败后继续下一年，全部年份结束后运行 ``bash ./run.sh 80``。
+注意：shrub 与 herb 共用每个任务的一次清洗结果，目标分类群合并时保持顺序并去重；
+某任务失败后继续下一任务，全部任务结束后运行 ``bash ./run.sh 80``。
 """
 
 import logging
@@ -18,7 +19,6 @@ import shutil
 import subprocess
 from pathlib import Path
 from typing import Literal
-import yaml
 
 from data_clean import Cleaner
 from data_loader import load_dataset
@@ -31,8 +31,12 @@ RANDOM_STATES = (42,)  # repeated spatial holdout 使用的随机种子。
 TARGET_LEVEL: Literal["species", "genus"] = "genus"  # 目标分类级别
 
 # 数据清洗
-YEAR = (2020, 2021, 2022, 2023)  # 逐年独立训练；连续、非空的正整数年份元组。
-
+# 单年或连续多年任务。
+YEAR = (
+    2019, 2020, 2021, 2022, 2023, 
+    # 2024 # 9.26训练的模型，把部分属排除掉了，这次尝试不排除
+    (2019, 2020, 2021, 2022, 2023, 2024)
+)
 
 BOUNDING_BOX: dict[str, float | None] = {  # 经纬度边界框筛选，None 表示不限制该方向
     "lon_min": -10.000,
@@ -42,7 +46,6 @@ BOUNDING_BOX: dict[str, float | None] = {  # 经纬度边界框筛选，None 表
 }
 MAX_COORDINATE_UNCERTAINTY_IN_METERS = 10  # 最大坐标不确定度（米）
 MINIMUM_RECORDS = 3  # 每个类别所需的最少记录数
-MINIMUM_TARGET_RECORDS = 200  # 启动单个目标分类群训练所需的最少正样本数
 # 是否用物种lifeform与地类对照
 # 注意这可能导致50%以上的样本被丢掉
 STRICT_LIFEFORM_FILTER = True
@@ -116,39 +119,12 @@ def _format_year_range(years: object) -> str:
 
 logger = logging.getLogger(__name__)
 
-'''
-def exclude_taxa(
-    target_level: Literal["species", "genus"],
-) -> tuple[str, ...] | None:
-    """从 YAML 加载指定目标层级需要剔除的分类群。"""
 
-    config_path = Path(__file__).with_name("exclude_taxon.yaml")
-    with config_path.open("r", encoding="utf-8") as file:
-        config = yaml.safe_load(file)
-
-    if not isinstance(config, dict):
-        raise ValueError(f"Exclude taxon config must be a mapping: {config_path}")
-
-    taxa = config.get(target_level)
-    if taxa is None:
-        return None
-    if not isinstance(taxa, list):
-        raise ValueError(f"{target_level} in {config_path} must be a list of strings.")
-
-    normalized_taxa: list[str] = []
-    for taxon in taxa:
-        if not isinstance(taxon, str) or not (normalized_taxon := taxon.strip()):
-            raise ValueError(
-                f"{target_level} in {config_path} must contain non-empty strings."
-            )
-        if normalized_taxon not in normalized_taxa:
-            normalized_taxa.append(normalized_taxon)
-    return tuple(normalized_taxa) or None
-'''
-
-
-def pipeline(year: int) -> None:
-    """只处理指定单年的清洗、空间划分、训练和评估。"""
+def pipeline(year: int | tuple[int, ...]) -> None:
+    """处理单年或连续多年的清洗、空间划分、训练和评估。"""
+    # 将单年任务转为元组，复用 _format_year_range 校验及生成输出名称。
+    years = (year,) if type(year) is int else year
+    year_name = _format_year_range(years)
     target_taxa_by_lifeform = load_target_taxon(TARGET_LEVEL)
     target_groups = (
         ("tree", target_taxa_by_lifeform.get("tree", ())),
@@ -167,10 +143,10 @@ def pipeline(year: int) -> None:
         # 数据清洗
         cleaner = Cleaner(target_level=TARGET_LEVEL)
         cleaned_dataset = cleaner.clean(
-            year=(year,),
+            year=years,
             bounding_box=BOUNDING_BOX,
             lifeform=lifeform,
-            # exclude_taxa=exclude_taxa(TARGET_LEVEL),
+            # exclude_taxa=load_exclude_taxon(TARGET_LEVEL),
             max_coordinate_uncertainty_in_meters=MAX_COORDINATE_UNCERTAINTY_IN_METERS,
             minimum_records=MINIMUM_RECORDS,
             strict_lifeform_filter=STRICT_LIFEFORM_FILTER,
@@ -182,7 +158,7 @@ def pipeline(year: int) -> None:
                     "Cleaning config:",
                     f"  Target level:      {TARGET_LEVEL}",
                     f"  Lifeform:          {lifeform}",
-                    f"  Year:              {year}",
+                    f"  Year:              {year_name}",
                     f"  Boundary:          {BOUNDING_BOX}",
                     f"  Max uncertainty:   {MAX_COORDINATE_UNCERTAINTY_IN_METERS}m",
                     f"  Minimum records:   {MINIMUM_RECORDS}",
@@ -207,7 +183,7 @@ def pipeline(year: int) -> None:
                 model_group = (
                     "_".join(lifeform) if isinstance(lifeform, tuple) else lifeform
                 )
-                run_name = f"{year:04d}-{i.replace(' ', '_')}-{MODE}-seed_{seed}"
+                run_name = f"{year_name}-{i.replace(' ', '_')}-{MODE}-seed_{seed}"
                 model_dir = MODEL_ROOT / run_name
 
                 # 数据准备与目录重置失败时保留旧产物，跳到下一次运行。
@@ -253,7 +229,7 @@ def pipeline(year: int) -> None:
 
                 except Exception:
                     logger.exception(
-                        f"Data preparation failed: year={year}, {TARGET_LEVEL}={i}, seed={seed}"
+                        f"Data preparation failed: year={year_name}, {TARGET_LEVEL}={i}, seed={seed}"
                     )
                     continue
 
@@ -277,7 +253,7 @@ def pipeline(year: int) -> None:
                         )
                     )
                     logger.info(
-                        f"Starting binary model: year={year}, target={i}, level={TARGET_LEVEL}, group={model_group}, seed={seed}, mode={MODE}"
+                        f"Starting binary model: year={year_name}, target={i}, level={TARGET_LEVEL}, group={model_group}, seed={seed}, mode={MODE}"
                     )
                     predictor_kwargs = {
                         "label": Y_NAME,
@@ -347,20 +323,30 @@ def pipeline(year: int) -> None:
                         )
                 except Exception:
                     logger.exception(
-                        f"Run failed: year={year}, {TARGET_LEVEL}={i}, seed={seed}"
+                        f"Run failed: year={year_name}, {TARGET_LEVEL}={i}, seed={seed}"
                     )
                     continue
 
-                # 清理失败向外抛出，由 main() 记录并终止当年流程。
+                # 清理失败向外抛出，由 main() 记录并终止当前任务。
                 predictor.save_space()
 
             logger.info(f"{'-' * 40} Finished {i} {'-' * 40}\n")
 
 
 def main() -> None:
+    # YEAR 外层为任务序列；校验每个任务后汇总年份命名日志，按配置顺序去重执行。
     try:
         MODEL_ROOT.mkdir(parents=True, exist_ok=True)
-        log_path = MODEL_ROOT / f"{_format_year_range(YEAR)}-binary-{MODE}.log"
+        if not isinstance(YEAR, tuple) or not YEAR:
+            raise ValueError("YEAR must be a non-empty tuple of year tasks.")
+        all_years = []
+        for year in YEAR:
+            years = (year,) if type(year) is int else year
+            _format_year_range(years)
+            all_years.extend(years)
+        log_path = (
+            MODEL_ROOT / f"{_format_year_range(tuple(all_years))}-binary-{MODE}.log"
+        )
         logging.basicConfig(
             level=logging.INFO,
             format="%(asctime)s %(levelname)s %(message)s",
@@ -370,8 +356,8 @@ def main() -> None:
             ],
             force=True,  # 依赖模块导入时已挂载 handler，需要替换
         )
-        # 某年失败只记录，继续下一年。
-        for year in sorted(set(YEAR)):
+        # 某任务失败只记录，继续下一任务。
+        for year in dict.fromkeys(YEAR):
             try:
                 pipeline(year)
             except Exception:

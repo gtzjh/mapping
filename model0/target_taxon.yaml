@@ -1,11 +1,11 @@
-# target_family:
+# family:
 #   - Poaceae
 #   - Brassicaceae
 #   - Cyperaceae
 #   - Asteraceae
 #   - Pinaceae
 
-target_genus:
+genus:
   tree:
     # - Alnus
     # - Betula
@@ -70,7 +70,7 @@ target_genus:
     # - Zea
     # - Zoysia
 
-target_species:
+species:
   tree:
     - Alnus glutinosa
     - Artemisia tridentata  # WCVP的lifeform分类错误，但先不管

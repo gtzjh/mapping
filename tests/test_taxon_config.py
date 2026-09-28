@@ -31,7 +31,7 @@ def test_load_target_taxon_reads_grouped_species_in_order(tmp_path: Path) -> Non
     config_path = _write_yaml(
         tmp_path / "target_taxon.yaml",
         {
-            "target_species": {
+            "species": {
                 "tree": ["Quercus robur", "Fagus sylvatica"],
                 "shrub": ["Rosa canina"],
                 "herb": ["Trifolium pratense"],
@@ -53,7 +53,7 @@ def test_load_target_taxon_reads_grouped_genus_in_order(tmp_path: Path) -> None:
     config_path = _write_yaml(
         tmp_path / "target_taxon.yaml",
         {
-            "target_genus": {
+            "genus": {
                 "tree": ["Acer", "Quercus"],
                 "shrub": ["Sambucus"],
                 "herb": ["Urtica"],
@@ -81,12 +81,14 @@ def test_load_target_taxon_reads_default_grouped_species_config() -> None:
 
 
 def test_load_target_taxon_reads_default_grouped_genus_config() -> None:
+    # 默认清单会随实验调整，这里只检查结构，不锁定具体分类群。
     result = taxon_config.load_target_taxon("genus")
 
     assert list(result) == ["tree", "shrub", "herb"]
-    assert result["tree"][:2] == ("Alnus", "Quercus")
-    assert result["shrub"] == ()
-    assert result["herb"][:1] == ("Artemisia",)
+    assert all(
+        isinstance(taxa, tuple) and all(isinstance(taxon, str) for taxon in taxa)
+        for taxa in result.values()
+    )
 
 
 @pytest.mark.parametrize("taxon_level", ["species", "genus"])
@@ -96,7 +98,7 @@ def test_load_target_taxon_normalizes_empty_lifeform_to_tuple(
 ) -> None:
     config_path = _write_yaml(
         tmp_path / "target_taxon.yaml",
-        {f"target_{taxon_level}": {"tree": ["Acer"], "shrub": None}},
+        {taxon_level: {"tree": ["Acer"], "shrub": None}},
     )
 
     assert taxon_config.load_target_taxon(taxon_level, config_path) == {
@@ -111,29 +113,34 @@ def test_load_target_taxon_normalizes_empty_lifeform_to_tuple(
         ("species", ["not", "a", "mapping"], r"Target taxon config must be a mapping:"),
         (
             "species",
-            {"target_species": ["Quercus robur"]},
-            r"target_species .* must be a mapping",
+            {"species": ["Quercus robur"]},
+            r"species .* must be a mapping",
         ),
         (
             "genus",
-            {"target_genus": ["Quercus"]},
-            r"target_genus .* must be a mapping",
+            {"genus": ["Quercus"]},
+            r"genus .* must be a mapping",
         ),
-        ("species", {1: ["Quercus robur"]}, r"target_species .* must be a mapping"),
+        ("species", {1: ["Quercus robur"]}, r"species .* must be a mapping"),
         (
             "species",
-            {"target_species": {1: ["Quercus robur"]}},
+            {"species": {1: ["Quercus robur"]}},
             r"Lifeform keys in .* must be strings\.",
         ),
         (
             "genus",
-            {"target_genus": {"tree": "Quercus"}},
-            r"target_genus\[tree\] .* must be a list of strings\.",
+            {"genus": {"tree": "Quercus"}},
+            r"genus\[tree\] .* must be a list of strings\.",
         ),
         (
             "species",
-            {"target_species": {"tree": ["Quercus robur", 42]}},
-            r"target_species\[tree\] .* must be a list of strings\.",
+            {"species": {"tree": ["Quercus robur", 42]}},
+            r"species\[tree\] .* must be a list of strings\.",
+        ),
+        (
+            "species",
+            {"target_species": {"tree": ["Quercus robur"]}},
+            r"species .* must be a mapping",
         ),
     ],
 )
@@ -147,3 +154,55 @@ def test_load_target_taxon_rejects_invalid_config(
 
     with pytest.raises(ValueError, match=message):
         taxon_config.load_target_taxon(taxon_level, config_path)
+
+
+def test_load_exclude_taxon_reads_level_list_as_tuple(tmp_path: Path) -> None:
+    config_path = _write_yaml(
+        tmp_path / "exclude_taxon.yaml",
+        {"genus": ["Pinus", " Acer ", "Pinus"], "species": ["Quercus robur"]},
+    )
+
+    assert taxon_config.load_exclude_taxon("genus", config_path) == (
+        "Pinus",
+        " Acer ",
+        "Pinus",
+    )
+    assert taxon_config.load_exclude_taxon("species", config_path) == (
+        "Quercus robur",
+    )
+
+
+@pytest.mark.parametrize("config", [{"species": None}, {"genus": ["Pinus"]}])
+def test_load_exclude_taxon_returns_none_for_empty_or_missing_level(
+    tmp_path: Path,
+    config: object,
+) -> None:
+    config_path = _write_yaml(tmp_path / "exclude_taxon.yaml", config)
+
+    assert taxon_config.load_exclude_taxon("species", config_path) is None
+
+
+def test_load_exclude_taxon_reads_default_config() -> None:
+    # 默认清单会随实验调整，这里只检查结构，不锁定具体分类群。
+    result = taxon_config.load_exclude_taxon("genus")
+
+    assert result is None or all(isinstance(taxon, str) for taxon in result)
+
+
+@pytest.mark.parametrize(
+    ("config", "message"),
+    [
+        (["Pinus"], r"Exclude taxon config must be a mapping:"),
+        ({"genus": "Pinus"}, r"genus in .* must be a list of strings\."),
+        ({"genus": ["Pinus", 42]}, r"genus in .* must be a list of strings\."),
+    ],
+)
+def test_load_exclude_taxon_rejects_invalid_config(
+    tmp_path: Path,
+    config: object,
+    message: str,
+) -> None:
+    config_path = _write_yaml(tmp_path / "exclude_taxon.yaml", config)
+
+    with pytest.raises(ValueError, match=message):
+        taxon_config.load_exclude_taxon("genus", config_path)
