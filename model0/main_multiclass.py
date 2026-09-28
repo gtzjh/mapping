@@ -31,10 +31,9 @@ TARGET_LEVEL: Literal["species", "genus"] = "genus"  # 多分类任务使用的�
 
 # 数据清洗
 # 年份任务序列：每项为单年整数或连续年份元组，按顺序独立训练；全部任务年份并集须连续。
-YEAR = (2024,)
-
-
-BOUNDING_BOX: dict[str, float | None] = {  # 地理范围，经纬度单位为度。
+YEAR = (2024, (2020, 2021, 2022, 2023, 2024))
+# 地理范围，经纬度单位为度。
+BOUNDING_BOX: dict[str, float | None] = {
     "lon_min": -10.000,
     "lon_max": 40.000,
     "lat_min": 35.0000,
@@ -44,7 +43,6 @@ MAX_COORDINATE_UNCERTAINTY_IN_METERS = 10  # 可接受的最大坐标不确定�
 MINIMUM_CLASS_RECORDS = 3  # 数据清洗时每个类别所需的最少记录数。
 STRICT_LIFEFORM_FILTER = True  # 是否应用物种生活型与土地覆盖一致性筛选。
 
-
 # 数据加载
 Y_NAME = "label"  # AutoGluon 使用的标签列。
 SPATIAL_GRID_SIZE = 10_000  # 投影空间网格的边长，单位为米。
@@ -52,7 +50,6 @@ SPATIAL_CRS = 3035  # 空间切分使用的 EPSG 代码。
 SPATIAL_BUFFER_DISTANCE = 100  # 验证集和测试集网格周围的排除缓冲距离，单位为米。
 TRAIN_FOLD_COUNT = 10  # Bagging 使用的空间分组数量。
 TRAIN_GROUP_COL = "_spatial_fold"  # 仅用于训练的空间分组列。
-
 
 # 训练
 MODE = "gpu"  # 运行模式；可设为 "cpu" 或 "gpu"。
@@ -79,7 +76,6 @@ MODEL_ROOT = Path("sync/predictors")
 
 EVAL_METRIC = "f1_macro"  # AutoGluon 模型选择指标。
 TIME_LIMIT = None  # 单次 AutoGluon fit 的近似总时长上限，单位为秒。
-
 
 # 分组
 MODEL_GROUPS = (  # 模型组名称及 Cleaner 对应的生活型筛选条件。
@@ -127,7 +123,7 @@ def _format_year_range(years: object) -> str:
     return f"{first_year:04d}-{last_year:04d}"
 
 
-logger = logging.getLogger(__name__)  # main() 负责挂载 handler。
+logger = logging.getLogger(__name__)
 
 
 def pipeline(year: int | tuple[int, ...]) -> None:
