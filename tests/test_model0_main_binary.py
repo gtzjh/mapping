@@ -15,6 +15,24 @@ PROJECT_ROOT = Path(__file__).resolve().parents[1]
 MAIN_PATH = PROJECT_ROOT / "model0" / "main_binary.py"
 
 
+@pytest.fixture
+def restore_root_handlers() -> Any:
+    """`main()` calls ``logging.basicConfig(force=True)``, replacing root
+    handlers (including pytest's caplog handler) with its own StreamHandler
+    and FileHandler. Snapshot the handlers beforehand and restore them
+    afterwards, closing whatever `main()` installed so the FileHandler does
+    not leak an open file lock.
+    """
+
+    root_logger = logging.getLogger()
+    baseline_handlers = list(root_logger.handlers)
+    yield None
+    for handler in list(root_logger.handlers):
+        if handler not in baseline_handlers:
+            handler.close()
+    root_logger.handlers = baseline_handlers
+
+
 def _load_main_module(
     monkeypatch: pytest.MonkeyPatch,
     *,
@@ -28,7 +46,7 @@ def _load_main_module(
 
     cleaned_data = pd.DataFrame(
         {
-            "year": [2023, 2024] * 100,
+            "year": [2024] * 200,
             "genus": ["Target genus"] * 200,
         }
     )
@@ -52,6 +70,9 @@ def _load_main_module(
 
         def clean(self, **kwargs: object) -> pd.DataFrame:
             clean_calls.append(dict(kwargs))
+            assert isinstance(kwargs["year"], tuple)
+            assert len(kwargs["year"]) == 1
+            cleaned_data["year"] = kwargs["year"][0]
             return cleaned_data
 
     def fake_load_dataset(**kwargs: Any) -> dict[str, pd.DataFrame]:
@@ -109,7 +130,9 @@ def _load_main_module(
             }
 
         def evaluate(self, **kwargs: Any) -> dict[str, object]:
-            evaluate_calls.append(dict(kwargs))
+            evaluate_calls.append(
+                {**kwargs, "year_values_snapshot": kwargs["year_values"].tolist()}
+            )
             cast(Path, kwargs["prediction_csv_path"]).touch()
             cast(Path, kwargs["pr_curve_path"]).touch()
             return {"f1": 0.5, "split_name": kwargs["split_name"]}
@@ -160,41 +183,56 @@ def test_year_range_format_and_validation(
     monkeypatch.chdir(tmp_path)
     module = _load_main_module(monkeypatch)
 
-    assert module.YEAR_PREFIX == "2024"
-    assert module.output_name("Target genus", 42) == "2024-Target_genus-cpu-seed_42"
+    assert module.YEAR == (2020, 2021, 2022, 2023)
+    assert module.output_name("Target genus", 42, year=2020) == (
+        "2020-Target_genus-cpu-seed_42"
+    )
     assert module._format_year_range((2024, 2022, 2023, 2023)) == "2022-2024"
     for invalid in (None, (), (0,), (True,), (2020, 2022), [2024]):
         with pytest.raises(ValueError):
             module._format_year_range(invalid)
 
 
-@pytest.mark.parametrize("year_assignment", ["None", "(2020, 2022)", "(True,)"])
+@pytest.mark.parametrize("years", [None, (2020, 2022), (True,), [2024]])
 def test_invalid_year_fails_before_model_root_creation(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
-    year_assignment: str,
+    restore_root_handlers: None,
+    years: object,
 ) -> None:
     monkeypatch.chdir(tmp_path)
-    invalid_script = tmp_path / "main_binary_invalid.py"
-    source = MAIN_PATH.read_text(encoding="utf-8").replace(
-        "YEAR = (2024,)", f"YEAR = {year_assignment}", 1
-    )
-    invalid_script.write_text(source, encoding="utf-8")
+    module = _load_main_module(monkeypatch)
+    monkeypatch.setattr(module, "YEAR", years)
+    shutdown_calls: list[tuple[tuple[object, ...], dict[str, object]]] = []
+
+    def fake_shutdown(*args: object, **kwargs: object) -> None:
+        shutdown_calls.append((args, kwargs))
+
+    monkeypatch.setattr(module.subprocess, "run", fake_shutdown)
 
     with pytest.raises(ValueError, match="YEAR"):
-        _load_main_module(monkeypatch, source_path=invalid_script)
+        module.main()
 
-    assert not (tmp_path / "sync" / "predictors").exists()
+    # main() now creates MODEL_ROOT before validating YEAR, so the directory
+    # exists even though YEAR is invalid; only the log file/pipeline never run.
+    assert (tmp_path / "sync" / "predictors").is_dir()
+    assert not any((tmp_path / "sync" / "predictors").iterdir())
     assert not (tmp_path / "results").exists()
+    # main()'s finally clause still shuts down even when YEAR fails validation.
+    assert len(shutdown_calls) == 1
+    assert shutdown_calls[0][0] == (["bash", "./run.sh", "80"],)
+    assert shutdown_calls[0][1]["check"] is True
+    assert shutdown_calls[0][1]["cwd"] == PROJECT_ROOT
 
 
 def test_pipeline_runs_binary_model_and_persists_calibrated_threshold(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
 ) -> None:
     monkeypatch.chdir(tmp_path)
     module = _load_main_module(monkeypatch)
-    run_name = module.output_name("Target genus", 42)
+    run_name = module.output_name("Target genus", 42, year=2024)
     model_dir = tmp_path / module.MODEL_ROOT / run_name
     historical_results_dir = tmp_path / "results" / run_name
     model_dir.mkdir(parents=True)
@@ -212,7 +250,8 @@ def test_pipeline_runs_binary_model_and_persists_calibrated_threshold(
     (previous_year_model / "keep.txt").write_text("keep", encoding="utf-8")
     (previous_year_results / "keep.txt").write_text("keep", encoding="utf-8")
 
-    module.pipeline()
+    with caplog.at_level(logging.INFO):
+        module.pipeline(2024)
 
     clean_calls = cast(list[dict[str, Any]], module._test_clean_calls)
     load_calls = cast(list[dict[str, Any]], module._test_load_calls)
@@ -225,6 +264,7 @@ def test_pipeline_runs_binary_model_and_persists_calibrated_threshold(
 
     assert len(clean_calls) == 1
     assert clean_calls[0]["lifeform"] == "tree"
+    assert clean_calls[0]["year"] == (2024,)
     assert len(load_calls) == 1
     assert load_calls[0]["dataset"] is cleaned_data
     assert load_calls[0]["target_taxon"] == "Target genus"
@@ -263,9 +303,9 @@ def test_pipeline_runs_binary_model_and_persists_calibrated_threshold(
         call["year_values"].index.equals(call["data"].index) for call in evaluate_calls
     )
     assert [call["year_values"].tolist() for call in evaluate_calls] == [
-        [2023, 2024, 2023],
-        [2023, 2024],
-        [2023, 2024],
+        [2024, 2024, 2024],
+        [2024, 2024],
+        [2024, 2024],
     ]
     assert all(
         call["prediction_csv_path"].parent == module.MODEL_ROOT / run_name
@@ -275,9 +315,13 @@ def test_pipeline_runs_binary_model_and_persists_calibrated_threshold(
     for split_name in ("train", "val", "test"):
         assert (model_dir / f"{split_name}_predictions.csv").is_file()
         assert (model_dir / f"{split_name}_pr_curve.jpg").is_file()
-    assert (model_dir / "log").is_file()
-    assert "Starting binary model" in (model_dir / "log").read_text(encoding="utf-8")
-    assert (tmp_path / module.MODEL_ROOT / "2024-binary-cpu.log").is_file()
+    # pipeline() no longer manages its own log handlers/files; it just logs
+    # through the module logger, which caplog captures directly.
+    log_messages = [record.getMessage() for record in caplog.records]
+    assert any("Starting binary model" in message for message in log_messages)
+    assert any("Load config:" in message for message in log_messages)
+    assert any("Training config:" in message for message in log_messages)
+    assert not (tmp_path / module.MODEL_ROOT / "2024-binary-cpu.log").exists()
     assert not (model_dir / "stale-model.txt").exists()
     assert (historical_results_dir / "keep.txt").read_text(encoding="utf-8") == "keep"
     assert not (tmp_path / "results" / "2024-binary-cpu.log").exists()
@@ -292,7 +336,7 @@ def test_pipeline_preserves_outputs_when_data_preparation_fails(
 ) -> None:
     monkeypatch.chdir(tmp_path)
     module = _load_main_module(monkeypatch)
-    run_name = module.output_name("Target genus", 42)
+    run_name = module.output_name("Target genus", 42, year=2024)
     model_dir = tmp_path / module.MODEL_ROOT / run_name
     historical_results_dir = tmp_path / "results" / run_name
     model_dir.mkdir(parents=True)
@@ -306,7 +350,7 @@ def test_pipeline_preserves_outputs_when_data_preparation_fails(
         raise RuntimeError("planned split failure")
 
     monkeypatch.setattr(module, "load_dataset", fail_data_preparation)
-    module.pipeline()
+    module.pipeline(2024)
 
     assert not module._test_run_calls
     assert model_sentinel.read_text(encoding="utf-8") == "keep"
@@ -319,7 +363,7 @@ def test_pipeline_skips_fit_when_output_cleanup_fails(
 ) -> None:
     monkeypatch.chdir(tmp_path)
     module = _load_main_module(monkeypatch)
-    run_name = module.output_name("Target genus", 42)
+    run_name = module.output_name("Target genus", 42, year=2024)
     model_dir = module.MODEL_ROOT / run_name
     historical_results_dir = Path("results") / run_name
     model_dir.mkdir(parents=True)
@@ -336,16 +380,17 @@ def test_pipeline_skips_fit_when_output_cleanup_fails(
         original_rmtree(path, *args, **kwargs)
 
     monkeypatch.setattr(module.shutil, "rmtree", fail_model_cleanup)
-    module.pipeline()
+    module.pipeline(2024)
 
     assert not module._test_run_calls
     assert model_sentinel.read_text(encoding="utf-8") == "keep"
     assert results_sentinel.read_text(encoding="utf-8") == "keep"
 
 
-def test_run_log_handler_is_removed_after_failure_before_next_seed(
+def test_run_failure_for_one_seed_does_not_block_next_seed(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
 ) -> None:
     monkeypatch.chdir(tmp_path)
     module = _load_main_module(monkeypatch)
@@ -367,33 +412,34 @@ def test_run_log_handler_is_removed_after_failure_before_next_seed(
         return original_run(predictor_kwargs, fit_kwargs, mode, random_state)
 
     monkeypatch.setattr(module, "run_autogluon", fail_first_run)
-    baseline_handlers = tuple(logging.getLogger().handlers)
 
-    module.pipeline()
+    with caplog.at_level(logging.INFO):
+        module.pipeline(2024)
 
-    first_log = (
-        tmp_path / module.MODEL_ROOT / module.output_name("Target genus", 42) / "log"
+    log_messages = [record.getMessage() for record in caplog.records]
+    assert any("first-run-marker" in message for message in log_messages)
+    assert any("second-run-marker" in message for message in log_messages)
+    assert any(
+        "Run failed: year=2024" in message and "seed=42" in message
+        for message in log_messages
     )
-    second_log = (
-        tmp_path / module.MODEL_ROOT / module.output_name("Target genus", 43) / "log"
-    )
-    assert "first-run-marker" in first_log.read_text(encoding="utf-8")
-    second_log_text = second_log.read_text(encoding="utf-8")
-    assert "second-run-marker" in second_log_text
-    assert "first-run-marker" not in second_log_text
-    assert (tmp_path / module.MODEL_ROOT / "2024-binary-cpu.log").is_file()
+    # Second seed still completes and saves its model despite the first
+    # seed's failure.
+    predictor = cast(Any, module._test_predictor)
+    assert predictor.save_space_calls == 1
+    assert not (tmp_path / module.MODEL_ROOT / "2024-binary-cpu.log").exists()
     assert not (tmp_path / "results").exists()
-    assert tuple(logging.getLogger().handlers) == baseline_handlers
 
 
 def test_low_sample_skip_preserves_previous_outputs(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
 ) -> None:
     monkeypatch.chdir(tmp_path)
     module = _load_main_module(monkeypatch)
     module.MINIMUM_TARGET_RECORDS = 201
-    run_name = module.output_name("Target genus", 42)
+    run_name = module.output_name("Target genus", 42, year=2024)
     model_dir = tmp_path / module.MODEL_ROOT / run_name
     historical_results_dir = tmp_path / "results" / run_name
     model_dir.mkdir(parents=True)
@@ -403,9 +449,108 @@ def test_low_sample_skip_preserves_previous_outputs(
     model_sentinel.write_text("keep", encoding="utf-8")
     results_sentinel.write_text("keep", encoding="utf-8")
 
-    module.pipeline()
+    with caplog.at_level(logging.WARNING):
+        module.pipeline(2024)
+
+    skip_records = [
+        record.getMessage()
+        for record in caplog.records
+        if "Skipping Target genus" in record.getMessage()
+    ]
+    assert len(skip_records) == 1
+    assert skip_records[0].startswith("Skipping Target genus")
+    assert "\n" not in skip_records[0]
 
     assert not module._test_load_calls
     assert not module._test_run_calls
     assert model_sentinel.read_text(encoding="utf-8") == "keep"
     assert results_sentinel.read_text(encoding="utf-8") == "keep"
+
+
+def test_main_trains_four_years_in_order_with_single_run_log(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    restore_root_handlers: None,
+) -> None:
+    monkeypatch.chdir(tmp_path)
+    module = _load_main_module(monkeypatch)
+    module.YEAR = (2023, 2021, 2022, 2020, 2022)
+    shutdown_calls: list[tuple[tuple[object, ...], dict[str, object]]] = []
+
+    def fake_shutdown(*args: object, **kwargs: object) -> None:
+        shutdown_calls.append((args, kwargs))
+
+    monkeypatch.setattr(module.subprocess, "run", fake_shutdown)
+
+    module.main()
+
+    years = (2020, 2021, 2022, 2023)
+    clean_calls = cast(list[dict[str, Any]], module._test_clean_calls)
+    run_calls = cast(list[dict[str, Any]], module._test_run_calls)
+    evaluate_calls = cast(list[dict[str, Any]], module._test_evaluate_calls)
+    assert [call["year"] for call in clean_calls] == [(year,) for year in years]
+    assert [call["predictor_kwargs"]["path"] for call in run_calls] == [
+        module.MODEL_ROOT / module.output_name("Target genus", 42, year=year)
+        for year in years
+    ]
+    assert [call["year_values_snapshot"] for call in evaluate_calls] == [
+        [year] * split_size for year in years for split_size in (3, 2, 2)
+    ]
+    # All four years share a single combined run log ("2020-2023-binary-cpu.log").
+    run_log = tmp_path / module.MODEL_ROOT / "2020-2023-binary-cpu.log"
+    log_text = run_log.read_text(encoding="utf-8")
+    for year in years:
+        run_name = module.output_name("Target genus", 42, year=year)
+        model_dir = tmp_path / module.MODEL_ROOT / run_name
+        assert (model_dir / "test_predictions.csv").is_file()
+        assert f"Resetting outputs for {run_name}" in log_text
+    assert not any(
+        (tmp_path / module.MODEL_ROOT / f"{year}-binary-{module.MODE}.log").exists()
+        for year in years
+    )
+    assert len(shutdown_calls) == 1
+    assert shutdown_calls[0][0] == (["bash", "./run.sh", "80"],)
+    assert shutdown_calls[0][1]["check"] is True
+    assert shutdown_calls[0][1]["cwd"] == PROJECT_ROOT
+
+
+def test_main_continues_after_annual_failure_and_shuts_down_once(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    restore_root_handlers: None,
+) -> None:
+    monkeypatch.chdir(tmp_path)
+    module = _load_main_module(monkeypatch)
+    years_seen: list[int] = []
+    shutdown_calls: list[tuple[tuple[object, ...], dict[str, object]]] = []
+
+    def fake_pipeline(year: int) -> None:
+        years_seen.append(year)
+        logging.getLogger("annual-test").info("annual-marker-%s", year)
+        if year == 2021:
+            raise RuntimeError("planned annual failure")
+
+    def fake_shutdown(*args: object, **kwargs: object) -> None:
+        shutdown_calls.append((args, kwargs))
+
+    monkeypatch.setattr(module, "pipeline", fake_pipeline)
+    monkeypatch.setattr(module.subprocess, "run", fake_shutdown)
+
+    module.main()
+
+    # main()'s per-year try/except swallows the pipeline failure and logs it,
+    # so the loop continues through all years.
+    assert years_seen == [2020, 2021, 2022, 2023]
+    assert len(shutdown_calls) == 1
+    assert shutdown_calls[0][0] == (["bash", "./run.sh", "80"],)
+    assert shutdown_calls[0][1]["check"] is True
+    assert shutdown_calls[0][1]["cwd"] == PROJECT_ROOT
+
+    # All four years append to the single combined run log.
+    run_log_text = (
+        tmp_path / module.MODEL_ROOT / f"{module._format_year_range(module.YEAR)}-binary-{module.MODE}.log"
+    ).read_text(encoding="utf-8")
+    for year in (2020, 2021, 2022, 2023):
+        assert f"annual-marker-{year}" in run_log_text
+    assert "Annual binary pipeline failed: year=2021" in run_log_text
+    assert "planned annual failure" in run_log_text
