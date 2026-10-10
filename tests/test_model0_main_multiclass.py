@@ -10,7 +10,6 @@ from typing import Any, cast
 import pandas as pd
 import pytest
 
-
 PROJECT_ROOT = Path(__file__).resolve().parents[1]
 MAIN_PATH = PROJECT_ROOT / "model0" / "main_multiclass.py"
 
@@ -50,8 +49,14 @@ def _load_main_module(
     predictors: list[FakePredictor] = []
 
     cleaned_frames = (
-        pd.DataFrame({"species": ["Beech", "Beech", "Oak", "Oak", "Oak"]}),
-        pd.DataFrame({"species": ["Grass", "Grass", "Heather", "Heather"]}),
+        pd.DataFrame(
+            {"species": ["Beech", "Beech", "Oak", "Oak", "Oak"]},
+            index=[101, 102, 103, 104, 105],
+        ),
+        pd.DataFrame(
+            {"species": ["Grass", "Grass", "Heather", "Heather", "Heather"]},
+            index=[201, 202, 203, 204, 205],
+        ),
     )
 
     class FakeCleaner:
@@ -61,7 +66,10 @@ def _load_main_module(
 
         def clean(self, **kwargs: object) -> pd.DataFrame:
             clean_calls.append((self.instance_number, dict(kwargs)))
-            return cleaned_frames[self.instance_number]
+            frame = cleaned_frames[self.instance_number]
+            years = cast(tuple[int, ...], kwargs["year"])
+            frame["year"] = [years[offset % len(years)] for offset in range(len(frame))]
+            return frame
 
         def sparse(self, **_kwargs: object) -> pd.DataFrame:
             raise AssertionError("Cleaner.sparse must not be called")
@@ -80,9 +88,12 @@ def _load_main_module(
                 "feature": [1, 2, 3],
                 "label": [labels[0], labels[0], labels[1]],
                 "_spatial_fold": [0, 1, 0],
-            }
+            },
+            index=input_data.index[[2, 0, 1]],
         )
-        test = pd.DataFrame({"feature": [6, 7], "label": labels})
+        test = pd.DataFrame(
+            {"feature": [6, 7], "label": labels}, index=input_data.index[[4, 3]]
+        )
         return {"train": train, "test": test}
 
     class FakePredictor:
@@ -131,6 +142,7 @@ def _load_main_module(
         def evaluate(self, **kwargs: Any) -> dict[str, object]:
             evaluate_calls.append(dict(kwargs))
             for path_key in (
+                "metrics_csv_path",
                 "prediction_csv_path",
                 "per_class_csv_path",
                 "confusion_matrix_csv_path",
@@ -148,6 +160,8 @@ def _load_main_module(
                 "macro_f1": 0.65,
                 "macro_precision": 0.66,
                 "macro_recall": 0.64,
+                "macro_ap": 0.68,
+                "metrics_csv_path": kwargs["metrics_csv_path"],
                 "prediction_csv_path": kwargs["prediction_csv_path"],
                 "per_class_csv_path": kwargs["per_class_csv_path"],
                 "confusion_matrix_csv_path": kwargs["confusion_matrix_csv_path"],
@@ -170,14 +184,12 @@ def _load_main_module(
     evaluator_module = types.ModuleType("multiclass_evaluator")
     models_module = types.ModuleType("models")
     taxon_config_module = types.ModuleType("taxon_config")
-    setattr(
-        taxon_config_module, "load_exclude_taxon", lambda level: ("Excluded",)
-    )
-    setattr(taxon_config_module, "load_target_taxon", fake_load_target_taxon)
-    setattr(data_clean_module, "Cleaner", FakeCleaner)
-    setattr(data_loader_module, "load_multiclass_dataset", fake_load_multiclass_dataset)
-    setattr(evaluator_module, "MulticlassEvaluator", FakeMulticlassEvaluator)
-    setattr(models_module, "run_autogluon", fake_run_autogluon)
+    taxon_config_module.load_exclude_taxon = lambda level: ("Excluded",)
+    taxon_config_module.load_target_taxon = fake_load_target_taxon
+    data_clean_module.Cleaner = FakeCleaner
+    data_loader_module.load_multiclass_dataset = fake_load_multiclass_dataset
+    evaluator_module.MulticlassEvaluator = FakeMulticlassEvaluator
+    models_module.run_autogluon = fake_run_autogluon
     monkeypatch.setitem(sys.modules, "data_clean", data_clean_module)
     monkeypatch.setitem(sys.modules, "data_loader", data_loader_module)
     monkeypatch.setitem(sys.modules, "multiclass_evaluator", evaluator_module)
@@ -192,19 +204,16 @@ def _load_main_module(
     module = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(module)
     # Pin both groups so group-isolation tests do not depend on the experiment config.
-    setattr(
-        module,
-        "MODEL_GROUPS",
-        (("tree", "tree"), ("shrub_herb", ("shrub", "herb"))),
-    )
+    module.MODEL_GROUPS = ("tree", "tree"), ("shrub_herb", ("shrub", "herb"))
 
-    setattr(module, "_test_cleaner_init_calls", cleaner_init_calls)
-    setattr(module, "_test_clean_calls", clean_calls)
-    setattr(module, "_test_load_calls", load_calls)
-    setattr(module, "_test_run_calls", run_calls)
-    setattr(module, "_test_evaluate_calls", evaluate_calls)
-    setattr(module, "_test_predictors", predictors)
-    setattr(module, "_test_target_taxon_calls", target_taxon_calls)
+    module._test_cleaner_init_calls = cleaner_init_calls
+    module._test_clean_calls = clean_calls
+    module._test_load_calls = load_calls
+    module._test_run_calls = run_calls
+    module._test_evaluate_calls = evaluate_calls
+    module._test_predictors = predictors
+    module._test_target_taxon_calls = target_taxon_calls
+    module._test_cleaned_frames = cleaned_frames
     return module
 
 
@@ -403,11 +412,13 @@ def test_pipeline_runs_one_multiclass_model_per_group_with_seed_42(
         assert any(call["predictor_kwargs"]["path"] == model_dir for call in run_calls)
         assert not (group_dir / "log").exists()
         for split_name in ("train", "test"):
+            assert (group_dir / f"{split_name}_metrics.csv").exists()
             assert (group_dir / f"{split_name}_predictions.csv").exists()
             assert (group_dir / f"{split_name}_per_class_metrics.csv").exists()
             assert (group_dir / f"{split_name}_confusion_matrix.csv").exists()
             assert (group_dir / f"{split_name}_top_confusion_pairs.csv").exists()
         for diagnostic_name in (
+            "metrics",
             "predictions",
             "per_class_metrics",
             "confusion_matrix",
@@ -423,6 +434,39 @@ def test_pipeline_has_no_threshold_or_sparse_workflow() -> None:
     assert ".sparse(" not in source
     assert "calibrate_decision_threshold" not in source
     assert "decision_threshold" not in source
+
+
+@pytest.mark.parametrize(
+    ("task", "expected_years"),
+    [(2020, (2020,)), ((2022, 2020, 2021, 2020), (2020, 2021, 2022))],
+)
+def test_pipeline_passes_aligned_year_metadata_without_training_feature(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    task: int | tuple[int, ...],
+    expected_years: tuple[int, ...],
+) -> None:
+    monkeypatch.chdir(tmp_path)
+    module = _load_main_module(monkeypatch)
+
+    module.pipeline(task)
+
+    calls = cast(list[dict[str, Any]], module._test_evaluate_calls)
+    cleaned = cast(tuple[pd.DataFrame, ...], module._test_cleaned_frames)
+    assert len(calls) == 4
+    for offset, call in enumerate(calls):
+        frame = cleaned[offset // 2]
+        split_data = cast(pd.DataFrame, call["data"])
+        assert "year" not in split_data.columns
+        pd.testing.assert_series_equal(
+            call["year_values"], frame.loc[split_data.index, "year"]
+        )
+        assert call["evaluation_years"] == expected_years
+        assert call["metrics_csv_path"] == call["prediction_csv_path"].with_name(
+            f"{call['split_name']}_metrics.csv"
+        )
+    for call in module._test_run_calls:
+        assert "year" not in call["fit_kwargs"]["train_data"].columns
 
 
 def test_pipeline_isolates_group_failure(

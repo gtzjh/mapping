@@ -7,6 +7,10 @@
 所有随机过程统一使用种子 42；通过 ``MODE`` 选择 CPU 或 GPU 训练资源。模型和评估产物
 写入 ``sync/predictors/<年份范围>-<model_group>-<mode>-seed_<seed>/``，整次运行的日志追加写入
 ``sync/predictors/<全部任务年份范围>-multiclass-<mode>.log``。
+训练集和测试集各输出整体及逐年指标表、逐类别指标表，以及带原始 id 和年份的预测表；
+整体及逐年汇总表中，OA 为准确率，AP、recall、precision 和 F1 均按模型全部类别
+（含 background）等权宏平均；逐类别表保留各类别的指标。
+逐年评估覆盖当前任务的全部年份，空年份保留行且指标留空；年份仅作评估元数据，不作为特征。
 注意：任务按配置顺序去重执行；某任务或模型组失败后继续后续运行，
 全部任务结束后运行 ``bash ./run.sh 80``。
 """
@@ -24,7 +28,6 @@ from data_loader import load_multiclass_dataset
 from models import run_autogluon
 from multiclass_evaluator import MulticlassEvaluator
 from taxon_config import load_exclude_taxon, load_target_taxon
-
 
 RANDOM_STATE = 42  # 数据切分和模型训练统一使用的随机种子。
 TARGET_LEVEL: Literal["species", "genus"] = "genus"  # 多分类任务使用的分类学目标层级。
@@ -223,6 +226,9 @@ def pipeline(year: int | tuple[int, ...]) -> None:
                     split_name=split_name,
                     data=split_data,
                     y_name=Y_NAME,
+                    year_values=cleaned_dataset.loc[split_data.index, "year"],
+                    evaluation_years=tuple(sorted(set(years))),
+                    metrics_csv_path=model_dir / f"{split_name}_metrics.csv",
                     prediction_csv_path=model_dir / f"{split_name}_predictions.csv",
                     per_class_csv_path=model_dir
                     / f"{split_name}_per_class_metrics.csv",
