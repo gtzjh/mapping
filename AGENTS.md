@@ -2,7 +2,7 @@
 
 以下规则适用于仓库内的所有变更；专门条款仅适用于对应目录或模块。
 
-- 本项目使用 `conda run -n mapping` 运行针对性的 `pytest` 和 `ruff` 检查，不做 `mypy` 检查，不运行 `py_compile`
+- 本项目使用 `conda run -n ag` 运行 `pytest` 和 `ruff` 检查，不做 `mypy` 检查，不运行 `py_compile`
 - Python 脚本、测试、linters 和类型检查器均使用 `conda run -n mapping <command>`（或等效的显式环境激活方式）。
 - R 脚本和测试从项目根目录使用 `Rscript <file>` 运行，不需要 `conda`。
 
@@ -22,7 +22,7 @@
 
 ## 云服务器运行前检查
 
-- 云服务器配置为 101C300G / 100C220G，环境与本地一致，已安装 AutoGluon，DuckDB 的 `spatial` 模块已准备好。
+- 云服务器配置为 120C 400G，环境为debian，已安装 AutoGluon，DuckDB 的 `spatial` 模块已准备好。
 - 从项目根目录运行 `python model0/main_binary.py` 或 `python model0/main_multiclass.py`，不需要额外处理包导入。
 - 无论主程序成功或失败，都执行 `bash ./run.sh 80`，防止云服务器长期空转。
 - `sync` 目录由用户手动同步
