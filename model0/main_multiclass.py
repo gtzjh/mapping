@@ -1,25 +1,21 @@
 """独立运行 model0 多分类模型组的训练与评估。
 
-按 ``YEAR`` 配置的单年或连续多年任务依次独立运行；每个任务内，``MODEL_GROUPS`` 中的
-各模型组分别进行数据清洗、空间切分、按运行模式训练和评估。
-清洗时按 ``TARGET_LEVEL`` 剔除 ``model0/exclude_taxon.yaml`` 中列出的分类；标签按
-``model0/target_taxon.yaml`` 中该组生活型的目标清单生成，目标各自一类，其余合并为 ``background``。
-所有随机过程统一使用种子 42；通过 ``MODE`` 选择 CPU 或 GPU 训练资源。模型和评估产物
-写入 ``sync/predictors/<年份范围>-<model_group>-<mode>-seed_<seed>/``，整次运行的日志追加写入
-``sync/predictors/<全部任务年份范围>-multiclass-<mode>.log``。
-训练集和测试集各输出整体及逐年指标表、逐类别指标表，以及带原始 id 和年份的预测表；
-整体及逐年汇总表中，OA 为准确率，AP、recall、precision 和 F1 均按模型全部类别
-（含 background）等权宏平均；逐类别表保留各类别的指标。
-逐年评估覆盖当前任务的全部年份，空年份保留行且指标留空；年份仅作评估元数据，不作为特征。
-注意：任务按配置顺序去重执行；某任务或模型组失败后继续后续运行，
-全部任务结束后运行 ``bash ./run.sh 80``。
+1. 流程：按 ``YEAR`` 和 ``MODEL_GROUPS`` 清洗、空间切分、联合训练并逐年评估；
+   年份无需连续，任务按顺序去重；``MODE`` 选择 CPU/GPU，随机种子为 42。
+2. 标签：按 ``TARGET_LEVEL`` 应用 ``exclude_taxon.yaml`` 和 ``target_taxon.yaml``；
+   目标各自一类，其余为 ``background``。
+3. 输出：每轮独立保存至 ``sync/predictors/YYYYMMDD_HHMMSS_ffffff/``（北京时间）；
+   ``log`` 记录配置和过程，``autogluon/`` 保存模型，评估 CSV 放根目录，重名不覆盖。
+4. 评估：训练/测试集输出整体、逐年及逐类别指标和预测；OA 为准确率，其余汇总指标
+   对全部类别宏平均；空年份指标留空，年份不作为特征。
+5. 异常：失败保留日志并继续后续任务；最终执行 ``bash ./run.sh 80``。
 """
 
 from __future__ import annotations
 
 import logging
-import shutil
 import subprocess
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Literal
 
@@ -33,7 +29,7 @@ RANDOM_STATE = 42  # 数据切分和模型训练统一使用的随机种子。
 TARGET_LEVEL: Literal["species", "genus"] = "genus"  # 多分类任务使用的分类学目标层级。
 
 # 数据清洗
-# 年份任务序列：每项为单年整数或连续年份元组，按顺序独立训练；全部任务年份并集须连续。
+# 年份任务序列：每项为单年正整数或非空正整数元组，按顺序独立训练，年份无需连续。
 YEAR = (
     (2020, 2021, 2022, 2023, 2024),
     (2022, 2023, 2024),
@@ -80,6 +76,10 @@ MODE_TRAINING_CONFIG = MODE_TRAINING_CONFIGS[MODE]  # 当前运行模式解析�
 
 # 模型、评估产物和完整运行日志的根目录。
 MODEL_ROOT = Path("sync/predictors")
+RUN_TIMEZONE = timezone(timedelta(hours=8))  # 每轮目录和日志统一使用北京时间。
+RUN_TIMESTAMP_FORMAT = "%Y%m%d_%H%M%S_%f"  # 每轮开始时间，精确到微秒。
+RUN_LOG_FILENAME = "log"  # 每轮日志文件名，不带扩展名。
+AUTOGLUON_DIRECTORY = "autogluon"  # 本轮预测器和配套文件的子目录。
 
 EVAL_METRIC = "f1_macro"  # AutoGluon 模型选择指标。
 TIME_LIMIT = None  # 单次 AutoGluon fit 的近似总时长上限，单位为秒。
@@ -107,55 +107,78 @@ def _group_target_taxa(
     return tuple(dict.fromkeys(merged))
 
 
-def _format_year_range(years: object) -> str:
-    """校验年份元组并返回单年或连续年份范围名称。"""
-
-    if (
-        not isinstance(years, tuple)
-        or not years
-        or any(type(year) is not int or year <= 0 for year in years)
-    ):
-        raise ValueError("YEAR must be a non-empty tuple of positive integers.")
-
-    unique_years = sorted(set(years))
-    if any(
-        current != previous + 1
-        for previous, current in zip(unique_years, unique_years[1:])
-    ):
-        raise ValueError("YEAR must contain a continuous range of years.")
-
-    first_year, last_year = unique_years[0], unique_years[-1]
-    if first_year == last_year:
-        return f"{first_year:04d}"
-    return f"{first_year:04d}-{last_year:04d}"
-
-
 logger = logging.getLogger(__name__)
 
 
-def pipeline(year: int | tuple[int, ...]) -> None:
-    """对单年或连续多年任务清洗、训练并评估两个多分类模型组。"""
-    # 将单年任务转为元组，复用 _format_year_range 校验及生成输出名称。
-    years = (year,) if type(year) is int else year
-    year_name = _format_year_range(years)
-    target_taxa_by_lifeform = load_target_taxon(TARGET_LEVEL)
+def _log_formatter() -> logging.Formatter:
+    """使用标准 Formatter 的 converter 接口统一北京时间，无需自定义类。"""
+    formatter = logging.Formatter("{asctime} {levelname} {message}", style="{")
+    formatter.converter = lambda timestamp: datetime.fromtimestamp(
+        timestamp, RUN_TIMEZONE
+    ).timetuple()
+    return formatter
+
+
+def pipeline(years: tuple[int, ...]) -> None:
+    """对年份任务清洗、训练并评估配置的多分类模型组。"""
     for group_name, lifeform in MODEL_GROUPS:
-        target_taxa = _group_target_taxa(lifeform, target_taxa_by_lifeform)
-        cleaner = Cleaner(target_level=TARGET_LEVEL)
-        cleaned_dataset = cleaner.clean(
-            year=years,
-            bounding_box=BOUNDING_BOX,
-            lifeform=lifeform,
-            exclude_taxa=load_exclude_taxon(TARGET_LEVEL),
-            max_coordinate_uncertainty_in_meters=MAX_COORDINATE_UNCERTAINTY_IN_METERS,
-            minimum_records=MINIMUM_CLASS_RECORDS,
-            strict_lifeform_filter=STRICT_LIFEFORM_FILTER,
-        )
-
-        run_name = f"{year_name}-{group_name}-{MODE}-seed_{RANDOM_STATE}"
-        model_dir = MODEL_ROOT / run_name
-
+        root_logger = logging.getLogger()
+        autogluon_logger = logging.getLogger("autogluon")
+        handler = None
         try:
+            run_dir = MODEL_ROOT / datetime.now(RUN_TIMEZONE).strftime(
+                RUN_TIMESTAMP_FORMAT
+            )
+            run_dir.mkdir(parents=True, exist_ok=False)
+            handler = logging.FileHandler(run_dir / RUN_LOG_FILENAME, encoding="utf-8")
+            handler.setFormatter(_log_formatter())
+            root_logger.addHandler(handler)
+            # AutoGluon keeps its own console handler and normally stops propagation.
+            if not autogluon_logger.propagate:
+                autogluon_logger.addHandler(handler)
+            logger.info(
+                f"Starting multiclass model: years={years}, group={group_name}, lifeform={lifeform}, "
+                f"level={TARGET_LEVEL}, seed={RANDOM_STATE}, mode={MODE}"
+            )
+            target_taxa = _group_target_taxa(lifeform, load_target_taxon(TARGET_LEVEL))
+            exclude_taxa = load_exclude_taxon(TARGET_LEVEL)
+            run_config = {
+                "bounding_box": BOUNDING_BOX,
+                "max_coordinate_uncertainty_in_meters": MAX_COORDINATE_UNCERTAINTY_IN_METERS,
+                "minimum_records": MINIMUM_CLASS_RECORDS,
+                "strict_lifeform_filter": STRICT_LIFEFORM_FILTER,
+                "target_taxa": target_taxa,
+                "exclude_taxa": exclude_taxa,
+                "spatial_grid_size": SPATIAL_GRID_SIZE,
+                "spatial_crs": SPATIAL_CRS,
+                "spatial_buffer_distance": SPATIAL_BUFFER_DISTANCE,
+                "train_fold_count": TRAIN_FOLD_COUNT,
+                "train_group_col": TRAIN_GROUP_COL,
+                "training": MODE_TRAINING_CONFIG,
+                "time_limit": TIME_LIMIT,
+                "output": run_dir,
+            }
+            predictor_kwargs = {
+                "label": Y_NAME,
+                "eval_metric": EVAL_METRIC,
+                "sample_weight": "balance_weight",
+                "path": run_dir / AUTOGLUON_DIRECTORY,
+                "groups": TRAIN_GROUP_COL,
+            }
+            logger.info(
+                f"Run configuration: {run_config}, predictor: {predictor_kwargs}"
+            )
+            cleaner = Cleaner(target_level=TARGET_LEVEL)
+            cleaned_dataset = cleaner.clean(
+                year=years,
+                bounding_box=BOUNDING_BOX,
+                lifeform=lifeform,
+                exclude_taxa=exclude_taxa,
+                max_coordinate_uncertainty_in_meters=MAX_COORDINATE_UNCERTAINTY_IN_METERS,
+                minimum_records=MINIMUM_CLASS_RECORDS,
+                strict_lifeform_filter=STRICT_LIFEFORM_FILTER,
+            )
+
             dataset_bundle = load_multiclass_dataset(
                 dataset=cleaned_dataset,
                 target_level=TARGET_LEVEL,
@@ -170,42 +193,8 @@ def pipeline(year: int | tuple[int, ...]) -> None:
             train_data = dataset_bundle["train"]
             test_data = dataset_bundle["test"]
 
-            if TRAIN_GROUP_COL not in train_data.columns:
-                raise ValueError(
-                    f"Training data must contain group column {TRAIN_GROUP_COL!r}."
-                )
-            train_columns = [
-                column
-                for column in train_data.columns
-                if column not in {Y_NAME, TRAIN_GROUP_COL}
-            ]
-            train_data_for_fit = train_data[
-                [*train_columns, TRAIN_GROUP_COL, Y_NAME]
-            ].copy()
-
-            logger.info(f"Resetting outputs for {run_name}")
-
-            # 清空并重建本次运行的模型目录，避免旧模型和结果与新产物混杂。
-            if model_dir.is_symlink() or model_dir.is_file():
-                model_dir.unlink()
-            elif model_dir.exists():
-                shutil.rmtree(model_dir)
-            model_dir.mkdir(parents=True, exist_ok=True)
-
-            logger.info(
-                f"Starting multiclass model: year={year_name}, group={group_name}, level={TARGET_LEVEL}, seed={RANDOM_STATE}, mode={MODE}"
-            )
-            predictor_kwargs = {
-                "label": Y_NAME,
-                "eval_metric": EVAL_METRIC,
-                "sample_weight": "balance_weight",
-                "weight_evaluation": False,
-                "path": model_dir,
-                "positive_class": None,
-                "groups": TRAIN_GROUP_COL,
-            }
             fit_kwargs = {
-                "train_data": train_data_for_fit,
+                "train_data": train_data,
                 **MODE_TRAINING_CONFIG,
                 "time_limit": TIME_LIMIT,
             }
@@ -214,7 +203,6 @@ def pipeline(year: int | tuple[int, ...]) -> None:
                 fit_kwargs,
                 mode=MODE,
                 random_state=RANDOM_STATE,
-                # prue=True,  # CatBoost feature pruning is disabled.
             )
             evaluator = MulticlassEvaluator(predictor=predictor)
             evaluation_datasets = {
@@ -227,56 +215,59 @@ def pipeline(year: int | tuple[int, ...]) -> None:
                     data=split_data,
                     y_name=Y_NAME,
                     year_values=cleaned_dataset.loc[split_data.index, "year"],
-                    evaluation_years=tuple(sorted(set(years))),
-                    metrics_csv_path=model_dir / f"{split_name}_metrics.csv",
-                    prediction_csv_path=model_dir / f"{split_name}_predictions.csv",
-                    per_class_csv_path=model_dir
-                    / f"{split_name}_per_class_metrics.csv",
-                    confusion_matrix_csv_path=model_dir
+                    evaluation_years=years,
+                    metrics_csv_path=run_dir / f"{split_name}_metrics.csv",
+                    prediction_csv_path=run_dir / f"{split_name}_predictions.csv",
+                    per_class_csv_path=run_dir / f"{split_name}_per_class_metrics.csv",
+                    confusion_matrix_csv_path=run_dir
                     / f"{split_name}_confusion_matrix.csv",
-                    top_confusion_pairs_csv_path=model_dir
+                    top_confusion_pairs_csv_path=run_dir
                     / f"{split_name}_top_confusion_pairs.csv",
                 )
 
             predictor.save_space()
 
+            logger.info(
+                f"Run completed: years={years}, group={group_name}, seed={RANDOM_STATE}, output={run_dir}"
+            )
         except Exception:
             logger.exception(
-                f"Run failed: year={year_name}, group={group_name}, seed={RANDOM_STATE}"
+                f"Run failed: years={years}, group={group_name}, seed={RANDOM_STATE}"
             )
+        finally:
+            if handler is not None:
+                root_logger.removeHandler(handler)
+                autogluon_logger.removeHandler(handler)
+                handler.close()
 
 
 def main() -> None:
     """运行处理流程，并在结束后保持主机实例运行。"""
 
-    # YEAR 外层为任务序列；校验每个任务后汇总年份命名日志，按配置顺序去重执行。
+    # 先校验全部年份任务，再按配置顺序去重执行。
     try:
-        MODEL_ROOT.mkdir(parents=True, exist_ok=True)
-        if not isinstance(YEAR, tuple) or not YEAR:
-            raise ValueError("YEAR must be a non-empty tuple of year tasks.")
-        all_years = []
-        for year in YEAR:
-            years = (year,) if type(year) is int else year
-            _format_year_range(years)
-            all_years.extend(years)
-        log_path = (
-            MODEL_ROOT / f"{_format_year_range(tuple(all_years))}-multiclass-{MODE}.log"
-        )
+        console_handler = logging.StreamHandler()
+        console_handler.setFormatter(_log_formatter())
         logging.basicConfig(
             level=logging.INFO,
-            format="%(asctime)s %(levelname)s %(message)s",
-            handlers=[
-                logging.StreamHandler(),
-                logging.FileHandler(log_path, mode="a", encoding="utf-8"),
-            ],
-            force=True,  # 依赖模块导入时已挂载 handler，需要替换
+            handlers=[console_handler],
+            force=True,
         )
-        # 某任务失败只记录，继续下一任务。
-        for year in dict.fromkeys(YEAR):
-            try:
-                pipeline(year)
-            except Exception:
-                logger.exception(f"Annual multiclass pipeline failed: year={year}")
+        normalized = []
+        for year in YEAR:
+            years = (year,) if type(year) is int else year
+            if (
+                not isinstance(years, tuple)
+                or not years
+                or any(type(value) is not int or value <= 0 for value in years)
+            ):
+                raise ValueError(
+                    "Each YEAR task must be a positive integer or a non-empty tuple of positive integers."
+                )
+            normalized.append(years)
+        tasks = tuple(dict.fromkeys(normalized))
+        for years in tasks:
+            pipeline(years)
     finally:
         # 实验结束以后，就要启动脚本确保实例在运行，以免被关停
         repo_root = Path(__file__).resolve().parent.parent

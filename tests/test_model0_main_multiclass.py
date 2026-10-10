@@ -4,6 +4,7 @@ import importlib.util
 import logging
 import sys
 import types
+from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from typing import Any, cast
 
@@ -26,6 +27,8 @@ def _restore_root_logger() -> Any:
     root_logger = logging.getLogger()
     baseline_handlers = list(root_logger.handlers)
     baseline_level = root_logger.level
+    # pipeline() relies on main() having set INFO via basicConfig.
+    root_logger.setLevel(logging.INFO)
     yield None
     for handler in list(root_logger.handlers):
         if handler not in baseline_handlers:
@@ -39,6 +42,7 @@ def _load_main_module(
     *,
     failing_load: tuple[str, int] | None = None,
     failing_cleanup: tuple[str, int] | None = None,
+    failing_stage: str | None = None,
     source_path: Path = MAIN_PATH,
 ) -> types.ModuleType:
     cleaner_init_calls: list[dict[str, object]] = []
@@ -66,7 +70,12 @@ def _load_main_module(
 
         def clean(self, **kwargs: object) -> pd.DataFrame:
             clean_calls.append((self.instance_number, dict(kwargs)))
-            frame = cleaned_frames[self.instance_number]
+            logging.getLogger("fake-cleaner").info(
+                "clean-marker-%s", kwargs["lifeform"]
+            )
+            if failing_stage == "clean" and kwargs["lifeform"] == "tree":
+                raise RuntimeError("planned clean failure")
+            frame = cleaned_frames[0 if kwargs["lifeform"] == "tree" else 1]
             years = cast(tuple[int, ...], kwargs["year"])
             frame["year"] = [years[offset % len(years)] for offset in range(len(frame))]
             return frame
@@ -107,6 +116,9 @@ def _load_main_module(
 
         def save_space(self) -> None:
             self.save_space_calls += 1
+            logging.getLogger("fake-predictor").info(
+                "save-space-marker-%s", self.group_name
+            )
             if failing_cleanup == (self.group_name, self.seed):
                 raise RuntimeError("planned cleanup failure")
 
@@ -127,7 +139,16 @@ def _load_main_module(
             }
         )
         model_dir = cast(Path, predictor_kwargs["path"])
-        group_name = model_dir.name.split("-")[-3]
+        group_name = (
+            "tree"
+            if fit_kwargs["train_data"]["label"].iloc[0] == "Beech"
+            else "shrub_herb"
+        )
+        model_dir.mkdir(parents=True, exist_ok=True)
+        (model_dir / "model.bin").write_bytes(b"model")
+        logging.getLogger("fake-trainer").info("train-marker-%s", group_name)
+        if failing_stage == "train" and group_name == "tree":
+            raise RuntimeError("planned train failure")
         predictor = FakePredictor(
             group_name=group_name,
             seed=random_state,
@@ -138,9 +159,19 @@ def _load_main_module(
     class FakeMulticlassEvaluator:
         def __init__(self, *, predictor: FakePredictor) -> None:
             assert predictor in predictors
+            self.predictor = predictor
 
         def evaluate(self, **kwargs: Any) -> dict[str, object]:
             evaluate_calls.append(dict(kwargs))
+            logging.getLogger("fake-evaluator").info(
+                "evaluate-marker-%s-%s", self.predictor.group_name, kwargs["split_name"]
+            )
+            if (
+                failing_stage == "evaluation"
+                and self.predictor.group_name == "tree"
+                and kwargs["split_name"] == "test"
+            ):
+                raise RuntimeError("planned evaluation failure")
             for path_key in (
                 "metrics_csv_path",
                 "prediction_csv_path",
@@ -205,6 +236,17 @@ def _load_main_module(
     spec.loader.exec_module(module)
     # Pin both groups so group-isolation tests do not depend on the experiment config.
     module.MODEL_GROUPS = ("tree", "tree"), ("shrub_herb", ("shrub", "herb"))
+    clock_values = iter(range(100))
+
+    class FakeDateTime(datetime):
+        @classmethod
+        def now(cls, tz: Any = None) -> datetime:
+            return (
+                datetime(2026, 10, 10, 1, 2, 3, 123456, tzinfo=UTC)
+                + timedelta(seconds=next(clock_values))
+            ).astimezone(tz)
+
+    monkeypatch.setattr(module, "datetime", FakeDateTime)
 
     module._test_cleaner_init_calls = cleaner_init_calls
     module._test_clean_calls = clean_calls
@@ -218,7 +260,9 @@ def _load_main_module(
 
 
 def _run_name(module: types.ModuleType, year_name: str, group_name: str) -> str:
-    return f"{year_name}-{group_name}-{module.MODE}-seed_{module.RANDOM_STATE}"
+    return (
+        "20261010_090203_123456" if group_name == "tree" else "20261010_090204_123456"
+    )
 
 
 def test_group_target_taxa_reads_single_lifeform(
@@ -258,28 +302,14 @@ def test_group_target_taxa_missing_key_returns_empty_tuple(
     assert module._group_target_taxa(("shrub", "herb"), mapping) == ()
 
 
-def test_year_range_format_and_validation(
-    tmp_path: Path,
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    monkeypatch.chdir(tmp_path)
-    module = _load_main_module(monkeypatch)
-
-    assert module._format_year_range((2024, 2022, 2023, 2023)) == "2022-2024"
-    for invalid in (None, (), (0,), (True,), (2020, 2022), [2024]):
-        with pytest.raises(ValueError):
-            module._format_year_range(invalid)
-
-
 @pytest.mark.parametrize(
     "years",
     [
-        None,
-        (),
-        (2020, 2022),
+        (0,),
+        (-1,),
         (True,),
-        [2024],
-        ((2019, 2021),),
+        ((2019, 0),),
+        ((2019, -1),),
         (2020, ()),
         (2020, (True,)),
         (2020, (2021, "2022")),
@@ -307,10 +337,7 @@ def test_invalid_year_task_fails_before_pipeline(
         module.main()
 
     assert pipeline_calls == []
-    # main() now creates MODEL_ROOT before validating YEAR, so the directory
-    # exists even though YEAR is invalid; only the log file/pipeline never run.
-    assert (tmp_path / "sync" / "predictors").is_dir()
-    assert not any((tmp_path / "sync" / "predictors").iterdir())
+    assert not list((tmp_path / module.MODEL_ROOT).glob("**/*"))
     assert not (tmp_path / "results").exists()
     # main()'s finally clause still shuts down even when YEAR fails validation.
     assert len(shutdown_calls) == 1
@@ -336,7 +363,7 @@ def test_pipeline_runs_one_multiclass_model_per_group_with_seed_42(
     monkeypatch.chdir(tmp_path)
     module = _load_main_module(monkeypatch)
 
-    module.pipeline(2020)
+    module.pipeline((2020,))
 
     clean_calls = cast(list[tuple[int, dict[str, object]]], module._test_clean_calls)
     load_calls = cast(list[dict[str, Any]], module._test_load_calls)
@@ -359,7 +386,7 @@ def test_pipeline_runs_one_multiclass_model_per_group_with_seed_42(
     assert len(load_calls) == 2
     assert [call["random_state"] for call in load_calls] == [42, 42]
     target_taxon_calls = cast(list[str], module._test_target_taxon_calls)
-    assert target_taxon_calls == ["genus"]
+    assert target_taxon_calls == ["genus", "genus"]
     assert [call["target_taxa"] for call in load_calls] == [
         ("Beech",),
         ("Grass", "Heather"),
@@ -386,7 +413,10 @@ def test_pipeline_runs_one_multiclass_model_per_group_with_seed_42(
     assert all(
         call["predictor_kwargs"]["eval_metric"] == "f1_macro" for call in run_calls
     )
-    assert all(call["predictor_kwargs"]["positive_class"] is None for call in run_calls)
+    assert all("positive_class" not in call["predictor_kwargs"] for call in run_calls)
+    assert all(
+        "weight_evaluation" not in call["predictor_kwargs"] for call in run_calls
+    )
     assert all(
         call["predictor_kwargs"]["groups"] == "_spatial_fold" for call in run_calls
     )
@@ -404,13 +434,12 @@ def test_pipeline_runs_one_multiclass_model_per_group_with_seed_42(
     for group_name in ("tree", "shrub_herb"):
         run_name = _run_name(module, "2020", group_name)
         group_dir = tmp_path / module.MODEL_ROOT / run_name
-        model_dir = module.MODEL_ROOT / run_name
+        model_dir = module.MODEL_ROOT / run_name / "autogluon"
         assert all(
-            call["predictor_kwargs"]["path"] != group_dir / "autogluon"
-            for call in run_calls
+            call["predictor_kwargs"]["path"].name == "autogluon" for call in run_calls
         )
         assert any(call["predictor_kwargs"]["path"] == model_dir for call in run_calls)
-        assert not (group_dir / "log").exists()
+        assert (group_dir / "log").is_file()
         for split_name in ("train", "test"):
             assert (group_dir / f"{split_name}_metrics.csv").exists()
             assert (group_dir / f"{split_name}_predictions.csv").exists()
@@ -437,14 +466,13 @@ def test_pipeline_has_no_threshold_or_sparse_workflow() -> None:
 
 
 @pytest.mark.parametrize(
-    ("task", "expected_years"),
-    [(2020, (2020,)), ((2022, 2020, 2021, 2020), (2020, 2021, 2022))],
+    "task",
+    [(2020,), (2022, 2020, 2021, 2020), (2024, 2020, 2024)],
 )
 def test_pipeline_passes_aligned_year_metadata_without_training_feature(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
-    task: int | tuple[int, ...],
-    expected_years: tuple[int, ...],
+    task: tuple[int, ...],
 ) -> None:
     monkeypatch.chdir(tmp_path)
     module = _load_main_module(monkeypatch)
@@ -461,7 +489,8 @@ def test_pipeline_passes_aligned_year_metadata_without_training_feature(
         pd.testing.assert_series_equal(
             call["year_values"], frame.loc[split_data.index, "year"]
         )
-        assert call["evaluation_years"] == expected_years
+        # The evaluator dedups and sorts; pipeline passes the task through unchanged.
+        assert call["evaluation_years"] == task
         assert call["metrics_csv_path"] == call["prediction_csv_path"].with_name(
             f"{call['split_name']}_metrics.csv"
         )
@@ -476,7 +505,7 @@ def test_pipeline_isolates_group_failure(
     monkeypatch.chdir(tmp_path)
     module = _load_main_module(monkeypatch, failing_load=("tree", 42))
 
-    module.pipeline(2020)
+    module.pipeline((2020,))
 
     run_calls = cast(list[dict[str, Any]], module._test_run_calls)
     assert len(run_calls) == 1
@@ -486,17 +515,18 @@ def test_pipeline_isolates_group_failure(
     assert len(evaluate_calls) == 2
     tree_dir = model_root / _run_name(module, "2020", "tree")
     shrub_dir = model_root / _run_name(module, "2020", "shrub_herb")
-    assert not tree_dir.exists()
+    assert (tree_dir / "log").is_file()
+    assert "planned split failure" in (tree_dir / "log").read_text(encoding="utf-8")
     assert (shrub_dir / "test_predictions.csv").exists()
 
 
-def test_pipeline_overwrites_existing_named_group_directories(
+def test_pipeline_preserves_historical_named_group_directories(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     monkeypatch.chdir(tmp_path)
     module = _load_main_module(monkeypatch)
-    run_name = _run_name(module, "2020", "tree")
+    run_name = f"2020-tree-{module.MODE}-seed_{module.RANDOM_STATE}"
     model_dir = tmp_path / module.MODEL_ROOT / run_name
     historical_results_dir = tmp_path / "results" / run_name
     model_dir.mkdir(parents=True)
@@ -513,46 +543,40 @@ def test_pipeline_overwrites_existing_named_group_directories(
     (other_year_model / "keep.txt").write_text("keep", encoding="utf-8")
     (other_year_results / "keep.txt").write_text("keep", encoding="utf-8")
 
-    module.pipeline(2020)
+    module.pipeline((2020,))
 
     run_calls = cast(list[dict[str, Any]], module._test_run_calls)
     assert len(run_calls) == 2
-    assert not model_sentinel.exists()
+    assert model_sentinel.read_text(encoding="utf-8") == "stale"
     assert results_sentinel.read_text(encoding="utf-8") == "stale"
-    assert run_calls[0]["predictor_kwargs"]["path"] == module.MODEL_ROOT / run_name
+    assert (
+        run_calls[0]["predictor_kwargs"]["path"].parent.name == "20261010_090203_123456"
+    )
     assert not (model_dir / "log").exists()
-    assert (model_dir / "test_predictions.csv").is_file()
+    assert not (model_dir / "test_predictions.csv").exists()
     assert (other_year_model / "keep.txt").read_text(encoding="utf-8") == "keep"
     assert (other_year_results / "keep.txt").read_text(encoding="utf-8") == "keep"
 
 
-def test_pipeline_skips_group_when_output_cleanup_fails(
+def test_pipeline_collision_preserves_existing_output_and_continues(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     monkeypatch.chdir(tmp_path)
     module = _load_main_module(monkeypatch)
-    run_name = _run_name(module, "2020", "tree")
-    model_dir = module.MODEL_ROOT / run_name
-    model_dir.mkdir(parents=True)
-    sentinel_path = model_dir / "existing-model.txt"
-    sentinel_path.write_text("keep", encoding="utf-8")
-    original_rmtree = module.shutil.rmtree
+    existing = module.MODEL_ROOT / "20261010_090203_123456"
+    existing.mkdir(parents=True)
+    sentinel = existing / "log"
+    sentinel.write_text("keep", encoding="utf-8")
 
-    def fail_tree_cleanup(path: Path, *args: object, **kwargs: object) -> None:
-        if path == model_dir:
-            raise OSError("planned output cleanup failure")
-        original_rmtree(path, *args, **kwargs)
+    module.pipeline((2020,))
 
-    monkeypatch.setattr(module.shutil, "rmtree", fail_tree_cleanup)
-    module.pipeline(2020)
-
-    run_calls = cast(list[dict[str, Any]], module._test_run_calls)
-    assert len(run_calls) == 1
-    assert run_calls[0]["predictor_kwargs"]["path"] == module.MODEL_ROOT / _run_name(
-        module, "2020", "shrub_herb"
-    )
-    assert sentinel_path.read_text(encoding="utf-8") == "keep"
+    assert sentinel.read_text(encoding="utf-8") == "keep"
+    assert list(existing.iterdir()) == [sentinel]
+    assert len(module._test_run_calls) == 1
+    assert (
+        module.MODEL_ROOT / "20261010_090204_123456" / "test_predictions.csv"
+    ).is_file()
 
 
 def test_cleanup_failure_keeps_completed_seed_successful(
@@ -562,7 +586,7 @@ def test_cleanup_failure_keeps_completed_seed_successful(
     monkeypatch.chdir(tmp_path)
     module = _load_main_module(monkeypatch, failing_cleanup=("tree", 42))
 
-    module.pipeline(2020)
+    module.pipeline((2020,))
 
     predictors = cast(list[Any], module._test_predictors)
     failed_cleanup_predictor = next(
@@ -572,6 +596,9 @@ def test_cleanup_failure_keeps_completed_seed_successful(
     )
     assert failed_cleanup_predictor.save_space_calls == 1
     result_root = tmp_path / module.MODEL_ROOT / _run_name(module, "2020", "tree")
+    assert "planned cleanup failure" in (result_root / "log").read_text(
+        encoding="utf-8"
+    )
     assert not (result_root / "metrics_summary.csv").exists()
     assert (result_root / "test_predictions.csv").exists()
 
@@ -599,12 +626,16 @@ def test_failed_run_does_not_write_metrics_files(
 
     monkeypatch.setattr(module, "load_multiclass_dataset", always_fail_load)
 
-    module.pipeline(2020)
+    module.pipeline((2020,))
 
     result_root = tmp_path / module.MODEL_ROOT
     for group_name in ("tree", "shrub_herb"):
         group_dir = result_root / _run_name(module, "2020", group_name)
-        assert not group_dir.exists()
+        assert (group_dir / "log").is_file()
+        assert not list(group_dir.glob("*.csv"))
+        assert "planned failure for every seed" in (group_dir / "log").read_text(
+            encoding="utf-8"
+        )
 
 
 def test_pipeline_merged_years_use_one_model_and_preserve_group_metadata(
@@ -626,8 +657,8 @@ def test_pipeline_merged_years_use_one_model_and_preserve_group_metadata(
     tree_dir = module.MODEL_ROOT / _run_name(module, "2019-2021", "tree")
     shrub_dir = module.MODEL_ROOT / _run_name(module, "2019-2021", "shrub_herb")
     assert [call["predictor_kwargs"]["path"] for call in run_calls] == [
-        tree_dir,
-        shrub_dir,
+        tree_dir / "autogluon",
+        shrub_dir / "autogluon",
     ]
     assert (tmp_path / tree_dir / "test_predictions.csv").is_file()
     assert (tmp_path / shrub_dir / "test_predictions.csv").is_file()
@@ -641,7 +672,7 @@ def test_main_runs_keepalive_script_after_pipeline_failure(
     module = _load_main_module(monkeypatch)
     subprocess_calls: list[tuple[list[str], dict[str, object]]] = []
 
-    def fail_pipeline(year: int | tuple[int, ...]) -> None:
+    def fail_pipeline(years: tuple[int, ...]) -> None:
         raise RuntimeError("planned pipeline failure")
 
     def fake_subprocess_run(
@@ -653,7 +684,8 @@ def test_main_runs_keepalive_script_after_pipeline_failure(
     monkeypatch.setattr(module, "pipeline", fail_pipeline)
     monkeypatch.setattr(module.subprocess, "run", fake_subprocess_run)
 
-    module.main()
+    with pytest.raises(RuntimeError, match="planned pipeline failure"):
+        module.main()
 
     assert subprocess_calls == [
         (
@@ -663,56 +695,32 @@ def test_main_runs_keepalive_script_after_pipeline_failure(
     ]
 
 
-def test_main_writes_run_log_and_no_per_model_log(
+def test_main_writes_only_per_round_logs(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     monkeypatch.chdir(tmp_path)
     module = _load_main_module(monkeypatch)
-    subprocess_calls: list[tuple[list[str], dict[str, object]]] = []
-
-    def fake_subprocess_run(
-        command: list[str], **kwargs: object
-    ) -> types.SimpleNamespace:
-        subprocess_calls.append((command, kwargs))
-        return types.SimpleNamespace(returncode=0)
-
-    monkeypatch.setattr(module.subprocess, "run", fake_subprocess_run)
+    shutdown_calls = []
+    monkeypatch.setattr(
+        module.subprocess,
+        "run",
+        lambda *args, **kwargs: shutdown_calls.append((args, kwargs)),
+    )
 
     module.main()
 
-    all_years = [
-        year
-        for task in module.YEAR
-        for year in ((task,) if isinstance(task, int) else task)
-    ]
-    run_log_path = (
-        tmp_path
-        / module.MODEL_ROOT
-        / (
-            f"{module._format_year_range(tuple(all_years))}"
-            f"-multiclass-{module.MODE}.log"
-        )
+    root = tmp_path / module.MODEL_ROOT
+    assert len(list(root.iterdir())) == len(module.YEAR) * len(module.MODEL_GROUPS)
+    assert all(path.is_dir() for path in root.iterdir())
+    for path in root.iterdir():
+        assert (path / "log").read_text(encoding="utf-8").strip()
+        assert (path / "test_predictions.csv").is_file()
+    assert len(shutdown_calls) == 1
+    assert not any(
+        isinstance(handler, logging.FileHandler)
+        for handler in logging.getLogger().handlers
     )
-    assert run_log_path.is_file()
-    assert run_log_path.read_text(encoding="utf-8").strip() != ""
-
-    for task in module.YEAR:
-        year_name = module._format_year_range(
-            (task,) if isinstance(task, int) else task
-        )
-        for group_name in ("tree", "shrub_herb"):
-            model_dir = (
-                tmp_path / module.MODEL_ROOT / _run_name(module, year_name, group_name)
-            )
-            assert not (model_dir / "log").exists()
-
-    assert subprocess_calls == [
-        (
-            ["bash", "./run.sh", "80"],
-            {"check": True, "cwd": PROJECT_ROOT},
-        )
-    ]
 
 
 def test_main_reraises_keyboard_interrupt_but_still_runs_keepalive(
@@ -723,7 +731,7 @@ def test_main_reraises_keyboard_interrupt_but_still_runs_keepalive(
     module = _load_main_module(monkeypatch)
     subprocess_calls: list[tuple[list[str], dict[str, object]]] = []
 
-    def raise_keyboard_interrupt(year: int | tuple[int, ...]) -> None:
+    def raise_keyboard_interrupt(years: tuple[int, ...]) -> None:
         raise KeyboardInterrupt
 
     def fake_subprocess_run(
@@ -746,19 +754,19 @@ def test_main_reraises_keyboard_interrupt_but_still_runs_keepalive(
     ]
 
 
-def test_main_runs_tasks_in_config_order_with_dedup_and_single_run_log(
+def test_main_runs_tasks_in_config_order_with_dedup_and_no_global_log(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     monkeypatch.chdir(tmp_path)
     module = _load_main_module(monkeypatch)
     module.YEAR = (2022, (2020, 2021, 2022), 2020, 2022)
-    tasks_seen: list[int | tuple[int, ...]] = []
+    tasks_seen: list[tuple[int, ...]] = []
     subprocess_calls: list[tuple[list[str], dict[str, object]]] = []
 
-    def fake_pipeline(year: int | tuple[int, ...]) -> None:
-        tasks_seen.append(year)
-        logging.getLogger("dedup-order-test").info("task-marker-%s", year)
+    def fake_pipeline(years: tuple[int, ...]) -> None:
+        tasks_seen.append(years)
+        logging.getLogger("dedup-order-test").info("task-marker-%s", years)
 
     def fake_subprocess_run(
         command: list[str], **kwargs: object
@@ -771,14 +779,8 @@ def test_main_runs_tasks_in_config_order_with_dedup_and_single_run_log(
 
     module.main()
 
-    assert tasks_seen == [2022, (2020, 2021, 2022), 2020]
-    run_log_path = (
-        tmp_path / module.MODEL_ROOT / f"2020-2022-multiclass-{module.MODE}.log"
-    )
-    log_text = run_log_path.read_text(encoding="utf-8")
-    assert "task-marker-2022" in log_text
-    assert "task-marker-(2020, 2021, 2022)" in log_text
-    assert "task-marker-2020" in log_text
+    assert tasks_seen == [(2022,), (2020, 2021, 2022), (2020,)]
+    assert not list((tmp_path / module.MODEL_ROOT).glob("**/*"))
     assert subprocess_calls == [
         (
             ["bash", "./run.sh", "80"],
@@ -792,16 +794,10 @@ def test_main_continues_after_one_task_fails(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     monkeypatch.chdir(tmp_path)
-    module = _load_main_module(monkeypatch)
-    module.YEAR = (2020, 2021, 2022, 2023)
-    years_seen: list[int] = []
+    # The tree group fails in every task; pipeline catches it per group.
+    module = _load_main_module(monkeypatch, failing_stage="clean")
+    module.YEAR = (2020, 2021)
     subprocess_calls: list[tuple[list[str], dict[str, object]]] = []
-
-    def fake_pipeline(year: int) -> None:
-        years_seen.append(year)
-        logging.getLogger("annual-failure-test").info("annual-marker-%s", year)
-        if year == 2021:
-            raise RuntimeError("planned annual failure")
 
     def fake_subprocess_run(
         command: list[str], **kwargs: object
@@ -809,22 +805,202 @@ def test_main_continues_after_one_task_fails(
         subprocess_calls.append((command, kwargs))
         return types.SimpleNamespace(returncode=0)
 
-    monkeypatch.setattr(module, "pipeline", fake_pipeline)
     monkeypatch.setattr(module.subprocess, "run", fake_subprocess_run)
 
     module.main()
 
-    assert years_seen == [2020, 2021, 2022, 2023]
-    run_log_path = (
-        tmp_path / module.MODEL_ROOT / f"2020-2023-multiclass-{module.MODE}.log"
-    )
-    log_text = run_log_path.read_text(encoding="utf-8")
-    for year in (2020, 2021, 2022, 2023):
-        assert f"annual-marker-{year}" in log_text
-    assert "planned annual failure" in log_text
+    clean_calls = cast(list[tuple[int, dict[str, object]]], module._test_clean_calls)
+    assert [(call[1]["year"], call[1]["lifeform"]) for call in clean_calls] == [
+        ((2020,), "tree"),
+        ((2020,), ("shrub", "herb")),
+        ((2021,), "tree"),
+        ((2021,), ("shrub", "herb")),
+    ]
+    run_dirs = sorted((tmp_path / module.MODEL_ROOT).iterdir())
+    assert len(run_dirs) == 4
+    assert "planned clean failure" in (run_dirs[2] / "log").read_text(encoding="utf-8")
+    assert (run_dirs[3] / "test_predictions.csv").is_file()
     assert subprocess_calls == [
         (
             ["bash", "./run.sh", "80"],
             {"check": True, "cwd": PROJECT_ROOT},
         )
     ]
+
+
+def test_main_accepts_sparse_year_tasks_and_union(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.chdir(tmp_path)
+    module = _load_main_module(monkeypatch)
+    module.YEAR = (2010, (2019, 2024), 2026, (2019, 2024))
+    tasks_seen = []
+    shutdown_calls = []
+    monkeypatch.setattr(module, "pipeline", tasks_seen.append)
+    monkeypatch.setattr(
+        module.subprocess,
+        "run",
+        lambda *args, **kwargs: shutdown_calls.append((args, kwargs)),
+    )
+
+    module.main()
+
+    assert tasks_seen == [(2010,), (2019, 2024), (2026,)]
+    assert len(shutdown_calls) == 1
+
+
+@pytest.mark.parametrize("stage", ["clean", "train", "evaluation"])
+def test_failed_round_retains_log_and_partial_outputs_then_continues(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    stage: str,
+) -> None:
+    monkeypatch.chdir(tmp_path)
+    module = _load_main_module(monkeypatch, failing_stage=stage)
+    root_logger = logging.getLogger()
+    original_handlers = list(root_logger.handlers)
+    original_level = root_logger.level
+
+    module.pipeline((2020,))
+
+    failed = module.MODEL_ROOT / "20261010_090203_123456"
+    following = module.MODEL_ROOT / "20261010_090204_123456"
+    log_text = (failed / "log").read_text(encoding="utf-8")
+    assert f"planned {stage} failure" in log_text
+    assert "Traceback" in log_text
+    assert "2020" in log_text and "tree" in log_text
+    assert str(module.RANDOM_STATE) in log_text and module.MODE in log_text
+    assert "clean-marker-tree" in log_text
+    assert log_text.index("Run configuration:") < log_text.index("clean-marker-tree")
+    assert "shrub_herb" not in log_text
+    assert (following / "test_predictions.csv").is_file()
+    assert f"planned {stage} failure" not in (following / "log").read_text(
+        encoding="utf-8"
+    )
+    if stage in {"train", "evaluation"}:
+        assert (failed / "autogluon" / "model.bin").read_bytes() == b"model"
+    if stage == "evaluation":
+        assert (failed / "train_metrics.csv").is_file()
+    assert root_logger.handlers == original_handlers
+    assert root_logger.level == original_level
+
+
+def test_repeated_rounds_create_independent_timestamp_outputs(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.chdir(tmp_path)
+    module = _load_main_module(monkeypatch)
+    module.pipeline((2020,))
+    first_contents = {
+        path: path.read_bytes()
+        for path in module.MODEL_ROOT.rglob("*")
+        if path.is_file()
+    }
+
+    module.pipeline((2020,))
+
+    directories = sorted(module.MODEL_ROOT.iterdir())
+    assert [path.name for path in directories] == [
+        "20261010_090203_123456",
+        "20261010_090204_123456",
+        "20261010_090205_123456",
+        "20261010_090206_123456",
+    ]
+    assert all(path.read_bytes() == content for path, content in first_contents.items())
+    for path in directories:
+        assert len(list(path.glob("*.csv"))) == 10
+        assert (path / "autogluon" / "model.bin").is_file()
+        text = (path / "log").read_text(encoding="utf-8")
+        assert "clean-marker" in text and "train-marker" in text
+        assert "evaluate-marker" in text and "save-space-marker" in text
+    for call in module._test_evaluate_calls:
+        assert all(
+            call[key].parent.name in {path.name for path in directories}
+            for key in (
+                "metrics_csv_path",
+                "prediction_csv_path",
+                "per_class_csv_path",
+                "confusion_matrix_csv_path",
+                "top_confusion_pairs_csv_path",
+            )
+        )
+
+
+def test_round_logging_restores_handlers_and_closes_file_after_interrupt(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.chdir(tmp_path)
+    module = _load_main_module(monkeypatch)
+    root_logger = logging.getLogger()
+    baseline = list(root_logger.handlers)
+    run_dir = module.MODEL_ROOT / "20261010_090203_123456"
+    owned_handler = None
+
+    def interrupt_clean(**_kwargs: Any) -> None:
+        nonlocal owned_handler
+        added = [handler for handler in root_logger.handlers if handler not in baseline]
+        assert len(added) == 1
+        owned_handler = added[0]
+        logging.getLogger("round-test").info("中文 INFO marker")
+        raise KeyboardInterrupt
+
+    monkeypatch.setattr(
+        module.Cleaner, "clean", lambda self, **kwargs: interrupt_clean(**kwargs)
+    )
+    with pytest.raises(KeyboardInterrupt):
+        module.pipeline((2020,))
+
+    assert root_logger.handlers == baseline
+    assert owned_handler is not None and owned_handler.stream is None
+    assert "中文 INFO marker" in (run_dir / "log").read_text(encoding="utf-8")
+    before = (run_dir / "log").read_bytes()
+    root_logger.warning("outside-round-marker")
+    assert (run_dir / "log").read_bytes() == before
+
+
+def test_log_timestamp_uses_beijing_time_independent_of_host(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.chdir(tmp_path)
+    module = _load_main_module(monkeypatch)
+    record = logging.LogRecord("test", logging.INFO, __file__, 1, "marker", (), None)
+    record.created = datetime(2026, 10, 10, 1, 2, 3, tzinfo=UTC).timestamp()
+    formatter = module._log_formatter()
+
+    assert "2026-10-10 09:02:03" in formatter.format(record)
+    assert formatter.formatTime(record, "%Y%m%d_%H%M%S") == "20261010_090203"
+
+
+@pytest.mark.parametrize("propagate", [True, False])
+def test_round_logging_captures_autogluon_once_and_restores_handlers(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    propagate: bool,
+) -> None:
+    monkeypatch.chdir(tmp_path)
+    module = _load_main_module(monkeypatch)
+    ag_logger = logging.getLogger("autogluon")
+    monkeypatch.setattr(ag_logger, "propagate", propagate)
+    monkeypatch.setattr(ag_logger, "level", logging.INFO)
+    existing_handler = logging.NullHandler()
+    monkeypatch.setattr(ag_logger, "handlers", [existing_handler])
+    original_run = module.run_autogluon
+
+    def logging_run(*args: Any, **kwargs: Any) -> Any:
+        ag_logger.info("autogluon-unique-marker")
+        return original_run(*args, **kwargs)
+
+    monkeypatch.setattr(module, "run_autogluon", logging_run)
+    module.pipeline((2020,))
+
+    for run_dir in module.MODEL_ROOT.iterdir():
+        assert (run_dir / "log").read_text(encoding="utf-8").count(
+            "autogluon-unique-marker"
+        ) == 1
+    assert ag_logger.handlers == [existing_handler]
+    assert ag_logger.propagate is propagate
+    assert ag_logger.level == logging.INFO
