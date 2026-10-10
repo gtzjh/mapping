@@ -3,7 +3,7 @@
 以下规则适用于仓库内的所有变更；专门条款仅适用于对应目录或模块。
 
 - 本项目使用 `conda run -n ag` 运行 `pytest` 和 `ruff` 检查，不做 `mypy` 检查，不运行 `py_compile`
-- Python 脚本、测试、linters 和类型检查器均使用 `conda run -n mapping <command>`（或等效的显式环境激活方式）。
+- Python 脚本、测试、linters 和类型检查器均使用 `conda run -n ag <command>`（或等效的显式环境激活方式）。
 - R 脚本和测试从项目根目录使用 `Rscript <file>` 运行，不需要 `conda`。
 
 ## 国家和地区代码
