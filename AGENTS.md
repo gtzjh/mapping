@@ -1,5 +1,7 @@
 # AGENT
 
+* Use `ASD-STE100` to communicate with me and write the implementation plan before action.
+
 以下规则适用于仓库内的所有变更；专门条款仅适用于对应目录或模块。
 
 - 本项目使用 `conda run -n ag` 运行 `pytest` 和 `ruff` 检查，不做 `mypy` 检查，不运行 `py_compile`

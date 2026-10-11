@@ -1,23 +1,28 @@
-"""独立运行 model0 多分类模型组的训练与评估。
+"""按年份任务和生活型训练、评估多分类 GPU 模型。
 
-1. 流程：按 ``YEAR`` 和 ``MODEL_GROUPS`` 清洗、空间切分、联合训练并逐年评估；
-   年份无需连续，任务按顺序去重；``MODE`` 选择 CPU/GPU，随机种子为 42。
-2. 标签：按 ``TARGET_LEVEL`` 应用 ``exclude_taxon.yaml`` 和 ``target_taxon.yaml``；
-   目标各自一类，其余为 ``background``。
-3. 输出：每轮独立保存至 ``sync/predictors/YYYYMMDD_HHMMSS_ffffff/``（北京时间）；
-   ``log`` 记录配置和过程，``autogluon/`` 保存模型，评估 CSV 放根目录，重名不覆盖。
-4. 评估：训练/测试集输出整体、逐年及逐类别指标和预测；OA 为准确率，其余汇总指标
-   对全部类别宏平均；空年份指标留空，年份不作为特征。
-5. 异常：失败保留日志并继续后续任务；最终执行 ``bash ./run.sh 80``。
+1. 启动与配置：通过 run_multiclass_gpu.sh 设置全部命令行参数和本地模型缓存，
+   附加参数可覆盖默认值。
+2. 核心流程：读取配置，按任务清洗与空间切分，联合训练，再按训练集和测试集评估。
+3. 模型与集成：使用八类 GPU 模型和 33 套官方或默认参数，
+   保留 L2 加权集成，关闭 stacking 和训练后重训。
+4. 年份任务：使用整数列表组成的 JSON 列表，按输入顺序执行，不去重。
+5. 生活型与标签：生活型组不使用组名，每组为字符串或字符串列表；
+   目标分类单元各自成类，其余为 background，年份不作特征。
+6. 输出文件：每轮在输出根目录创建北京时间时间戳目录，
+   保存 log、autogluon/，以及训练集和测试集各五份 CSV。
+7. 失败与日志处理：失败时保留日志并继续下一轮；
+   每轮结束后移除并关闭日志处理器。
 """
 
 from __future__ import annotations
 
+import argparse
+import json
 import logging
-import subprocess
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
-from typing import Literal
+from time import perf_counter
+from typing import Any
 
 from data_clean import Cleaner
 from data_loader import load_multiclass_dataset
@@ -25,93 +30,66 @@ from models import run_autogluon
 from multiclass_evaluator import MulticlassEvaluator
 from taxon_config import load_exclude_taxon, load_target_taxon
 
-RANDOM_STATE = 42  # 数据切分和模型训练统一使用的随机种子。
-TARGET_LEVEL: Literal["species", "genus"] = "genus"  # 多分类任务使用的分类学目标层级。
-
-# 数据清洗
-# 年份任务序列：每项为单年正整数或非空正整数元组，按顺序独立训练，年份无需连续。
-YEAR = (
-    (2020, 2021, 2022, 2023, 2024),
-    (2022, 2023, 2024),
-    2024,
-)
-# 地理范围，经纬度单位为度。
-BOUNDING_BOX: dict[str, float | None] = {
-    "lon_min": -10.000,
-    "lon_max": 40.000,
-    "lat_min": 35.0000,
-    "lat_max": 70.000,
-}
-MAX_COORDINATE_UNCERTAINTY_IN_METERS = 10  # 可接受的最大坐标不确定性，单位为米。
-MINIMUM_CLASS_RECORDS = 3  # 数据清洗时每个类别所需的最少记录数。
-STRICT_LIFEFORM_FILTER = True  # 是否应用物种生活型与土地覆盖一致性筛选。
-
-# 数据加载
-Y_NAME = "label"  # AutoGluon 使用的标签列。
-SPATIAL_GRID_SIZE = 10_000  # 投影空间网格的边长，单位为米。
-SPATIAL_CRS = 3035  # 空间切分使用的 EPSG 代码。
-SPATIAL_BUFFER_DISTANCE = 100  # 验证集和测试集网格周围的排除缓冲距离，单位为米。
-TRAIN_FOLD_COUNT = 10  # Bagging 使用的空间分组数量。
-TRAIN_GROUP_COL = "_spatial_fold"  # 仅用于训练的空间分组列。
-
-# 训练
-MODE = "gpu"  # 运行模式；可设为 "cpu" 或 "gpu"。
-MODE_TRAINING_CONFIGS = {  # 各运行模式的 AutoGluon 训练资源与预设。
-    "gpu": {
-        "presets": "extreme_quality",
-        "num_cpus": 16,
-        "num_gpus": 1,
-        "memory_limit": 128,
-    },
-    "cpu": {
-        "presets": "best_quality_v150",
-        "num_cpus": 100,
-        "num_gpus": 0,
-        "memory_limit": 300,
-    },
-}
-if MODE not in MODE_TRAINING_CONFIGS:
-    raise ValueError("MODE must be either 'cpu' or 'gpu'.")
-MODE_TRAINING_CONFIG = MODE_TRAINING_CONFIGS[MODE]  # 当前运行模式解析后的训练配置。
-
-# 模型、评估产物和完整运行日志的根目录。
-MODEL_ROOT = Path("sync/predictors")
-RUN_TIMEZONE = timezone(timedelta(hours=8))  # 每轮目录和日志统一使用北京时间。
-RUN_TIMESTAMP_FORMAT = "%Y%m%d_%H%M%S_%f"  # 每轮开始时间，精确到微秒。
-RUN_LOG_FILENAME = "log"  # 每轮日志文件名，不带扩展名。
-AUTOGLUON_DIRECTORY = "autogluon"  # 本轮预测器和配套文件的子目录。
-
-EVAL_METRIC = "f1_macro"  # AutoGluon 模型选择指标。
-TIME_LIMIT = None  # 单次 AutoGluon fit 的近似总时长上限，单位为秒。
-
-# 分组
-MODEL_GROUPS = (  # 模型组名称及 Cleaner 对应的生活型筛选条件。
-    ("tree", "tree"),
-    # ("shrub_herb", ("shrub", "herb")),
-)
-
-
-def _group_target_taxa(
-    lifeform: str | tuple[str, ...],
-    target_taxa_by_lifeform: dict[str, tuple[str, ...]],
-) -> tuple[str, ...]:
-    """按模型组生活型合并 target_taxon.yaml 中的目标清单，保持顺序并去重。
-
-    ``"tree"`` 读取 ``tree`` 键；``("shrub", "herb")`` 依次读取 ``shrub`` 和 ``herb``；
-    缺失的键视为空清单。
-    """
-    lifeforms = (lifeform,) if isinstance(lifeform, str) else lifeform
-    merged = ()
-    for key in lifeforms:
-        merged += target_taxa_by_lifeform.get(key, ())
-    return tuple(dict.fromkeys(merged))
-
-
+Y_NAME = "label"
+TRAIN_GROUP_COL = "_spatial_fold"
+RUN_TIMEZONE = timezone(timedelta(hours=8))
+RUN_TIMESTAMP_FORMAT = "%Y%m%d_%H%M%S_%f"
+RUN_LOG_FILENAME = "log"
+AUTOGLUON_DIRECTORY = "autogluon"
 logger = logging.getLogger(__name__)
 
 
+def _parse_args(argv: list[str] | None = None) -> dict[str, Any]:
+    """Parse flat CLI settings; keep year tasks and lifeform groups as JSON lists."""
+    parser = argparse.ArgumentParser(
+        description="按年份任务和生活型训练、评估多分类 GPU 模型。",
+        allow_abbrev=False,
+    )
+    parameters = (
+        ("RANDOM_STATE", int),
+        ("TARGET_LEVEL", str),
+        ("YEAR", json.loads),
+        ("MODEL_GROUPS", json.loads),
+        ("BOUNDING_BOX", json.loads),
+        ("MAX_COORDINATE_UNCERTAINTY_IN_METERS", float),
+        ("MINIMUM_CLASS_RECORDS", int),
+        ("STRICT_LIFEFORM_FILTER", json.loads),
+        ("SPATIAL_GRID_SIZE", float),
+        ("SPATIAL_CRS", int),
+        ("SPATIAL_BUFFER_DISTANCE", float),
+        ("TRAIN_FOLD_COUNT", int),
+        ("NUM_CPUS", int),
+        ("NUM_GPUS", int),
+        ("MEMORY_LIMIT", float),
+        ("TIME_LIMIT", json.loads),
+        ("EVAL_METRIC", str),
+        ("MODEL_ROOT", Path),
+    )
+    for name, converter in parameters:
+        parser.add_argument(
+            f"--{name.lower().replace('_', '-')}",
+            dest=name,
+            type=converter,
+            required=True,
+        )
+    return vars(parser.parse_args(argv))
+
+
+def _group_target_taxa(
+    lifeform: str | list[str],
+    target_taxa_by_lifeform: dict[str, tuple[str, ...]],
+) -> tuple[str, ...]:
+    """Merge the group's target taxa in order, removing duplicate taxa."""
+    lifeforms = (lifeform,) if isinstance(lifeform, str) else lifeform
+    return tuple(
+        dict.fromkeys(
+            taxon for key in lifeforms for taxon in target_taxa_by_lifeform.get(key, ())
+        )
+    )
+
+
 def _log_formatter() -> logging.Formatter:
-    """使用标准 Formatter 的 converter 接口统一北京时间，无需自定义类。"""
+    """Format log timestamps in Beijing time."""
     formatter = logging.Formatter("{asctime} {levelname} {message}", style="{")
     formatter.converter = lambda timestamp: datetime.fromtimestamp(
         timestamp, RUN_TIMEZONE
@@ -119,97 +97,81 @@ def _log_formatter() -> logging.Formatter:
     return formatter
 
 
-def pipeline(years: tuple[int, ...]) -> None:
-    """对年份任务清洗、训练并评估配置的多分类模型组。"""
-    for group_name, lifeform in MODEL_GROUPS:
-        root_logger = logging.getLogger()
-        autogluon_logger = logging.getLogger("autogluon")
+def pipeline(years: list[int], *, config: dict[str, Any]) -> None:
+    """Run unnamed lifeform groups for one literal year task and retain failures."""
+    root_logger = logging.getLogger()
+    autogluon_logger = logging.getLogger("autogluon")
+    for lifeform in config["MODEL_GROUPS"]:
         handler = None
         try:
-            run_dir = MODEL_ROOT / datetime.now(RUN_TIMEZONE).strftime(
+            run_dir = config["MODEL_ROOT"] / datetime.now(RUN_TIMEZONE).strftime(
                 RUN_TIMESTAMP_FORMAT
             )
             run_dir.mkdir(parents=True, exist_ok=False)
             handler = logging.FileHandler(run_dir / RUN_LOG_FILENAME, encoding="utf-8")
             handler.setFormatter(_log_formatter())
             root_logger.addHandler(handler)
-            # AutoGluon keeps its own console handler and normally stops propagation.
+            # A non-propagating AutoGluon logger needs the same file handler.
             if not autogluon_logger.propagate:
                 autogluon_logger.addHandler(handler)
-            logger.info(
-                f"Starting multiclass model: years={years}, group={group_name}, lifeform={lifeform}, "
-                f"level={TARGET_LEVEL}, seed={RANDOM_STATE}, mode={MODE}"
+            logger.info(f"Task: years={years}, lifeform={lifeform}, output={run_dir}")
+            logger.info(f"Configuration: {config}")
+            target_taxa = _group_target_taxa(
+                lifeform, load_target_taxon(config["TARGET_LEVEL"])
             )
-            target_taxa = _group_target_taxa(lifeform, load_target_taxon(TARGET_LEVEL))
-            exclude_taxa = load_exclude_taxon(TARGET_LEVEL)
-            run_config = {
-                "bounding_box": BOUNDING_BOX,
-                "max_coordinate_uncertainty_in_meters": MAX_COORDINATE_UNCERTAINTY_IN_METERS,
-                "minimum_records": MINIMUM_CLASS_RECORDS,
-                "strict_lifeform_filter": STRICT_LIFEFORM_FILTER,
-                "target_taxa": target_taxa,
-                "exclude_taxa": exclude_taxa,
-                "spatial_grid_size": SPATIAL_GRID_SIZE,
-                "spatial_crs": SPATIAL_CRS,
-                "spatial_buffer_distance": SPATIAL_BUFFER_DISTANCE,
-                "train_fold_count": TRAIN_FOLD_COUNT,
-                "train_group_col": TRAIN_GROUP_COL,
-                "training": MODE_TRAINING_CONFIG,
-                "time_limit": TIME_LIMIT,
-                "output": run_dir,
-            }
+            exclude_taxa = load_exclude_taxon(config["TARGET_LEVEL"])
+            logger.info(f"Taxa: target={target_taxa}, exclude={exclude_taxa}")
+            cleaned_dataset = Cleaner(target_level=config["TARGET_LEVEL"]).clean(
+                year=years,
+                bounding_box=config["BOUNDING_BOX"],
+                lifeform=lifeform,
+                exclude_taxa=exclude_taxa,
+                max_coordinate_uncertainty_in_meters=config[
+                    "MAX_COORDINATE_UNCERTAINTY_IN_METERS"
+                ],
+                minimum_records=config["MINIMUM_CLASS_RECORDS"],
+                strict_lifeform_filter=config["STRICT_LIFEFORM_FILTER"],
+            )
+            datasets = load_multiclass_dataset(
+                dataset=cleaned_dataset,
+                target_level=config["TARGET_LEVEL"],
+                target_taxa=target_taxa,
+                spatial_grid_size=config["SPATIAL_GRID_SIZE"],
+                spatial_crs=config["SPATIAL_CRS"],
+                spatial_buffer_distance=config["SPATIAL_BUFFER_DISTANCE"],
+                train_fold_count=config["TRAIN_FOLD_COUNT"],
+                train_group_col=TRAIN_GROUP_COL,
+                random_state=config["RANDOM_STATE"],
+            )
+            train_data, test_data = datasets["train"], datasets["test"]
+            logger.info(
+                f"Dataset: train_rows={len(train_data)}, test_rows={len(test_data)}, "
+                f"features={len(train_data.columns.difference([Y_NAME, TRAIN_GROUP_COL, 'balance_weight']))}, "
+                f"classes={train_data[Y_NAME].nunique()}, "
+                f"spatial_folds={train_data[TRAIN_GROUP_COL].nunique()}"
+            )
             predictor_kwargs = {
                 "label": Y_NAME,
-                "eval_metric": EVAL_METRIC,
+                "eval_metric": config["EVAL_METRIC"],
                 "sample_weight": "balance_weight",
                 "path": run_dir / AUTOGLUON_DIRECTORY,
                 "groups": TRAIN_GROUP_COL,
             }
-            logger.info(
-                f"Run configuration: {run_config}, predictor: {predictor_kwargs}"
-            )
-            cleaner = Cleaner(target_level=TARGET_LEVEL)
-            cleaned_dataset = cleaner.clean(
-                year=years,
-                bounding_box=BOUNDING_BOX,
-                lifeform=lifeform,
-                exclude_taxa=exclude_taxa,
-                max_coordinate_uncertainty_in_meters=MAX_COORDINATE_UNCERTAINTY_IN_METERS,
-                minimum_records=MINIMUM_CLASS_RECORDS,
-                strict_lifeform_filter=STRICT_LIFEFORM_FILTER,
-            )
-
-            dataset_bundle = load_multiclass_dataset(
-                dataset=cleaned_dataset,
-                target_level=TARGET_LEVEL,
-                target_taxa=target_taxa,
-                spatial_grid_size=SPATIAL_GRID_SIZE,
-                spatial_crs=SPATIAL_CRS,
-                spatial_buffer_distance=SPATIAL_BUFFER_DISTANCE,
-                train_fold_count=TRAIN_FOLD_COUNT,
-                train_group_col=TRAIN_GROUP_COL,
-                random_state=RANDOM_STATE,
-            )
-            train_data = dataset_bundle["train"]
-            test_data = dataset_bundle["test"]
-
-            fit_kwargs = {
-                "train_data": train_data,
-                **MODE_TRAINING_CONFIG,
-                "time_limit": TIME_LIMIT,
-            }
             predictor = run_autogluon(
+                train_data,
                 predictor_kwargs,
-                fit_kwargs,
-                mode=MODE,
-                random_state=RANDOM_STATE,
+                {
+                    "num_cpus": config["NUM_CPUS"],
+                    "num_gpus": config["NUM_GPUS"],
+                    "memory_limit": config["MEMORY_LIMIT"],
+                    "time_limit": config["TIME_LIMIT"],
+                    "num_bag_folds": config["TRAIN_FOLD_COUNT"],
+                },
+                random_state=config["RANDOM_STATE"],
             )
             evaluator = MulticlassEvaluator(predictor=predictor)
-            evaluation_datasets = {
-                "train": train_data,
-                "test": test_data,
-            }
-            for split_name, split_data in evaluation_datasets.items():
+            for split_name, split_data in (("train", train_data), ("test", test_data)):
+                started = perf_counter()
                 evaluator.evaluate(
                     split_name=split_name,
                     data=split_data,
@@ -224,15 +186,17 @@ def pipeline(years: tuple[int, ...]) -> None:
                     top_confusion_pairs_csv_path=run_dir
                     / f"{split_name}_top_confusion_pairs.csv",
                 )
-
+                logger.info(
+                    "Evaluation elapsed seconds (prediction, metrics and CSV): "
+                    f"split={split_name}, seconds={perf_counter() - started:.3f}"
+                )
             predictor.save_space()
-
             logger.info(
-                f"Run completed: years={years}, group={group_name}, seed={RANDOM_STATE}, output={run_dir}"
+                f"Run completed: years={years}, lifeform={lifeform}, output={run_dir}"
             )
         except Exception:
             logger.exception(
-                f"Run failed: years={years}, group={group_name}, seed={RANDOM_STATE}"
+                f"Run failed: years={years}, lifeform={lifeform}, seed={config['RANDOM_STATE']}"
             )
         finally:
             if handler is not None:
@@ -241,37 +205,21 @@ def pipeline(years: tuple[int, ...]) -> None:
                 handler.close()
 
 
-def main() -> None:
-    """运行处理流程，并在结束后保持主机实例运行。"""
+def main(argv: list[str] | None = None) -> None:
+    """Parse CLI arguments, configure logging and run tasks in order.
 
-    # 先校验全部年份任务，再按配置顺序去重执行。
-    try:
-        console_handler = logging.StreamHandler()
-        console_handler.setFormatter(_log_formatter())
-        logging.basicConfig(
-            level=logging.INFO,
-            handlers=[console_handler],
-            force=True,
-        )
-        normalized = []
-        for year in YEAR:
-            years = (year,) if type(year) is int else year
-            if (
-                not isinstance(years, tuple)
-                or not years
-                or any(type(value) is not int or value <= 0 for value in years)
-            ):
-                raise ValueError(
-                    "Each YEAR task must be a positive integer or a non-empty tuple of positive integers."
-                )
-            normalized.append(years)
-        tasks = tuple(dict.fromkeys(normalized))
-        for years in tasks:
-            pipeline(years)
-    finally:
-        # 实验结束以后，就要启动脚本确保实例在运行，以免被关停
-        repo_root = Path(__file__).resolve().parent.parent
-        subprocess.run(["bash", "./run.sh", "80"], check=True, cwd=repo_root)
+    Help and parser errors exit before logging setup or task execution.
+    """
+    config = _parse_args(argv)
+    console_handler = logging.StreamHandler()
+    console_handler.setFormatter(_log_formatter())
+    logging.basicConfig(
+        level=logging.INFO,
+        handlers=[console_handler],
+        force=True,
+    )
+    for years in config["YEAR"]:
+        pipeline(years, config=config)
 
 
 if __name__ == "__main__":

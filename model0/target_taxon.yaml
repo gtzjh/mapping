@@ -9,13 +9,13 @@ genus:
   tree:
     - Alnus
     - Betula
-    - Carpinus
-    - Quercus
-    - Castanea
+    # - Carpinus
+    # - Quercus
+    # - Castanea
     - Fagus       # 这个直接用原始数据做就很高精度，可分性很强
     # - Fraxinus
     - Populus
-    - Juglans
+    # - Juglans
     # - Platanus
     # - Broussonetia
     # - Chamaecyparis

@@ -1,179 +1,147 @@
+"""使用 AutoGluon 1.6.x 的八类 GPU 分类模型和 33 套官方或默认参数训练。
+
+1. 模型与参数来源：
+   从官方组合读取 TabPFN-3、TabICLv2、TabDPT-Turbo、RealMLP、TabM、
+   NN_TORCH 和 FASTAI 参数，并加入 FT_TRANSFORMER 默认配置。
+   RealMLP 和 TabM 同时保留模型默认配置与官方调优配置。
+2. 调参策略：不添加自定义超参数变体，不执行全局 HPO。
+3. 输入与输出：输入训练表、预测器参数和训练资源参数；输出已拟合的 TabularPredictor。
+4. 训练与集成：保留调用方的空间分组、折数、评价指标和资源预算；
+   单轮 bagging，关闭 stacking，保留 L2 加权集成及模型内部早停。
+5. 重训策略：不调用训练后的 refit_full；基础模型内部 refit_folds 保持官方默认。
+6. 候选限制：样本数、类别数和内存限制仍可能导致候选被跳过。
+7. 配置位置：下列模块常量集中定义官方参数来源、基础模型清单、
+   每模型 GPU 预算和 TabICL 行数上限。
+"""
+
 from __future__ import annotations
 
 import logging
 from copy import deepcopy
+from time import perf_counter
 from typing import Any
 
 from autogluon.tabular import TabularPredictor
-# from autogluon.tabular.models.catboost.catboost_model import CatBoostModel
-
+from autogluon.tabular.configs.hyperparameter_configs import get_hyperparameter_config
 
 logger = logging.getLogger(__name__)
-if not logging.getLogger().handlers:
-    logging.basicConfig(
-        level=logging.INFO,
-        format="%(asctime)s %(levelname)s %(message)s",
-        handlers=[logging.StreamHandler()],
-    )
 
+# 官方参数组合名称；固定日期以避免跟随预设别名更换候选。
+FOUNDATION_PORTFOLIO = "noncommercial_2026_08_05"
+GPU_PORTFOLIO = "zeroshot_2025_12_18_gpu"
+NEURAL_PORTFOLIO = "zeroshot_2025_12_18_cpu"
 
-DEFAULT_PREDICTOR_KWARGS: dict[str, Any] = {"verbosity": 1}
+# 每个候选最多使用一张 GPU，且不超过调用方预算；TabICL 最多接受 50 万行。
+MODEL_NUM_GPUS = 1
+TABICL_MAX_ROWS = 500_000
 
-DEFAULT_FIT_KWARGS: dict[str, Any] = {
-    # CAT/RF/XT/KNN 推理时不受 OMP/torch 线程限制，排除以便多进程推理控制线程数。
-    "excluded_model_types": ["AG_AUTOMM", "CAT", "RF", "XT", "KNN"],
+# 只选取各基础模型最新版本的官方配置，不从其他模型或旧版本迁移超参数。
+FOUNDATION_MODELS = ("TABPFN-3", "TABICL", "TABDPT-TURBO")
+
+# 固定训练策略；时限、空间折数、评价指标和总资源继续由调用方配置。
+FIT_OPTIONS = {
+    "presets": "noncommercial",
+    "num_bag_sets": 1,
+    "num_stack_levels": 0,
+    "dynamic_stacking": False,
+    "fit_weighted_ensemble": True,
+    "hyperparameter_tune_kwargs": None,
     "fit_strategy": "sequential",
-    "keep_only_best": False,
-    "refit_full": "best",
-    "set_best_to_refit_full": True,
+    "callbacks": [],
 }
+FOLD_FITTING_STRATEGY = "sequential_local"
 
 
-# FEATURE_PRUNE_KWARGS: dict[str, Any] = {
-#     "proxy_model_class": CatBoostModel,
-#     "n_train_subsample": None,
-#     "n_fi_subsample": 10_000,
-#     "prune_ratio": 0.05,
-#     "stopping_round": 3,
-#     "max_fits": 5,
-#     "force_prune": False,
-#     "raise_exception": False,
-# }
-# FEATURE_PRUNE_TIME_LIMIT = 3_600 * 2
+def _build_hyperparameters(num_gpus: int) -> dict[str, list[dict[str, Any]]]:
+    """Build 33 isolated candidates from official configurations and defaults.
 
+    RealMLP and TabM include model defaults and all official configurations.
+    FT-Transformer uses its model default. Other families use official values.
+    Adjust only AutoGluon row caps, GPU budgets, names, and priorities.
+    Preserve other caps and internal refit flags without changing sources.
+    """
+    foundation = get_hyperparameter_config(FOUNDATION_PORTFOLIO)
+    gpu = get_hyperparameter_config(GPU_PORTFOLIO)
+    neural = get_hyperparameter_config(NEURAL_PORTFOLIO)
 
-def _configure_mode_fit_kwargs(fit_kwargs: dict[str, Any], mode: str) -> dict[str, Any]:
-    """Apply mode-specific model exclusions and resource settings."""
-
-    if mode not in {"cpu", "gpu"}:
-        raise ValueError("mode must be either 'cpu' or 'gpu'.")
-
-    if mode == "cpu":
-        fit_kwargs["num_gpus"] = 0
-        return fit_kwargs
-
-    num_gpus = fit_kwargs.get("num_gpus", 0)
-    if (
-        not isinstance(num_gpus, (int, float))
-        or isinstance(num_gpus, bool)
-        or num_gpus <= 0
-    ):
-        raise ValueError("GPU mode requires num_gpus to be a positive number.")
-
-    fit_kwargs["excluded_model_types"] = [
-        *fit_kwargs.get("excluded_model_types", []),
-        "GBM",
-        "GBM_PREP",
+    hyperparameters = {
+        family: [deepcopy(candidate) for candidate in foundation[family]]
+        for family in FOUNDATION_MODELS
+    }
+    hyperparameters["REALMLP"] = [{}] + [
+        deepcopy(candidate) for candidate in foundation["REALMLP"]
     ]
-    return fit_kwargs
+    hyperparameters["TABM"] = [{}] + [deepcopy(candidate) for candidate in gpu["TABM"]]
+    for family in ("NN_TORCH", "FASTAI"):
+        hyperparameters[family] = [deepcopy(candidate) for candidate in neural[family]]
+    hyperparameters["FT_TRANSFORMER"] = [{}]
 
-
-def _fit_realtabpfn_extra(
-    predictor: TabularPredictor, fit_kwargs: dict[str, Any]
-) -> None:
-    """Append RealTabPFN-v2.5 and report if AutoGluon skipped the model."""
-
-    model_names_before = set(predictor.model_names())
-    extra_fit_kwargs: dict[str, Any] = {}
-    if "ag_args_ensemble" in fit_kwargs:
-        extra_fit_kwargs["ag_args_ensemble"] = fit_kwargs["ag_args_ensemble"]
-    try:
-        predictor.fit_extra(
-            hyperparameters={"REALTABPFN-V2.5": [{}]},
-            time_limit=fit_kwargs.get("time_limit"),
-            num_cpus=fit_kwargs.get("num_cpus", "auto"),
-            num_gpus=fit_kwargs["num_gpus"],
-            memory_limit=fit_kwargs.get("memory_limit", "auto"),
-            fit_strategy=fit_kwargs.get("fit_strategy", "auto"),
-            fit_weighted_ensemble=True,
-            fit_full_last_level_weighted_ensemble=True,
-            **extra_fit_kwargs,
-        )
-    except Exception as exc:
-        logger.warning(
-            "RealTabPFN-v2.5 extra fit failed; continuing with baseline models: %s: %s",
-            type(exc).__name__,
-            exc,
-        )
-        return
-
-    new_model_names = set(predictor.model_names()) - model_names_before
-    if not any("RealTabPFN-v2.5" in model_name for model_name in new_model_names):
-        logger.warning(
-            "RealTabPFN-v2.5 was not trained; continuing with baseline models."
-        )
+    priority = sum(len(candidates) for candidates in hyperparameters.values())
+    for family, candidates in hyperparameters.items():
+        for index, candidate in enumerate(candidates, 1):
+            candidate.pop("ag.min_rows", None)
+            if family == "TABICL":
+                candidate["ag.max_rows"] = TABICL_MAX_ROWS
+            candidate.setdefault("ag_args_fit", {})["num_gpus"] = min(
+                num_gpus, MODEL_NUM_GPUS
+            )
+            ag_args = candidate.setdefault("ag_args", {})
+            ag_args["name_suffix"] = f"{ag_args.get('name_suffix', '')}_c{index:02d}"
+            ag_args["priority"] = priority
+            priority -= 1
+    return hyperparameters
 
 
 def run_autogluon(
+    train_data: Any,
     predictor_kwargs: dict[str, Any],
     fit_kwargs: dict[str, Any],
-    mode: str,
     random_state: int,
-    # prue: bool = False,  # CatBoost feature pruning is disabled.
 ) -> TabularPredictor:
-    """Fit an AutoGluon predictor from constructor and fit argument dictionaries."""
+    """Fit the fixed GPU portfolio once and retain the selected fitted model.
 
-    if not isinstance(predictor_kwargs, dict):
-        raise TypeError("predictor_kwargs must be a dict.")
-    if not isinstance(fit_kwargs, dict):
-        raise TypeError("fit_kwargs must be a dict.")
-    if not isinstance(random_state, int) or isinstance(random_state, bool):
-        raise TypeError("random_state must be an int.")
-    # if not isinstance(prue, bool):
-    #     raise TypeError("prue must be a bool.")
+    Preserve caller resources, time limit, folds, groups, and evaluation metric.
+    Use sequential folds with a learner seed and seed variation across folds.
+    Apply the fixed ensemble strategy and disable post-training refit.
+    Log configuration, candidate counts, elapsed fit time, and model results.
+    """
+    resolved_predictor_kwargs = deepcopy(predictor_kwargs)
+    resolved_predictor_kwargs["verbosity"] = 3
+    resolved_predictor_kwargs["learner_kwargs"] = {"random_state": random_state}
+    resolved_fit_kwargs = deepcopy(fit_kwargs)
+    resolved_fit_kwargs.update(deepcopy(FIT_OPTIONS))
+    resolved_fit_kwargs.setdefault("time_limit", None)
+    resolved_fit_kwargs["ag_args_ensemble"] = {
+        "fold_fitting_strategy": FOLD_FITTING_STRATEGY,
+        "model_random_seed": random_state,
+        "vary_seed_across_folds": True,
+    }
+    resolved_fit_kwargs["refit_full"] = False
+    resolved_fit_kwargs["set_best_to_refit_full"] = False
+    resolved_fit_kwargs["hyperparameters"] = _build_hyperparameters(
+        resolved_fit_kwargs["num_gpus"]
+    )
 
-    try:
-        resolved_predictor_kwargs = deepcopy(DEFAULT_PREDICTOR_KWARGS)
-        resolved_predictor_kwargs.update(predictor_kwargs)
-        resolved_predictor_kwargs["learner_kwargs"] = {
-            "random_state": random_state,
-        }
-        resolved_fit_kwargs = deepcopy(DEFAULT_FIT_KWARGS)
-        resolved_fit_kwargs.update(fit_kwargs)
-        resolved_fit_kwargs["ag_args_ensemble"] = {
-            "fold_fitting_strategy": "sequential_local",
-            "model_random_seed": random_state,
-            "vary_seed_across_folds": True,
-        }
-        resolved_fit_kwargs = _configure_mode_fit_kwargs(resolved_fit_kwargs, mode)
-        # if prue:
-        #     feature_prune_kwargs = deepcopy(FEATURE_PRUNE_KWARGS)
-        #     feature_prune_kwargs["total_resources"] = {
-        #         "num_cpus": resolved_fit_kwargs.get("num_cpus", "auto"),
-        #         "num_gpus": resolved_fit_kwargs["num_gpus"],
-        #     }
-        #     if resolved_fit_kwargs.get("time_limit") is not None:
-        #         feature_prune_kwargs["feature_prune_time_limit"] = (
-        #             FEATURE_PRUNE_TIME_LIMIT
-        #         )
-        #     resolved_fit_kwargs["feature_prune_kwargs"] = feature_prune_kwargs
-        # else:
-        #     resolved_fit_kwargs["feature_prune_kwargs"] = None
-        resolved_fit_kwargs["feature_prune_kwargs"] = None
-        if mode == "gpu":
-            resolved_fit_kwargs["refit_full"] = False
-            resolved_fit_kwargs["set_best_to_refit_full"] = False
+    family_counts = {
+        family: len(candidates)
+        for family, candidates in resolved_fit_kwargs["hyperparameters"].items()
+    }
+    logger.info(
+        "Model families: %s; candidate counts: %s; total candidates: %s",
+        len(family_counts),
+        family_counts,
+        sum(family_counts.values()),
+    )
+    logger.info("Predictor configuration: %s", resolved_predictor_kwargs)
+    logger.info("Fit configuration: %s", resolved_fit_kwargs)
 
-        predictor = TabularPredictor(**resolved_predictor_kwargs)
-        predictor = predictor.fit(**resolved_fit_kwargs)
-        if mode == "gpu":
-            _fit_realtabpfn_extra(predictor, resolved_fit_kwargs)
-            predictor.refit_full(
-                model="best",
-                set_best_to_refit_full=True,
-                num_cpus=resolved_fit_kwargs.get("num_cpus", "auto"),
-                num_gpus=resolved_fit_kwargs["num_gpus"],
-                fit_strategy=resolved_fit_kwargs.get("fit_strategy", "auto"),
-            )
-        logger.info(
-            "AutoGluon inferred problem type: %s; class labels: %s",
-            predictor.problem_type,
-            predictor.class_labels,
-        )
-        if predictor.problem_type == "binary":
-            logger.info("AutoGluon positive class: %s", predictor.positive_class)
-        logger.info("\n%s", predictor.leaderboard())
-        return predictor
-    except Exception as exc:
-        logger.exception("run_autogluon failed: %s: %s", type(exc).__name__, exc)
-        raise
+    predictor = TabularPredictor(**resolved_predictor_kwargs)
+    start = perf_counter()
+    predictor = predictor.fit(train_data=train_data, **resolved_fit_kwargs)
+    logger.info("Fit time: %.2f seconds", perf_counter() - start)
+    logger.info("Leaderboard:\n%s", predictor.leaderboard().to_string(index=False))
+    logger.info(
+        "Model failures:\n%s", predictor.model_failures().to_string(index=False)
+    )
+    logger.info("Selected model: %s", predictor.model_best)
+    return predictor

@@ -15,5 +15,6 @@ dependencies:
   - pyyaml
   - s5cmd
   - pygbif
+  - mamba
 
   # 另外用 mamba 安装 autogluon
