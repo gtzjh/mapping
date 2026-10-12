@@ -14,7 +14,7 @@ TASK_ARGUMENTS = [
     "--target-level",
     "genus",
     "--year",
-    "[[2020,2021,2022,2023,2024],[2022,2023,2024],[2024]]",
+    "[[2022,2023,2024],[2020,2021,2022,2023,2024],[2017,2018,2019,2020,2021,2022,2023,2024]]",
     "--model-groups",
     '["tree"]',
     "--bounding-box",
@@ -34,11 +34,11 @@ TASK_ARGUMENTS = [
     "--train-fold-count",
     "8",
     "--num-cpus",
-    "16",
+    "15",
     "--num-gpus",
     "1",
     "--memory-limit",
-    "128",
+    "250",
     "--time-limit",
     "null",
     "--eval-metric",
@@ -46,6 +46,49 @@ TASK_ARGUMENTS = [
     "--model-root",
     "sync/predictors",
 ]
+EXCLUDE_TAXA = {"genus": ["Excluded genus", "NA", "Excluded genus"], "species": []}
+TARGET_TAXA = {
+    "genus": ["Beech", "Grass genus", "Beech"],
+    "species": ["Fagus sylvatica", "Quercus robur", "Fagus sylvatica"],
+}
+TAXON_SHELL = {
+    "exclude_taxon.sh": """EXCLUDE_GENUS=(
+    # tree
+    "Excluded genus"
+    "NA"  # Keep the literal name.
+    # "Disabled genus"
+    "Excluded genus"
+)
+EXCLUDE_SPECIES=()
+""",
+    "target_taxon.sh": """TARGET_GENUS=(
+    # tree
+    "Beech"
+    # herb
+    "Grass genus"  # Keep the full name in one argument.
+    # "Disabled genus"
+    "Beech"
+)
+TARGET_SPECIES=(
+    "Fagus sylvatica"
+    "Quercus robur"
+    # "Disabled species"
+    "Fagus sylvatica"
+)
+""",
+}
+
+
+def _task_arguments(level: str = "genus", *, empty: bool = False) -> list[str]:
+    return [
+        *TASK_ARGUMENTS[:3],
+        level,
+        "--exclude-taxon",
+        *(EXCLUDE_TAXA[level] if not empty else []),
+        "--target-taxon",
+        *(TARGET_TAXA[level] if not empty else []),
+        *TASK_ARGUMENTS[4:],
+    ]
 
 
 def _bash_executable() -> str:
@@ -67,14 +110,25 @@ def _write_shell(path: Path, source: str) -> None:
 
 
 def _launch_fake_python(
-    tmp_path: Path, python_exit_code: int, extra_arguments: list[str]
+    tmp_path: Path,
+    python_exit_code: int,
+    extra_arguments: list[str],
+    *,
+    shell_sources: dict[str, str | None] | None = None,
+    source_failure: bool = False,
 ):
-    """Replace Conda and Python with shell fakes; never load a training runtime."""
+    """Use Bash config files and capture training calls without Python execution."""
     bash = _bash_executable()
     repo = tmp_path / "project with spaces"
     repo.mkdir()
     launcher = repo / LAUNCHER_PATH.name
     shutil.copyfile(LAUNCHER_PATH, launcher)
+    (repo / "model0").mkdir()
+    for name, source in (
+        TAXON_SHELL if shell_sources is None else shell_sources
+    ).items():
+        if source is not None:
+            _write_shell(repo / "model0" / name, source)
     fake_bin = tmp_path / "fake-bin"
     fake_bin.mkdir()
     hook = tmp_path / "fake-hook.sh"
@@ -102,6 +156,7 @@ def _launch_fake_python(
         """#!/usr/bin/env bash
 set -euo pipefail
 [[ "${FAKE_ACTIVATED:-}" == 1 ]]
+[[ "$1" == model0/main_multiclass.py ]]
 printf '%s\\0' "$@" > "$CAPTURE_ARGS"
 pwd > "$CAPTURE_CWD"
 env > "$CAPTURE_ENV"
@@ -144,7 +199,11 @@ exit "$FAKE_PYTHON_EXIT_CODE"
         check=False,
     )
 
-    assert result.returncode == python_exit_code, f"{result.stdout}{result.stderr}"
+    if source_failure:
+        assert result.returncode != 0, f"{result.stdout}{result.stderr}"
+        assert not paths["CAPTURE_ARGS"].exists()
+    else:
+        assert result.returncode == python_exit_code, f"{result.stdout}{result.stderr}"
     return paths
 
 
@@ -159,7 +218,7 @@ def test_launcher_activates_then_passes_cli_config_and_executes_python(
     )
     assert paths["CAPTURE_ARGS"].read_bytes().decode().split("\0")[:-1] == [
         "model0/main_multiclass.py",
-        *TASK_ARGUMENTS,
+        *_task_arguments(),
     ]
     cwd = paths["CAPTURE_CWD"].read_text().strip()
     assert cwd.endswith("/project with spaces")
@@ -205,5 +264,65 @@ def test_launcher_passes_quoted_overrides_after_defaults(tmp_path: Path) -> None
     ]
     paths = _launch_fake_python(tmp_path, 0, overrides)
     arguments = paths["CAPTURE_ARGS"].read_bytes().decode().split("\0")[:-1]
-    assert arguments == ["model0/main_multiclass.py", *TASK_ARGUMENTS, *overrides]
+    assert arguments == ["model0/main_multiclass.py", *_task_arguments(), *overrides]
+    assert not paths["CAPTURE_UNEXPECTED_FINALIZE"].exists()
+
+
+@pytest.mark.parametrize(
+    ("overrides", "level"),
+    [
+        (["--target-level", "species"], "species"),
+        (["--target-level=species"], "species"),
+        (["--target-level", "genus", "--target-level=species"], "species"),
+        (["--target-level=species", "--target-level", "genus"], "genus"),
+    ],
+)
+def test_launcher_selects_bash_arrays_for_last_target_level(tmp_path, overrides, level):
+    paths = _launch_fake_python(tmp_path, 0, overrides)
+    arguments = paths["CAPTURE_ARGS"].read_bytes().decode().split("\0")[:-1]
+    assert arguments == [
+        "model0/main_multiclass.py",
+        *_task_arguments(level),
+        *overrides,
+    ]
+
+
+def test_launcher_keeps_empty_bash_arrays_empty(tmp_path):
+    paths = _launch_fake_python(
+        tmp_path,
+        0,
+        [],
+        shell_sources={
+            "exclude_taxon.sh": "EXCLUDE_GENUS=()\nEXCLUDE_SPECIES=()\n",
+            "target_taxon.sh": "TARGET_GENUS=()\nTARGET_SPECIES=()\n",
+        },
+    )
+    arguments = paths["CAPTURE_ARGS"].read_bytes().decode().split("\0")[:-1]
+    assert arguments == ["model0/main_multiclass.py", *_task_arguments(empty=True)]
+
+
+@pytest.mark.parametrize(
+    "replacement", [[], ["Custom species", "Other species", "Custom species"]]
+)
+def test_launcher_passes_duplicate_and_empty_taxon_overrides_at_end(
+    tmp_path, replacement
+):
+    overrides = ["--exclude-taxon", *replacement, "--target-taxon", *replacement]
+    paths = _launch_fake_python(tmp_path, 0, overrides)
+    arguments = paths["CAPTURE_ARGS"].read_bytes().decode().split("\0")[:-1]
+    assert arguments == ["model0/main_multiclass.py", *_task_arguments(), *overrides]
+
+
+@pytest.mark.parametrize("filename", ["exclude_taxon.sh", "target_taxon.sh"])
+@pytest.mark.parametrize("source", [None, 'BROKEN_ARRAY=("unfinished"\n'])
+def test_launcher_stops_before_training_when_bash_source_fails(
+    tmp_path, filename, source
+):
+    paths = _launch_fake_python(
+        tmp_path,
+        0,
+        [],
+        shell_sources=TAXON_SHELL | {filename: source},
+        source_failure=True,
+    )
     assert not paths["CAPTURE_UNEXPECTED_FINALIZE"].exists()

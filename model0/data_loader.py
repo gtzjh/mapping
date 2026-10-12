@@ -18,7 +18,6 @@ import logging
 from typing import Literal
 
 import pandas as pd
-
 from utils.spatialSplit import SpatialSplitter
 
 logger = logging.getLogger(__name__)
@@ -271,7 +270,7 @@ def _split_labeled_dataset(
 def _create_multiclass_labels(
     dataset: pd.DataFrame,
     target_level: TargetLevel,
-    target_taxa: tuple[str, ...] | None,
+    target_taxa: list[str] | tuple[str, ...] | None,
 ) -> pd.DataFrame:
     """Label per taxon, or targets plus ``background`` when targets are given.
 
@@ -472,7 +471,7 @@ def load_multiclass_dataset(
     train_fold_count: int = DEFAULT_MULTICLASS_TRAIN_FOLD_COUNT,
     train_group_col: str | None = None,
     random_state: int = 42,
-    target_taxa: tuple[str, ...] | None = None,
+    target_taxa: list[str] | tuple[str, ...] | None = None,
 ) -> dict[str, pd.DataFrame]:
     """Build one spatially isolated multiclass train/test split.
 

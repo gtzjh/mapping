@@ -24,10 +24,12 @@ CSV_NAMES = (
 )
 
 
-def _arguments(**overrides: str) -> list[str]:
+def _arguments(**overrides: str | list[str]) -> list[str]:
     values = {
         "RANDOM_STATE": "42",
         "TARGET_LEVEL": "genus",
+        "EXCLUDE_TAXON": ["Excluded"],
+        "TARGET_TAXON": ["Beech", "Grass", "Heather"],
         "YEAR": "[[2020,2021,2022,2023,2024],[2022,2023,2024],[2024]]",
         "MODEL_GROUPS": '["tree",["shrub","herb"]]',
         "BOUNDING_BOX": '{"lon_min":-10,"lon_max":40,"lat_min":35,"lat_max":70}',
@@ -48,26 +50,40 @@ def _arguments(**overrides: str) -> list[str]:
     return [
         argument
         for key, value in (values | overrides).items()
-        for argument in (f"--{key.lower().replace('_', '-')}", value)
+        for argument in (
+            f"--{key.lower().replace('_', '-')}",
+            *(value if isinstance(value, list) else [value]),
+        )
     ]
 
 
 @pytest.fixture(autouse=True)
-def _restore_root_logger() -> Any:
+def _restore_loggers() -> Any:
     root = logging.getLogger()
-    handlers, level = list(root.handlers), root.level
+    states = [
+        (target, list(target.handlers), target.level, target.propagate)
+        for target in (root, logging.getLogger("autogluon"))
+    ]
+    original_handlers = {
+        handler for _, handlers, _, _ in states for handler in handlers
+    }
+    for target, _, _, _ in states:
+        target.handlers = []
     root.setLevel(logging.INFO)
     yield
-    for handler in root.handlers:
-        if handler not in handlers:
-            handler.close()
-    root.handlers, root.level = handlers, level
+    for target, handlers, level, propagate in states:
+        for handler in target.handlers:
+            if handler not in original_handlers:
+                handler.close()
+        target.handlers = handlers
+        target.setLevel(level)
+        target.propagate = propagate
 
 
-def _load_main_module(monkeypatch, *, failure=None):
+def _load_main_module(monkeypatch, *, failure=None, forbid_yaml=False):
     """Stub all data/training dependencies; no real spatial split or GPU work."""
     state = types.SimpleNamespace(
-        cleaner=[], clean=[], split=[], train=[], evaluate=[], predictors=[], taxa=[]
+        cleaner=[], clean=[], split=[], train=[], evaluate=[], predictors=[]
     )
     frames = [
         pd.DataFrame(
@@ -108,7 +124,7 @@ def _load_main_module(monkeypatch, *, failure=None):
                 {
                     "feature": [1, 2, 3],
                     "label": [labels[0], labels[0], labels[1]],
-                    "_spatial_fold": [0, 1, 0],
+                    kwargs["train_group_col"]: [0, 1, 0],
                 },
                 index=frame.index[[2, 0, 1]],
             ),
@@ -148,26 +164,19 @@ def _load_main_module(monkeypatch, *, failure=None):
                 if key.endswith("_csv_path"):
                     path.touch()
 
-    mapping = {"tree": ("Beech",), "shrub": ("Grass",), "herb": ("Heather", "Grass")}
-
-    def taxa(level):
-        state.taxa.append(level)
-        return mapping
-
     dependencies = {
         "data_clean": {"Cleaner": FakeCleaner},
         "data_loader": {"load_multiclass_dataset": split},
         "models": {"run_autogluon": train},
         "multiclass_evaluator": {"MulticlassEvaluator": FakeMulticlassEvaluator},
-        "taxon_config": {
-            "load_target_taxon": taxa,
-            "load_exclude_taxon": lambda level: ("Excluded",),
-        },
     }
     for name, exports in dependencies.items():
         dependency = types.ModuleType(name)
         vars(dependency).update(exports)
         monkeypatch.setitem(sys.modules, name, dependency)
+    if forbid_yaml:
+        monkeypatch.setitem(sys.modules, "taxon_config", None)
+        monkeypatch.setitem(sys.modules, "yaml", None)
     spec = importlib.util.spec_from_file_location(
         "main_multiclass_under_test", MAIN_PATH
     )
@@ -175,11 +184,8 @@ def _load_main_module(monkeypatch, *, failure=None):
     spec.loader.exec_module(module)
     ticks = iter(range(100))
 
-    def now(tz):
-        return (
-            datetime(2026, 10, 10, 1, 2, 3, 123456, tzinfo=UTC)
-            + timedelta(seconds=next(ticks))
-        ).astimezone(tz)
+    def now():
+        return datetime(2026, 10, 10, 1, 2, 3, 123456) + timedelta(seconds=next(ticks))
 
     monkeypatch.setattr(
         module,
@@ -218,7 +224,9 @@ def test_config_preserves_literal_lists_flat_settings_and_no_mutation(
     assert config["MEMORY_LIMIT"] == 128
     assert config["TIME_LIMIT"] is None
     assert config["TRAIN_FOLD_COUNT"] == 8
-    assert len(config) == 18
+    assert config["EXCLUDE_TAXON"] == ["Excluded"]
+    assert config["TARGET_TAXON"] == ["Beech", "Grass", "Heather"]
+    assert len(config) == 20
     assert (
         not {
             "FIT_KWARGS",
@@ -239,17 +247,23 @@ def test_cli_requires_all_flags_and_ignores_environment(monkeypatch, tmp_path):
     monkeypatch.chdir(tmp_path)
     module = _load_main_module(monkeypatch)
     arguments = _arguments()
-    assert len(arguments) == 36
-    for index in range(0, len(arguments), 2):
-        flag, value = arguments[index : index + 2]
-        monkeypatch.setenv(f"MODEL0_{flag[2:].upper().replace('-', '_')}", value)
-    for index in range(0, len(arguments), 2):
-        missing = arguments[:index] + arguments[index + 2 :]
+    starts = [index for index, value in enumerate(arguments) if value.startswith("--")]
+    assert len(starts) == 20
+    for index, stop in zip(starts, [*starts[1:], len(arguments)]):
+        flag = arguments[index]
+        monkeypatch.setenv(
+            f"MODEL0_{flag[2:].upper().replace('-', '_')}",
+            " ".join(arguments[index + 1 : stop]),
+        )
+    for index, stop in zip(starts, [*starts[1:], len(arguments)]):
+        missing = arguments[:index] + arguments[stop:]
+        monkeypatch.setattr(sys, "argv", [str(MAIN_PATH), *missing])
         with pytest.raises(SystemExit) as error:
-            module.main(missing)
+            module.main()
         assert error.value.code == 2
+    monkeypatch.setattr(sys, "argv", [str(MAIN_PATH)])
     with pytest.raises(SystemExit) as error:
-        module.main([])
+        module.main()
     assert error.value.code == 2
     assert not module._test.cleaner
     assert not list(tmp_path.iterdir())
@@ -301,6 +315,35 @@ def test_cli_last_flag_wins_and_none_reads_sys_argv(monkeypatch):
     assert module._parse_args() == config
 
 
+@pytest.mark.parametrize(
+    "replacement", [[], ["Grass species", "Beech species", "Grass species"]]
+)
+def test_taxon_cli_last_flag_wins(monkeypatch, replacement):
+    module = _load_main_module(monkeypatch)
+    config = module._parse_args(
+        _arguments() + ["--target-taxon", *replacement, "--exclude-taxon", *replacement]
+    )
+    assert config["TARGET_TAXON"] == replacement
+    assert config["EXCLUDE_TAXON"] == replacement
+
+
+def test_main_passes_the_parsed_list_objects_to_each_year_task(monkeypatch, tmp_path):
+    monkeypatch.chdir(tmp_path)
+    module = _load_main_module(monkeypatch)
+    config = module._parse_args(_arguments(YEAR="[[2024],[2020,2022],[2024]]"))
+    monkeypatch.setattr(module, "_parse_args", lambda: config)
+    module.main()
+    calls = module._test.clean
+    assert [call["year"] for call in calls] == [
+        years for years in config["YEAR"] for _ in config["MODEL_GROUPS"]
+    ]
+    for index, call in enumerate(calls):
+        assert call["year"] is config["YEAR"][index // len(config["MODEL_GROUPS"])]
+        assert call["exclude_taxa"] is config["EXCLUDE_TAXON"]
+    for call in module._test.split:
+        assert call["target_taxa"] is config["TARGET_TAXON"]
+
+
 def test_cli_help_unknown_and_malformed_exit_before_tasks(monkeypatch, tmp_path):
     monkeypatch.chdir(tmp_path)
     module = _load_main_module(monkeypatch)
@@ -320,26 +363,44 @@ def test_cli_help_unknown_and_malformed_exit_before_tasks(monkeypatch, tmp_path)
         (_arguments(STRICT_LIFEFORM_FILTER="False"), 2),
         (_arguments(TIME_LIMIT="None"), 2),
     ):
+        monkeypatch.setattr(sys, "argv", [str(MAIN_PATH), *arguments])
         with pytest.raises(SystemExit) as error:
-            module.main(arguments)
+            module.main()
         assert error.value.code == exit_code
     assert not calls
     assert not module._test.cleaner
     assert not list(tmp_path.iterdir())
 
 
-def test_group_taxa_merge_in_order(monkeypatch):
-    module = _load_main_module(monkeypatch)
-    mapping = {"tree": ("Beech",), "shrub": ("Grass",), "herb": ("Heather", "Grass")}
-    for lifeform, expected in (
-        ("tree", ("Beech",)),
-        (["shrub", "herb"], ("Grass", "Heather")),
-        ("missing", ()),
-    ):
-        assert module._group_target_taxa(lifeform, mapping) == expected
+@pytest.mark.parametrize(
+    "taxa", [[], ["", " Beech ", "NA", "Beech", "Beech", "Grass species"]]
+)
+def test_taxon_lists_keep_values_order_duplicates_and_overlap(
+    monkeypatch, tmp_path, taxa
+):
+    monkeypatch.chdir(tmp_path)
+    module = _load_main_module(monkeypatch, forbid_yaml=True)
+    config = module._parse_args(
+        _arguments(
+            YEAR="[[2020]]",
+            TARGET_LEVEL="arbitrary",
+            EXCLUDE_TAXON=taxa,
+            TARGET_TAXON=taxa,
+        )
+    )
+    assert config["EXCLUDE_TAXON"] == taxa
+    assert config["TARGET_TAXON"] == taxa
+    assert not hasattr(module, "_group_target_taxa")
+    monkeypatch.setattr(module, "_parse_args", lambda: config)
+    module.main()
+    assert len(module._test.clean) == len(module._test.split) == 2
+    for call in module._test.clean:
+        assert call["exclude_taxa"] is config["EXCLUDE_TAXON"]
+    for call in module._test.split:
+        assert call["target_taxa"] is config["TARGET_TAXON"]
 
 
-def test_pipeline_config_dataflow_year_alignment_and_outputs(monkeypatch, tmp_path):
+def test_main_config_dataflow_year_alignment_and_outputs(monkeypatch, tmp_path):
     monkeypatch.chdir(tmp_path)
     module = _load_main_module(monkeypatch)
     config = module._parse_args(
@@ -360,42 +421,49 @@ def test_pipeline_config_dataflow_year_alignment_and_outputs(monkeypatch, tmp_pa
             MODEL_ROOT="configured-output",
         )
     )
-    before = copy.deepcopy(config)
     years = [2024, 2020, 2024]
-    module.pipeline(years, config=config)
+    exclude_taxon = ["Excluded species", "Excluded species"]
+    target_taxon = ["Beech species", "Grass species", "Beech species"]
+    config["YEAR"] = [years]
+    config["EXCLUDE_TAXON"] = exclude_taxon
+    config["TARGET_TAXON"] = target_taxon
+    before = copy.deepcopy(config)
+    monkeypatch.setattr(module, "_parse_args", lambda: config)
+    module.main()
     state = module._test
     assert state.cleaner == [{"target_level": "species"}] * 2
-    assert state.taxa == ["species"] * 2
     for i, lifeform in enumerate(("tree", ["shrub", "herb"])):
         assert state.clean[i] == {
             "year": years,
             "bounding_box": config["BOUNDING_BOX"],
             "lifeform": lifeform,
-            "exclude_taxa": ("Excluded",),
+            "exclude_taxa": exclude_taxon,
             "max_coordinate_uncertainty_in_meters": 20,
             "minimum_records": 9,
             "strict_lifeform_filter": False,
         }
         split = state.split[i]
+        assert state.clean[i]["exclude_taxa"] is exclude_taxon
+        assert split["target_taxa"] is target_taxon
         assert split["dataset"] is state.frames[i]
         assert {key: value for key, value in split.items() if key != "dataset"} == {
             "target_level": "species",
-            "target_taxa": ("Beech",) if i == 0 else ("Grass", "Heather"),
+            "target_taxa": target_taxon,
             "spatial_grid_size": 3000,
             "spatial_crs": 3857,
             "spatial_buffer_distance": 25,
             "train_fold_count": 6,
-            "train_group_col": "_spatial_fold",
+            "train_group_col": module.TRAIN_GROUP_COL,
             "random_state": 7,
         }
         train_data, predictor, fit, seed = state.train[i]
-        run_dir = config["MODEL_ROOT"] / f"20261010_09020{3 + i}_123456"
+        run_dir = config["MODEL_ROOT"] / f"20261010_01020{3 + i}_123456"
         assert predictor == {
             "label": "label",
             "eval_metric": "accuracy",
             "sample_weight": "balance_weight",
             "path": run_dir / "autogluon",
-            "groups": "_spatial_fold",
+            "groups": module.TRAIN_GROUP_COL,
         }
         assert seed == 7
         assert fit == {
@@ -431,10 +499,11 @@ def test_pipeline_config_dataflow_year_alignment_and_outputs(monkeypatch, tmp_pa
 def test_failed_round_keeps_outputs_and_continues(monkeypatch, tmp_path, stage):
     monkeypatch.chdir(tmp_path)
     module = _load_main_module(monkeypatch, failure=stage)
-    config = module._parse_args(_arguments())
+    config = module._parse_args(_arguments(YEAR="[[2020]]"))
     root = logging.getLogger()
     handlers = list(root.handlers)
-    module.pipeline([2020], config=config)
+    monkeypatch.setattr(module, "_parse_args", lambda: config)
+    module.main()
     first, second = sorted(config["MODEL_ROOT"].iterdir())
     text = (first / "log").read_text(encoding="utf-8")
     assert f"planned {stage} failure" in text and "Traceback" in text
@@ -456,12 +525,13 @@ def test_failed_round_keeps_outputs_and_continues(monkeypatch, tmp_path, stage):
 def test_timestamp_collision_preserves_existing_output(monkeypatch, tmp_path):
     monkeypatch.chdir(tmp_path)
     module = _load_main_module(monkeypatch)
-    config = module._parse_args(_arguments())
-    existing = config["MODEL_ROOT"] / "20261010_090203_123456"
+    config = module._parse_args(_arguments(YEAR="[[2020]]"))
+    existing = config["MODEL_ROOT"] / "20261010_010203_123456"
     existing.mkdir(parents=True)
     sentinel = existing / "log"
     sentinel.write_text("keep", encoding="utf-8")
-    module.pipeline([2020], config=config)
+    monkeypatch.setattr(module, "_parse_args", lambda: config)
+    module.main()
     assert sentinel.read_text(encoding="utf-8") == "keep"
     assert list(existing.iterdir()) == [sentinel]
     assert len(module._test.train) == 1
@@ -469,39 +539,64 @@ def test_timestamp_collision_preserves_existing_output(monkeypatch, tmp_path):
 
 @pytest.mark.parametrize("propagate", [True, False])
 def test_round_logs_autogluon_once_and_restores_handlers(
-    monkeypatch, tmp_path, propagate
+    monkeypatch, tmp_path, capsys, propagate
 ):
     monkeypatch.chdir(tmp_path)
-    module = _load_main_module(monkeypatch)
-    config = module._parse_args(_arguments())
     ag_logger = logging.getLogger("autogluon")
-    monkeypatch.setattr(ag_logger, "handlers", [])
-    monkeypatch.setattr(ag_logger, "propagate", propagate)
-    monkeypatch.setattr(ag_logger, "level", logging.INFO)
+    console_handler = logging.StreamHandler()
+    ag_logger.addHandler(console_handler)
+    ag_logger.propagate = propagate
+    ag_logger.setLevel(15)
+    module = _load_main_module(monkeypatch)
+    assert ag_logger.handlers == []
+    assert ag_logger.propagate is True
+    assert ag_logger.level == 15
+    console_handler.close()
+    config = module._parse_args(_arguments(YEAR="[[2020]]"))
+    monkeypatch.setattr(module, "_parse_args", lambda: config)
     train = module.run_autogluon
 
     def logging_train(*args, **kwargs):
         ag_logger.info("autogluon-unique-marker")
+        ag_logger.log(15, "autogluon-detail-marker")
         return train(*args, **kwargs)
 
     monkeypatch.setattr(module, "run_autogluon", logging_train)
     for _ in range(2):
-        module.pipeline([2020], config=config)
+        module.main()
     run_dirs = list(config["MODEL_ROOT"].iterdir())
     assert len(run_dirs) == 4
     for directory in run_dirs:
-        assert (directory / "log").read_text(encoding="utf-8").count(
-            "autogluon-unique-marker"
-        ) == 1
+        text = (directory / "log").read_text(encoding="utf-8")
+        assert text.count("autogluon-unique-marker") == 1
+        assert text.count("autogluon-detail-marker") == 1
         (directory / "log").rename(directory / "closed-log")
-    assert ag_logger.handlers == [] and ag_logger.propagate is propagate
+    stderr = capsys.readouterr().err
+    for marker, level in (
+        ("autogluon-unique-marker", "INFO"),
+        ("autogluon-detail-marker", "Level 15"),
+    ):
+        lines = [line for line in stderr.splitlines() if marker in line]
+        assert len(lines) == 4
+        for line in lines:
+            suffix = f" {level} {marker}"
+            assert line.endswith(suffix)
+            datetime.strptime(line.removesuffix(suffix), "%Y-%m-%d %H:%M:%S,%f")
+    assert ag_logger.handlers == [] and ag_logger.propagate is True
+    assert ag_logger.level == 15
 
 
-def test_log_timestamps_use_beijing_time(monkeypatch):
+def test_log_timestamps_use_system_local_time(monkeypatch, capsys):
     module = _load_main_module(monkeypatch)
     record = logging.LogRecord("test", logging.INFO, "", 0, "marker", (), None)
     record.created = datetime(2026, 10, 10, 1, 2, 3, tzinfo=UTC).timestamp()
-    assert module._log_formatter().format(record).startswith("2026-10-10 09:02:03")
+    record.msecs = 123
+    expected_time = datetime.fromtimestamp(record.created).strftime("%Y-%m-%d %H:%M:%S")
+    expected = f"{expected_time},123 INFO marker"
+    assert module.LOG_FORMATTER.format(record) == expected
+    assert module.root_logger.handlers[0].formatter is module.LOG_FORMATTER
+    module.logger.handle(record)
+    assert capsys.readouterr().err == f"{expected}\n"
 
 
 def test_main_runs_ordered_duplicate_tasks_without_subprocess(monkeypatch, tmp_path):
@@ -511,7 +606,10 @@ def test_main_runs_ordered_duplicate_tasks_without_subprocess(monkeypatch, tmp_p
     monkeypatch.setattr(
         subprocess, "run", lambda *args, **kwargs: calls.append((args, kwargs))
     )
-    module.main(_arguments(YEAR="[[2024],[2020,2022],[2024]]"))
+    monkeypatch.setattr(
+        sys, "argv", [str(MAIN_PATH), *_arguments(YEAR="[[2024],[2020,2022],[2024]]")]
+    )
+    module.main()
     assert [(call["year"], call["lifeform"]) for call in module._test.clean] == [
         ([2024], "tree"),
         ([2024], ["shrub", "herb"]),
@@ -536,22 +634,52 @@ def test_main_does_not_spawn_after_parser_errors_failures_or_interrupts(
     monkeypatch.setattr(
         subprocess, "run", lambda *args, **kwargs: calls.append((args, kwargs))
     )
-    for value, error in (
-        ("bad-int", SystemExit),
-        ("42", RuntimeError),
-        ("42", KeyboardInterrupt),
-    ):
-        calls.clear()
-
-        def fail_pipeline(years, *, config, error=error):
-            raise error("planned failure")
-
-        monkeypatch.setattr(module, "pipeline", fail_pipeline)
-        with pytest.raises(error):
-            module.main(_arguments(RANDOM_STATE=value))
-        assert not calls
+    monkeypatch.setattr(
+        sys, "argv", [str(MAIN_PATH), *_arguments(RANDOM_STATE="bad-int")]
+    )
+    with pytest.raises(SystemExit) as error:
+        module.main()
+    assert error.value.code == 2
     assert not module._test.cleaner
     assert not list(tmp_path.iterdir())
+    assert not calls
+
+    clean = module.Cleaner.clean
+    file_handler = logging.FileHandler
+    file_handlers = []
+
+    def track_file_handler(*args, **kwargs):
+        handler = file_handler(*args, **kwargs)
+        file_handlers.append(handler)
+        return handler
+
+    monkeypatch.setattr(logging, "FileHandler", track_file_handler)
+    root = logging.getLogger()
+    handlers = list(root.handlers)
+    ag_handlers = list(module.autogluon_logger.handlers)
+    monkeypatch.setattr(sys, "argv", [str(MAIN_PATH), *_arguments(YEAR="[[2024]]")])
+    for failure in (RuntimeError, KeyboardInterrupt):
+
+        def fail_clean(self, *, failure=failure, **kwargs):
+            data = clean(self, **kwargs)
+            if kwargs["lifeform"] == "tree":
+                raise failure("planned failure")
+            return data
+
+        monkeypatch.setattr(module.Cleaner, "clean", fail_clean)
+        if failure is KeyboardInterrupt:
+            with pytest.raises(KeyboardInterrupt, match="planned failure"):
+                module.main()
+        else:
+            module.main()
+            assert len(module._test.clean) == 2
+            assert len(module._test.train) == 1
+        assert not calls
+        assert all(handler.stream is None for handler in file_handlers)
+        assert root.handlers == handlers
+        assert module.autogluon_logger.handlers == ag_handlers
+    assert len(module._test.clean) == 3
+    assert len(file_handlers) == 3
 
 
 def test_main_reads_sys_argv_and_ignores_conflicting_environment(monkeypatch, tmp_path):
