@@ -1,17 +1,10 @@
-"""使用 AutoGluon 1.6.x 的八类 GPU 分类模型和 33 套官方或默认参数训练。
+"""使用 AutoGluon 1.6.x 的四类 GPU 模型、9 套官方或默认参数训练。
 
-1. 模型与参数来源：
-   从官方组合读取 TabPFN-3、TabICLv2、TabDPT-Turbo、RealMLP、TabM、
-   NN_TORCH 和 FASTAI 参数，并加入 FT_TRANSFORMER 默认配置。
-   RealMLP 和 TabM 同时保留模型默认配置与官方调优配置。
-2. 调参策略：不添加自定义超参数变体，不执行全局 HPO。
-3. 输入与输出：输入训练表、预测器参数和训练资源参数；输出已拟合的 TabularPredictor。
-4. 训练与集成：保留调用方的空间分组、折数、评价指标和资源预算；
-   单轮 bagging，关闭 stacking，保留 L2 加权集成及模型内部早停。
-5. 重训策略：不调用训练后的 refit_full；基础模型内部 refit_folds 保持官方默认。
-6. 候选限制：样本数、类别数和内存限制仍可能导致候选被跳过。
-7. 配置位置：下列模块常量集中定义官方参数来源、基础模型清单、
-   每模型 GPU 预算和 TabICL 行数上限。
+输入训练表、预测器和资源参数，输出已拟合的 TabularPredictor。
+保留 TabPFN-3、TabICLv2、TabDPT-Turbo，以及 TabM 默认和官方调优配置。
+沿用调用方空间折、指标和预算；顺序单轮 bagging、无 stacking/HPO，保留加权集成和早停。
+关闭训练后 refit_full，内部 refit_folds 沿用官方默认；样本、类别和内存限制可能跳过候选。
+下列常量配置官方参数来源、基础模型清单、GPU 预算和 TabICL 行数上限。
 """
 
 from __future__ import annotations
@@ -29,7 +22,6 @@ logger = logging.getLogger(__name__)
 # 官方参数组合名称；固定日期以避免跟随预设别名更换候选。
 FOUNDATION_PORTFOLIO = "noncommercial_2026_08_05"
 GPU_PORTFOLIO = "zeroshot_2025_12_18_gpu"
-NEURAL_PORTFOLIO = "zeroshot_2025_12_18_cpu"
 
 # 每个候选最多使用一张 GPU，且不超过调用方预算；TabICL 最多接受 50 万行。
 MODEL_NUM_GPUS = 1
@@ -53,28 +45,14 @@ FOLD_FITTING_STRATEGY = "sequential_local"
 
 
 def _build_hyperparameters(num_gpus: int) -> dict[str, list[dict[str, Any]]]:
-    """Build 33 isolated candidates from official configurations and defaults.
-
-    RealMLP and TabM include model defaults and all official configurations.
-    FT-Transformer uses its model default. Other families use official values.
-    Adjust only AutoGluon row caps, GPU budgets, names, and priorities.
-    Preserve other caps and internal refit flags without changing sources.
-    """
+    """Build nine independent candidates, adjusting only caps, GPU budgets and names/priorities."""
     foundation = get_hyperparameter_config(FOUNDATION_PORTFOLIO)
-    gpu = get_hyperparameter_config(GPU_PORTFOLIO)
-    neural = get_hyperparameter_config(NEURAL_PORTFOLIO)
-
-    hyperparameters = {
-        family: [deepcopy(candidate) for candidate in foundation[family]]
-        for family in FOUNDATION_MODELS
-    }
-    hyperparameters["REALMLP"] = [{}] + [
-        deepcopy(candidate) for candidate in foundation["REALMLP"]
-    ]
-    hyperparameters["TABM"] = [{}] + [deepcopy(candidate) for candidate in gpu["TABM"]]
-    for family in ("NN_TORCH", "FASTAI"):
-        hyperparameters[family] = [deepcopy(candidate) for candidate in neural[family]]
-    hyperparameters["FT_TRANSFORMER"] = [{}]
+    hyperparameters = deepcopy(
+        {family: foundation[family] for family in FOUNDATION_MODELS}
+    )
+    hyperparameters["TABM"] = [{}] + deepcopy(
+        get_hyperparameter_config(GPU_PORTFOLIO)["TABM"]
+    )
 
     priority = sum(len(candidates) for candidates in hyperparameters.values())
     for family, candidates in hyperparameters.items():
@@ -98,13 +76,7 @@ def run_autogluon(
     fit_kwargs: dict[str, Any],
     random_state: int,
 ) -> TabularPredictor:
-    """Fit the fixed GPU portfolio once and retain the selected fitted model.
-
-    Preserve caller resources, time limit, folds, groups, and evaluation metric.
-    Use sequential folds with a learner seed and seed variation across folds.
-    Apply the fixed ensemble strategy and disable post-training refit.
-    Log configuration, candidate counts, elapsed fit time, and model results.
-    """
+    """Fit sequential folds with caller budgets and seed variation; log all model results."""
     resolved_predictor_kwargs = deepcopy(predictor_kwargs)
     resolved_predictor_kwargs["verbosity"] = 3
     resolved_predictor_kwargs["learner_kwargs"] = {"random_state": random_state}
