@@ -1,6 +1,12 @@
 # 用途：
 # - 对 Step4 年度 GBIF 数据去重，并用 spThin 执行空间稀疏化。
 # - 将保留的记录写入年度 Parquet 文件。
+# - 日志使用易读的英文说明，每项信息独占一行，以冒号分隔说明和值。
+# 并行策略：总数低于10000条记录的小组按累计行数组成批次；每轮最多提交 6 个批次；每个 worker 处理一个批次，批次内各组依次执行；整轮完成后才提交下一轮。
+# 串行策略：总数在10000条记录以上的大组，串行，单独占用所有计算资源
+# 其实目前的策略不是很好，没有把资源都吃满，只是大部分情况下能保证不爆内存
+# 但是即便处理全球一年的数据，也只要一个多小时，那实际上我觉得也没有必要再调整策略优化时间
+
 
 library(glue)
 library(logger)
@@ -26,7 +32,7 @@ ID_COL <- "id"                   # 唯一记录编号列。
 SPECIES_COL <- "species"         # 物种列，不允许空值。
 LAT_COL <- "decimalLatitude"     # 纬度列。
 LON_COL <- "decimalLongitude"    # 经度列。
-TOP_SPECIES_RATIO <- 0.25        # 按记录数排名选取的物种比例。
+TOP_SPECIES_RATIO <- 0.5        # 按记录数排名选取的物种比例。
 
 COORDINATE_PRECISION <- 10e-5    # 坐标去重精度，单位：度。
 MAX_DELETION_RATIO <- 0.5        # 选中记录删除比例的告警阈值。
@@ -100,9 +106,12 @@ finalize_run <- function(data, index, state, max_deletion_ratio,
   report_progress("complete")
   if (selected_delete_ratio > max_deletion_ratio) {
     logger::log_warn(glue::glue(
-      "completed input_rows={nrow(data)} output_rows={sum(state$keep_mask)} workers={workers}",
-      " deleted_rows={deleted_rows} selected_delete_ratio={selected_delete_ratio}",
-      " annual_delete_ratio={annual_delete_ratio} rng_mode=L'Ecuyer-CMRG_per_group"
+      "Completed records: {nrow(data)}\n",
+      "Output records: {sum(state$keep_mask)}\n",
+      "Workers: {workers}\n",
+      "Deleted records: {deleted_rows}\n",
+      "Selected delete ratio: {selected_delete_ratio}\n",
+      "Annual delete ratio: {annual_delete_ratio}"
     ))
   }
   list(kept_rows = which(state$keep_mask), group_results = groups,
@@ -266,10 +275,16 @@ process_file_data_by_grid <- function(data, species_col = SPECIES_COL,
   }
   report_progress("indexed")
   logger::log_info(glue::glue(
-    "indexed input_rows={nrow(data)} selected_rows={state$selected_rows}",
-    " passthrough_rows={state$passthrough_rows} selected_species={index$selected_species}",
-    " total_species={index$total_species} grid_count={index$grid_count}",
-    " total_groups={total_groups} workers={workers} rng_mode=L'Ecuyer-CMRG_per_group"
+    "Data indexing completed\n",
+    "Input records               : {nrow(data)}\n",
+    "Records selected for thinning: {state$selected_rows}\n",
+    "Records kept without thinning: {state$passthrough_rows}\n",
+    "Selected species            : {index$selected_species}\n",
+    "Total species               : {index$total_species}\n",
+    "Grid cells                  : {index$grid_count}\n",
+    "Total groups                : {total_groups}\n",
+    "Workers                     : {workers}\n",
+    "Random number method        : L'Ecuyer-CMRG per group"
   ))
   # 子进程只接收任务数据和必要配置。
   settings <- list(row_id_col = row_id_col, species_col = species_col,
@@ -328,9 +343,14 @@ process_file_data_by_grid <- function(data, species_col = SPECIES_COL,
         report_progress("group_start", group_index, grid_id, species, input_rows,
                         if (in_main) Sys.getpid() else NA_integer_)
         logger::log_info(glue::glue(
-          "group_start group={group_index}/{total_groups} grid_id={grid_id}",
-          " species={species} input_rows={input_rows} workers={workers}",
-          " completed_groups={state$completed_groups} completed_selected_rows={state$completed_selected_rows}"
+          "Group processing started\n",
+          "Group                      : {group_index}/{total_groups}\n",
+          "Grid                       : {grid_id}\n",
+          "Species                    : {species}\n",
+          "Input records              : {input_rows}\n",
+          "Workers                    : {workers}\n",
+          "Completed groups           : {state$completed_groups}\n",
+          "Completed selected records : {state$completed_selected_rows}"
         ))
         source_rows <- index$row_groups[[group_index]]
         task[[task_index]] <- list(
@@ -363,11 +383,17 @@ process_file_data_by_grid <- function(data, species_col = SPECIES_COL,
         merge_group_result(state, result, group_index, input_rows)
         report_progress("group_done", group_index, grid_id, species, input_rows, result$worker_pid)
         logger::log_info(glue::glue(
-          "group_done group={group_index}/{total_groups} grid_id={grid_id}",
-          " species={species} output_rows={result$output_rows} worker_pid={result$worker_pid}",
-          " duplicate_deleted={result$duplicate_deleted} spthin_deleted={result$spthin_deleted}",
-          " elapsed_seconds={round(result$elapsed_seconds, 3)}",
-          " completed_groups={state$completed_groups} completed_selected_rows={state$completed_selected_rows}"
+          "Group processing completed\n",
+          "Group                      : {group_index}/{total_groups}\n",
+          "Grid                       : {grid_id}\n",
+          "Species                    : {species}\n",
+          "Output records             : {result$output_rows}\n",
+          "Worker process ID          : {result$worker_pid}\n",
+          "Duplicate records deleted  : {result$duplicate_deleted}\n",
+          "Records deleted by spThin  : {result$spthin_deleted}\n",
+          "Elapsed time (seconds)     : {round(result$elapsed_seconds, 3)}\n",
+          "Completed groups           : {state$completed_groups}\n",
+          "Completed selected records : {state$completed_selected_rows}"
         ))
         if (group_index == total_groups || groups$grid_id[[group_index + 1L]] != grid_id) {
           gc(verbose = FALSE)
@@ -578,7 +604,7 @@ write_kept_parquet <- function(input_file, kept_rows, output_file,
     if (!is.null(writer)) try(writer$Close(), silent = TRUE)
     if (!is.null(sink)) try(sink$close(), silent = TRUE)
     if (file.exists(temporary_file)) {
-      logger::log_warn("preserved_staged_parquet path={temporary_file}")
+      logger::log_warn("Temporary Parquet file retained\nFile path: {temporary_file}")
     }
   }, add = TRUE)
   sink <- arrow::FileOutputStream$create(temporary_file)
@@ -660,7 +686,7 @@ process_input_file <- function(input_file, output_dir = OUTPUT_DIR,
                                workers = 1L, random_seed = RANDOM_SEED,
                                parallel_batch_rows = PARALLEL_BATCH_ROWS) {
   columns <- c(id_col, species_col, lat_col, lon_col)
-  logger::log_info(glue::glue("start_file input_file={input_file}"))
+  logger::log_info(glue::glue("File processing started\nInput file: {input_file}"))
   reader <- arrow::ParquetFileReader$create(input_file)
   input_schema <- reader$GetSchema()
   input_rows <- reader$num_rows
@@ -742,13 +768,18 @@ main <- function(input_dir = INPUT_DIR, output_dir = OUTPUT_DIR, year_list = YEA
   # - 读取接口会将该函数转换为表达式。
   original_appender <- logger::log_appender(logger::appender_tee(log_file, append = TRUE))
   on.exit(logger::log_appender(original_appender), add = TRUE)
-  logger::log_info("run_start years={paste(year_list, collapse = ',')} log_file={log_file}")
+  logger::log_info("Processing started\nYears   : {paste(year_list, collapse = ',')}\nLog file: {log_file}")
   tryCatch({
     input_files <- list_input_files(input_dir, year_list)
     logger::log_info(glue::glue(
-      "discovered_files count={length(input_files)} years={paste(year_list, collapse = ',')}",
-      " random_seed={random_seed} reps={reps} thin_distance_km={thin_distance_km}",
-      " workers={workers} parallel_batch_rows={parallel_batch_rows}"
+      "Input file search completed\n",
+      "Input files found              : {length(input_files)}\n",
+      "Years                          : {paste(year_list, collapse = ',')}\n",
+      "Random seed                    : {random_seed}\n",
+      "Thinning repetitions           : {reps}\n",
+      "Minimum distance (km)          : {thin_distance_km}\n",
+      "Workers                        : {workers}\n",
+      "Record limit per parallel batch: {parallel_batch_rows}"
     ))
     results <- vector("list", length(input_files))
     for (file_index in seq_along(input_files)) {
@@ -766,7 +797,7 @@ main <- function(input_dir = INPUT_DIR, output_dir = OUTPUT_DIR, year_list = YEA
     }
     invisible(results)
   }, error = function(error) {
-    try(logger::log_error("failed error={message}", message = conditionMessage(error)),
+    try(logger::log_error("Processing failed\nError: {message}", message = conditionMessage(error)),
         silent = TRUE)
     stop(error)
   })
