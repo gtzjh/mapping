@@ -88,6 +88,23 @@ run_step8_acceptance <- function() {
     input
   }
   read_bytes <- function(path) readBin(path, "raw", n = file.info(path)$size)
+  # Expected first source rows use fixture keys, not the production coordinate code.
+  annual_first_rows <- function(keys, random_seed = 6L) {
+    old_kind <- RNGkind()
+    had_seed <- exists(".Random.seed", envir = .GlobalEnv, inherits = FALSE)
+    old_seed <- if (had_seed) get(".Random.seed", envir = .GlobalEnv) else NULL
+    on.exit({
+      do.call(RNGkind, as.list(old_kind))
+      if (had_seed) assign(".Random.seed", old_seed, envir = .GlobalEnv)
+      else if (exists(".Random.seed", envir = .GlobalEnv, inherits = FALSE)) {
+        rm(".Random.seed", envir = .GlobalEnv)
+      }
+    }, add = TRUE)
+    RNGkind("L'Ecuyer-CMRG", "Inversion", "Rejection")
+    set.seed(random_seed)
+    shuffled <- sample.int(length(keys))
+    sort(shuffled[!duplicated(keys[shuffled])])
+  }
   # Replace one module binding; return a function that restores the original state.
   override_module <- function(name, value) {
     had_binding <- exists(name, envir = module, inherits = FALSE)
@@ -133,7 +150,7 @@ run_step8_acceptance <- function() {
   parallel_run <- function(data = fixture, workers = 2L, ...) {
     module$process_file_data_by_grid(data, workers = workers, random_seed = 6L,
       grid_cell_size_degrees = 20, top_species_ratio = 0.75, reps = 3L, large_group_rows = 20L,
-      parallel_batch_rows = 6L, parallel_batch_groups = 2L, ...)
+      parallel_batch_rows = 6L, ...)
   }
   # Direct helper fixtures do not call spThin or start worker processes.
   helper_data <- make_data(8L:1L, c(rep("a", 3L), rep("b", 3L), "rest", "rest"), seq_len(8L))
@@ -195,8 +212,8 @@ run_step8_acceptance <- function() {
     assert_identical(collapsed$representatives$id, c(2L, 4L, 5L), "minimum ID representatives")
     assert_identical(collapsed$representative_rows, c(2L, 4L, 3L), "relative source positions")
     assert_true(collapsed$duplicate_deleted == 1L, "near coordinates are not duplicates")
-    result <- module$process_species_data(data, "lon_0_lat_0", "oak", "decimalLatitude",
-                                          "decimalLongitude", thin_runner = keep_all,
+    result <- module$process_species_data(data, "decimalLatitude", "decimalLongitude",
+                                          thin_runner = keep_all,
                                           source_rows = c(10L, 20L, 30L, 40L))
     assert_identical(sort(result$kept_rows), c(20L, 30L, 40L), "global source rows restored")
     assert_true(!"data" %in% names(result), "species result has no copied data")
@@ -286,24 +303,36 @@ run_step8_acceptance <- function() {
     assert_identical(module$is_isolated_group(8L, 8L, 10L), TRUE, "at large limit")
     assert_identical(module$is_isolated_group(5L, 8L, 5L), FALSE, "at batch limit")
     assert_identical(module$is_isolated_group(6L, 8L, 5L), TRUE, "above batch limit")
-    groups <- data.frame(group_index = 1:7, grid_id = rep("lon_0_lat_0", 7L),
-                         species = letters[1:7], input_rows = c(2L, 3L, 8L, 1L, 10L, 2L, 1L))
+    groups <- data.frame(group_index = 1:8, grid_id = rep("lon_0_lat_0", 8L),
+                         species = letters[1:8], input_rows = c(2L, 3L, 8L, 1L, 10L, 6L, 2L, 1L))
     batches <- module$build_parallel_batches(groups, large_group_rows = 8L,
-                                             batch_rows = 5L, batch_groups = 2L)
+                                             batch_rows = 5L)
     assert_true(is.list(batches) && all(lengths(batches) > 0L), "nonempty index batches")
     assert_identical(unlist(batches, use.names = FALSE), groups$group_index,
                      "every group occurs once in original order")
     for (batch in batches) {
       assert_true(is.integer(batch), "batch carries only integer group indices")
-      if (any(groups$input_rows[batch] >= 8L)) {
-        assert_true(length(batch) == 1L, "large group occupies an entire batch")
+      if (any(groups$input_rows[batch] >= 8L | groups$input_rows[batch] > 5L)) {
+        assert_true(length(batch) == 1L, "isolated group occupies an entire batch")
       } else {
-        assert_true(length(batch) <= 2L && sum(groups$input_rows[batch]) <= 5L,
-                    "small batch obeys both bounds")
+        assert_true(sum(groups$input_rows[batch]) <= 5L,
+                    "small batch obeys the row limit")
       }
     }
-    assert_identical(module$build_parallel_batches(groups[0, ], 8L, 5L, 2L), list(),
+    assert_identical(batches, list(1:2, 3L, 4L, 5L, 6L, 7:8),
+                     "isolated groups separate adjacent small batches")
+    assert_identical(module$build_parallel_batches(groups[0, ], 8L, 5L), list(),
                      "empty group metadata has no batches")
+  })
+
+  test_case("one task can contain more than 64 groups within the row limit", {
+    assert_identical(module$PARALLEL_BATCH_ROWS, module$LARGE_GROUP_ROWS,
+                     "default task row limit equals the large-group threshold")
+    groups <- data.frame(group_index = seq_len(65L), input_rows = rep(1L, 65L))
+    batches <- module$build_parallel_batches(groups, large_group_rows = 66L, batch_rows = 65L)
+    assert_identical(batches, list(seq_len(65L)), "all 65 ordered groups share one task")
+    batches <- module$build_parallel_batches(groups, large_group_rows = 66L, batch_rows = 64L)
+    assert_identical(batches, list(seq_len(64L), 65L), "only the row limit divides small groups")
   })
 
   test_case("run state merges in group order and finalizer keeps the result schema", {
@@ -358,8 +387,11 @@ run_step8_acceptance <- function() {
       expected_message <- paste0("completed input_rows=8 output_rows=5 workers=2",
         " deleted_rows=3 selected_delete_ratio=0.5 annual_delete_ratio=0.375",
         " rng_mode=L'Ecuyer-CMRG_per_group")
+      assert_identical(logs, character(), "ordinary finalizer does not repeat the summary")
+      module$finalize_run(helper_data, helper_index, state, 0.4,
+                          report_progress = function(phase) NULL, workers = 2L)
       assert_true(length(logs) == 1L && endsWith(logs[[1L]], expected_message),
-                  "completion log format")
+                  "selected deletion threshold retains its warning")
       assert_compact(result, "direct final result", allow_kept_rows = TRUE)
     })()
   })
@@ -472,7 +504,7 @@ run_step8_acceptance <- function() {
     main_pid <- Sys.getpid()
     result <- module$process_file_data_by_grid(data, workers = 2L, random_seed = 6L,
       top_species_ratio = 1, reps = 3L, large_group_rows = 4L,
-      parallel_batch_rows = 8L, parallel_batch_groups = 2L,
+      parallel_batch_rows = 8L,
       progress_callback = function(event) { events[[length(events) + 1L]] <<- event })
     done <- Filter(function(event) identical(event$phase, "group_done"), events)
     assert_true(length(done) == 4L, "every group produces one completion event")
@@ -525,8 +557,126 @@ run_step8_acceptance <- function() {
     })()
   })
 
+  # Annual prefilter: decimal buckets, species ranking, source mapping and RNG.
+  test_case("annual coordinates truncate toward zero at decimal and machine boundaries", {
+    below <- 0.0297 - .Machine$double.eps * 0.0297 / 2
+    assert_true(below < 0.0297, "fixture is the next representable value below the boundary")
+    values <- c(1.2345, 1.23459, 1.23449, -1.2345, -1.23459, -1.23449,
+      12.3456, 12.34569, 12.3456 - 1e-12, -12.3456, -12.34569, -12.3456 + 1e-12,
+      -0.000099, 0, 0.000099, 0.0001, -0.0001,
+      0.0297, 0.0297 + 1e-14, below, -0.0297, -0.0297 - 1e-14, -below)
+    keys <- c(1, 1, 2, 3, 3, 4, 5, 5, 6, 7, 7, 8, 9, 9, 9, 10, 11, 12, 12, 13, 14, 14, 15)
+    expected <- annual_first_rows(keys)
+    assert_identical(module$COORDINATE_PRECISION, 10e-5, "four-decimal precision constant")
+    for (axis in c("decimalLongitude", "decimalLatitude")) {
+      data <- make_data(seq_along(values), lon = rep(1, length(values)))
+      data[[axis]] <- values
+      data$countryCode <- rep(c("NA", NA_character_, ""), length.out = nrow(data))
+      data$future_payload <- lapply(seq_len(nrow(data)), function(row) c(paste0("p-", row), NA))
+      input <- write_source(data, paste0("precision-", axis, ".parquet"))
+      result <- module$process_input_file(input, file.path(work_dir, "precision-output"),
+        thin_runner = keep_all, top_species_ratio = 1)
+      assert_parquet_subset(input, result$output_file, expected, paste(axis, "truncation"))
+      assert_true(result$output_rows == 15L && result$duplicate_deleted == 8L &&
+                    result$spthin_deleted == 0L, paste(axis, "bucket counts"))
+    }
+    data <- make_data(1:5, c(rep("oak", 4L), "pine"),
+      lon = c(7.00001, 7.00009, 7.00001, 7.00011, 7.00001),
+      lat = c(8.00001, 8.00009, 8.00011, 8.00001, 8.00001))
+    input <- write_source(data, "species-coordinate-keys.parquet")
+    result <- module$process_input_file(input, file.path(work_dir, "precision-output"),
+      thin_runner = keep_all, top_species_ratio = 1)
+    assert_parquet_subset(input, result$output_file, annual_first_rows(c(1, 1, 2, 3, 4)),
+                          "species and both coordinates form the key")
+  })
+
+  test_case("all species deduplicate before ranking and annual counts include both stages", {
+    (function() {
+      logs <- character()
+      old_appender <- logger::log_appender(function(lines) { logs <<- c(logs, lines) })
+      on.exit(logger::log_appender(old_appender), add = TRUE)
+      data <- make_data(1:11, c(rep("a", 6L), rep("b", 3L), rep("c", 2L)),
+                        lon = c(rep(1, 6L), 2, 3, 4, 5, 5))
+      input <- write_source(data, "post-dedup-rank.parquet")
+      first_only <- function(data, species_col, lat_col, lon_col, thin_distance_km, reps) {
+        keep_all(data[1L, ], species_col, lat_col, lon_col, thin_distance_km, reps)
+      }
+      result <- module$process_input_file(input, file.path(work_dir, "rank-output"),
+        thin_runner = first_only, top_species_ratio = 1 / 3, max_deletion_ratio = 0.7,
+        grid_cell_size_degrees = 20)
+      assert_identical(result$group_results$species, "b", "rank uses reduced species counts")
+      assert_true(result$input_rows == 11L && result$output_rows == 3L &&
+                    result$duplicate_deleted == 6L && result$spthin_deleted == 2L &&
+                    result$deleted_rows == 8L && result$annual_delete_ratio == 8 / 11,
+                  "original denominator includes prefilter and thinning deletion")
+      assert_true(result$selected_rows == 3L && result$passthrough_rows == 2L &&
+                    result$selected_delete_ratio == 2 / 3 &&
+                    sum(result$group_results$duplicate_deleted) == 0L &&
+                    sum(result$group_results$spthin_deleted) == 2L,
+                  "group and selected counts describe only the reduced core input")
+      selected <- annual_first_rows(c(rep(1, 6L), 2, 3, 4, 5, 5))
+      expected <- c(selected[data$species[selected] != "b"], 7L)
+      assert_parquet_subset(input, result$output_file, expected, "rank output source mapping")
+      assert_true(!any(grepl("completed input_rows", logs, fixed = TRUE)),
+                  "annual ratio alone does not cause a selected-deletion warning")
+    })()
+  })
+
+  test_case("annual shuffle keeps its seeded first row and restores the caller RNG", {
+    (function() {
+      restore_caller <- module$preserve_rng_state()
+      on.exit(restore_caller(), add = TRUE)
+      expected <- annual_first_rows(rep(1L, 6L))
+      data <- make_data(2:7, lon = 1 + seq_len(6L) * 1e-6)
+      data$id[setdiff(seq_len(6L), expected)[[1L]]] <- 1L
+      input <- write_source(data, "seeded-winner.parquet")
+      for (has_seed in c(TRUE, FALSE)) {
+        RNGkind("Mersenne-Twister", "Inversion", "Rejection")
+        set.seed(103L)
+        if (!has_seed) rm(".Random.seed", envir = .GlobalEnv)
+        before_kind <- RNGkind()
+        before_seed <- if (has_seed) get(".Random.seed", envir = .GlobalEnv) else NULL
+        result <- module$process_input_file(input, file.path(work_dir, paste0("winner-", has_seed)),
+          thin_runner = fail_runner, random_seed = 6L)
+        assert_identical(RNGkind(), before_kind, "annual success restores RNG kind")
+        assert_identical(exists(".Random.seed", envir = .GlobalEnv, inherits = FALSE),
+                         has_seed, "annual success restores seed presence")
+        if (has_seed) assert_identical(.Random.seed, before_seed, "annual success restores seed")
+        assert_parquet_subset(input, result$output_file, expected, "seeded first winner")
+        assert_true(arrow::read_parquet(result$output_file)$id != min(data$id),
+                    "annual winner does not use the minimum ID")
+        assert_true(result$input_rows == 6L && result$output_rows == 1L &&
+                      result$duplicate_deleted == 5L && result$selected_rows == 1L &&
+                      result$selected_delete_ratio == 0, "all-duplicate annual counts")
+      }
+      singleton <- write_source(make_data(9L), "annual-singleton.parquet")
+      result <- module$process_input_file(singleton, file.path(work_dir, "singleton-output"),
+                                          thin_runner = fail_runner)
+      assert_true(result$input_rows == 1L && result$output_rows == 1L &&
+                    result$deleted_rows == 0L, "annual singleton skips native thinning")
+    })()
+  })
+
+  test_case("annual native rows and counts are the same with one or two workers", {
+    data <- make_data(10L:1L, c(rep("oak", 6L), rep("pine", 4L)),
+      lon = c(1.00001, 1.00009, 1.00011, 1.1, 1.10001, 1.10011,
+              2.00001, 2.00009, 2.1, 2.10001))
+    input <- write_source(data, "annual-native-workers.parquet")
+    results <- lapply(c(1L, 2L), function(workers) {
+      module$process_input_file(input, file.path(work_dir, paste0("annual-workers-", workers)),
+        workers = workers, random_seed = 6L, thin_distance_km = 0.02, reps = 3L,
+        top_species_ratio = 1, grid_cell_size_degrees = 20)
+    })
+    assert_identical(results[[1L]][count_names], results[[2L]][count_names],
+                     "worker counts have the same annual statistics")
+    assert_identical(arrow::read_parquet(results[[1L]]$output_file),
+                     arrow::read_parquet(results[[2L]]$output_file), "worker counts retain the same records")
+    assert_true(results[[1L]]$duplicate_deleted == 4L && results[[1L]]$spthin_deleted == 2L &&
+                  results[[1L]]$output_rows == 4L, "native annual accounting covers both stages")
+  })
+
   # Parquet output: fields, types, empty sources and failure safety.
-  test_case("Parquet keeps every field and type across row groups and output batches", {
+  test_case("Parquet keeps every field and type across selected source row groups", {
     data <- make_data(c("9", "02", "10", "1", "03", "8", "4", "7", "6", "5"))
     data$countryCode <- c("NA", NA_character_, "US", "", "CN", "NA", "GB", "DE", "JP", "AU")
     data$year <- c(2024L, NA_integer_, rep(2025L, 8L))
@@ -545,23 +695,23 @@ run_step8_acceptance <- function() {
       future_payload = arrow::list_of(arrow::utf8())
     )
     input <- write_source(data, "all-fields-source.parquet", schema = schema)
-    output <- file.path(work_dir, "batched.parquet")
+    output <- file.path(work_dir, "selected-row-groups.parquet")
     kept_rows <- c(10L, 6L, 2L, 9L, 1L, 4L)
-    wrote <- module$write_kept_parquet(input, kept_rows, output, batch_rows = 2L)
+    wrote <- module$write_kept_parquet(input, kept_rows, output)
     assert_parquet_subset(input, output, kept_rows, "noncontiguous selection")
     assert_true(wrote$output_rows == length(kept_rows), "write summary rows")
     actual <- arrow::read_parquet(output)
     assert_identical(actual$countryCode, c("NA", NA_character_, "", "NA", "JP", "AU"),
                      "Namibia code, missing country and empty country remain distinct")
     reader <- arrow::ParquetFileReader$create(output)
-    assert_true(reader$num_row_groups >= 3L, "output uses bounded batches")
-    for (row_group in seq_len(reader$num_row_groups)) {
-      assert_true(reader$ReadRowGroup(row_group - 1L)$num_rows <= 2L,
-                  "each output row group respects batch size")
-    }
+    output_group_rows <- vapply(seq_len(reader$num_row_groups), function(row_group) {
+      as.integer(reader$ReadRowGroup(row_group - 1L)$num_rows)
+    }, integer(1L))
+    assert_identical(output_group_rows, c(2L, 2L, 1L, 1L),
+                     "each selected source row group is written once")
     rm(reader)
     replacement <- write_source(make_data(c(7L, 3L)), "replacement-source.parquet")
-    module$write_kept_parquet(replacement, 1:2, output, batch_rows = 1L)
+    module$write_kept_parquet(replacement, 1:2, output)
     assert_parquet_subset(replacement, output, 1:2, "existing target replaced")
   })
 
@@ -570,18 +720,42 @@ run_step8_acceptance <- function() {
     data$future_column <- c("new", NA_character_, "payload", "", "NA")
     input <- write_source(data, "all-or-empty-source.parquet", chunk_size = 2L)
     output <- file.path(work_dir, "all-or-empty.parquet")
-    module$write_kept_parquet(input, c(5L, 1L, 3L, 2L, 4L), output, batch_rows = 2L)
+    module$write_kept_parquet(input, c(5L, 1L, 3L, 2L, 4L), output)
     assert_parquet_subset(input, output, seq_len(nrow(data)), "all rows")
-    module$write_kept_parquet(input, integer(), output, batch_rows = 2L)
+    module$write_kept_parquet(input, integer(), output)
     assert_parquet_subset(input, output, integer(), "no kept rows")
     empty_input <- write_source(data[0, ], "empty-source.parquet")
-    wrote <- module$write_kept_parquet(empty_input, integer(), output, batch_rows = 2L)
+    wrote <- module$write_kept_parquet(empty_input, integer(), output)
     assert_parquet_subset(empty_input, output, integer(), "empty source")
     assert_true(wrote$output_rows == 0L, "empty write summary")
-    result <- module$process_input_file(empty_input, file.path(work_dir, "empty-result"),
-                                       thin_runner = fail_runner)
-    assert_true(result$input_rows == 0L && result$output_rows == 0L, "empty process summary")
+    printed <- capture.output(messages <- capture.output(
+      result <- module$process_input_file(empty_input, file.path(work_dir, "empty-result"),
+                                          thin_runner = fail_runner), type = "message"))
+    assert_true(result$input_rows == 0L && result$output_rows == 0L &&
+                  result$deleted_rows == 0L && result$annual_delete_ratio == 0,
+                "empty process summary")
+    for (line in c("Input records  : 0", "Output records : 0（0.00%）", "Deleted records: 0（0.00%）")) {
+      assert_true(any(endsWith(c(printed, messages), line)), paste("empty summary", line))
+    }
     assert_parquet_subset(empty_input, result$output_file, integer(), "empty process output")
+  })
+
+  test_case("more than 100000 retained rows stay in one selected source row group", {
+    # One integer column tests the writer directly without native thinning or workers.
+    data <- data.frame(id = seq_len(100010L))
+    input <- write_source(data, "large-row-group-source.parquet", chunk_size = 100005L)
+    output <- file.path(work_dir, "large-row-group-output.parquet")
+    kept_rows <- c(100008L:100010L, seq_len(100001L))
+    wrote <- module$write_kept_parquet(input, kept_rows, output)
+    assert_parquet_subset(input, output, kept_rows, "large selected row group")
+    assert_true(wrote$output_rows == length(kept_rows), "large row-group write count")
+    reader <- arrow::ParquetFileReader$create(output)
+    output_group_rows <- vapply(seq_len(reader$num_row_groups), function(row_group) {
+      as.integer(reader$ReadRowGroup(row_group - 1L)$num_rows)
+    }, integer(1L))
+    assert_identical(output_group_rows, c(100001L, 3L),
+                     "retained source groups are not split at the former output row limit")
+    rm(reader)
   })
 
   test_case("large integer IDs and payloads retain exact values in source order", {
@@ -590,7 +764,7 @@ run_step8_acceptance <- function() {
     data$large_payload <- bit64::as.integer64(c("9223372036854775807", NA, "-9007199254740993"))
     input <- write_source(data, "integer64-source.parquet", chunk_size = 2L)
     output <- file.path(work_dir, "integer64.parquet")
-    module$write_kept_parquet(input, c(3L, 1L, 2L), output, batch_rows = 1L)
+    module$write_kept_parquet(input, c(3L, 1L, 2L), output)
     assert_parquet_subset(input, output, 1:3, "integer64 subset")
     actual <- arrow::read_parquet(output)$id
     assert_true(inherits(actual, "integer64"), "integer64 ID type preserved")
@@ -633,9 +807,23 @@ run_step8_acceptance <- function() {
     arrow::write_parquet(make_data(1:2), input)
     arrow::write_parquet(make_data(99L), output)
     before <- read_bytes(output)
-    assert_error(module$process_input_file(input, output_dir,
-      thin_runner = function(...) stop("injected thinning failure")), "runner failure")
+    set.seed(119L)
+    before_kind <- RNGkind()
+    before_seed <- .Random.seed
+    printed <- capture.output(messages <- capture.output(
+      assert_error(module$process_input_file(input, output_dir,
+        thin_runner = function(...) stop("injected thinning failure"),
+        grid_cell_size_degrees = 20), "runner failure"),
+      type = "message"))
+    assert_identical(RNGkind(), before_kind, "annual failure restores RNG kind")
+    assert_identical(.Random.seed, before_seed, "annual failure restores caller seed")
+    assert_true(!any(grepl("Input records  :|Output records :|Deleted records:", c(printed, messages))),
+                "processing failure has no success summary")
     assert_identical(read_bytes(output), before, "runner failure preserves previous output")
+    invalid_input <- write_source(make_data(c(1L, 1L), lon = c(1, 1)), "invalid-id.parquet")
+    assert_error(module$process_input_file(invalid_input, output_dir, thin_runner = fail_runner),
+                 "annual raw ID validation precedes duplicate removal", "unique")
+    assert_identical(read_bytes(output), before, "raw validation failure preserves output")
   })
 
   test_case("failed staged replacement keeps old bytes and retains staged Parquet", {
@@ -655,7 +843,7 @@ run_step8_acceptance <- function() {
         base::file.rename(from, to)
       })
       on.exit(restore(), add = TRUE)
-      assert_error(module$write_kept_parquet(input, 1:2, output, batch_rows = 1L),
+      assert_error(module$write_kept_parquet(input, 1:2, output),
                    "injected final replacement failure", "replace")
       assert_true(blocked_installs == 1L, "failure injection reached staged final installation")
       assert_identical(read_bytes(output), before,
@@ -717,22 +905,41 @@ run_step8_acceptance <- function() {
                      "configured year order")
     assert_error(module$list_input_files(input_dir, c(2023L, 2022L)),
                  "missing years", "2023.*2022|2022.*2023")
-    results <- module$main(input_dir, output_dir, c(2025L, 2024L), workers = 2L,
+    printed <- capture.output(messages <- capture.output(visible <- withVisible(
+      module$main(input_dir, output_dir, c(2025L, 2024L), workers = 2L,
       random_seed = 6L, grid_cell_size_degrees = 20,
       id_col = "record", species_col = "taxon", lat_col = "north", lon_col = "east",
-      top_species_ratio = 0.75, reps = 3L, large_group_rows = 20L, batch_rows = 2L,
-      parallel_batch_rows = 6L, parallel_batch_groups = 2L)
+      top_species_ratio = 0.75, reps = 3L, large_group_rows = 20L,
+      parallel_batch_rows = 6L)), type = "message"))
+    results <- visible$value
+    assert_identical(visible$visible, FALSE, "main returns its result invisibly")
     assert_true(is.list(results) && length(results) == 2L, "one compact result per year")
-    assert_true(!is.null(two_worker), "comparison run is available")
+    expected <- annual_first_rows(c(rep(1:6, each = 3L), 7, 7))
+    log_lines <- readLines(file.path(output_dir, module$LOG_FILENAME), encoding = "UTF-8")
+    console_lines <- c(printed, messages)
+    for (line in c("Input records  : 20", "Output records : 7（35.00%）", "Deleted records: 13（65.00%）")) {
+      assert_true(sum(endsWith(log_lines, line)) == 2L &&
+                    sum(endsWith(console_lines, line)) == 2L,
+                  paste("each year reports to console and tee log", line))
+    }
+    assert_true(!any(grepl("completed input_rows|completed files_processed|file_output input_file",
+                           log_lines)), "ordinary completion logs do not repeat annual summaries")
+    assert_true(!any(grepl("^\\[\\[|^\\$", console_lines)), "main does not print its result list")
     for (result in results) {
       assert_compact(result, "year summary", record_columns = c("record", "north", "east"))
-      assert_true(result$input_rows == 20L && result$output_rows == 8L, "per-year counts")
+      assert_true(result$input_rows == 20L && result$output_rows == 7L &&
+                    result$duplicate_deleted == 13L, "per-year prefilter counts")
       assert_identical(basename(result$output_file), basename(result$input_file),
                        "annual filename has no index suffix")
       actual <- arrow::read_parquet(result$output_file)
       assert_identical(names(actual), names(data), "custom output retains every column")
-      assert_parquet_subset(result$input_file, result$output_file, two_worker$kept_rows,
-                            "custom columns keep parallel native rows")
+      assert_parquet_subset(result$input_file, result$output_file, expected,
+                            "custom columns retain the seeded annual rows")
+      for (line in c(paste0("Input files    : ", result$input_file),
+                     paste0("Output files   : ", result$output_file))) {
+        assert_true(any(endsWith(log_lines, line)) && any(endsWith(console_lines, line)),
+                    paste("summary reports path", line))
+      }
     }
     custom_input <- write_source(data, "custom-survey-name.parquet")
     custom_result <- module$process_input_file(custom_input, output_dir,
@@ -740,7 +947,7 @@ run_step8_acceptance <- function() {
       thin_runner = keep_all, top_species_ratio = 1)
     assert_identical(basename(custom_result$output_file), "custom-survey-name.parquet",
                      "custom input basename is preserved")
-    assert_true(custom_result$duplicate_deleted == 7L, "custom single-worker dedup count")
+    assert_true(custom_result$duplicate_deleted == 13L, "custom single-worker prefilter count")
   })
 
   completed <- TRUE

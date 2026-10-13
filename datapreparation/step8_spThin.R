@@ -1,13 +1,15 @@
+# 修改原则：最小化改动，并尽可能压缩代码行数。
 # 用途：对 Step4 年度 GBIF parquet 数据执行原生 spThin 空间稀疏化。
-# 流程：四列计算稀疏行号；全年物种排序；有界并行稀疏；逐 row group 回读全列并分批写出。
+# 流程：校验四列；全年随机打乱并按物种和截断坐标去重；去重后物种排序；并行稀疏；按源行顺序回读全列写出。
 # 输入：sync/step4_clean/global_<year>.parquet，包含唯一 id、species 和有效经纬度。
 # 输出：sync/step8_spThin/global_<year>.parquet，保留源字段、schema 和值，按源行顺序写出。
 # 日志：输出目录中的 step8_spThin.log 追加保存主进程日志，同时保留控制台输出。
-# 参数：目录、年份、列名、网格边长、稀疏距离、重复次数、物种比例、种子、进程数和批大小。
+# 参数：目录、年份、列名、坐标去重精度、网格边长、稀疏距离、重复次数、物种比例、种子、进程数和并行任务行数上限。
 # 日志文件名由 LOG_FILENAME 配置；日志初始化失败时停止，主入口退出时恢复原日志配置。
-# 注意：网格间不协调；未选物种原样保留；同坐标保留最小 id；source() 不启动任务。
+# 注意：网格间不协调；所有物种先去重并保留随机顺序首条；未选物种不再稀疏；原始坐标不变；source() 不启动任务。
 # 写出失败时保留暂存文件并记录路径，便于检查部分结果；校验通过后直接覆盖目标文件。
-# 计算前后核对源 schema 和行数；全列数据仅保留当前 row group，不转换为 R data.frame。
+# 计算前后核对源 schema 和行数；全列数据逐 row group 读取并筛选后直接写出，不转换为 R data.frame。
+# Arrow 使用默认线程配置；并行任务只限制输入行数，不限制组数。
 # 每组按固定序号分配独立 L'Ecuyer-CMRG 随机流，结果不随进程数改变；各年度使用同一种子。
 # 大组在主进程独占运行；workers=1 时不启动子进程，全部组在主进程运行。
 # 配置参数不做校验，由用户保证取值合理；输入数据和文件仍做校验。
@@ -23,11 +25,15 @@ INPUT_DIR <- "sync/step4_clean"  # Step4 年度输入目录。
 OUTPUT_DIR <- "sync/step8_spThin" # 生产输出目录；测试通过参数覆盖。
 LOG_FILENAME <- "step8_spThin.log" # 日志文件名；写入输出目录，每次运行追加。
 # 数据处理年份
-YEAR_LIST <- c(2025L, 2024L, 2023L, 2022L, 2021L, 2020L, 2019L, 2018L, 2017L)
+YEAR_LIST <- c(
+  # 2025L, 2024L, 2023L, 2022L, 2021L, 2020L,
+  # 2019L
+  2018L, 2017L
+)
 GRID_CELL_SIZE_DEGREES <- 60     # 固定网格边长，单位：度。
 THIN_DISTANCE_KM <- 0.01         # 原生 spThin 最小间距，单位：千米。
 THIN_REPS <- 100L                # 每组原生 spThin 重复次数。
-LARGE_GROUP_ROWS <- 5000L        # 达到此输入行数的组回收内存后在主进程独占运行。
+LARGE_GROUP_ROWS <- 10000L       # 达到此输入行数的组回收内存后在主进程独占运行。
 WORKERS <- 6L                    # 主入口默认 R 进程数；设为 1 时只在主进程运行。
 ID_COL <- "id"                   # 唯一记录标识列。
 SPECIES_COL <- "species"         # 物种列，不允许空值。
@@ -35,12 +41,10 @@ LAT_COL <- "decimalLatitude"     # 纬度列。
 LON_COL <- "decimalLongitude"    # 经度列。
 TOP_SPECIES_RATIO <- 0.25        # 按记录数排序后选取的物种比例。
 
+COORDINATE_PRECISION <- 10e-5    # 坐标去重精度：0.0001 度，向零截断至小数点后 4 位。
 MAX_DELETION_RATIO <- 0.5        # 选中记录删除比例告警阈值。
-RANDOM_SEED <- 6L                # 每年度固定组随机流的初始种子。
-OUTPUT_BATCH_ROWS <- 100000L     # 每次写入单个 Parquet writer 的行数。
-ARROW_THREADS <- 1L              # 每个 R 进程的 Arrow 线程数。
-PARALLEL_BATCH_ROWS <- 10000L     # 每个并行任务最多携带的输入行数。
-PARALLEL_BATCH_GROUPS <- 64L      # 每个并行任务最多携带的独立物种网格组数。
+RANDOM_SEED <- 6L                # 每年度打乱与固定组随机流的初始种子。
+PARALLEL_BATCH_ROWS <- LARGE_GROUP_ROWS # 每个并行任务的输入行数上限，默认等于大组阈值。
 
 
 # 保存调用者的 RNG 类型及可选的种子；返回在函数退出时调用的恢复函数。
@@ -93,7 +97,7 @@ merge_group_result <- function(state, result, group_index, input_rows) {
   invisible(NULL)
 }
 
-# 发出完成事件和完成日志，返回字段顺序固定的运行结果。
+# 发出完成事件和超阈值告警，返回字段顺序固定的运行结果。
 finalize_run <- function(data, index, state, max_deletion_ratio,
                          report_progress, workers) {
   groups <- index$groups
@@ -105,15 +109,12 @@ finalize_run <- function(data, index, state, max_deletion_ratio,
   selected_delete_ratio <- if (state$selected_rows == 0L) 0 else deleted_rows / state$selected_rows
   annual_delete_ratio <- if (nrow(data) == 0L) 0 else deleted_rows / nrow(data)
   report_progress("complete")
-  message <- glue::glue(
-    "completed input_rows={nrow(data)} output_rows={sum(state$keep_mask)} workers={workers}",
-    " deleted_rows={deleted_rows} selected_delete_ratio={selected_delete_ratio}",
-    " annual_delete_ratio={annual_delete_ratio} rng_mode=L'Ecuyer-CMRG_per_group"
-  )
   if (selected_delete_ratio > max_deletion_ratio) {
-    logger::log_warn(message)
-  } else {
-    logger::log_info(message)
+    logger::log_warn(glue::glue(
+      "completed input_rows={nrow(data)} output_rows={sum(state$keep_mask)} workers={workers}",
+      " deleted_rows={deleted_rows} selected_delete_ratio={selected_delete_ratio}",
+      " annual_delete_ratio={annual_delete_ratio} rng_mode=L'Ecuyer-CMRG_per_group"
+    ))
   }
   list(kept_rows = which(state$keep_mask), group_results = groups,
        input_rows = nrow(data), output_rows = sum(state$keep_mask),
@@ -144,26 +145,19 @@ build_group_rng_states <- function(group_count, random_seed = RANDOM_SEED) {
   states
 }
 
-# 仅返回组序号列表，不包含数据副本。大组独占一项；小组受记录数和组数双重限制。
+# 仅返回组序号列表，不包含数据副本。大组独占一项；小组只受输入行数限制。
 # 返回顺序必须等于 groups 的顺序；不得把一个科学分组拆开。
 build_parallel_batches <- function(groups, large_group_rows = LARGE_GROUP_ROWS,
-                                    batch_rows = PARALLEL_BATCH_ROWS,
-                                    batch_groups = PARALLEL_BATCH_GROUPS) {
-  if (nrow(groups) == 0L) return(list())
-  if (anyNA(groups$input_rows) || any(groups$input_rows < 1L) ||
-      any(groups$input_rows != floor(groups$input_rows)) ||
-      !identical(as.integer(groups$group_index), seq_len(nrow(groups)))) {
-    stop("groups must contain ordered consecutive indices and positive input counts", call. = FALSE)
-  }
+                                    batch_rows = PARALLEL_BATCH_ROWS) {
   batches <- vector("list", nrow(groups))
   batch_count <- 0L
-  current <- integer(min(batch_groups, nrow(groups)))
+  current <- integer(min(nrow(groups), batch_rows))
   current_count <- current_rows <- 0L
   for (group_index in seq_len(nrow(groups))) {
     rows <- groups$input_rows[[group_index]]
     isolated <- is_isolated_group(rows, large_group_rows, batch_rows)
     if (current_count > 0L &&
-        (isolated || current_count == batch_groups || current_rows + rows > batch_rows)) {
+        (isolated || current_rows + rows > batch_rows)) {
       batch_count <- batch_count + 1L
       batches[[batch_count]] <- current[seq_len(current_count)]
       current_count <- current_rows <- 0L
@@ -185,7 +179,7 @@ build_parallel_batches <- function(groups, large_group_rows = LARGE_GROUP_ROWS,
 }
 
 # 创建干净的 PSOCK 进程；使用 --vanilla，并在每个进程加载本模块定义。
-# 每个进程设置 C 排序和 Arrow 单线程；不传入全年数据或主进程回调。
+# 每个进程设置 C 排序；不传入全年数据或主进程回调。
 create_step8_cluster <- function(workers,
                                  module_file = "datapreparation/step8_spThin.R") {
   root <- normalizePath(getwd(), mustWork = TRUE)
@@ -199,9 +193,7 @@ create_step8_cluster <- function(workers,
   bootstrap <- eval(quote(function(root, module_file) {
     setwd(root)
     Sys.setlocale("LC_COLLATE", "C")
-    Sys.setenv(ARROW_NUM_THREADS = "1")
     suppressPackageStartupMessages(source(module_file, local = .GlobalEnv, encoding = "UTF-8"))
-    arrow::set_cpu_count(get("ARROW_THREADS", envir = .GlobalEnv))
     Sys.getpid()
   }), envir = baseenv())
   parallel::clusterCall(cluster, bootstrap, root, module_file)
@@ -224,7 +216,7 @@ run_spthin_batch <- function(task, settings) {
     started <- proc.time()[["elapsed"]]
     result <- tryCatch(
       process_species_data(
-        group$data, group$grid_id, group$species,
+        group$data,
         lat_col = settings$lat_col, lon_col = settings$lon_col,
         thin_distance_km = settings$thin_distance_km, reps = settings$reps,
         thin_runner = settings$thin_runner, row_id_col = settings$row_id_col,
@@ -264,9 +256,7 @@ process_file_data_by_grid <- function(data, species_col = SPECIES_COL,
                                       large_group_rows = LARGE_GROUP_ROWS,
                                       progress_callback = NULL,
                                       workers = 1L, random_seed = RANDOM_SEED,
-                                      parallel_batch_rows = PARALLEL_BATCH_ROWS,
-                                      parallel_batch_groups = PARALLEL_BATCH_GROUPS) {
-  validate_input_data(data, row_id_col, species_col, lat_col, lon_col)
+                                      parallel_batch_rows = PARALLEL_BATCH_ROWS) {
   restore_rng <- preserve_rng_state()
   on.exit(restore_rng(), add = TRUE)
   index <- build_group_index(data, species_col, lat_col, lon_col,
@@ -274,8 +264,7 @@ process_file_data_by_grid <- function(data, species_col = SPECIES_COL,
   groups <- index$groups
   total_groups <- nrow(groups)
   rng_states <- build_group_rng_states(total_groups, random_seed)
-  batches <- build_parallel_batches(groups, large_group_rows,
-                                    parallel_batch_rows, parallel_batch_groups)
+  batches <- build_parallel_batches(groups, large_group_rows, parallel_batch_rows)
   state <- init_run_state(data, index)
   index$selected_rows <- index$passthrough_rows <- NULL
   report_progress <- function(phase, group_index = state$completed_groups,
@@ -445,12 +434,11 @@ validate_input_data <- function(data, id_col = ID_COL, species_col = SPECIES_COL
 
 # 返回 top_species、selected_rows、passthrough_rows、total_species，均不含数据子表。
 split_species_by_rank <- function(data, species_col, top_ratio) {
-  validate_required_columns(data, species_col)
   species_counts <- dplyr::count(data, .data[[species_col]], name = ".n_records")
   total_species <- nrow(species_counts)
   ranked <- order(-species_counts$.n_records,
                   as.character(species_counts[[species_col]]), method = "radix")
-  n_top <- if (total_species == 0L) 0L else ceiling(total_species * top_ratio)
+  n_top <- ceiling(total_species * top_ratio)
   top_species <- as.character(species_counts[[species_col]][ranked[seq_len(n_top)]])
   selected <- data[[species_col]] %in% top_species
   list(top_species = top_species, selected_rows = which(selected),
@@ -460,7 +448,6 @@ split_species_by_rank <- function(data, species_col, top_ratio) {
 # 返回与 data 行数相同的字符网格编号向量；保留原来的 floor 规则。
 assign_grid_cells <- function(data, lon_col, lat_col,
                               grid_cell_size_degrees = GRID_CELL_SIZE_DEGREES) {
-  validate_required_columns(data, c(lon_col, lat_col))
   if (nrow(data) == 0L) return(character())
   paste0("lon_", floor(data[[lon_col]] / grid_cell_size_degrees),
          "_lat_", floor(data[[lat_col]] / grid_cell_size_degrees))
@@ -501,7 +488,6 @@ build_group_index <- function(data, species_col = SPECIES_COL,
 # 按 id 排序后做数值精确去重；返回 representatives、representative_rows、duplicate_deleted。
 # representative_rows 是相对于传入 data 的行号，不创建被删除数据的完整副本。
 collapse_duplicate_coordinates <- function(data, lon_col, lat_col, row_id_col = ID_COL) {
-  validate_required_columns(data, c(lon_col, lat_col, row_id_col))
   ranked_order <- order(data[[row_id_col]], method = "radix")
   # distinct 使用数值列本身，避免字符坐标键的有效位数损失。
   coordinates <- data.frame(longitude = data[[lon_col]][ranked_order],
@@ -530,26 +516,16 @@ run_spthin <- function(data, species_col, lat_col, lon_col,
   best
 }
 
-# 用数值精确匹配恢复代表点；未知坐标、重复返回坐标和非空输入的空结果均报错。
+# 用数值精确匹配恢复代表点；代表点坐标唯一，未知、重复或非法坐标都会使匹配行数不等而报错。
 pick_thinned_representatives <- function(representatives, thinned_coordinates, lon_col, lat_col) {
   if (all(c("Longitude", "Latitude") %in% names(thinned_coordinates))) {
     coordinates <- thinned_coordinates[c("Longitude", "Latitude")]
     names(coordinates) <- c(lon_col, lat_col)
   } else {
-    validate_required_columns(thinned_coordinates, c(lon_col, lat_col))
     coordinates <- thinned_coordinates[c(lon_col, lat_col)]
   }
   if (nrow(representatives) > 0L && nrow(coordinates) == 0L) {
     stop("spThin returned empty coordinates for nonempty input", call. = FALSE)
-  }
-  if (nrow(dplyr::distinct(coordinates, .data[[lon_col]], .data[[lat_col]])) !=
-      nrow(coordinates)) {
-    stop("spThin returned duplicate coordinates", call. = FALSE)
-  }
-  for (column in c(lon_col, lat_col)) {
-    if (!is.numeric(coordinates[[column]]) || any(!is.finite(coordinates[[column]]))) {
-      stop("spThin returned invalid numeric coordinates", call. = FALSE)
-    }
   }
   result <- dplyr::semi_join(representatives, coordinates, by = c(lon_col, lat_col))
   if (nrow(result) != nrow(coordinates)) {
@@ -560,14 +536,11 @@ pick_thinned_representatives <- function(representatives, thinned_coordinates, l
 
 # 返回 kept_rows 和 input_rows、output_rows、duplicate_deleted、spthin_deleted、deleted_rows。
 # kept_rows 使用传入 source_rows 的坐标系统；不返回完整组数据。
-process_species_data <- function(species_data, grid_id, species_value, lat_col, lon_col,
+process_species_data <- function(species_data, lat_col, lon_col,
                                  thin_distance_km = THIN_DISTANCE_KM, reps = THIN_REPS,
                                  thin_runner = run_spthin, row_id_col = ID_COL,
                                  species_col = SPECIES_COL,
                                  source_rows = seq_len(nrow(species_data))) {
-  if (length(source_rows) != nrow(species_data)) {
-    stop("source_rows must identify each input group row", call. = FALSE)
-  }
   collapsed <- collapse_duplicate_coordinates(species_data, lon_col, lat_col, row_id_col)
   representatives <- collapsed$representatives
   if (nrow(representatives) < 2L) {
@@ -587,10 +560,9 @@ process_species_data <- function(species_data, grid_id, species_value, lat_col, 
        deleted_rows = collapsed$duplicate_deleted + spthin_deleted)
 }
 
-# 按源行位置排序，逐 row group 读取全列并分批写出；失败时保留已有目标和暂存文件。
+# 按源行位置排序，逐 row group 读取全列、筛选并直接写出；失败时保留已有目标和暂存文件。
 # 关闭并重新读取临时文件，确认行数和 schema，再覆盖目标；返回 output_file、output_rows。
 write_kept_parquet <- function(input_file, kept_rows, output_file,
-                               batch_rows = OUTPUT_BATCH_ROWS,
                                expected_schema = NULL, expected_rows = NULL) {
   source_reader <- arrow::ParquetFileReader$create(input_file)
   schema <- source_reader$GetSchema()
@@ -598,9 +570,7 @@ write_kept_parquet <- function(input_file, kept_rows, output_file,
   if (!is.null(expected_schema) && !schema$Equals(expected_schema, check_metadata = TRUE)) {
     stop("Source schema changed after thinning input was read", call. = FALSE)
   }
-  if (!is.null(expected_rows) &&
-      (!is.numeric(expected_rows) || length(expected_rows) != 1L ||
-       !is.finite(expected_rows) || expected_rows != input_rows)) {
+  if (!is.null(expected_rows) && expected_rows != input_rows) {
     stop("Source row count changed after thinning input was read", call. = FALSE)
   }
   if (!is.numeric(kept_rows) || anyNA(kept_rows) || any(!is.finite(kept_rows)) ||
@@ -627,33 +597,25 @@ write_kept_parquet <- function(input_file, kept_rows, output_file,
   properties <- arrow::ParquetWriterProperties$create(column_names = schema$names)
   writer <- arrow::ParquetFileWriter$create(schema, sink, properties = properties)
   if (length(kept_rows) == 0L) {
-    writer$WriteTable(arrow::Table$create(schema = schema),
-                      chunk_size = as.integer(batch_rows))
+    writer$WriteTable(arrow::Table$create(schema = schema), chunk_size = 1L)
   }
   # kept_rows 使用 1-based 源行号；Arrow Take 使用 0-based row group 内行号。
   source_offset <- 0
   next_position <- 1
-  if (source_reader$num_row_groups > 0L) {
-    for (row_group in seq_len(source_reader$num_row_groups)) {
-      source_group <- source_reader$ReadRowGroup(row_group - 1L)
-      group_end <- source_offset + source_group$num_rows
-      last_position <- findInterval(group_end, kept_rows)
-      if (last_position >= next_position) {
-        for (start in seq.int(next_position, last_position, by = batch_rows)) {
-          positions <- kept_rows[seq.int(start, min(start + batch_rows - 1L, last_position))]
-          indices <- arrow::Array$create(positions - source_offset - 1, type = arrow::int64())
-          batch <- source_group$Take(indices)
-          writer$WriteTable(batch, chunk_size = as.integer(batch_rows))
-          rm(batch, indices, positions)
-        }
-        next_position <- last_position + 1
-      }
-      source_offset <- group_end
-      rm(source_group)
+  for (row_group in seq_len(source_reader$num_row_groups)) {
+    source_group <- source_reader$ReadRowGroup(row_group - 1L)
+    group_end <- source_offset + source_group$num_rows
+    last_position <- findInterval(group_end, kept_rows)
+    if (last_position >= next_position) {
+      positions <- kept_rows[seq.int(next_position, last_position)]
+      indices <- arrow::Array$create(positions - source_offset - 1, type = arrow::int64())
+      selected <- source_group$Take(indices)
+      writer$WriteTable(selected, chunk_size = selected$num_rows)
+      rm(selected, indices, positions)
+      next_position <- last_position + 1
     }
-  }
-  if (source_offset != input_rows || next_position != length(kept_rows) + 1) {
-    stop("Source row count differs while writing retained rows", call. = FALSE)
+    source_offset <- group_end
+    rm(source_group)
   }
   writer$Close()
   writer <- NULL
@@ -665,12 +627,10 @@ write_kept_parquet <- function(input_file, kept_rows, output_file,
     stop("Written Parquet schema differs from source schema", call. = FALSE)
   }
   validated_rows <- 0
-  if (reader$num_row_groups > 0L) {
-    for (row_group in seq_len(reader$num_row_groups)) {
-      checked <- reader$ReadRowGroup(row_group - 1L)
-      validated_rows <- validated_rows + checked$num_rows
-      rm(checked)
-    }
+  for (row_group in seq_len(reader$num_row_groups)) {
+    checked <- reader$ReadRowGroup(row_group - 1L)
+    validated_rows <- validated_rows + checked$num_rows
+    rm(checked)
   }
   rm(reader, source_reader)
   gc(verbose = FALSE)
@@ -696,7 +656,7 @@ list_input_files <- function(input_dir = INPUT_DIR, year_list = YEAR_LIST) {
   input_files
 }
 
-# 校验 schema 后仅加载四列计算；释放四列后回读全列写出，返回紧凑统计。
+# 校验原始四列后随机打乱并截断坐标去重；核心按去重结果排序；映射源行号回读全列写出。
 process_input_file <- function(input_file, output_dir = OUTPUT_DIR,
                                grid_cell_size_degrees = GRID_CELL_SIZE_DEGREES,
                                thin_distance_km = THIN_DISTANCE_KM, reps = THIN_REPS,
@@ -704,15 +664,12 @@ process_input_file <- function(input_file, output_dir = OUTPUT_DIR,
                                thin_runner = run_spthin, top_species_ratio = TOP_SPECIES_RATIO,
                                id_col = ID_COL, species_col = SPECIES_COL,
                                lat_col = LAT_COL, lon_col = LON_COL,
-                               batch_rows = OUTPUT_BATCH_ROWS,
                                large_group_rows = LARGE_GROUP_ROWS,
                                progress_callback = NULL,
                                workers = 1L, random_seed = RANDOM_SEED,
-                               parallel_batch_rows = PARALLEL_BATCH_ROWS,
-                               parallel_batch_groups = PARALLEL_BATCH_GROUPS) {
+                               parallel_batch_rows = PARALLEL_BATCH_ROWS) {
   columns <- c(id_col, species_col, lat_col, lon_col)
   logger::log_info(glue::glue("start_file input_file={input_file}"))
-  arrow::set_cpu_count(ARROW_THREADS)
   reader <- arrow::ParquetFileReader$create(input_file)
   input_schema <- reader$GetSchema()
   input_rows <- reader$num_rows
@@ -722,6 +679,22 @@ process_input_file <- function(input_file, output_dir = OUTPUT_DIR,
   if (nrow(input_data) != input_rows) {
     stop("Source row count changed while thinning input was read", call. = FALSE)
   }
+  validate_input_data(input_data, id_col, species_col, lat_col, lon_col)
+  restore_rng <- preserve_rng_state()
+  on.exit(restore_rng(), add = TRUE)
+  RNGkind("L'Ecuyer-CMRG", "Inversion", "Rejection")
+  set.seed(random_seed)
+  source_rows <- sample.int(input_rows)
+  keys <- input_data[source_rows, c(species_col, lon_col, lat_col), drop = FALSE]
+  keys[c(lon_col, lat_col)] <- lapply(keys[c(lon_col, lat_col)], function(x) {
+    scale <- 1 / COORDINATE_PRECISION
+    boundary <- round(abs(x) * scale)
+    # 用原始值比较边界，修正二进制表示误差并保持向零截断。
+    sign(x) * (boundary - (abs(x) < boundary / scale))
+  })
+  source_rows <- source_rows[!duplicated(keys)]
+  rm(keys)
+  input_data <- input_data[source_rows, , drop = FALSE]
   result <- process_file_data_by_grid(
     input_data, species_col = species_col, lat_col = lat_col, lon_col = lon_col,
     grid_cell_size_degrees = grid_cell_size_degrees, thin_distance_km = thin_distance_km,
@@ -729,23 +702,28 @@ process_input_file <- function(input_file, output_dir = OUTPUT_DIR,
     top_species_ratio = top_species_ratio, row_id_col = id_col,
     large_group_rows = large_group_rows, progress_callback = progress_callback,
     workers = workers, random_seed = random_seed,
-    parallel_batch_rows = parallel_batch_rows, parallel_batch_groups = parallel_batch_groups
+    parallel_batch_rows = parallel_batch_rows
   )
+  result$kept_rows <- source_rows[result$kept_rows]
+  result$input_rows <- input_rows
+  result$duplicate_deleted <- result$duplicate_deleted + input_rows - length(source_rows)
+  result$deleted_rows <- input_rows - result$output_rows
+  result$annual_delete_ratio <- if (input_rows == 0L) 0 else result$deleted_rows / input_rows
   output_file <- file.path(output_dir, basename(input_file))
-  rm(input_data)
+  rm(input_data, source_rows)
   gc(verbose = FALSE)
   written <- write_kept_parquet(input_file, result$kept_rows, output_file,
-                                batch_rows = batch_rows, expected_schema = input_schema,
-                                expected_rows = input_rows)
+                                expected_schema = input_schema, expected_rows = input_rows)
   result$kept_rows <- NULL
   result$input_file <- input_file
   result$output_file <- written$output_file
   gc(verbose = FALSE)
   logger::log_info(glue::glue(
-    "file_output input_file={input_file} output_file={output_file}",
-    " input_rows={result$input_rows} output_rows={result$output_rows}",
-    " deleted_rows={result$deleted_rows} selected_delete_ratio={result$selected_delete_ratio}",
-    " annual_delete_ratio={result$annual_delete_ratio}"
+    "Input records  : {input_rows}\n",
+    "Output records : {result$output_rows}（{sprintf('%.2f%%', if (input_rows == 0L) 0 else 100 * result$output_rows / input_rows)}）\n",
+    "Deleted records: {result$deleted_rows}（{sprintf('%.2f%%', 100 * result$annual_delete_ratio)}）\n",
+    "Input files    : {input_file}\n",
+    "Output files   : {output_file}"
   ))
   result
 }
@@ -758,10 +736,9 @@ main <- function(input_dir = INPUT_DIR, output_dir = OUTPUT_DIR, year_list = YEA
                   max_deletion_ratio = MAX_DELETION_RATIO,
                   id_col = ID_COL, species_col = SPECIES_COL,
                   lat_col = LAT_COL, lon_col = LON_COL,
-                  batch_rows = OUTPUT_BATCH_ROWS, large_group_rows = LARGE_GROUP_ROWS,
+                  large_group_rows = LARGE_GROUP_ROWS,
                   thin_runner = run_spthin, progress_callback = NULL,
-                  workers = WORKERS, parallel_batch_rows = PARALLEL_BATCH_ROWS,
-                  parallel_batch_groups = PARALLEL_BATCH_GROUPS) {
+                  workers = WORKERS, parallel_batch_rows = PARALLEL_BATCH_ROWS) {
   if (!dir.exists(output_dir) &&
       !dir.create(output_dir, recursive = TRUE, showWarnings = FALSE)) {
     stop("Cannot create output directory: ", output_dir, call. = FALSE)
@@ -778,8 +755,7 @@ main <- function(input_dir = INPUT_DIR, output_dir = OUTPUT_DIR, year_list = YEA
     logger::log_info(glue::glue(
       "discovered_files count={length(input_files)} years={paste(year_list, collapse = ',')}",
       " random_seed={random_seed} reps={reps} thin_distance_km={thin_distance_km}",
-      " workers={workers} parallel_batch_rows={parallel_batch_rows}",
-      " parallel_batch_groups={parallel_batch_groups}"
+      " workers={workers} parallel_batch_rows={parallel_batch_rows}"
     ))
     results <- vector("list", length(input_files))
     for (file_index in seq_along(input_files)) {
@@ -788,18 +764,14 @@ main <- function(input_dir = INPUT_DIR, output_dir = OUTPUT_DIR, year_list = YEA
         grid_cell_size_degrees = grid_cell_size_degrees, thin_distance_km = thin_distance_km,
         reps = reps, max_deletion_ratio = max_deletion_ratio, thin_runner = thin_runner,
         top_species_ratio = top_species_ratio, id_col = id_col, species_col = species_col,
-        lat_col = lat_col, lon_col = lon_col, batch_rows = batch_rows,
+        lat_col = lat_col, lon_col = lon_col,
         large_group_rows = large_group_rows, progress_callback = progress_callback,
         workers = workers, random_seed = random_seed,
-        parallel_batch_rows = parallel_batch_rows, parallel_batch_groups = parallel_batch_groups
+        parallel_batch_rows = parallel_batch_rows
       )
       gc(verbose = FALSE)
     }
-    total_deleted_rows <- sum(vapply(results, function(result) result$deleted_rows, numeric(1)))
-    logger::log_info(glue::glue(
-      "completed files_processed={length(results)} total_deleted_rows={total_deleted_rows}"
-    ))
-    results
+    invisible(results)
   }, error = function(error) {
     try(logger::log_error("failed error={message}", message = conditionMessage(error)),
         silent = TRUE)
