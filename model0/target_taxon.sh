@@ -79,7 +79,7 @@ TARGET_GENUS=(
 )
 
 TARGET_SPECIES=(
-    # tree
+    # TREE
     "Alnus glutinosa"
     "Artemisia tridentata"  # WCVP的lifeform分类错误，但先不管
     "Betula pendula"
@@ -111,14 +111,16 @@ TARGET_SPECIES=(
     "Syringa vulgaris"
     "Triplochiton scleroxylon"
     "Vachellia farnesiana"
-    # shrub
+
+    # SHRUB
     "Artemisia californica"
     "Artemisia capillaris"
     "Artemisia frigida"
     "Artemisia gmelinii"
     "Catharanthus roseus"
     "Ligustrum vulgare"
-    # herb
+
+    # HERB
     "Amaranthus retroflexus"
     "Ambrosia artemisiifolia"  # 效果好
     "Ambrosia psilostachya"
