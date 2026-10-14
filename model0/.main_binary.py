@@ -11,7 +11,7 @@
 其余大写常量配置清洗、空间划分、训练和阈值优化；
 ``MODE`` 选择 CPU 或 GPU 训练资源。
 注意：shrub 与 herb 共用每个任务的一次清洗结果，目标分类群合并时保持顺序并去重；
-某任务失败后继续下一任务，全部任务结束后运行 ``bash ./run.sh 80``。
+某任务失败后继续下一任务，全部任务结束后运行 ``bash ./keepcpualive.sh 80``。
 """
 
 import logging
@@ -365,7 +365,7 @@ def main() -> None:
     finally:
         # 实验结束以后，就要启动脚本确保实例在运行，以免被关停
         repo_root = Path(__file__).resolve().parent.parent
-        subprocess.run(["bash", "./run.sh", "80"], check=True, cwd=repo_root)
+        subprocess.run(["bash", "./keepcpualive.sh", "80"], check=True, cwd=repo_root)
 
 
 if __name__ == "__main__":

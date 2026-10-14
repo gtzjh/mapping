@@ -2,8 +2,8 @@
 set -euo pipefail
 
 # Usage:
-#   ./run.sh            # use all CPU cores
-#   ./run.sh 4          # fully load 4 CPU cores
+#   bash ./keepcpualive.sh       # use all CPU cores
+#   bash ./keepcpualive.sh 50    # fully load 50 CPU cores
 #
 # The script creates CPU load by launching one busy worker per core
 # you want to fully occupy.

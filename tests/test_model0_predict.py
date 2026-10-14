@@ -430,8 +430,8 @@ def test_main_returns_on_completion(monkeypatch):
         calls.append("pipeline")
 
     def run(args, *, check, cwd, env):
-        calls.append("run.sh")
-        assert args == ["bash", "./run.sh", "17"]
+        calls.append("keepcpualive.sh")
+        assert args == ["bash", "./keepcpualive.sh", "17"]
         assert check is True
         assert cwd == Path(p.__file__).resolve().parent.parent
         assert env is not os.environ
@@ -441,7 +441,7 @@ def test_main_returns_on_completion(monkeypatch):
     monkeypatch.setattr(p, "pipeline", pipeline)
     monkeypatch.setattr(p.subprocess, "run", run)
     assert p.main() is None
-    assert calls == ["pipeline", "run.sh"]
+    assert calls == ["pipeline", "keepcpualive.sh"]
     assert os.environ == parent_env
 
 
@@ -454,8 +454,8 @@ def test_main_logs_failure_then_runs_keepalive(monkeypatch):
         raise ValueError("prediction failed")
 
     def run(args, *, check, cwd, env):
-        calls.append("run.sh")
-        assert args == ["bash", "./run.sh", str(p.KEEPALIVE_CORES)]
+        calls.append("keepcpualive.sh")
+        assert args == ["bash", "./keepcpualive.sh", str(p.KEEPALIVE_CORES)]
         assert check is True
         assert cwd == Path(p.__file__).resolve().parent.parent
         assert isinstance(env, dict)
@@ -464,7 +464,7 @@ def test_main_logs_failure_then_runs_keepalive(monkeypatch):
     monkeypatch.setattr(p.logger, "exception", errors.append)
     monkeypatch.setattr(p.subprocess, "run", run)
     assert p.main() is None
-    assert calls == ["pipeline", "run.sh"]
+    assert calls == ["pipeline", "keepcpualive.sh"]
     assert errors == ["Prediction failed"]
 
 
@@ -507,7 +507,9 @@ def test_main_propagates_interrupt(monkeypatch):
     monkeypatch.setattr(
         p.subprocess,
         "run",
-        lambda *args, **kwargs: pytest.fail("run.sh must not start after interrupt"),
+        lambda *args, **kwargs: pytest.fail(
+            "keepcpualive.sh must not start after interrupt"
+        ),
     )
     with pytest.raises(KeyboardInterrupt):
         p.main()

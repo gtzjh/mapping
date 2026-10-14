@@ -235,7 +235,7 @@ def test_invalid_year_task_fails_before_pipeline(
     assert not (tmp_path / "results").exists()
     # main()'s finally clause still shuts down even when YEAR fails validation.
     assert len(shutdown_calls) == 1
-    assert shutdown_calls[0][0] == (["bash", "./run.sh", "80"],)
+    assert shutdown_calls[0][0] == (["bash", "./keepcpualive.sh", "80"],)
     assert shutdown_calls[0][1]["check"] is True
     assert shutdown_calls[0][1]["cwd"] == PROJECT_ROOT
 
@@ -523,7 +523,7 @@ def test_main_trains_four_years_in_config_order_with_single_run_log(
         for year in years
     )
     assert len(shutdown_calls) == 1
-    assert shutdown_calls[0][0] == (["bash", "./run.sh", "80"],)
+    assert shutdown_calls[0][0] == (["bash", "./keepcpualive.sh", "80"],)
     assert shutdown_calls[0][1]["check"] is True
     assert shutdown_calls[0][1]["cwd"] == PROJECT_ROOT
 
@@ -561,7 +561,7 @@ def test_main_mixed_tasks_deduplicates_in_config_order_and_continues_after_failu
     assert "task-marker-2020" in log_text
     assert "planned merged task failure" in log_text
     assert len(shutdown_calls) == 1
-    assert shutdown_calls[0][0] == (["bash", "./run.sh", "80"],)
+    assert shutdown_calls[0][0] == (["bash", "./keepcpualive.sh", "80"],)
     assert shutdown_calls[0][1]["check"] is True
     assert shutdown_calls[0][1]["cwd"] == PROJECT_ROOT
 
@@ -595,7 +595,7 @@ def test_main_continues_after_annual_failure_and_shuts_down_once(
     # so the loop continues through all years.
     assert years_seen == [2020, 2021, 2022, 2023]
     assert len(shutdown_calls) == 1
-    assert shutdown_calls[0][0] == (["bash", "./run.sh", "80"],)
+    assert shutdown_calls[0][0] == (["bash", "./keepcpualive.sh", "80"],)
     assert shutdown_calls[0][1]["check"] is True
     assert shutdown_calls[0][1]["cwd"] == PROJECT_ROOT
 

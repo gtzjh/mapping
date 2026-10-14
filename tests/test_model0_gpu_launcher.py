@@ -79,15 +79,22 @@ TARGET_SPECIES=(
 }
 
 
-def _task_arguments(level: str = "genus", *, empty: bool = False) -> list[str]:
+def _task_arguments(
+    level: str = "genus",
+    *,
+    empty: bool = False,
+    extra_arguments: list[str] | None = None,
+) -> list[str]:
     return [
-        *TASK_ARGUMENTS[:3],
+        *TASK_ARGUMENTS[:2],
+        "--target-level",
         level,
         "--exclude-taxon",
         *(EXCLUDE_TAXA[level] if not empty else []),
         "--target-taxon",
         *(TARGET_TAXA[level] if not empty else []),
         *TASK_ARGUMENTS[4:],
+        *(extra_arguments or []),
     ]
 
 
@@ -116,13 +123,20 @@ def _launch_fake_python(
     *,
     shell_sources: dict[str, str | None] | None = None,
     source_failure: bool = False,
+    target_level: str = "genus",
 ):
     """Use Bash config files and capture training calls without Python execution."""
     bash = _bash_executable()
     repo = tmp_path / "project with spaces"
     repo.mkdir()
     launcher = repo / LAUNCHER_PATH.name
-    shutil.copyfile(LAUNCHER_PATH, launcher)
+    _write_shell(
+        launcher,
+        LAUNCHER_PATH.read_text(encoding="utf-8").replace(
+            "TARGET_LEVEL=genus", f"TARGET_LEVEL={target_level}"
+        ),
+    )
+    shutil.copyfile(LAUNCHER_PATH.parent / "init.sh", repo / "init.sh")
     (repo / "model0").mkdir()
     for name, source in (
         TAXON_SHELL if shell_sources is None else shell_sources
@@ -141,8 +155,11 @@ def _launch_fake_python(
         printf '%s\\n' "$2" > "$CAPTURE_ACTIVATION"
         export FAKE_ACTIVATED=1
         export HF_ENDPOINT=stale HF_HOME=stale HF_HUB_CACHE=stale
+        export HF_ASSETS_CACHE=stale HF_HUB_DOWNLOAD_TIMEOUT=1
+        export HF_HUB_ETAG_TIMEOUT=1 HF_HUB_VERBOSITY=error
         export TABPFN_MODEL_CACHE_DIR=stale
-        export HF_HUB_OFFLINE=0 TRANSFORMERS_OFFLINE=0 TABPFN_NO_BROWSER=0
+        export HF_HUB_OFFLINE=1 TRANSFORMERS_OFFLINE=1 HF_DATASETS_OFFLINE=1
+        export TABPFN_NO_BROWSER=0
         export MODEL0_NUM_CPUS=999 MODEL0_TRAIN_FOLD_COUNT=999
     else
         printf 'Unexpected conda command: %s\\n' "$*" >&2
@@ -164,7 +181,8 @@ exit "$FAKE_PYTHON_EXIT_CODE"
 """,
     )
     _write_shell(
-        repo / "run.sh", 'printf bad > "$CAPTURE_UNEXPECTED_FINALIZE"\nexit 92\n'
+        repo / "keepcpualive.sh",
+        'printf bad > "$CAPTURE_UNEXPECTED_FINALIZE"\nexit 92\n',
     )
     paths = {
         name: tmp_path / name.lower()
@@ -192,7 +210,7 @@ exit "$FAKE_PYTHON_EXIT_CODE"
 
     result = subprocess.run(
         [bash, launcher.as_posix(), *extra_arguments],
-        cwd=tmp_path,
+        cwd=repo,
         env=environ,
         text=True,
         capture_output=True,
@@ -207,7 +225,7 @@ exit "$FAKE_PYTHON_EXIT_CODE"
     return paths
 
 
-@pytest.mark.parametrize("python_exit_code", [0, 23])
+@pytest.mark.parametrize("python_exit_code", [0, 23, 130, 143])
 def test_launcher_activates_then_passes_cli_config_and_executes_python(
     tmp_path: Path, python_exit_code: int
 ) -> None:
@@ -236,15 +254,19 @@ def test_launcher_activates_then_passes_cli_config_and_executes_python(
         "HF_ENDPOINT": "https://hf-mirror.com",
         "HF_HOME": cache_root,
         "HF_HUB_CACHE": f"{cache_root}/hub",
+        "HF_ASSETS_CACHE": f"{cache_root}/assets",
+        "HF_HUB_DOWNLOAD_TIMEOUT": "120",
+        "HF_HUB_ETAG_TIMEOUT": "30",
+        "HF_HUB_VERBOSITY": "info",
         "TABPFN_MODEL_CACHE_DIR": f"{cache_root}/tabpfn",
-        "HF_HUB_OFFLINE": "1",
-        "TRANSFORMERS_OFFLINE": "1",
         "TABPFN_NO_BROWSER": "1",
         "HF_HUB_DISABLE_TELEMETRY": "1",
         "DO_NOT_TRACK": "1",
     }
     for key, value in expected.items():
         assert exported.get(key) == value, key
+    for key in ("HF_HUB_OFFLINE", "TRANSFORMERS_OFFLINE", "HF_DATASETS_OFFLINE"):
+        assert key not in exported, key
     assert {
         key: value for key, value in exported.items() if key.startswith("MODEL0_")
     } == {
@@ -264,26 +286,30 @@ def test_launcher_passes_quoted_overrides_after_defaults(tmp_path: Path) -> None
     ]
     paths = _launch_fake_python(tmp_path, 0, overrides)
     arguments = paths["CAPTURE_ARGS"].read_bytes().decode().split("\0")[:-1]
-    assert arguments == ["model0/main_multiclass.py", *_task_arguments(), *overrides]
+    assert arguments == [
+        "model0/main_multiclass.py",
+        *_task_arguments(extra_arguments=overrides),
+    ]
     assert not paths["CAPTURE_UNEXPECTED_FINALIZE"].exists()
 
 
 @pytest.mark.parametrize(
     ("overrides", "level"),
     [
-        (["--target-level", "species"], "species"),
-        (["--target-level=species"], "species"),
+        (["--target-level", "species"], "genus"),
+        (["--target-level=species"], "genus"),
         (["--target-level", "genus", "--target-level=species"], "species"),
-        (["--target-level=species", "--target-level", "genus"], "genus"),
+        (["--target-level=species", "--target-level", "genus"], "species"),
     ],
 )
-def test_launcher_selects_bash_arrays_for_last_target_level(tmp_path, overrides, level):
-    paths = _launch_fake_python(tmp_path, 0, overrides)
+def test_launcher_uses_configured_arrays_and_passes_overrides_last(
+    tmp_path, overrides, level
+):
+    paths = _launch_fake_python(tmp_path, 0, overrides, target_level=level)
     arguments = paths["CAPTURE_ARGS"].read_bytes().decode().split("\0")[:-1]
     assert arguments == [
         "model0/main_multiclass.py",
-        *_task_arguments(level),
-        *overrides,
+        *_task_arguments(level, extra_arguments=overrides),
     ]
 
 
@@ -310,7 +336,10 @@ def test_launcher_passes_duplicate_and_empty_taxon_overrides_at_end(
     overrides = ["--exclude-taxon", *replacement, "--target-taxon", *replacement]
     paths = _launch_fake_python(tmp_path, 0, overrides)
     arguments = paths["CAPTURE_ARGS"].read_bytes().decode().split("\0")[:-1]
-    assert arguments == ["model0/main_multiclass.py", *_task_arguments(), *overrides]
+    assert arguments == [
+        "model0/main_multiclass.py",
+        *_task_arguments(extra_arguments=overrides),
+    ]
 
 
 @pytest.mark.parametrize("filename", ["exclude_taxon.sh", "target_taxon.sh"])

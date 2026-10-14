@@ -3,7 +3,7 @@
 - 输入为 INPUT_ROOT 下按年份和分区存放的 65 波段 GeoTIFF。
 - 校验模型后并行处理影像，筛选目标类别像元、归一化特征并预测。
 - 输出至 OUTPUT_ROOT 下的模型对应目录，为含二值结果和正类概率的双波段 GeoTIFF。
-- 预测成功或发生普通异常后，从项目根目录运行 run.sh 80 持续占用 CPU；启动前清理继承的线程限制。
+- 预测成功或发生普通异常后，从项目根目录运行 keepcpualive.sh 80 持续占用 CPU；启动前清理继承的线程限制。
 - MODEL_GROUP 决定目标 LULC 类别；使用前须确认模型训练域与之匹配。
 - 不同输入年份的相同后续路径会映射到同一输出文件，须核对 YEARS 和覆盖设置。
 """
@@ -69,7 +69,7 @@ OVERWRITE_EXISTING = False  # True 时无条件重新生成并原子替换已有
 OUTPUT_ROOT = Path("LargeImages/predictions")  # 预测输出根目录。
 MODEL_ROOT = Path("sync/predictors")  # 已训练二分类模型根目录。
 LOG_LEVEL = logging.INFO  # 日志级别；默认 INFO。
-KEEPALIVE_CORES = 80  # 预测结束后 run.sh 持续占用的 CPU 核数，默认 80。
+KEEPALIVE_CORES = 80  # 预测结束后 keepcpualive.sh 持续占用的 CPU 核数，默认 80。
 
 # ---------------------------------------------------------------------------
 # 固定契约常量；需与训练侧（Step12、main_binary.py）保持一致，不随意修改。
@@ -687,7 +687,7 @@ def main() -> None:
 
     repo_root = Path(__file__).resolve().parent.parent
     subprocess.run(
-        ["bash", "./run.sh", str(KEEPALIVE_CORES)],
+        ["bash", "./keepcpualive.sh", str(KEEPALIVE_CORES)],
         check=True,
         cwd=repo_root,
         env=run_env,
