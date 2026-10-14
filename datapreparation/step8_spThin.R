@@ -1,11 +1,13 @@
-# 用途：
-# - 对 Step4 年度 GBIF 数据去重，并用 spThin 执行空间稀疏化。
-# - 将保留的记录写入年度 Parquet 文件。
-# - 日志使用易读的英文说明，每项信息独占一行，以冒号分隔说明和值。
-# 并行策略：总数低于10000条记录的小组按累计行数组成批次；每轮最多提交 6 个批次；每个 worker 处理一个批次，批次内各组依次执行；整轮完成后才提交下一轮。
-# 串行策略：总数在10000条记录以上的大组，串行，单独占用所有计算资源
-# 其实目前的策略不是很好，没有把资源都吃满，只是大部分情况下能保证不爆内存
-# 但是即便处理全球一年的数据，也只要一个多小时，那实际上我觉得也没有必要再调整策略优化时间
+# 模块功能：对年度 GBIF 记录去重，并对选中物种执行空间稀疏化。
+# 输入：
+#   INPUT_DIR 下的 global_<年份>.parquet。
+# 流程：
+#   校验记录，随机排序，按物种和截断坐标去重，再按物种排名筛选。
+#   对选中物种按网格分组，组内去重后调用 spThin；其余物种不做稀疏化。
+#   调度：小组合并为批次，每轮最多处理 WORKERS 个批次。
+#   达到大组阈值或超过批次行数上限的组，在主进程中单独处理。
+# 注意：
+#   稀疏化仅在组内执行，不检查跨网格记录的间距。
 
 
 library(glue)
@@ -14,34 +16,33 @@ library(arrow)
 library(dplyr)
 library(spThin)
 
-INPUT_DIR <- "sync/step4_clean"  # Step4 输入目录。
-OUTPUT_DIR <- "sync/step8_spThin" # 输出目录。
-LOG_FILENAME <- "step8_spThin.log" # 日志文件名。
-# 处理年份。
+INPUT_DIR <- "sync/step4_clean"  # 年度输入文件目录，相对于工作目录。
+OUTPUT_DIR <- "sync/step8_spThin" # 结果文件和日志的输出目录。
+LOG_FILENAME <- "step8_spThin.log" # 追加写入的日志文件名。
+# 待处理年份，按列表顺序执行。
 YEAR_LIST <- c(
   # 2025L, 2024L, 2023L, 2022L, 2021L, 2020L,
-  # 2019L
-  2018L, 2017L
+  2019L
+  # 2018L, 2017L
 )
-GRID_CELL_SIZE_DEGREES <- 60     # 网格边长，单位：度。
-THIN_DISTANCE_KM <- 0.01         # 组内最小间距，单位：千米。
-THIN_REPS <- 100L                # 每组稀疏化重复次数。
-LARGE_GROUP_ROWS <- 10000L       # 大组阈值，单位：行。
-WORKERS <- 6L                    # 并行进程数，设为 1 时使用主进程。
-ID_COL <- "id"                   # 唯一记录编号列。
-SPECIES_COL <- "species"         # 物种列，不允许空值。
-LAT_COL <- "decimalLatitude"     # 纬度列。
-LON_COL <- "decimalLongitude"    # 经度列。
-TOP_SPECIES_RATIO <- 0.5        # 按记录数排名选取的物种比例。
+GRID_CELL_SIZE_DEGREES <- 1     # 经纬度网格边长，单位：度。
+THIN_DISTANCE_KM <- 0.01         # 传给 spThin 的组内距离阈值，单位：千米。
+THIN_REPS <- 100L                # 每组调用 spThin 的重复次数。
+LARGE_GROUP_ROWS <- 10000L       # 组行数达到此值时，由主进程单独处理。
+WORKERS <- 8L                    # 子进程数；设为 1 时仅使用主进程。
+ID_COL <- "id"                   # 记录编号列，值必须唯一且非空。
+SPECIES_COL <- "species"         # 物种名称列，不允许缺失值或空白名称。
+LAT_COL <- "decimalLatitude"     # 纬度列，单位：度，范围为 [-90, 90]。
+LON_COL <- "decimalLongitude"    # 经度列，单位：度，范围为 [-180, 180]。
+TOP_SPECIES_RATIO <- 0.5        # 去重后按记录数排名选取的物种比例，数量向上取整。
 
-COORDINATE_PRECISION <- 10e-5    # 坐标去重精度，单位：度。
-MAX_DELETION_RATIO <- 0.5        # 选中记录删除比例的告警阈值。
-RANDOM_SEED <- 6L                # 各年度共用的随机种子。
-PARALLEL_BATCH_ROWS <- LARGE_GROUP_ROWS # 单个并行任务的行数上限。
+COORDINATE_PRECISION <- 10e-5    # 分组前坐标向零截断的步长，单位：度。
+MAX_DELETION_RATIO <- 0.5        # 选中记录的组内删除比例超过此值时告警。
+RANDOM_SEED <- 6L                # 各年度随机排序和各组随机流的起始种子。
+PARALLEL_BATCH_ROWS <- LARGE_GROUP_ROWS # 小组合并为批次时的总行数上限。
 
 
-# - 保存随机数类型和种子。
-# - 返回状态恢复函数。
+# 保存随机数算法和种子，返回恢复原状态的函数。
 preserve_rng_state <- function() {
   old_kind <- RNGkind()
   had_seed <- exists(".Random.seed", envir = .GlobalEnv, inherits = FALSE)
@@ -57,33 +58,27 @@ preserve_rng_state <- function() {
   }
 }
 
-# - 判断该组是否需要独占一个任务。
+# 判断组行数是否达到大组阈值，或超过批次行数上限。
 is_isolated_group <- function(rows, large_group_rows, batch_rows) {
   rows >= large_group_rows || rows > batch_rows
 }
 
-# - 初始化行保留标记和分组统计。
+# 创建可更新的运行状态，初始化进度和删除计数。
+# 将未选中物种的记录标记为保留。
 init_run_state <- function(data, index) {
   state <- new.env(parent = emptyenv())
   state$keep_mask <- rep(FALSE, nrow(data))
   state$keep_mask[index$passthrough_rows] <- TRUE
   state$selected_rows <- length(index$selected_rows)
   state$passthrough_rows <- length(index$passthrough_rows)
-  total_groups <- nrow(index$groups)
-  state$output_rows <- state$duplicate_deleted <- state$spthin_deleted <- integer(total_groups)
-  state$elapsed_seconds <- numeric(total_groups)
   state$completed_groups <- state$completed_selected_rows <- 0L
   state$total_duplicate_deleted <- state$total_spthin_deleted <- 0L
   state
 }
 
-# - 按组序号合并结果。
+# 将组内保留行写入运行状态，并更新进度和删除计数。
 merge_group_result <- function(state, result, group_index, input_rows) {
   state$keep_mask[result$kept_rows] <- TRUE
-  state$output_rows[[group_index]] <- result$output_rows
-  state$duplicate_deleted[[group_index]] <- result$duplicate_deleted
-  state$spthin_deleted[[group_index]] <- result$spthin_deleted
-  state$elapsed_seconds[[group_index]] <- result$elapsed_seconds
   state$completed_groups <- group_index
   state$completed_selected_rows <- state$completed_selected_rows + input_rows
   state$total_duplicate_deleted <- state$total_duplicate_deleted + result$duplicate_deleted
@@ -91,43 +86,27 @@ merge_group_result <- function(state, result, group_index, input_rows) {
   invisible(NULL)
 }
 
-# - 汇总结果并报告处理完成。
-# - 选中记录的删除比例超限时，记录告警。
-finalize_run <- function(data, index, state, max_deletion_ratio,
-                         report_progress, workers) {
-  groups <- index$groups
-  groups$output_rows <- state$output_rows
-  groups$duplicate_deleted <- state$duplicate_deleted
-  groups$spthin_deleted <- state$spthin_deleted
-  groups$elapsed_seconds <- state$elapsed_seconds
+# 报告处理完成，返回保留行号、输出行数和两类删除计数。
+# 选中记录的删除比例超过阈值时，写入警告日志。
+finalize_run <- function(state, max_deletion_ratio, report_progress) {
+  kept_rows <- which(state$keep_mask)
   deleted_rows <- state$total_duplicate_deleted + state$total_spthin_deleted
   selected_delete_ratio <- if (state$selected_rows == 0L) 0 else deleted_rows / state$selected_rows
-  annual_delete_ratio <- if (nrow(data) == 0L) 0 else deleted_rows / nrow(data)
   report_progress("complete")
   if (selected_delete_ratio > max_deletion_ratio) {
     logger::log_warn(glue::glue(
-      "Completed records: {nrow(data)}\n",
-      "Output records: {sum(state$keep_mask)}\n",
-      "Workers: {workers}\n",
-      "Deleted records: {deleted_rows}\n",
-      "Selected delete ratio: {selected_delete_ratio}\n",
-      "Annual delete ratio: {annual_delete_ratio}"
+      "Selected records: {state$selected_rows}\n",
+      "Deleted selected records: {deleted_rows}\n",
+      "Selected delete ratio: {selected_delete_ratio}"
     ))
   }
-  list(kept_rows = which(state$keep_mask), group_results = groups,
-       input_rows = nrow(data), output_rows = sum(state$keep_mask),
-       selected_rows = state$selected_rows, passthrough_rows = state$passthrough_rows,
-       selected_species = index$selected_species, total_species = index$total_species,
-       completed_groups = state$completed_groups,
-       completed_selected_rows = state$completed_selected_rows,
-       duplicate_deleted = state$total_duplicate_deleted, spthin_deleted = state$total_spthin_deleted,
-       deleted_rows = deleted_rows, selected_delete_ratio = selected_delete_ratio,
-       annual_delete_ratio = annual_delete_ratio, grid_count = index$grid_count,
-       workers = as.integer(workers), rng_mode = "L'Ecuyer-CMRG per group")
+  list(kept_rows = kept_rows, output_rows = length(kept_rows),
+       duplicate_deleted = state$total_duplicate_deleted,
+       spthin_deleted = state$total_spthin_deleted)
 }
 
-# - 按组序号分配独立的 L'Ecuyer-CMRG 随机流。
-# - 返回前恢复原随机数状态。
+# 从指定种子生成各组的 L'Ecuyer-CMRG 随机流。
+# 按组序号返回随机状态，退出时恢复调用前的随机状态。
 build_group_rng_states <- function(group_count, random_seed = RANDOM_SEED) {
   if (group_count == 0L) return(list())
   restore_rng <- preserve_rng_state()
@@ -144,8 +123,8 @@ build_group_rng_states <- function(group_count, random_seed = RANDOM_SEED) {
   states
 }
 
-# - 按组序号生成任务，保持各组完整。
-# - 大组独占一个任务，小组按行数上限合并。
+# 按组顺序生成批次，不拆分组。
+# 达到大组阈值或超过批次上限的组单独成批；其余组按行数合并。
 build_parallel_batches <- function(groups, large_group_rows = LARGE_GROUP_ROWS,
                                     batch_rows = PARALLEL_BATCH_ROWS) {
   batches <- vector("list", nrow(groups))
@@ -177,8 +156,8 @@ build_parallel_batches <- function(groups, large_group_rows = LARGE_GROUP_ROWS,
   batches[seq_len(batch_count)]
 }
 
-# - 创建 PSOCK 子进程。
-# - 在各子进程中加载本模块。
+# 创建 PSOCK 子进程，设置工作目录和排序区域，并加载本脚本。
+# 初始化失败时关闭已创建的子进程。
 create_step8_cluster <- function(workers,
                                  module_file = "datapreparation/step8_spThin.R") {
   root <- normalizePath(getwd(), mustWork = TRUE)
@@ -188,7 +167,7 @@ create_step8_cluster <- function(workers,
   on.exit({
     if (!initialized) try(parallel::stopCluster(cluster), silent = TRUE)
   }, add = TRUE)
-  # 在 base 环境定义启动函数，避免传输主进程数据。
+  # 将启动函数绑定到基础环境，避免携带当前函数环境。
   bootstrap <- eval(quote(function(root, module_file) {
     setwd(root)
     Sys.setlocale("LC_COLLATE", "C")
@@ -200,9 +179,8 @@ create_step8_cluster <- function(workers,
   cluster
 }
 
-# - 用各组的固定随机流执行稀疏化。
-# - 返回保留行号和分组统计。
-# - 处理失败时，在错误信息中注明组编号。
+# 按任务顺序处理各组，处理前设置该组的随机状态。
+# 返回组结果、组序号和进程编号；失败时补充组、网格和物种信息。
 run_spthin_batch <- function(task, settings) {
   restore_rng <- preserve_rng_state()
   on.exit(restore_rng(), add = TRUE)
@@ -211,7 +189,6 @@ run_spthin_batch <- function(task, settings) {
   for (task_index in seq_along(task)) {
     group <- task[[task_index]]
     assign(".Random.seed", group$rng_state, envir = .GlobalEnv)
-    started <- proc.time()[["elapsed"]]
     result <- tryCatch(
       process_species_data(
         group$data,
@@ -226,17 +203,16 @@ run_spthin_batch <- function(task, settings) {
       }
     )
     result$group_index <- group$group_index
-    result$elapsed_seconds <- proc.time()[["elapsed"]] - started
     result$worker_pid <- Sys.getpid()
     results[[task_index]] <- result
   }
   results
 }
 
-# - 按物种和网格分组，各组独立稀疏化。
-# - 单进程模式和大组使用主进程。
-# - 固定各组随机流，使结果不随进程数变化。
-# - 返回保留行号和统计信息。
+# 对选中物种按网格分组，分批执行稀疏化，汇总保留行号和删除计数。
+# 单独成批的组由主进程处理；其余批次在子进程间分配。
+# 每轮全部完成后再处理下一轮；无子进程时在主进程中顺序执行。
+# 各组使用预先分配的随机流，避免任务分配改变随机状态。
 process_file_data_by_grid <- function(data, species_col = SPECIES_COL,
                                       lat_col = LAT_COL, lon_col = LON_COL,
                                       grid_cell_size_degrees = GRID_CELL_SIZE_DEGREES,
@@ -248,7 +224,8 @@ process_file_data_by_grid <- function(data, species_col = SPECIES_COL,
                                       large_group_rows = LARGE_GROUP_ROWS,
                                       progress_callback = NULL,
                                       workers = 1L, random_seed = RANDOM_SEED,
-                                      parallel_batch_rows = PARALLEL_BATCH_ROWS) {
+                                      parallel_batch_rows = PARALLEL_BATCH_ROWS,
+                                      year = NA_integer_) {
   restore_rng <- preserve_rng_state()
   on.exit(restore_rng(), add = TRUE)
   index <- build_group_index(data, species_col, lat_col, lon_col,
@@ -286,7 +263,7 @@ process_file_data_by_grid <- function(data, species_col = SPECIES_COL,
     "Workers                     : {workers}\n",
     "Random number method        : L'Ecuyer-CMRG per group"
   ))
-  # 子进程只接收任务数据和必要配置。
+  # 集中设置组处理参数，供主进程和子进程调用。
   settings <- list(row_id_col = row_id_col, species_col = species_col,
                    lat_col = lat_col, lon_col = lon_col,
                    thin_distance_km = thin_distance_km, reps = reps, thin_runner = thin_runner)
@@ -311,7 +288,7 @@ process_file_data_by_grid <- function(data, species_col = SPECIES_COL,
       is_isolated_group(first_rows, large_group_rows, parallel_batch_rows)
     in_main <- isolated || is.null(cluster)
     if (isolated) {
-      # 启动大组前，先回收各进程的空闲内存。
+      # 单独处理该组前，在主进程和子进程中执行垃圾回收。
       if (!is.null(cluster)) parallel::clusterCall(cluster, gc, verbose = FALSE)
       gc(verbose = FALSE)
       wave_positions <- batch_position
@@ -330,7 +307,7 @@ process_file_data_by_grid <- function(data, species_col = SPECIES_COL,
       }
       wave_positions <- wave_positions[seq_len(wave_count)]
     }
-    # 本轮最多创建 workers 个任务。
+    # 仅为本轮批次构建任务，限制同时持有的数据量。
     tasks <- vector("list", length(wave_positions))
     for (wave_index in seq_along(wave_positions)) {
       group_indices <- batches[[wave_positions[[wave_index]]]]
@@ -343,14 +320,8 @@ process_file_data_by_grid <- function(data, species_col = SPECIES_COL,
         report_progress("group_start", group_index, grid_id, species, input_rows,
                         if (in_main) Sys.getpid() else NA_integer_)
         logger::log_info(glue::glue(
-          "Group processing started\n",
-          "Group                      : {group_index}/{total_groups}\n",
-          "Grid                       : {grid_id}\n",
-          "Species                    : {species}\n",
-          "Input records              : {input_rows}\n",
-          "Workers                    : {workers}\n",
-          "Completed groups           : {state$completed_groups}\n",
-          "Completed selected records : {state$completed_selected_rows}"
+          "Processing {group_index}/{total_groups} | Year: {year} | Species: {species}",
+          " | Input: {input_rows}"
         ))
         source_rows <- index$row_groups[[group_index]]
         task[[task_index]] <- list(
@@ -358,7 +329,7 @@ process_file_data_by_grid <- function(data, species_col = SPECIES_COL,
           data = data[source_rows, c(row_id_col, species_col, lat_col, lon_col), drop = FALSE],
           source_rows = source_rows, rng_state = rng_states[[group_index]]
         )
-        # 移除已转交给任务的行号和随机数状态引用。
+        # 任务已保存行号和随机状态，此处移除索引中的引用。
         index$row_groups[group_index] <- list(NULL)
         rng_states[group_index] <- list(NULL)
       }
@@ -373,7 +344,7 @@ process_file_data_by_grid <- function(data, species_col = SPECIES_COL,
       )
     }
     rm(tasks)
-    # 按任务输入顺序合并，保持组序号稳定。
+    # 按输入顺序合并结果，使进度报告保持组序号顺序。
     for (batch_results in wave_results) {
       for (result in batch_results) {
         group_index <- result$group_index
@@ -382,19 +353,6 @@ process_file_data_by_grid <- function(data, species_col = SPECIES_COL,
         input_rows <- groups$input_rows[[group_index]]
         merge_group_result(state, result, group_index, input_rows)
         report_progress("group_done", group_index, grid_id, species, input_rows, result$worker_pid)
-        logger::log_info(glue::glue(
-          "Group processing completed\n",
-          "Group                      : {group_index}/{total_groups}\n",
-          "Grid                       : {grid_id}\n",
-          "Species                    : {species}\n",
-          "Output records             : {result$output_rows}\n",
-          "Worker process ID          : {result$worker_pid}\n",
-          "Duplicate records deleted  : {result$duplicate_deleted}\n",
-          "Records deleted by spThin  : {result$spthin_deleted}\n",
-          "Elapsed time (seconds)     : {round(result$elapsed_seconds, 3)}\n",
-          "Completed groups           : {state$completed_groups}\n",
-          "Completed selected records : {state$completed_selected_rows}"
-        ))
         if (group_index == total_groups || groups$grid_id[[group_index + 1L]] != grid_id) {
           gc(verbose = FALSE)
         }
@@ -404,10 +362,10 @@ process_file_data_by_grid <- function(data, species_col = SPECIES_COL,
     if (isolated) gc(verbose = FALSE)
     batch_position <- wave_positions[[length(wave_positions)]] + 1L
   }
-  finalize_run(data, index, state, max_deletion_ratio, report_progress, workers)
+  finalize_run(state, max_deletion_ratio, report_progress)
 }
 
-# - 检查必需列是否存在。
+# 检查必需列，缺列时列出列名并停止处理。
 validate_required_columns <- function(data, required_columns) {
   missing_columns <- setdiff(required_columns, names(data))
   if (length(missing_columns) > 0L) {
@@ -417,8 +375,8 @@ validate_required_columns <- function(data, required_columns) {
   invisible(NULL)
 }
 
-# - 检查编号唯一性、物种名称和经纬度。
-# - 输入不合法时停止处理。
+# 检查编号是否唯一且非空，物种名称是否非空。
+# 经纬度必须是有限数值，且分别在正负 180 度和正负 90 度内。
 validate_input_data <- function(data, id_col = ID_COL, species_col = SPECIES_COL,
                                 lat_col = LAT_COL, lon_col = LON_COL) {
   validate_required_columns(data, c(id_col, species_col, lat_col, lon_col))
@@ -442,8 +400,8 @@ validate_input_data <- function(data, id_col = ID_COL, species_col = SPECIES_COL
   invisible(NULL)
 }
 
-# - 按记录数排名，选取指定比例的物种。
-# - 返回选中和未选中记录的行号。
+# 按记录数降序排列物种，记录数相同时按物种名称排序。
+# 按指定比例选取物种，数量向上取整，返回选中和其余记录的行号。
 split_species_by_rank <- function(data, species_col, top_ratio) {
   species_counts <- dplyr::count(data, .data[[species_col]], name = ".n_records")
   total_species <- nrow(species_counts)
@@ -456,7 +414,7 @@ split_species_by_rank <- function(data, species_col, top_ratio) {
        passthrough_rows = which(!selected), total_species = total_species)
 }
 
-# - 用向下取整规则计算网格编号。
+# 将经纬度除以网格边长并向下取整，组合为网格编号。
 assign_grid_cells <- function(data, lon_col, lat_col,
                               grid_cell_size_degrees = GRID_CELL_SIZE_DEGREES) {
   if (nrow(data) == 0L) return(character())
@@ -464,8 +422,8 @@ assign_grid_cells <- function(data, lon_col, lat_col,
          "_lat_", floor(data[[lat_col]] / grid_cell_size_degrees))
 }
 
-# - 按网格和物种名称排序，建立分组索引。
-# - 返回各组信息及对应行号。
+# 对选中物种建立网格与物种的分组索引，按网格编号和物种名称排序。
+# 返回组信息、输入行号，以及选中和未选中记录的索引。
 build_group_index <- function(data, species_col = SPECIES_COL,
                               lat_col = LAT_COL, lon_col = LON_COL,
                               grid_cell_size_degrees = GRID_CELL_SIZE_DEGREES,
@@ -496,11 +454,11 @@ build_group_index <- function(data, species_col = SPECIES_COL,
        grid_count = length(unique(groups$grid_id)))
 }
 
-# - 对完全相同的坐标，保留编号最小的记录。
-# - 返回代表点及其在输入数据中的行号。
+# 按记录编号升序排列，对相同经纬度保留首条记录。
+# 返回代表记录、组内行号和删除数量。
 collapse_duplicate_coordinates <- function(data, lon_col, lat_col, row_id_col = ID_COL) {
   ranked_order <- order(data[[row_id_col]], method = "radix")
-  # 直接比较数值坐标，避免转换成文本时损失精度。
+  # 保留数值坐标，直接按经纬度组合去重。
   coordinates <- data.frame(longitude = data[[lon_col]][ranked_order],
                             latitude = data[[lat_col]][ranked_order],
                             source_row = ranked_order)
@@ -511,8 +469,8 @@ collapse_duplicate_coordinates <- function(data, lon_col, lat_col, row_id_col = 
        duplicate_deleted = nrow(data) - length(representative_rows))
 }
 
-# - 返回保留点最多的稀疏化结果。
-# - 保留点数相同时，取首个结果。
+# 调用 spThin 重复稀疏化，返回保留点最多的结果。
+# 点数相同时取首个结果；没有结果时返回空坐标表。
 run_spthin <- function(data, species_col, lat_col, lon_col,
                        thin_distance_km, reps, verbose = FALSE) {
   thinned_results <- spThin::thin(
@@ -528,8 +486,8 @@ run_spthin <- function(data, species_col, lat_col, lon_col,
   best
 }
 
-# - 按精确坐标匹配代表点。
-# - 检查空结果、重复坐标和无法匹配的坐标。
+# 按经纬度匹配稀疏化结果，保留代表记录的原顺序。
+# 非空输入对应空结果，或匹配行数与结果行数不符时，停止处理。
 pick_thinned_representatives <- function(representatives, thinned_coordinates, lon_col, lat_col) {
   if (all(c("Longitude", "Latitude") %in% names(thinned_coordinates))) {
     coordinates <- thinned_coordinates[c("Longitude", "Latitude")]
@@ -547,8 +505,8 @@ pick_thinned_representatives <- function(representatives, thinned_coordinates, l
   result
 }
 
-# - 对单个物种网格组去重并执行稀疏化。
-# - 返回 source_rows 对应的保留行号和统计信息。
+# 对单个物种网格组去重；代表记录不足两条时跳过稀疏化。
+# 将保留记录映射到 source_rows，返回行号和删除计数。
 process_species_data <- function(species_data, lat_col, lon_col,
                                  thin_distance_km = THIN_DISTANCE_KM, reps = THIN_REPS,
                                  thin_runner = run_spthin, row_id_col = ID_COL,
@@ -573,9 +531,9 @@ process_species_data <- function(species_data, lat_col, lon_col,
        deleted_rows = collapsed$duplicate_deleted + spthin_deleted)
 }
 
-# - 按源行顺序，逐行组读取、筛选并写入全部字段。
-# - 校验暂存文件的行数和字段结构后，替换目标文件。
-# - 写出失败时，保留已有目标文件和暂存文件。
+# 按源文件行组读取数据，筛选保留行，并将全部字段写入暂存文件。
+# 核对字段结构和输出行数后，将暂存文件重命名为目标文件。
+# 退出时关闭写入资源；暂存文件仍存在时，保留文件并记录路径。
 write_kept_parquet <- function(input_file, kept_rows, output_file,
                                expected_schema = NULL, expected_rows = NULL) {
   source_reader <- arrow::ParquetFileReader$create(input_file)
@@ -613,8 +571,7 @@ write_kept_parquet <- function(input_file, kept_rows, output_file,
   if (length(kept_rows) == 0L) {
     writer$WriteTable(arrow::Table$create(schema = schema), chunk_size = 1L)
   }
-  # - kept_rows 是从 1 开始的源文件行号。
-  # - Arrow Take 使用从 0 开始的行组内行号。
+  # 将从 1 开始的源文件行号，转换为行组内从 0 开始的索引。
   source_offset <- 0
   next_position <- 1
   for (row_group in seq_len(source_reader$num_row_groups)) {
@@ -636,7 +593,7 @@ write_kept_parquet <- function(input_file, kept_rows, output_file,
   writer <- NULL
   sink$close()
   sink <- NULL
-  # 逐行组读取并验证，避免一次加载全年输出。
+  # 逐个读取输出行组并累计行数，限制校验时的数据量。
   reader <- arrow::ParquetFileReader$create(temporary_file)
   if (!reader$GetSchema()$Equals(schema, check_metadata = TRUE)) {
     stop("Written Parquet schema differs from source schema", call. = FALSE)
@@ -658,8 +615,8 @@ write_kept_parquet <- function(input_file, kept_rows, output_file,
   list(output_file = output_file, output_rows = length(kept_rows))
 }
 
-# - 按指定年份顺序返回输入文件。
-# - 一次报告所有缺失文件。
+# 按年份列表生成输入路径，保持指定顺序。
+# 目录不存在或文件缺失时停止处理，并列出缺失年份和路径。
 list_input_files <- function(input_dir = INPUT_DIR, year_list = YEAR_LIST) {
   if (!dir.exists(input_dir)) stop("Input directory does not exist: ", input_dir, call. = FALSE)
   input_files <- file.path(input_dir, paste0("global_", year_list, ".parquet"))
@@ -671,9 +628,10 @@ list_input_files <- function(input_dir = INPUT_DIR, year_list = YEAR_LIST) {
   input_files
 }
 
-# - 校验输入并打乱记录顺序。
-# - 按物种和截断坐标去重，保留打乱后的首条记录。
-# - 对选中物种稀疏化，再按源行号写出全部字段。
+# 读取并校验编号、物种和经纬度，用指定种子打乱记录顺序。
+# 按物种和向零截断的坐标去重，保留随机排序后的首条记录。
+# 对选中物种分组稀疏化，再按源行号写出全部字段。
+# 返回年度统计和文件路径，删除计数包含分组前的去重。
 process_input_file <- function(input_file, output_dir = OUTPUT_DIR,
                                grid_cell_size_degrees = GRID_CELL_SIZE_DEGREES,
                                thin_distance_km = THIN_DISTANCE_KM, reps = THIN_REPS,
@@ -706,7 +664,7 @@ process_input_file <- function(input_file, output_dir = OUTPUT_DIR,
   keys[c(lon_col, lat_col)] <- lapply(keys[c(lon_col, lat_col)], function(x) {
     scale <- 1 / COORDINATE_PRECISION
     boundary <- round(abs(x) * scale)
-    # 比较原始值与截断边界，避免浮点误差改变向零截断结果。
+    # 用原坐标比较边界，修正缩放和舍入对向零截断的影响。
     sign(x) * (boundary - (abs(x) < boundary / scale))
   })
   source_rows <- source_rows[!duplicated(keys)]
@@ -719,7 +677,8 @@ process_input_file <- function(input_file, output_dir = OUTPUT_DIR,
     top_species_ratio = top_species_ratio, row_id_col = id_col,
     large_group_rows = large_group_rows, progress_callback = progress_callback,
     workers = workers, random_seed = random_seed,
-    parallel_batch_rows = parallel_batch_rows
+    parallel_batch_rows = parallel_batch_rows,
+    year = sub("^global_([0-9]{4})\\.parquet$", "\\1", basename(input_file))
   )
   result$kept_rows <- source_rows[result$kept_rows]
   result$input_rows <- input_rows
@@ -745,8 +704,8 @@ process_input_file <- function(input_file, output_dir = OUTPUT_DIR,
   result
 }
 
-# - 按配置年份依次处理文件，并返回年度统计。
-# - 将日志输出到控制台，并追加到日志文件。
+# 按指定年份顺序处理输入文件，返回各年的处理结果。
+# 将日志写入控制台并追加到文件，退出时恢复原日志输出设置。
 main <- function(input_dir = INPUT_DIR, output_dir = OUTPUT_DIR, year_list = YEAR_LIST,
                   random_seed = RANDOM_SEED, grid_cell_size_degrees = GRID_CELL_SIZE_DEGREES,
                   thin_distance_km = THIN_DISTANCE_KM, reps = THIN_REPS,
@@ -764,8 +723,7 @@ main <- function(input_dir = INPUT_DIR, output_dir = OUTPUT_DIR, year_list = YEA
   log_file <- file.path(output_dir, LOG_FILENAME)
   log_connection <- file(log_file, open = "a")
   close(log_connection)
-  # - 设置接口返回原日志输出函数。
-  # - 读取接口会将该函数转换为表达式。
+  # 保存设置调用返回的原输出函数，供退出时恢复。
   original_appender <- logger::log_appender(logger::appender_tee(log_file, append = TRUE))
   on.exit(logger::log_appender(original_appender), add = TRUE)
   logger::log_info("Processing started\nYears   : {paste(year_list, collapse = ',')}\nLog file: {log_file}")

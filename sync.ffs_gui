@@ -290,7 +290,7 @@
     </Filter>
     <FolderPairs>
         <Pair>
-            <Left>\\wsl.localhost\Ubuntu-22.04\home\junhong\mapping\sync</Left>
+            <Left>D:\workspace\mapping\sync</Left>
             <Right>sftp://zjh_25110740047@10.193.2.99:30481/cpfs01/projects-HDD/cfff-ef56444dc2d8_HDD/zjh_25110740047/mapping/sync|chan=10|zlib|pass64=ZmlyZXRoZWhvbGVBSzQ3IQ==</Right>
         </Pair>
     </FolderPairs>
