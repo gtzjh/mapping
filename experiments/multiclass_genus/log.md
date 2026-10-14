@@ -21,7 +21,7 @@
 | 空间划分 | 网格 10,000 米，EPSG:3035，缓冲 100 米，训练折数 8 |
 | 资源 | CPU 15、GPU 1、内存 250 GB，时限 `null` |
 | 训练评价指标 | `f1_macro` |
-| 输出根目录 | `sync/predictors` |
+| 输出根目录 | `sync/predictors/round0`，每次运行在其下创建时间戳目录 |
 
 模型设置沿用 [model0/models.py](../../model0/models.py)。运行前核对云端代码、数据和环境版本，并补充五年样本覆盖检查结果及原始属回查方式。
 
@@ -32,16 +32,17 @@
 
 后续日志和根目录脚本提交可以改变仓库提交号，以上两个目录的内容保持不变。
 
+本轮使用根目录 [run_multiclass_round0.sh](../../run_multiclass_round0.sh)。它会核对两个冻结目录的 Git 版本及未提交改动，再调用现有训练入口，显式清空两份分类名单。其余配置沿用原启动脚本。
+
+准备检查已通过：Bash 语法、模拟参数传递，以及源码版本不符、未提交改动、Git 失败时停止启动。模拟检查未调用训练，云端数据与环境尚待核对。
+
 从云服务器项目根目录运行：
 
 ```bash
-bash run_multiclass_gpu.sh \
-    --target-taxon \
-    --exclude-taxon \
-    --year '[[2020,2021,2022,2023,2024]]'
+bash run_multiclass_round0.sh
 ```
 
-两个分类参数后不填名称即为空名单，不传字符串 `None`。
+运行结束后回传对应时间戳目录中的 `log` 和 CSV，尤其保留 `train_predictions.csv`，用于补充逐年混淆分析；模型文件留在云端。
 
 ### 结果
 
