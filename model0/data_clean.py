@@ -35,7 +35,8 @@ LifeformFilter = str | list[Lifeform] | tuple[Lifeform, ...] | None
 ExcludedTaxa = list[str] | tuple[str, ...] | None
 NegativeSampleRatio = int
 
-STEP4_DIR = Path("sync/step4_clean")
+# STEP4_DIR = Path("sync/step4_clean")
+STEP4_DIR = Path("sync/step8_spThin")  # 使用稀疏化之后的数据
 STEP9_DIR = Path("sync/step9_tag_ecoregion")
 STEP12_DIR = Path("sync/step12_extract")
 

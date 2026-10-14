@@ -397,7 +397,10 @@ def test_taxon_lists_keep_values_order_duplicates_and_overlap(
     for call in module._test.clean:
         assert call["exclude_taxa"] is config["EXCLUDE_TAXON"]
     for call in module._test.split:
-        assert call["target_taxa"] is config["TARGET_TAXON"]
+        if taxa:
+            assert call["target_taxa"] is config["TARGET_TAXON"]
+        else:
+            assert call["target_taxa"] is None
 
 
 def test_main_config_dataflow_year_alignment_and_outputs(monkeypatch, tmp_path):

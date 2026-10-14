@@ -8,7 +8,8 @@
 4. 年份任务：使用整数列表组成的 JSON 列表，按输入顺序执行，不去重。
 5. 生活型与标签：生活型组不使用组名，每组为字符串或字符串列表；
    所有组共用命令行传入的排除和目标分类单元列表，不在本模块加载分类单元配置；
-   目标分类单元各自成类，其余为 background，年份不作特征。
+   目标列表为空时，清洗和排除后各分类单元各自成类；
+   非空时，目标各自成类，其余为 background。年份不作特征。
 6. 输出文件：每轮在输出根目录创建系统本地时间戳目录，
    保存 log、autogluon/，以及训练集和测试集各五份 CSV。
 7. 失败与日志处理：模块导入时统一设置日志，由 root 处理普通日志和 AutoGluon 输出；
@@ -117,7 +118,7 @@ def main():
                 datasets = load_multiclass_dataset(
                     dataset=cleaned_dataset,
                     target_level=config["TARGET_LEVEL"],
-                    target_taxa=config["TARGET_TAXON"],
+                    target_taxa=config["TARGET_TAXON"] or None,
                     spatial_grid_size=config["SPATIAL_GRID_SIZE"],
                     spatial_crs=config["SPATIAL_CRS"],
                     spatial_buffer_distance=config["SPATIAL_BUFFER_DISTANCE"],
