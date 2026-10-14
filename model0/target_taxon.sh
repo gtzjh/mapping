@@ -9,7 +9,7 @@
 #   - Pinaceae
 
 TARGET_GENUS=(
-    # tree
+    # TREE
     "Alnus"
     "Betula"
     # "Carpinus"
@@ -35,11 +35,13 @@ TARGET_GENUS=(
     # "Syringa"
     # "Triplochiton"
     # "Vachellia"
-    # shrub
+    
+    # SHRUB
     # "Corylus"
     # "Ligustrum"
     # "Brassica"
-    # herb
+    
+    # HERB
     # "Artemisia"
     # "Plantago"
     # "Chenopodium"

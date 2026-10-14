@@ -1,8 +1,5 @@
-# 多分类剔除分类群配置；由 run_multiclass_gpu.sh 加载。
-# 学名使用引号，每行一个；使用 # 禁用条目，空清单使用 ()。
-
 EXCLUDE_GENUS=(
-    # Tree
+    # TREE
     "Abies"
     "Acer"
     "Aesculus"
@@ -42,8 +39,7 @@ EXCLUDE_GENUS=(
     "Prunus"
     "Juniperus"
 
-    # Shrub and herb
-    # Stage1 for Artemisia
+    # SHRUB & HERB
     "Trifolium"
     "Erigeron"
     "Heracleum"
@@ -62,7 +58,6 @@ EXCLUDE_GENUS=(
     "Senecio"
     "Lathyrus"
     "Adonis"
-    # Stage2 for Artemisia
     "Cirsium"
     "Lupinus"
     "Achillea"
@@ -81,7 +76,6 @@ EXCLUDE_GENUS=(
     "Cardamine"
     "Hippophae"
     "Anthyllis"
-    # Stage3 for Artemisia
     "Plantago"
     "Centaurea"
     "Veronica"
