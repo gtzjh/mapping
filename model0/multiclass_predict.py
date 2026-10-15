@@ -1,10 +1,14 @@
 """单 GPU 多分类影像推理入口。
 
-1. 适用范围：仅适用于 GPU 模式训练的多分类模型，要求 CUDA 可用。
+1. 适用范围：仅适用于 GPU 模式训练的多分类模型，有候选影像时要求 CUDA 可用。
    允许集成内 CPU 子模型，不保证所有计算均在 GPU 上执行。
 2. 核心流程：读取 65 波段影像，筛选 LULC 后反量化、L2 归一化，
    串行分批推理，输出全部类别概率和末尾类别编码波段。
 3. 配置：输入、输出、模型路径及处理范围在下方设置；MODEL_DIR 必须填写训练目录。
+   从模型目录内 supported_years.json 读取实际训练年份，自动扫描输入根目录下的
+   年份目录；按年份集合匹配，只选择 TIFF 文件，其他年份和非规范年份路径记录后跳过，
+   不读取 TIFF 年份标签。
+   年份文件缺失、不可读或无效时终止，不从评估 CSV 回退；无候选影像时不检查 CUDA 或加载模型。
    模型目录不记录模型组，MODEL_GROUP 须人工核对与训练时一致，程序不校验。
 4. 输出位置：OUTPUT_ROOT/训练时间戳/输入年份/UTM 分区；
    日志位于训练时间戳目录下的 log 文件。
@@ -22,7 +26,6 @@ from __future__ import annotations
 
 import json
 import logging
-import os
 import time
 from collections.abc import Iterator, Sequence
 from datetime import datetime
@@ -38,7 +41,6 @@ from rasterio.windows import Window
 MODEL_DIR = Path("sync/predictors/REPLACE_WITH_TRAINING_TIMESTAMP/autogluon")
 INPUT_ROOT = Path("LargeImages/masked")  # 按年份和 UTM 分区存放的输入根目录。
 OUTPUT_ROOT = Path("LargeImages/predictions")  # 输出按训练时间戳、输入年份隔离。
-YEARS = (2024,)  # 待预测的影像年份。
 UTM_ZONES = (
     "29N",
     "30N",
@@ -70,19 +72,18 @@ AEF_DEQUANTIZATION_SCALE = 127.5
 MODEL_GROUP_TARGET_LULC = {"tree": 2, "shrub_herb": 11}
 OUTPUT_BLOCK_SIZE = 1024
 RUN_TIMESTAMP_FORMAT = "%Y%m%d_%H%M%S_%f"
+SUPPORTED_YEARS_FILENAME = "supported_years.json"  # 模型目录内必需的预测年份列表。
 logger = logging.getLogger(__name__)
 
 
 # 1. 启动检查、日志和模型类别准备。
-def validate_startup() -> tuple[str, str]:
-    """一次检查必要配置、模型目录/时间戳及 CUDA，返回时间戳和 GPU 名称。
+def validate_startup() -> str:
+    """检查必要配置、模型目录和时间戳，返回训练时间戳。
 
     只检查影响运行的配置：路径约定、处理范围、正数窗口/批量/缓存、
     驻留比例和模型组取值；不校验 MODEL_GROUP 与实际训练组是否一致。
-    配置错误使用 ValueError，CUDA 不可用使用 RuntimeError。
+    配置错误使用 ValueError；CUDA 检查延后到发现候选影像之后。
     """
-    import torch
-
     if MODEL_DIR.name != "autogluon":
         raise ValueError("MODEL_DIR must end in autogluon")
     run_timestamp = MODEL_DIR.parent.name
@@ -96,8 +97,6 @@ def validate_startup() -> tuple[str, str]:
         raise ValueError(f"Model directory does not exist: {MODEL_DIR}")
     if not INPUT_ROOT.is_dir():
         raise ValueError(f"Input directory does not exist: {INPUT_ROOT}")
-    if not YEARS or any(type(year) is not int or year <= 0 for year in YEARS):
-        raise ValueError("YEARS must contain positive integer years")
     if UTM_ZONES is not None and (
         not UTM_ZONES
         or any(not isinstance(zone, str) or not zone for zone in UTM_ZONES)
@@ -116,9 +115,39 @@ def validate_startup() -> tuple[str, str]:
             raise ValueError(f"{name} must be a positive integer")
     if not np.isfinite(PERSIST_MAX_MEMORY) or not 0 < PERSIST_MAX_MEMORY <= 1:
         raise ValueError("PERSIST_MAX_MEMORY must be in (0, 1]")
+    return run_timestamp
+
+
+def validate_cuda() -> str:
+    """仅在有候选影像时检查 CUDA，返回 GPU 名称；不可用时抛出 RuntimeError。"""
+    import torch
+
     if not torch.cuda.is_available():
         raise RuntimeError("CUDA is unavailable; GPU inference is required")
-    return run_timestamp, torch.cuda.get_device_name()
+    return torch.cuda.get_device_name()
+
+
+def load_supported_years(model_dir: Path) -> tuple[int, ...]:
+    """读取模型目录内的年份 JSON，返回排序去重的正整数元组。
+
+    要求非空 JSON 列表，且元素必须是正整数，不能是布尔值。
+    文件读取错误保留 OSError；JSON、编码和内容错误用包含路径的 ValueError。
+    不读取评估 CSV，不修改旧模型文件。
+    """
+    metadata_path = model_dir / SUPPORTED_YEARS_FILENAME
+    try:
+        years = json.loads(metadata_path.read_text(encoding="utf-8"))
+    except ValueError as exc:
+        raise ValueError(f"Invalid supported years JSON: {metadata_path}") from exc
+    if (
+        not isinstance(years, list)
+        or not years
+        or any(type(year) is not int or year <= 0 for year in years)
+    ):
+        raise ValueError(
+            f"Supported years must be a nonempty list of positive integers: {metadata_path}"
+        )
+    return tuple(sorted(set(years)))
 
 
 def configure_logging(log_path: Path) -> None:
@@ -191,15 +220,43 @@ def build_dataset_tags(
 
 
 def discover_input_tiles(
-    input_root: Path, years: Sequence[int], utm_zones: tuple[str, ...] | None = None
+    input_root: Path,
+    supported_years: Sequence[int],
+    utm_zones: tuple[str, ...] | None = None,
 ) -> list[Path]:
-    """按原模块规则发现影像，忽略 .tmp.tif。"""
+    """自动扫描首层规范正整数年份目录，仅发现模型支持年份的 TIFF 文件。
+
+    目录名必须等于对应正整数的 str 值，排除前导零、符号和非 ASCII 数字。
+    记录发现年份和跳过原因；根目录 TIFF、非年份目录和不支持年份不进入预测。
+    支持年份按整数排序，年内文件按路径排序；排除目录及 .tmp.tif，保留 UTM 筛选。
+    """
+    supported = set(supported_years)
     selected_zones = set(utm_zones) if utm_zones is not None else None
+    year_roots = []
+    for child in sorted(input_root.iterdir()):
+        if not child.is_dir():
+            if child.suffix.lower() == ".tif":
+                logger.info(f"Skip root TIFF without a year directory: {child}")
+            continue
+        name = child.name
+        if not name.isascii() or not name.isdecimal():
+            logger.info(f"Skip non-year directory: {child}")
+            continue
+        year = int(name)
+        if year <= 0 or name != str(year):
+            logger.info(f"Skip non-canonical year directory: {child}")
+            continue
+        year_roots.append((year, child))
+    year_roots.sort()
+    logger.info(f"Found input years: {[year for year, _ in year_roots]}")
+
     tiles = []
-    for year in sorted(set(years)):
-        year_root = input_root / str(year)
+    for year, year_root in year_roots:
+        if year not in supported:
+            logger.info(f"Skip unsupported year directory: {year_root}")
+            continue
         for path in sorted(year_root.rglob("*.tif")):
-            if path.name.endswith(".tmp.tif"):
+            if not path.is_file() or path.name.endswith(".tmp.tif"):
                 continue
             parts = path.relative_to(year_root).parts
             if selected_zones is not None and parts[0] not in selected_zones:
@@ -261,7 +318,7 @@ def process_tile(
             for band, (label, code) in enumerate(class_codes.items(), 1):
                 output.update_tags(band, class_label=label, class_code=str(code))
         except Exception as exc:
-            logger.exception("Could not initialize tile %s", tile_path)
+            logger.exception(f"Could not initialize tile {tile_path}")
             return "failed", str(exc)
 
         for window in read_windows(source.width, source.height):
@@ -273,7 +330,7 @@ def process_tile(
                 if invalid.size:
                     raise ValueError(f"invalid LULC values: {invalid.tolist()}")
             except Exception as exc:
-                logger.exception("Could not read tile %s", tile_path)
+                logger.exception(f"Could not read tile {tile_path}")
                 return "failed", str(exc)
             # 模型异常必须原样传播，不能进入影像读写的捕获范围。
             result = process_window(
@@ -289,7 +346,7 @@ def process_tile(
             try:
                 output.write(result, window=window)
             except Exception as exc:
-                logger.exception("Could not write tile %s", tile_path)
+                logger.exception(f"Could not write tile {tile_path}")
                 return "failed", str(exc)
 
         try:
@@ -303,9 +360,9 @@ def process_tile(
                 if overwrite_existing:
                     output_path.unlink(missing_ok=True)
                 return "skipped", "no valid target pixels"
-            os.replace(tmp_path, output_path)
+            tmp_path.replace(output_path)
         except Exception as exc:
-            logger.exception("Could not finalize tile %s", tile_path)
+            logger.exception(f"Could not finalize tile {tile_path}")
             return "failed", str(exc)
         return "written", None
     finally:
@@ -315,11 +372,11 @@ def process_tile(
                 try:
                     dataset.close()
                 except Exception:
-                    logger.exception("Could not close tile resource for %s", tile_path)
+                    logger.exception(f"Could not close tile resource for {tile_path}")
         try:
             tmp_path.unlink(missing_ok=True)
         except OSError:
-            logger.exception("Could not remove temporary tile %s", tmp_path)
+            logger.exception(f"Could not remove temporary tile {tmp_path}")
 
 
 def validate_source(dataset: rasterio.io.DatasetReader) -> None:
@@ -394,6 +451,7 @@ def process_window(
 ) -> np.ndarray:
     """准备特征并分批预测，返回 (K+1,H,W) int16 数组。
 
+    每批构造 A00-A63 DataFrame，调用 predict_proba 后交给 validate_probabilities 校验。
     按字典顺序写概率；原始概率 argmax 后映射编码，最后再量化概率。
     不捕获推理异常，未参与预测的像元全部波段填 NoData。
     """
@@ -405,9 +463,11 @@ def process_window(
     codes = np.asarray(list(class_codes.values()), dtype=OUTPUT_DTYPE)
     for start in range(0, len(positions), batch_size):
         selected = positions[start : start + batch_size]
-        probabilities = predict_probabilities(
-            predictor, features[start : start + batch_size], class_codes
+        data = pd.DataFrame(
+            features[start : start + batch_size], columns=AEF_BAND_NAMES
         )
+        prediction = predictor.predict_proba(data, as_multiclass=True)
+        probabilities = validate_probabilities(prediction, data.index, class_codes)
         flat_result[-1, selected] = codes[np.argmax(probabilities, axis=1)]
         flat_result[:-1, selected] = (
             np.rint(probabilities * PROBABILITY_SCALE_FACTOR).astype(OUTPUT_DTYPE).T
@@ -433,18 +493,6 @@ def prepare_features(
     features = features[valid]
     features /= norms[valid, None]
     return positions[valid], features
-
-
-def predict_probabilities(
-    predictor: TabularPredictor, features: np.ndarray, class_codes: dict[str, int]
-) -> np.ndarray:
-    """构造 A00-A63 DataFrame，调用 predict_proba 和集中概率校验函数。
-
-    保留模型和校验异常原样传播，不创建异常类，不回退或重试。
-    """
-    data = pd.DataFrame(features, columns=AEF_BAND_NAMES)
-    result = predictor.predict_proba(data, as_multiclass=True)
-    return validate_probabilities(result, data.index, class_codes)
 
 
 def validate_probabilities(
@@ -475,7 +523,7 @@ def validate_probabilities(
 
 # 5. 顶层编排与程序入口。
 def pipeline() -> None:
-    """启动校验→日志→加载模型→模型校验/编码→驻留→串行影像循环。
+    """配置校验→日志→年份读取/输入发现→CUDA→模型校验/驻留→串行影像循环。
 
     日志为 OUTPUT_ROOT/时间戳/log；rasterio.Env 缓存参数由 MB 换算字节。
     模型加载与 persist 各一次；输出映射使用 validate_model 返回的字典。
@@ -483,9 +531,18 @@ def pipeline() -> None:
     推理异常记录当前影像及此前失败明细后原样抛出，立即终止。无影像警告正常退出。
     记录最佳模型、GPU、映射、范围和各影像耗时，不限制线程数。
     """
-    run_timestamp, gpu_name = validate_startup()
+    run_timestamp = validate_startup()
     configure_logging(OUTPUT_ROOT / run_timestamp / "log")
-    logger.info("Model: %s; GPU: %s", MODEL_DIR, gpu_name)
+    supported_years = load_supported_years(MODEL_DIR)
+    logger.info(
+        f"Range: supported_years={supported_years} UTM={UTM_ZONES} group={MODEL_GROUP}"
+    )
+    tiles = discover_input_tiles(INPUT_ROOT, supported_years, UTM_ZONES)
+    if not tiles:
+        logger.warning("No input tiles found for supported years")
+        return
+    gpu_name = validate_cuda()
+    logger.info(f"Model: {MODEL_DIR}; GPU: {gpu_name}")
     predictor = TabularPredictor.load(str(MODEL_DIR))
     class_codes = validate_model(predictor)
     predictor.persist(models="best", with_ancestors=True, max_memory=PERSIST_MAX_MEMORY)
@@ -494,13 +551,8 @@ def pipeline() -> None:
         logger.warning(
             "No models are resident in memory after persist(); continuing with disk loading."
         )
-    logger.info("Best model: %s; class mapping: %s", predictor.model_best, class_codes)
-    logger.info("Range: years=%s UTM=%s group=%s", YEARS, UTM_ZONES, MODEL_GROUP)
+    logger.info(f"Best model: {predictor.model_best}; class mapping: {class_codes}")
     dataset_tags = build_dataset_tags(class_codes, MODEL_DIR, TARGET_LEVEL, MODEL_GROUP)
-    tiles = discover_input_tiles(INPUT_ROOT, YEARS, UTM_ZONES)
-    if not tiles:
-        logger.warning("No input tiles found")
-        return
     counts = {"written": 0, "skipped": 0, "failed": 0}
     failures = []
     with rasterio.Env(GDAL_CACHEMAX=GDAL_CACHEMAX_MB * 1024 * 1024):
@@ -517,24 +569,20 @@ def pipeline() -> None:
                     OVERWRITE_EXISTING,
                 )
             except Exception:
+                failure_details = "\n".join(failures) or "[]"
                 logger.exception(
-                    "Fatal inference error for tile %s; accumulated image failures: %s; counts: %s",
-                    tile,
-                    "\n".join(failures) or "[]",
-                    counts,
+                    f"Fatal inference error for tile {tile}; "
+                    f"accumulated image failures: {failure_details}; counts: {counts}"
                 )
                 raise
             counts[status] += 1
             logger.info(
-                "%s: %s (%s), %.1fs",
-                tile,
-                status,
-                reason or "success",
-                time.perf_counter() - started,
+                f"{tile}: {status} ({reason or 'success'}), "
+                f"{time.perf_counter() - started:.1f}s"
             )
             if status == "failed":
                 failures.append(f"{tile}: {reason}")
-    logger.info("Prediction summary: %s", counts)
+    logger.info(f"Prediction summary: {counts}")
     if failures:
         details = "\n".join(failures)
         raise RuntimeError(f"{len(failures)} tile(s) failed:\n{details}")

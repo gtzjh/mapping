@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import copy
 import importlib.util
+import json
 import logging
 import subprocess
 import sys
@@ -10,6 +11,7 @@ from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from typing import Any
 
+import numpy as np
 import pandas as pd
 import pytest
 
@@ -80,10 +82,12 @@ def _restore_loggers() -> Any:
         target.propagate = propagate
 
 
-def _load_main_module(monkeypatch, *, failure=None, forbid_yaml=False):
+def _load_main_module(
+    monkeypatch, *, failure=None, forbid_yaml=False, cleaned_years=None
+):
     """Stub all data/training dependencies; no real spatial split or GPU work."""
     state = types.SimpleNamespace(
-        cleaner=[], clean=[], split=[], train=[], evaluate=[], predictors=[]
+        cleaner=[], clean=[], split=[], train=[], evaluate=[], predictors=[], events=[]
     )
     frames = [
         pd.DataFrame(
@@ -111,7 +115,11 @@ def _load_main_module(monkeypatch, *, failure=None, forbid_yaml=False):
             fail("clean", first)
             frame = frames[0 if first else 1]
             years = kwargs["year"]
-            frame["year"] = [years[i % len(years)] for i in range(len(frame))]
+            frame["year"] = (
+                cleaned_years
+                if cleaned_years is not None
+                else [years[i % len(years)] for i in range(len(frame))]
+            )
             return frame
 
     def split(**kwargs):
@@ -139,6 +147,7 @@ def _load_main_module(monkeypatch, *, failure=None, forbid_yaml=False):
 
         def save_space(self):
             self.saved += 1
+            state.events.append("cleanup")
             fail("cleanup", self.first)
 
     def train(train_data, predictor_kwargs, fit_kwargs, random_state):
@@ -159,6 +168,8 @@ def _load_main_module(monkeypatch, *, failure=None, forbid_yaml=False):
 
         def evaluate(self, **kwargs):
             state.evaluate.append(kwargs)
+            state.events.append(f"evaluate_{kwargs['split_name']}")
+            fail(f"evaluate_{kwargs['split_name']}", self.predictor.first)
             fail("evaluation", self.predictor.first and kwargs["split_name"] == "test")
             for key, path in kwargs.items():
                 if key.endswith("_csv_path"):
@@ -498,7 +509,18 @@ def test_main_config_dataflow_year_alignment_and_outputs(monkeypatch, tmp_path):
     assert not (tmp_path / "results").exists()
 
 
-@pytest.mark.parametrize("stage", ["clean", "split", "train", "evaluation", "cleanup"])
+@pytest.mark.parametrize(
+    "stage",
+    [
+        "clean",
+        "split",
+        "train",
+        "evaluation",
+        "evaluate_train",
+        "evaluate_test",
+        "cleanup",
+    ],
+)
 def test_failed_round_keeps_outputs_and_continues(monkeypatch, tmp_path, stage):
     monkeypatch.chdir(tmp_path)
     module = _load_main_module(monkeypatch, failure=stage)
@@ -514,6 +536,12 @@ def test_failed_round_keeps_outputs_and_continues(monkeypatch, tmp_path, stage):
     assert "Task: years=[2020], lifeform=tree" in text
     assert "Task: years=[2020], lifeform=['shrub', 'herb']" not in text
     assert (second / "test_predictions.csv").is_file()
+    assert not (first / "autogluon" / module.SUPPORTED_YEARS_FILENAME).exists()
+    assert json.loads(
+        (second / "autogluon" / module.SUPPORTED_YEARS_FILENAME).read_text(
+            encoding="utf-8"
+        )
+    ) == [2020]
     second_text = (second / "log").read_text(encoding="utf-8")
     assert "Task: years=[2020], lifeform=['shrub', 'herb']" in second_text
     assert "Task: years=[2020], lifeform=tree" not in second_text
@@ -700,3 +728,161 @@ def test_main_reads_sys_argv_and_ignores_conflicting_environment(monkeypatch, tm
     assert all(fit["num_cpus"] == 16 for _, _, fit, _ in module._test.train)
     assert all(call["year"] == [2024] for call in module._test.clean)
     assert not calls
+
+
+def test_supported_years_uses_final_training_rows_after_evaluations_and_cleanup(
+    monkeypatch, tmp_path
+):
+    monkeypatch.chdir(tmp_path)
+    module = _load_main_module(
+        monkeypatch, cleaned_years=[2022, 2020, 2022, 2019, 2023]
+    )
+    config = module._parse_args(_arguments(YEAR="[[2019,2020,2021,2022,2023]]"))
+    monkeypatch.setattr(module, "_parse_args", lambda: config)
+    writer = module.write_supported_years
+    exports = []
+
+    def record_write(model_dir, years):
+        assert module._test.events[-3:] == [
+            "evaluate_train",
+            "evaluate_test",
+            "cleanup",
+        ]
+        assert not (model_dir / module.SUPPORTED_YEARS_FILENAME).exists()
+        exports.append((model_dir, years))
+        writer(model_dir, years)
+
+    monkeypatch.setattr(module, "write_supported_years", record_write)
+    module.main()
+    assert len(exports) == 2
+    for model_dir, years in exports:
+        assert years == [2022, 2022, 2020]
+        assert json.loads(
+            (model_dir / module.SUPPORTED_YEARS_FILENAME).read_text(encoding="utf-8")
+        ) == [2020, 2022]
+        assert not list(model_dir.glob("*.tmp.json"))
+
+
+def test_supported_years_writer_reader_contract_and_atomic_publish(
+    monkeypatch, tmp_path
+):
+    from model0 import multiclass_predict
+
+    module = _load_main_module(monkeypatch)
+    assert (
+        module.SUPPORTED_YEARS_FILENAME
+        == multiclass_predict.SUPPORTED_YEARS_FILENAME
+        == "supported_years.json"
+    )
+    final = tmp_path / module.SUPPORTED_YEARS_FILENAME
+    replace = Path.replace
+    calls = []
+
+    def record_replace(source, target):
+        assert source.parent == final.parent
+        assert source.name.endswith(".tmp.json")
+        assert Path(target) == final
+        assert not final.exists()
+        assert json.loads(source.read_text(encoding="utf-8")) == [2020, 2022]
+        calls.append(source)
+        return replace(source, target)
+
+    monkeypatch.setattr(Path, "replace", record_replace)
+    assert module.write_supported_years(tmp_path, [np.int64(2022), 2020, 2022]) is None
+    assert len(calls) == 1
+    assert multiclass_predict.load_supported_years(tmp_path) == (2020, 2022)
+    assert list(tmp_path.iterdir()) == [final]
+
+
+@pytest.mark.parametrize(
+    "years", [[], [True], [False], [2020.0], ["2020"], [None], [0], [-1]]
+)
+def test_supported_years_writer_rejects_invalid_values(monkeypatch, tmp_path, years):
+    module = _load_main_module(monkeypatch)
+    with pytest.raises((TypeError, ValueError)):
+        module.write_supported_years(tmp_path, years)
+    assert not list(tmp_path.iterdir())
+
+
+@pytest.mark.parametrize("stage", ["write", "replace"])
+@pytest.mark.parametrize("cleanup_fails", [False, True])
+def test_supported_years_writer_preserves_primary_error_and_old_file(
+    monkeypatch, tmp_path, stage, cleanup_fails
+):
+    module = _load_main_module(monkeypatch)
+    final = tmp_path / module.SUPPORTED_YEARS_FILENAME
+    final.write_text("[2018]", encoding="utf-8")
+    primary = OSError(f"planned metadata {stage} failure")
+    path_open, path_unlink = Path.open, Path.unlink
+
+    def fail_open(path, *args, **kwargs):
+        if stage == "write" and path.name.endswith(".tmp.json"):
+            with path_open(path, "w", encoding="utf-8") as stream:
+                stream.write("[")
+            raise primary
+        return path_open(path, *args, **kwargs)
+
+    def fail_replace(path, target):
+        raise primary
+
+    def unlink(path, *args, **kwargs):
+        if cleanup_fails and path.name.endswith(".tmp.json"):
+            raise OSError("planned temporary cleanup failure")
+        return path_unlink(path, *args, **kwargs)
+
+    monkeypatch.setattr(Path, "open", fail_open)
+    monkeypatch.setattr(Path, "replace", fail_replace)
+    monkeypatch.setattr(Path, "unlink", unlink)
+    with pytest.raises(OSError) as caught:
+        module.write_supported_years(tmp_path, [2020])
+    assert caught.value is primary
+    assert final.read_text(encoding="utf-8") == "[2018]"
+    assert bool(list(tmp_path.glob("*.tmp.json"))) is cleanup_fails
+
+
+@pytest.mark.parametrize("stage", ["write", "replace"])
+def test_metadata_publish_failure_is_logged_and_next_round_runs(
+    monkeypatch, tmp_path, stage
+):
+    monkeypatch.chdir(tmp_path)
+    module = _load_main_module(monkeypatch)
+    config = module._parse_args(_arguments(YEAR="[[2020]]"))
+    monkeypatch.setattr(module, "_parse_args", lambda: config)
+    path_open, path_replace = Path.open, Path.replace
+    failed_model = config["MODEL_ROOT"] / "20261010_010203_123456" / "autogluon"
+
+    def fail_open(path, *args, **kwargs):
+        if (
+            stage == "write"
+            and path.parent == failed_model
+            and path.name.endswith(".tmp.json")
+        ):
+            raise OSError("planned metadata write failure")
+        return path_open(path, *args, **kwargs)
+
+    def fail_replace(path, target):
+        if stage == "replace" and path.parent == failed_model:
+            raise OSError("planned metadata replace failure")
+        return path_replace(path, target)
+
+    monkeypatch.setattr(Path, "open", fail_open)
+    monkeypatch.setattr(Path, "replace", fail_replace)
+    module.main()
+    first, second = sorted(config["MODEL_ROOT"].iterdir())
+    failure_log = (first / "log").read_text(encoding="utf-8")
+    assert f"planned metadata {stage} failure" in failure_log
+    assert "Run failed:" in failure_log
+    assert "Run completed:" not in failure_log
+    assert (failed_model / "model.bin").read_bytes() == b"model"
+    for split_name in ("train", "test"):
+        for name in CSV_NAMES:
+            assert (first / f"{split_name}_{name}.csv").is_file()
+    assert all(predictor.saved == 1 for predictor in module._test.predictors)
+    assert len(module._test.evaluate) == 4
+    assert not (failed_model / module.SUPPORTED_YEARS_FILENAME).exists()
+    assert not list(failed_model.glob("*.tmp.json"))
+    assert json.loads(
+        (second / "autogluon" / module.SUPPORTED_YEARS_FILENAME).read_text(
+            encoding="utf-8"
+        )
+    ) == [2020]

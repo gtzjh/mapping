@@ -4,6 +4,7 @@ import ast
 import inspect
 import json
 import logging
+from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import Mock
 
@@ -70,6 +71,7 @@ def startup(monkeypatch, tmp_path):
     stamp = "20261010_120000_123456"
     model = tmp_path / stamp / "autogluon"
     model.mkdir(parents=True)
+    (model / "supported_years.json").write_text("[2024]", encoding="utf-8")
     monkeypatch.setattr(mp, "MODEL_DIR", model)
     monkeypatch.setattr(mp, "INPUT_ROOT", tmp_path)
     monkeypatch.setattr(torch.cuda, "is_available", lambda: True)
@@ -77,11 +79,13 @@ def startup(monkeypatch, tmp_path):
     return stamp
 
 
-def test_startup_and_cuda(startup, monkeypatch):
-    assert mp.validate_startup() == (startup, "fake GPU")
+def test_startup_and_cuda_are_separate(startup, monkeypatch):
+    assert mp.validate_startup() == startup
+    assert mp.validate_cuda() == "fake GPU"
     monkeypatch.setattr(torch.cuda, "is_available", lambda: False)
+    assert mp.validate_startup() == startup
     with pytest.raises(RuntimeError):
-        mp.validate_startup()
+        mp.validate_cuda()
 
 
 @pytest.mark.parametrize(
@@ -114,6 +118,155 @@ def test_invalid_model_path(startup, monkeypatch, tmp_path, relative):
     monkeypatch.setattr(mp, "MODEL_DIR", model)
     with pytest.raises(ValueError):
         mp.validate_startup()
+
+
+def test_supported_years_reader_normalizes_without_changing_file(tmp_path):
+    path = tmp_path / mp.SUPPORTED_YEARS_FILENAME
+    content = "[2022, 2020, 2022]"
+    path.write_text(content, encoding="utf-8")
+    assert mp.load_supported_years(tmp_path) == (2020, 2022)
+    assert path.read_text(encoding="utf-8") == content
+
+
+@pytest.mark.parametrize(
+    "content",
+    [
+        b"[broken JSON",
+        b"\xff",
+        b"null",
+        b"{}",
+        b'"2020"',
+        b"2020",
+        b"[]",
+        b"[true]",
+        b"[false]",
+        b"[2020.0]",
+        b'["2020"]',
+        b"[null]",
+        b"[0]",
+        b"[-2020]",
+        b"[2020, false]",
+    ],
+)
+def test_supported_years_reader_rejects_invalid_metadata(tmp_path, content):
+    path = tmp_path / mp.SUPPORTED_YEARS_FILENAME
+    path.write_bytes(content)
+    with pytest.raises(ValueError) as caught:
+        mp.load_supported_years(tmp_path)
+    assert str(path) in str(caught.value)
+
+
+def test_supported_years_reader_requires_json_without_csv_fallback(tmp_path):
+    model = tmp_path / "autogluon"
+    model.mkdir()
+    csv = tmp_path / "train_predictions.csv"
+    csv.write_text("year,prediction\n2020,oak\n", encoding="utf-8")
+    with pytest.raises(FileNotFoundError):
+        mp.load_supported_years(model)
+    assert not list(model.iterdir())
+
+
+def test_supported_years_reader_preserves_file_errors(monkeypatch, tmp_path):
+    primary = PermissionError("metadata access denied")
+    path = tmp_path / mp.SUPPORTED_YEARS_FILENAME
+    path.write_text("[2020]", encoding="utf-8")
+    path_open = Path.open
+
+    def denied_open(candidate, *args, **kwargs):
+        if candidate == path:
+            raise primary
+        return path_open(candidate, *args, **kwargs)
+
+    monkeypatch.setattr(Path, "open", denied_open)
+    with pytest.raises(PermissionError) as caught:
+        mp.load_supported_years(tmp_path)
+    assert caught.value is primary
+
+
+def test_discovery_uses_exact_year_membership_and_canonical_first_level_dirs(
+    source, tmp_path, monkeypatch, caplog
+):
+    root = tmp_path / "discovery"
+    contents = source.read_bytes()
+    relative_paths = [
+        "2022/29N/z.tif",
+        "2020/29N/b.tif",
+        "2020/29N/a.tif",
+        "2021/29N/gap.tif",
+        "2019/29N/old.tif",
+        "2023/29N/new.tif",
+        "02020/29N/leading.tif",
+        "+2020/29N/plus.tif",
+        "-2020/29N/negative.tif",
+        "0/29N/zero.tif",
+        "２０２０/29N/unicode.tif",
+        " 2020/29N/space.tif",
+        "notes/2020/29N/nested_year.tif",
+        "root.tif",
+        "2020/29N/incomplete.tmp.tif",
+    ]
+    for relative in relative_paths:
+        path = root / relative
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_bytes(contents)
+    monkeypatch.setattr(mp.logger, "propagate", True)
+    caplog.set_level(logging.INFO, logger=mp.__name__)
+    assert mp.discover_input_tiles(root, (2022, 2020)) == [
+        root / "2020/29N/a.tif",
+        root / "2020/29N/b.tif",
+        root / "2022/29N/z.tif",
+    ]
+    messages = [record.getMessage() for record in caplog.records]
+    for name in (
+        "2020",
+        "2021",
+        "2022",
+        "02020",
+        "+2020",
+        "-2020",
+        "２０２０",
+        "notes",
+        "root.tif",
+    ):
+        assert any(name in message for message in messages)
+    assert any(
+        "2021" in message and "support" in message.lower() for message in messages
+    )
+    assert any(
+        "year" in message.lower() and "skip" in message.lower() for message in messages
+    )
+
+
+def test_discovery_numeric_year_order_utm_filter_and_temporary_exclusion(
+    source, tmp_path
+):
+    root = tmp_path / "discovery"
+    contents = source.read_bytes()
+    for relative in (
+        "10/29N/z.tif",
+        "2/30N/b.tif",
+        "2/29N/nested/a.tif",
+        "2/29N/partial.tmp.tif",
+    ):
+        path = root / relative
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_bytes(contents)
+    assert mp.discover_input_tiles(root, [10, 2, 10], None) == [
+        root / "2/29N/nested/a.tif",
+        root / "2/30N/b.tif",
+        root / "10/29N/z.tif",
+    ]
+    assert mp.discover_input_tiles(root, [2, 10], ("29N",)) == [
+        root / "2/29N/nested/a.tif",
+        root / "10/29N/z.tif",
+    ]
+    assert mp.discover_input_tiles(root, [2020], None) == []
+
+
+@pytest.mark.parametrize("zones", [None, ("29N",)])
+def test_discovery_excludes_tiff_directories_and_keeps_files(source, zones):
+    source.with_name("cache.tif").mkdir()
+    assert mp.discover_input_tiles(mp.INPUT_ROOT, [2024], zones) == [source]
 
 
 @pytest.mark.parametrize(
@@ -332,16 +485,125 @@ def test_writer_failure_after_creation_cleans_temp(
 
 def test_no_input_returns_normally(startup, monkeypatch, tmp_path):
     predictor = Predictor()
-    monkeypatch.setattr(
-        mp, "TabularPredictor", SimpleNamespace(load=Mock(return_value=predictor))
-    )
+    load = Mock(return_value=predictor)
+    monkeypatch.setattr(mp, "TabularPredictor", SimpleNamespace(load=load))
     monkeypatch.setattr(mp, "OUTPUT_ROOT", tmp_path / "out")
     monkeypatch.setattr(mp, "configure_logging", Mock())
     monkeypatch.setattr(mp, "discover_input_tiles", lambda *args: [])
     process = Mock()
     monkeypatch.setattr(mp, "process_tile", process)
+    cuda = Mock(side_effect=AssertionError("CUDA must not run without candidates"))
+    monkeypatch.setattr(mp, "validate_cuda", cuda)
     mp.pipeline()
     process.assert_not_called()
+    cuda.assert_not_called()
+    load.assert_not_called()
+    predictor.persist.assert_not_called()
+
+
+@pytest.mark.parametrize(
+    "layout",
+    ["no_year_dirs", "unsupported_year", "empty_supported_year", "tiff_directory"],
+)
+def test_real_discovery_without_candidates_skips_cuda_and_model(
+    startup, source, monkeypatch, tmp_path, layout
+):
+    root = tmp_path / "pipeline_input"
+    root.mkdir()
+    if layout == "unsupported_year":
+        path = root / "2023/29N/tile.tif"
+        path.parent.mkdir(parents=True)
+        path.write_bytes(source.read_bytes())
+    elif layout == "empty_supported_year":
+        (root / "2024").mkdir()
+    elif layout == "tiff_directory":
+        (root / "2024/29N/cache.tif").mkdir(parents=True)
+    else:
+        (root / "root.tif").write_bytes(source.read_bytes())
+    monkeypatch.setattr(mp, "INPUT_ROOT", root)
+    monkeypatch.setattr(mp, "OUTPUT_ROOT", tmp_path / "out")
+    monkeypatch.setattr(mp, "configure_logging", Mock())
+    monkeypatch.setattr(torch.cuda, "is_available", Mock(return_value=False))
+    predictor = Predictor()
+    load = Mock(return_value=predictor)
+    process = Mock()
+    monkeypatch.setattr(mp, "TabularPredictor", SimpleNamespace(load=load))
+    monkeypatch.setattr(mp, "process_tile", process)
+    mp.pipeline()
+    torch.cuda.is_available.assert_not_called()
+    load.assert_not_called()
+    predictor.persist.assert_not_called()
+    process.assert_not_called()
+
+
+@pytest.mark.parametrize("content", [None, "[false]"])
+def test_pipeline_metadata_error_precedes_discovery_cuda_and_model(
+    startup, monkeypatch, tmp_path, content
+):
+    path = mp.MODEL_DIR / mp.SUPPORTED_YEARS_FILENAME
+    if content is None:
+        path.unlink()
+    else:
+        path.write_text(content, encoding="utf-8")
+    monkeypatch.setattr(mp, "OUTPUT_ROOT", tmp_path / "out")
+    monkeypatch.setattr(mp, "configure_logging", Mock())
+    discover, cuda, load, process = Mock(), Mock(), Mock(), Mock()
+    monkeypatch.setattr(mp, "discover_input_tiles", discover)
+    monkeypatch.setattr(mp, "validate_cuda", cuda)
+    monkeypatch.setattr(mp, "TabularPredictor", SimpleNamespace(load=load))
+    monkeypatch.setattr(mp, "process_tile", process)
+    with pytest.raises(FileNotFoundError if content is None else ValueError):
+        mp.pipeline()
+    discover.assert_not_called()
+    cuda.assert_not_called()
+    load.assert_not_called()
+    process.assert_not_called()
+
+
+def test_pipeline_reads_metadata_then_discovers_before_cuda_load_and_persist(
+    startup, monkeypatch, tmp_path
+):
+    metadata = mp.MODEL_DIR / mp.SUPPORTED_YEARS_FILENAME
+    metadata.write_text("[2022, 2020, 2022]", encoding="utf-8")
+    monkeypatch.setattr(mp, "OUTPUT_ROOT", tmp_path / "out")
+    monkeypatch.setattr(mp, "configure_logging", Mock())
+    events = []
+    reader = mp.load_supported_years
+    tile = mp.INPUT_ROOT / "2022/29N/tile.tif"
+    predictor = Predictor()
+
+    def read(model_dir):
+        events.append("metadata")
+        assert model_dir == mp.MODEL_DIR
+        return reader(model_dir)
+
+    def discover(input_root, years, zones):
+        events.append("discovery")
+        assert input_root == mp.INPUT_ROOT
+        assert years == (2020, 2022)
+        assert zones == mp.UTM_ZONES
+        return [tile]
+
+    def cuda():
+        events.append("cuda")
+        return "fake GPU"
+
+    def load(path):
+        events.append("load")
+        assert path == str(mp.MODEL_DIR)
+        return predictor
+
+    predictor.persist.side_effect = lambda **kwargs: events.append("persist")
+    process = Mock(
+        side_effect=lambda *args: events.append("predict") or ("written", None)
+    )
+    monkeypatch.setattr(mp, "load_supported_years", read)
+    monkeypatch.setattr(mp, "discover_input_tiles", discover)
+    monkeypatch.setattr(mp, "validate_cuda", cuda)
+    monkeypatch.setattr(mp, "TabularPredictor", SimpleNamespace(load=load))
+    monkeypatch.setattr(mp, "process_tile", process)
+    mp.pipeline()
+    assert events == ["metadata", "discovery", "cuda", "load", "persist", "predict"]
 
 
 @pytest.mark.parametrize(
