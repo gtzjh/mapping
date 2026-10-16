@@ -1,9 +1,13 @@
 """Synthetic acceptance checks for the serial multiclass raster entry point."""
 
 import ast
+import copy
 import inspect
 import json
 import logging
+import os
+import shutil
+import subprocess
 from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import Mock
@@ -43,9 +47,8 @@ class Predictor:
 
 
 @pytest.fixture
-def source(tmp_path, monkeypatch):
+def source(tmp_path):
     path = tmp_path / "input" / "2024" / "29N" / "tile.tif"
-    monkeypatch.setattr(mp, "INPUT_ROOT", tmp_path / "input")
     path.parent.mkdir(parents=True)
     values = np.ones((65, 3, 5), dtype=np.int8)
     values[-1] = 2
@@ -69,55 +72,220 @@ def source(tmp_path, monkeypatch):
 @pytest.fixture
 def startup(monkeypatch, tmp_path):
     stamp = "20261010_120000_123456"
-    model = tmp_path / stamp / "autogluon"
+    monkeypatch.chdir(tmp_path)
+    model = Path("sync/predictors") / stamp / "autogluon"
     model.mkdir(parents=True)
     (model / "supported_years.json").write_text("[2024]", encoding="utf-8")
-    monkeypatch.setattr(mp, "MODEL_DIR", model)
-    monkeypatch.setattr(mp, "INPUT_ROOT", tmp_path)
+    root = tmp_path / "input"
+    root.mkdir(exist_ok=True)
+    monkeypatch.setattr(mp, "configure_logging", Mock())
     monkeypatch.setattr(torch.cuda, "is_available", lambda: True)
     monkeypatch.setattr(torch.cuda, "get_device_name", lambda *args: "fake GPU")
-    return stamp
+    return {
+        "MODEL_DIR": stamp,
+        "INPUT_ROOT": root,
+        "OUTPUT_ROOT": tmp_path / "out",
+        "UTM_ZONES": ["29N"],
+        "TARGET_LEVEL": "genus",
+        "MODEL_GROUP": "tree",
+        "READ_WINDOW_SIZE": 2,
+        "PREDICTION_BATCH_SIZE": 3,
+        "PERSIST_MAX_MEMORY": 0.4,
+    }
 
 
-def test_startup_and_cuda_are_separate(startup, monkeypatch):
-    assert mp.validate_startup() == startup
-    assert mp.validate_cuda() == "fake GPU"
-    monkeypatch.setattr(torch.cuda, "is_available", lambda: False)
-    assert mp.validate_startup() == startup
-    with pytest.raises(RuntimeError):
-        mp.validate_cuda()
+@pytest.fixture
+def cli_args():
+    return [
+        "--model-dir",
+        "20261010_120000_123456",
+        "--input-root",
+        "input with spaces",
+        "--output-root",
+        "output with spaces",
+        "--utm-zones",
+        "29N",
+        "30N",
+        "--target-level",
+        "genus",
+        "--model-group",
+        "tree",
+        "--read-window-size",
+        "1024",
+        "--prediction-batch-size",
+        "4096",
+        "--persist-max-memory",
+        "0.4",
+    ]
+
+
+def test_parser_returns_typed_uppercase_config(cli_args):
+    assert mp._parse_args(cli_args) == {
+        "MODEL_DIR": "20261010_120000_123456",
+        "INPUT_ROOT": Path("input with spaces"),
+        "OUTPUT_ROOT": Path("output with spaces"),
+        "UTM_ZONES": ["29N", "30N"],
+        "TARGET_LEVEL": "genus",
+        "MODEL_GROUP": "tree",
+        "READ_WINDOW_SIZE": 1024,
+        "PREDICTION_BATCH_SIZE": 4096,
+        "PERSIST_MAX_MEMORY": 0.4,
+    }
+
+
+@pytest.mark.parametrize(
+    "flag",
+    [
+        "--model-dir",
+        "--input-root",
+        "--output-root",
+        "--utm-zones",
+        "--target-level",
+        "--model-group",
+        "--read-window-size",
+        "--prediction-batch-size",
+        "--persist-max-memory",
+    ],
+)
+def test_parser_requires_each_flag(cli_args, flag):
+    start = cli_args.index(flag)
+    end = next(
+        (i for i in range(start + 1, len(cli_args)) if cli_args[i].startswith("--")),
+        len(cli_args),
+    )
+    with pytest.raises(SystemExit) as caught:
+        mp._parse_args(cli_args[:start] + cli_args[end:])
+    assert caught.value.code == 2
+
+
+@pytest.mark.parametrize(
+    "extra",
+    [
+        ["--unknown", "value"],
+        ["--model-d", "stamp"],
+        ["--read-window-size", "1.5"],
+        ["--prediction-batch-size", "abc"],
+        ["--persist-max-memory", "abc"],
+    ],
+)
+def test_parser_rejects_unknown_abbreviated_and_wrong_types(cli_args, extra):
+    with pytest.raises(SystemExit) as caught:
+        mp._parse_args(cli_args + extra)
+    assert caught.value.code == 2
+
+
+def test_parser_later_flags_win_and_empty_utm_clears_filter(cli_args):
+    config = mp._parse_args(
+        cli_args
+        + [
+            "--model-dir",
+            "20261014_182102_003018",
+            "--input-root",
+            "new input root",
+            "--output-root",
+            "new output root",
+            "--utm-zones",
+            "35N",
+            "--target-level",
+            "species",
+            "--model-group",
+            "shrub_herb",
+            "--read-window-size",
+            "7",
+            "--prediction-batch-size",
+            "13",
+            "--persist-max-memory",
+            "0.7",
+            "--utm-zones",
+        ]
+    )
+    assert config == {
+        "MODEL_DIR": "20261014_182102_003018",
+        "INPUT_ROOT": Path("new input root"),
+        "OUTPUT_ROOT": Path("new output root"),
+        "UTM_ZONES": [],
+        "TARGET_LEVEL": "species",
+        "MODEL_GROUP": "shrub_herb",
+        "READ_WINDOW_SIZE": 7,
+        "PREDICTION_BATCH_SIZE": 13,
+        "PERSIST_MAX_MEMORY": 0.7,
+    }
+
+
+def test_parser_keeps_utm_values_as_strings_without_json(cli_args):
+    assert mp._parse_args(cli_args + ["--utm-zones", '["29N"]'])["UTM_ZONES"] == [
+        '["29N"]'
+    ]
 
 
 @pytest.mark.parametrize(
     "name,value",
     [
         ("PREDICTION_BATCH_SIZE", 0),
+        ("PREDICTION_BATCH_SIZE", -1),
+        ("READ_WINDOW_SIZE", 0),
         ("READ_WINDOW_SIZE", -1),
-        ("GDAL_CACHEMAX_MB", 0),
+        ("PERSIST_MAX_MEMORY", 0),
+        ("PERSIST_MAX_MEMORY", -0.1),
         ("PERSIST_MAX_MEMORY", 1.1),
+        ("PERSIST_MAX_MEMORY", float("nan")),
+        ("PERSIST_MAX_MEMORY", float("inf")),
         ("MODEL_GROUP", "unknown"),
+        ("TARGET_LEVEL", "family"),
     ],
 )
-def test_invalid_config(startup, monkeypatch, name, value):
-    monkeypatch.setattr(mp, name, value)
+def test_invalid_config(startup, name, value):
+    startup[name] = value
     with pytest.raises(ValueError):
-        mp.validate_startup()
+        mp.validate_startup(startup)
 
 
 @pytest.mark.parametrize(
-    "relative",
+    "name",
     [
-        "REPLACE_WITH_TRAINING_TIMESTAMP/autogluon",
-        "20261310_120000_123456/autogluon",
-        "20261010_120000_123456/wrong",
+        "REPLACE_WITH_TRAINING_TIMESTAMP",
+        "20261310_120000_123456",
+        "20260230_120000_123456",
+        "20261010_250000_123456",
+        "20261010_120000_12345",
+        "20261010_120000_123456/autogluon",
+        "sync/predictors/20261010_120000_123456/autogluon",
+        "../20261010_120000_123456",
+        "20261010_120000_123456\\autogluon",
     ],
 )
-def test_invalid_model_path(startup, monkeypatch, tmp_path, relative):
-    model = tmp_path / relative
-    model.mkdir(parents=True, exist_ok=True)
-    monkeypatch.setattr(mp, "MODEL_DIR", model)
+def test_invalid_model_timestamp_name(startup, name):
+    startup["MODEL_DIR"] = name
     with pytest.raises(ValueError):
-        mp.validate_startup()
+        mp.validate_startup(startup)
+
+
+@pytest.mark.parametrize("name", ["INPUT_ROOT", "MODEL_DIR"])
+def test_startup_requires_existing_directories(startup, name):
+    if name == "INPUT_ROOT":
+        startup[name] = startup[name] / "missing"
+    else:
+        startup[name] = "20261011_120000_123456"
+    with pytest.raises((ValueError, FileNotFoundError, NotADirectoryError)):
+        mp.validate_startup(startup)
+
+
+def test_output_root_is_passed_to_logging(startup):
+    log = mp.configure_logging
+    assert not startup["OUTPUT_ROOT"].exists()
+    mp.validate_startup(startup)
+    log.assert_called_once_with(startup["OUTPUT_ROOT"] / startup["MODEL_DIR"] / "log")
+
+
+def test_cuda_unavailable_with_candidates_stops_before_model(
+    startup, source, monkeypatch
+):
+    monkeypatch.setattr(torch.cuda, "is_available", Mock(return_value=False))
+    load = Mock()
+    monkeypatch.setattr(mp, "TabularPredictor", SimpleNamespace(load=load))
+    with pytest.raises(RuntimeError):
+        mp.validate_startup(startup)
+    load.assert_not_called()
 
 
 def test_supported_years_reader_normalizes_without_changing_file(tmp_path):
@@ -211,7 +379,7 @@ def test_discovery_uses_exact_year_membership_and_canonical_first_level_dirs(
         path.write_bytes(contents)
     monkeypatch.setattr(mp.logger, "propagate", True)
     caplog.set_level(logging.INFO, logger=mp.__name__)
-    assert mp.discover_input_tiles(root, (2022, 2020)) == [
+    assert mp.discover_input_tiles(root, (2022, 2020), []) == [
         root / "2020/29N/a.tif",
         root / "2020/29N/b.tif",
         root / "2022/29N/z.tif",
@@ -251,22 +419,22 @@ def test_discovery_numeric_year_order_utm_filter_and_temporary_exclusion(
         path = root / relative
         path.parent.mkdir(parents=True, exist_ok=True)
         path.write_bytes(contents)
-    assert mp.discover_input_tiles(root, [10, 2, 10], None) == [
+    assert mp.discover_input_tiles(root, [10, 2, 10], []) == [
         root / "2/29N/nested/a.tif",
         root / "2/30N/b.tif",
         root / "10/29N/z.tif",
     ]
-    assert mp.discover_input_tiles(root, [2, 10], ("29N",)) == [
+    assert mp.discover_input_tiles(root, [2, 10], ["29N"]) == [
         root / "2/29N/nested/a.tif",
         root / "10/29N/z.tif",
     ]
-    assert mp.discover_input_tiles(root, [2020], None) == []
+    assert mp.discover_input_tiles(root, [2020], []) == []
 
 
-@pytest.mark.parametrize("zones", [None, ("29N",)])
+@pytest.mark.parametrize("zones", [[], ["29N"]])
 def test_discovery_excludes_tiff_directories_and_keeps_files(source, zones):
     source.with_name("cache.tif").mkdir()
-    assert mp.discover_input_tiles(mp.INPUT_ROOT, [2024], zones) == [source]
+    assert mp.discover_input_tiles(source.parents[2], [2024], zones) == [source]
 
 
 @pytest.mark.parametrize(
@@ -277,8 +445,15 @@ def test_discovery_excludes_tiff_directories_and_keeps_files(source, zones):
         (["pine", "oak"], [1, 2]),
     ],
 )
-def test_mapping_and_tags(labels, codes, tmp_path):
-    mapping = mp.validate_model(Predictor(labels))
+def test_mapping_and_tags(startup, source, monkeypatch, labels, codes, tmp_path):
+    predictor = Predictor(labels)
+    monkeypatch.setattr(
+        mp, "TabularPredictor", SimpleNamespace(load=Mock(return_value=predictor))
+    )
+    model_path, tiles, loaded, mapping = mp.validate_startup(startup)
+    assert model_path == Path("sync/predictors") / startup["MODEL_DIR"] / "autogluon"
+    assert tiles == [source]
+    assert loaded is predictor
     assert list(mapping.items()) == list(zip(labels, codes, strict=True))
     tags = mp.build_dataset_tags(mapping, tmp_path, "genus", "tree")
     assert json.loads(tags["class_mapping"]) == [
@@ -287,17 +462,36 @@ def test_mapping_and_tags(labels, codes, tmp_path):
     ]
 
 
-def test_model_contract():
+@pytest.mark.parametrize(
+    "invalid",
+    [
+        "problem_type",
+        "features",
+        "class_count",
+        "empty_labels",
+        "duplicate_labels",
+        "non_string_labels",
+    ],
+)
+def test_model_contract(startup, source, monkeypatch, invalid):
     predictor = Predictor()
-    predictor.problem_type = "binary"
+    if invalid == "problem_type":
+        predictor.problem_type = "binary"
+    elif invalid == "features":
+        predictor.features = lambda: list(reversed(mp.AEF_BAND_NAMES))
+    elif invalid == "class_count":
+        predictor.class_labels = [f"c{i}" for i in range(32768)]
+    elif invalid == "empty_labels":
+        predictor.class_labels = []
+    elif invalid == "duplicate_labels":
+        predictor.class_labels = ["oak", "oak"]
+    else:
+        predictor.class_labels = [1, 2]
+    monkeypatch.setattr(
+        mp, "TabularPredictor", SimpleNamespace(load=Mock(return_value=predictor))
+    )
     with pytest.raises(ValueError):
-        mp.validate_model(predictor)
-    predictor.problem_type = "multiclass"
-    predictor.features = lambda: list(reversed(mp.AEF_BAND_NAMES))
-    with pytest.raises(ValueError):
-        mp.validate_model(predictor)
-    with pytest.raises(ValueError):
-        mp.validate_model(Predictor([f"c{i}" for i in range(32768)]))
+        mp.validate_startup(startup)
 
 
 def test_features_masks_and_numeric_equivalence():
@@ -332,6 +526,17 @@ def test_window_batches_raw_argmax_and_tie():
     np.testing.assert_array_equal(tied[-1, 0, :5], 1)
 
 
+def test_read_windows_uses_explicit_size_and_clips_edges():
+    assert [tuple(window.flatten()) for window in mp.read_windows(5, 3, 2)] == [
+        (0, 0, 2, 2),
+        (2, 0, 2, 2),
+        (4, 0, 1, 2),
+        (0, 2, 2, 1),
+        (2, 2, 2, 1),
+        (4, 2, 1, 1),
+    ]
+
+
 @pytest.mark.parametrize(
     "result",
     [
@@ -351,15 +556,24 @@ def test_bad_probabilities(result):
 
 def run_tile(source, output, predictor=None, overwrite=False):
     predictor = predictor or Predictor()
-    mapping = mp.validate_model(predictor)
-    tags = mp.build_dataset_tags(mapping, mp.MODEL_DIR, "genus", "tree")
-    return mp.process_tile(source, predictor, 2, mapping, output, tags, overwrite)
+    mapping = {"oak": 1, "background": 0, "pine": 2}
+    tags = mp.build_dataset_tags(mapping, Path("model/autogluon"), "genus", "tree")
+    return mp.process_tile(
+        source,
+        predictor,
+        2,
+        mapping,
+        output,
+        tags,
+        overwrite,
+        input_root=source.parents[2],
+        read_window_size=2,
+        prediction_batch_size=3,
+    )
 
 
-def test_tiff_contract_paths_and_skip(source, tmp_path, monkeypatch):
+def test_tiff_contract_paths_and_skip(source, tmp_path):
     root = tmp_path / "input"
-    monkeypatch.setattr(mp, "INPUT_ROOT", root)
-    monkeypatch.setattr(mp, "READ_WINDOW_SIZE", 2)
     output = mp.relative_output_path(source, root, tmp_path / "out", "stamp")
     assert output == tmp_path / "out/stamp/2024/29N/tile.tif"
     assert (
@@ -483,18 +697,24 @@ def test_writer_failure_after_creation_cleans_temp(
     assert not list(tmp_path.glob("*.tmp.tif"))
 
 
-def test_no_input_returns_normally(startup, monkeypatch, tmp_path):
+def test_no_input_returns_normally(startup, monkeypatch):
     predictor = Predictor()
     load = Mock(return_value=predictor)
     monkeypatch.setattr(mp, "TabularPredictor", SimpleNamespace(load=load))
-    monkeypatch.setattr(mp, "OUTPUT_ROOT", tmp_path / "out")
-    monkeypatch.setattr(mp, "configure_logging", Mock())
     monkeypatch.setattr(mp, "discover_input_tiles", lambda *args: [])
     process = Mock()
     monkeypatch.setattr(mp, "process_tile", process)
     cuda = Mock(side_effect=AssertionError("CUDA must not run without candidates"))
-    monkeypatch.setattr(mp, "validate_cuda", cuda)
-    mp.pipeline()
+    monkeypatch.setattr(torch.cuda, "is_available", cuda)
+    config_before = copy.deepcopy(startup)
+    assert mp.validate_startup(startup) == (
+        Path("sync/predictors") / startup["MODEL_DIR"] / "autogluon",
+        [],
+        None,
+        {},
+    )
+    mp.pipeline(startup)
+    assert startup == config_before
     process.assert_not_called()
     cuda.assert_not_called()
     load.assert_not_called()
@@ -520,16 +740,14 @@ def test_real_discovery_without_candidates_skips_cuda_and_model(
         (root / "2024/29N/cache.tif").mkdir(parents=True)
     else:
         (root / "root.tif").write_bytes(source.read_bytes())
-    monkeypatch.setattr(mp, "INPUT_ROOT", root)
-    monkeypatch.setattr(mp, "OUTPUT_ROOT", tmp_path / "out")
-    monkeypatch.setattr(mp, "configure_logging", Mock())
+    startup["INPUT_ROOT"] = root
     monkeypatch.setattr(torch.cuda, "is_available", Mock(return_value=False))
     predictor = Predictor()
     load = Mock(return_value=predictor)
     process = Mock()
     monkeypatch.setattr(mp, "TabularPredictor", SimpleNamespace(load=load))
     monkeypatch.setattr(mp, "process_tile", process)
-    mp.pipeline()
+    mp.pipeline(startup)
     torch.cuda.is_available.assert_not_called()
     load.assert_not_called()
     predictor.persist.assert_not_called()
@@ -540,20 +758,23 @@ def test_real_discovery_without_candidates_skips_cuda_and_model(
 def test_pipeline_metadata_error_precedes_discovery_cuda_and_model(
     startup, monkeypatch, tmp_path, content
 ):
-    path = mp.MODEL_DIR / mp.SUPPORTED_YEARS_FILENAME
+    path = (
+        Path("sync/predictors")
+        / startup["MODEL_DIR"]
+        / "autogluon"
+        / mp.SUPPORTED_YEARS_FILENAME
+    )
     if content is None:
         path.unlink()
     else:
         path.write_text(content, encoding="utf-8")
-    monkeypatch.setattr(mp, "OUTPUT_ROOT", tmp_path / "out")
-    monkeypatch.setattr(mp, "configure_logging", Mock())
     discover, cuda, load, process = Mock(), Mock(), Mock(), Mock()
     monkeypatch.setattr(mp, "discover_input_tiles", discover)
-    monkeypatch.setattr(mp, "validate_cuda", cuda)
+    monkeypatch.setattr(torch.cuda, "is_available", cuda)
     monkeypatch.setattr(mp, "TabularPredictor", SimpleNamespace(load=load))
     monkeypatch.setattr(mp, "process_tile", process)
     with pytest.raises(FileNotFoundError if content is None else ValueError):
-        mp.pipeline()
+        mp.pipeline(startup)
     discover.assert_not_called()
     cuda.assert_not_called()
     load.assert_not_called()
@@ -563,47 +784,80 @@ def test_pipeline_metadata_error_precedes_discovery_cuda_and_model(
 def test_pipeline_reads_metadata_then_discovers_before_cuda_load_and_persist(
     startup, monkeypatch, tmp_path
 ):
-    metadata = mp.MODEL_DIR / mp.SUPPORTED_YEARS_FILENAME
+    model_path = Path("sync/predictors") / startup["MODEL_DIR"] / "autogluon"
+    metadata = model_path / mp.SUPPORTED_YEARS_FILENAME
     metadata.write_text("[2022, 2020, 2022]", encoding="utf-8")
-    monkeypatch.setattr(mp, "OUTPUT_ROOT", tmp_path / "out")
-    monkeypatch.setattr(mp, "configure_logging", Mock())
     events = []
+    log = Mock(side_effect=lambda path: events.append("logging"))
+    monkeypatch.setattr(mp, "configure_logging", log)
     reader = mp.load_supported_years
-    tile = mp.INPUT_ROOT / "2022/29N/tile.tif"
+    tile = startup["INPUT_ROOT"] / "2022/29N/tile.tif"
     predictor = Predictor()
 
     def read(model_dir):
         events.append("metadata")
-        assert model_dir == mp.MODEL_DIR
+        assert model_dir == model_path
         return reader(model_dir)
 
     def discover(input_root, years, zones):
         events.append("discovery")
-        assert input_root == mp.INPUT_ROOT
+        assert input_root == startup["INPUT_ROOT"]
         assert years == (2020, 2022)
-        assert zones == mp.UTM_ZONES
+        assert zones == startup["UTM_ZONES"]
         return [tile]
 
     def cuda():
         events.append("cuda")
-        return "fake GPU"
+        return True
 
     def load(path):
         events.append("load")
-        assert path == str(mp.MODEL_DIR)
+        assert path == str(model_path)
         return predictor
 
     predictor.persist.side_effect = lambda **kwargs: events.append("persist")
     process = Mock(
-        side_effect=lambda *args: events.append("predict") or ("written", None)
+        side_effect=lambda *args, **kwargs: (
+            events.append("predict") or ("written", None)
+        )
     )
     monkeypatch.setattr(mp, "load_supported_years", read)
     monkeypatch.setattr(mp, "discover_input_tiles", discover)
-    monkeypatch.setattr(mp, "validate_cuda", cuda)
+    monkeypatch.setattr(torch.cuda, "is_available", cuda)
     monkeypatch.setattr(mp, "TabularPredictor", SimpleNamespace(load=load))
     monkeypatch.setattr(mp, "process_tile", process)
-    mp.pipeline()
-    assert events == ["metadata", "discovery", "cuda", "load", "persist", "predict"]
+    config_before = copy.deepcopy(startup)
+    mp.pipeline(startup)
+    assert events == [
+        "logging",
+        "metadata",
+        "discovery",
+        "cuda",
+        "load",
+        "persist",
+        "predict",
+    ]
+    assert startup == config_before
+    assert process.call_args.args[:5] == (
+        tile,
+        predictor,
+        2,
+        {"oak": 1, "background": 0, "pine": 2},
+        startup["OUTPUT_ROOT"] / startup["MODEL_DIR"] / "2022/29N/tile.tif",
+    )
+    assert process.call_args.args[5]["model_dir"] == model_path.as_posix()
+    assert process.call_args.args[5]["target_level"] == startup["TARGET_LEVEL"]
+    assert process.call_args.args[5]["model_group"] == startup["MODEL_GROUP"]
+    assert process.call_args.args[6] is mp.OVERWRITE_EXISTING
+    assert process.call_args.kwargs == {
+        "input_root": startup["INPUT_ROOT"],
+        "read_window_size": startup["READ_WINDOW_SIZE"],
+        "prediction_batch_size": startup["PREDICTION_BATCH_SIZE"],
+    }
+    predictor.persist.assert_called_once_with(
+        models="best", with_ancestors=True, max_memory=startup["PERSIST_MAX_MEMORY"]
+    )
+    log.assert_called_once_with(startup["OUTPUT_ROOT"] / startup["MODEL_DIR"] / "log")
 
 
 @pytest.mark.parametrize(
@@ -616,16 +870,17 @@ def test_pipeline_fatal_logs_current_tile_and_prior_failures(
     monkeypatch.setattr(
         mp, "TabularPredictor", SimpleNamespace(load=Mock(return_value=predictor))
     )
-    monkeypatch.setattr(mp, "OUTPUT_ROOT", tmp_path / "out")
-    monkeypatch.setattr(mp, "configure_logging", Mock())
     monkeypatch.setattr(mp.logger, "propagate", True)
     caplog.set_level(logging.INFO, logger=mp.__name__)
-    tiles = [tmp_path / f"2024/29N/{name}.tif" for name in ("bad", "fatal", "later")]
+    tiles = [
+        startup["INPUT_ROOT"] / f"2024/29N/{name}.tif"
+        for name in ("bad", "fatal", "later")
+    ]
     monkeypatch.setattr(mp, "discover_input_tiles", lambda *args: tiles)
     process = Mock(side_effect=[("failed", "earlier read failure"), error])
     monkeypatch.setattr(mp, "process_tile", process)
     with pytest.raises(type(error)) as caught:
-        mp.pipeline()
+        mp.pipeline(startup)
     assert caught.value is error
     assert process.call_count == 2
     errors = [record for record in caplog.records if record.levelno >= logging.ERROR]
@@ -662,14 +917,17 @@ def test_invalid_lulc_fails_before_inference_preserves_old_and_continues(
     monkeypatch.setattr(
         mp, "TabularPredictor", SimpleNamespace(load=Mock(return_value=predictor))
     )
-    monkeypatch.setattr(mp, "OUTPUT_ROOT", tmp_path / "pipeline_out")
-    monkeypatch.setattr(mp, "configure_logging", Mock())
+    startup["OUTPUT_ROOT"] = tmp_path / "pipeline_out"
     monkeypatch.setattr(mp, "discover_input_tiles", lambda *args: [source, second])
     with pytest.raises(RuntimeError, match="LULC"):
-        mp.pipeline()
+        mp.pipeline(startup)
     assert predictor.calls
-    assert (mp.OUTPUT_ROOT / startup / "2024/29N/valid.tif").exists()
-    assert not (mp.OUTPUT_ROOT / startup / "2024/29N/tile.tif").exists()
+    assert (
+        startup["OUTPUT_ROOT"] / startup["MODEL_DIR"] / "2024/29N/valid.tif"
+    ).exists()
+    assert not (
+        startup["OUTPUT_ROOT"] / startup["MODEL_DIR"] / "2024/29N/tile.tif"
+    ).exists()
 
 
 @pytest.mark.parametrize("resident", [[], ["best_model"]])
@@ -681,16 +939,16 @@ def test_persist_empty_warns_and_continues(
     monkeypatch.setattr(
         mp, "TabularPredictor", SimpleNamespace(load=Mock(return_value=predictor))
     )
-    monkeypatch.setattr(mp, "OUTPUT_ROOT", tmp_path / "out")
-    monkeypatch.setattr(mp, "configure_logging", Mock())
     monkeypatch.setattr(mp.logger, "propagate", True)
     caplog.set_level(logging.WARNING, logger=mp.__name__)
     monkeypatch.setattr(
-        mp, "discover_input_tiles", lambda *args: [tmp_path / "2024/29N/tile.tif"]
+        mp,
+        "discover_input_tiles",
+        lambda *args: [startup["INPUT_ROOT"] / "2024/29N/tile.tif"],
     )
     process = Mock(return_value=("written", None))
     monkeypatch.setattr(mp, "process_tile", process)
-    mp.pipeline()
+    mp.pipeline(startup)
     predictor.model_names.assert_called_once_with(persisted=True)
     assert predictor.persist.call_count == process.call_count == 1
     warnings = [
@@ -706,10 +964,9 @@ def test_pipeline_serial_failure_policy_and_one_load(
     predictor = Predictor()
     load = Mock(return_value=predictor)
     monkeypatch.setattr(mp, "TabularPredictor", SimpleNamespace(load=load))
-    monkeypatch.setattr(mp, "OUTPUT_ROOT", tmp_path / "out")
     log = Mock()
     monkeypatch.setattr(mp, "configure_logging", log)
-    tiles = [tmp_path / f"2024/29N/{i}.tif" for i in range(3)]
+    tiles = [startup["INPUT_ROOT"] / f"2024/29N/{i}.tif" for i in range(3)]
     monkeypatch.setattr(mp, "discover_input_tiles", lambda *args: tiles)
     error = OSError("inference IO is fatal")
     process = Mock(
@@ -732,19 +989,19 @@ def test_pipeline_serial_failure_policy_and_one_load(
 
     monkeypatch.setattr(mp.rasterio, "Env", Env)
     with pytest.raises(OSError if inference_failure else RuntimeError) as caught:
-        mp.pipeline()
+        mp.pipeline(startup)
     if inference_failure:
         assert caught.value is error
     assert process.call_count == (1 if inference_failure else 3)
     assert load.call_count == predictor.persist.call_count == 1
     predictor.persist.assert_called_once_with(
-        models="best", with_ancestors=True, max_memory=mp.PERSIST_MAX_MEMORY
+        models="best", with_ancestors=True, max_memory=startup["PERSIST_MAX_MEMORY"]
     )
-    log.assert_called_once_with(tmp_path / "out" / startup / "log")
-    assert cache == [{"GDAL_CACHEMAX": mp.GDAL_CACHEMAX_MB * 1024 * 1024}]
+    log.assert_called_once_with(tmp_path / "out" / startup["MODEL_DIR"] / "log")
+    assert all("GDAL_CACHEMAX" not in kwargs for kwargs in cache)
 
 
-def test_no_process_thread_or_keepalive_and_main_propagates(monkeypatch):
+def test_no_process_thread_or_keepalive_and_main_propagates(monkeypatch, cli_args):
     source = inspect.getsource(mp)
     tree = ast.parse(source)
     imports = [
@@ -761,11 +1018,185 @@ def test_no_process_thread_or_keepalive_and_main_propagates(monkeypatch):
     )
     assert not any(isinstance(node, ast.ClassDef) for node in ast.walk(tree))
     pipeline = Mock()
+    config = mp._parse_args(cli_args)
+    parse = Mock(return_value=config)
+    monkeypatch.setattr(mp, "_parse_args", parse)
     monkeypatch.setattr(mp, "pipeline", pipeline)
     mp.main()
-    pipeline.assert_called_once_with()
+    parse.assert_called_once_with()
+    pipeline.assert_called_once_with(config)
     error = OSError("fatal")
     pipeline.side_effect = error
     with pytest.raises(OSError) as caught:
         mp.main()
     assert caught.value is error
+
+
+def test_runtime_config_is_not_stored_in_module_globals():
+    for name in (
+        "MODEL_DIR",
+        "INPUT_ROOT",
+        "OUTPUT_ROOT",
+        "UTM_ZONES",
+        "TARGET_LEVEL",
+        "MODEL_GROUP",
+        "READ_WINDOW_SIZE",
+        "PREDICTION_BATCH_SIZE",
+        "PERSIST_MAX_MEMORY",
+        "GDAL_CACHEMAX_MB",
+        "validate_cuda",
+        "validate_model",
+    ):
+        assert not hasattr(mp, name), name
+
+
+def test_pipeline_uses_alternate_config_and_honors_gdal_cache(
+    startup, source, monkeypatch
+):
+    startup.update(
+        {
+            "UTM_ZONES": [],
+            "TARGET_LEVEL": "species",
+            "MODEL_GROUP": "shrub_herb",
+            "READ_WINDOW_SIZE": 7,
+            "PREDICTION_BATCH_SIZE": 11,
+            "PERSIST_MAX_MEMORY": 1.0,
+        }
+    )
+    predictor = Predictor()
+    load = Mock(return_value=predictor)
+    monkeypatch.setattr(mp, "TabularPredictor", SimpleNamespace(load=load))
+    monkeypatch.setenv("GDAL_CACHEMAX", "67108864")
+    before = copy.deepcopy(startup)
+
+    def process(*args, **kwargs):
+        assert args[0] == source
+        assert args[2] == 11
+        assert args[5]["target_level"] == "species"
+        assert args[5]["model_group"] == "shrub_herb"
+        assert kwargs == {
+            "input_root": startup["INPUT_ROOT"],
+            "read_window_size": 7,
+            "prediction_batch_size": 11,
+        }
+        assert rasterio.env.get_gdal_config("GDAL_CACHEMAX") == 67108864
+        assert os.environ["GDAL_CACHEMAX"] == "67108864"
+        return "written", None
+
+    monkeypatch.setattr(mp, "process_tile", process)
+    with rasterio.Env(GDAL_CACHEMAX=67108864):
+        mp.pipeline(startup)
+        assert rasterio.env.get_gdal_config("GDAL_CACHEMAX") == 67108864
+    assert startup == before
+    load.assert_called_once()
+    predictor.persist.assert_called_once_with(
+        models="best", with_ancestors=True, max_memory=1.0
+    )
+
+
+@pytest.fixture
+def bash():
+    candidates = [Path(r"C:\Program Files\Git\bin\bash.exe")]
+    if found := shutil.which("bash"):
+        candidates.append(Path(found))
+    for candidate in candidates:
+        if not candidate.is_file():
+            continue
+        try:
+            result = subprocess.run(
+                [str(candidate), "-c", "exit 0"],
+                check=False,
+                capture_output=True,
+                timeout=10,
+            )
+        except (OSError, subprocess.TimeoutExpired):
+            continue
+        if result.returncode == 0:
+            return str(candidate)
+    pytest.skip("A working Bash executable is not available")
+
+
+@pytest.fixture
+def shell_root(tmp_path):
+    script = Path(__file__).resolve().parents[1] / "predict.sh"
+    root = tmp_path / "shell root"
+    root.mkdir()
+    (root / "predict.sh").write_text(
+        script.read_text(encoding="utf-8"), encoding="utf-8", newline="\n"
+    )
+    binary = root / "bin"
+    binary.mkdir()
+    fake_python = binary / "python"
+    fake_python.write_text(
+        '#!/usr/bin/env bash\nset -euo pipefail\nprintf "%s\\0" "$@" > args.bin\n'
+        'printf "%s\\n" "$GDAL_CACHEMAX" "$INIT_DONE" > env.txt\n',
+        encoding="utf-8",
+        newline="\n",
+    )
+    fake_python.chmod(0o755)
+    (root / "init.sh").write_text(
+        '#!/usr/bin/env bash\nexport GDAL_CACHEMAX=17\nexport INIT_DONE=yes\nexport PATH="$PWD/bin:$PATH"\n',
+        encoding="utf-8",
+        newline="\n",
+    )
+    return root
+
+
+def test_predict_shell_syntax(bash, shell_root):
+    result = subprocess.run(
+        [bash, "-n", "predict.sh"],
+        check=False,
+        cwd=shell_root,
+        capture_output=True,
+        text=True,
+    )
+    assert result.returncode == 0, result.stderr
+
+
+def test_predict_shell_defaults_init_order_and_cache_bytes(bash, shell_root):
+    result = subprocess.run(
+        [bash, "predict.sh"],
+        check=False,
+        cwd=shell_root,
+        capture_output=True,
+        text=True,
+    )
+    assert result.returncode == 0, result.stderr
+    args = (shell_root / "args.bin").read_bytes().decode().split("\0")[:-1]
+    assert args[0] == "model0/multiclass_predict.py"
+    assert mp._parse_args(args[1:]) == {
+        "MODEL_DIR": "20261014_182102_003018",
+        "INPUT_ROOT": Path("LargeImages/masked"),
+        "OUTPUT_ROOT": Path("LargeImages/predictions"),
+        "UTM_ZONES": ["29N", "30N", "31N", "32N", "34N", "35N", "36N", "37N"],
+        "TARGET_LEVEL": "genus",
+        "MODEL_GROUP": "tree",
+        "READ_WINDOW_SIZE": 1024,
+        "PREDICTION_BATCH_SIZE": 4096,
+        "PERSIST_MAX_MEMORY": 0.4,
+    }
+    assert (shell_root / "env.txt").read_text().splitlines() == ["1073741824", "yes"]
+
+
+def test_predict_shell_passes_empty_utm_and_paths_with_spaces(bash, shell_root):
+    extra = [
+        "--input-root",
+        "input root with spaces",
+        "--output-root",
+        "output root with spaces",
+        "--utm-zones",
+    ]
+    result = subprocess.run(
+        [bash, "predict.sh", *extra],
+        check=False,
+        cwd=shell_root,
+        capture_output=True,
+        text=True,
+    )
+    assert result.returncode == 0, result.stderr
+    args = (shell_root / "args.bin").read_bytes().decode().split("\0")[:-1]
+    assert args[-len(extra) :] == extra
+    config = mp._parse_args(args[1:])
+    assert config["UTM_ZONES"] == []
+    assert config["INPUT_ROOT"] == Path("input root with spaces")
+    assert config["OUTPUT_ROOT"] == Path("output root with spaces")

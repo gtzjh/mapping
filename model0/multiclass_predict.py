@@ -4,7 +4,9 @@
    允许集成内 CPU 子模型，不保证所有计算均在 GPU 上执行。
 2. 核心流程：读取 65 波段影像，筛选 LULC 后反量化、L2 归一化，
    串行分批推理，输出全部类别概率和末尾类别编码波段。
-3. 配置：输入、输出、模型路径及处理范围在下方设置；MODEL_DIR 必须填写训练目录。
+3. 配置：九项运行参数由命令行传入，默认值集中在项目根目录 predict.sh。
+   MODEL_DIR 只接收训练时间戳名称，模型路径为 sync/predictors/时间戳/autogluon；
+   UTM_ZONES 使用独立字符串参数，空列表表示全部分区；GDAL 缓存由 Shell 设置。
    从模型目录内 supported_years.json 读取实际训练年份，自动扫描输入根目录下的
    年份目录；按年份集合匹配，只选择 TIFF 文件，其他年份和非规范年份路径记录后跳过，
    不读取 TIFF 年份标签。
@@ -24,12 +26,14 @@
 
 from __future__ import annotations
 
+import argparse
 import json
 import logging
 import time
 from collections.abc import Iterator, Sequence
 from datetime import datetime
 from pathlib import Path
+from typing import Any
 
 import numpy as np
 import pandas as pd
@@ -37,26 +41,7 @@ import rasterio
 from autogluon.tabular import TabularPredictor
 from rasterio.windows import Window
 
-# 用户可调配置：运行前填写模型训练时间戳，并核对模型组。
-MODEL_DIR = Path("sync/predictors/REPLACE_WITH_TRAINING_TIMESTAMP/autogluon")
-INPUT_ROOT = Path("LargeImages/masked")  # 按年份和 UTM 分区存放的输入根目录。
-OUTPUT_ROOT = Path("LargeImages/predictions")  # 输出按训练时间戳、输入年份隔离。
-UTM_ZONES = (
-    "29N",
-    "30N",
-    "31N",
-    "32N",
-    "34N",
-    "35N",
-    "36N",
-    "37N",
-)  # None 表示全部分区。
-TARGET_LEVEL = "genus"  # 分类层级 species/genus，写入元数据。
-MODEL_GROUP = "tree"  # tree 对应 LULC=2；shrub_herb 对应 LULC=11。
-READ_WINDOW_SIZE = 1024  # 正方形读取窗口边长，单位：像元。
-PREDICTION_BATCH_SIZE = 4096  # 每次模型调用的最大像元数。
-GDAL_CACHEMAX_MB = 1024  # GDAL 块缓存，单位：MB，运行时换算为字节。
-PERSIST_MAX_MEMORY = 0.4  # 模型驻留占可用内存的比例上限。
+# 保留输出发布和日志设置；其他运行配置由命令行显式传入。
 OVERWRITE_EXISTING = False  # 默认跳过已存在输出；True 时原子替换。
 LOG_LEVEL = logging.INFO  # 终端与 UTF-8 文件日志级别。
 
@@ -76,55 +61,115 @@ SUPPORTED_YEARS_FILENAME = "supported_years.json"  # 模型目录内必需的预
 logger = logging.getLogger(__name__)
 
 
-# 1. 启动检查、日志和模型类别准备。
-def validate_startup() -> str:
-    """检查必要配置、模型目录和时间戳，返回训练时间戳。
+# 1. 外部参数、启动检查、日志和模型类别准备。
+def _parse_args(argv: list[str] | None = None) -> dict[str, Any]:
+    """解析九个必填参数；UTM 使用独立字符串参数，空列表表示全部分区。"""
+    parser = argparse.ArgumentParser(
+        description="按模型支持年份执行单 GPU 多分类影像推理。",
+        allow_abbrev=False,
+    )
+    parameters = (
+        ("MODEL_DIR", str),
+        ("INPUT_ROOT", Path),
+        ("OUTPUT_ROOT", Path),
+        ("UTM_ZONES", str),
+        ("TARGET_LEVEL", str),
+        ("MODEL_GROUP", str),
+        ("READ_WINDOW_SIZE", int),
+        ("PREDICTION_BATCH_SIZE", int),
+        ("PERSIST_MAX_MEMORY", float),
+    )
+    for name, converter in parameters:
+        parser.add_argument(
+            f"--{name.lower().replace('_', '-')}",
+            dest=name,
+            type=converter,
+            nargs="*" if name == "UTM_ZONES" else None,
+            required=True,
+        )
+    return vars(parser.parse_args(argv))
 
-    只检查影响运行的配置：路径约定、处理范围、正数窗口/批量/缓存、
-    驻留比例和模型组取值；不校验 MODEL_GROUP 与实际训练组是否一致。
-    配置错误使用 ValueError；CUDA 检查延后到发现候选影像之后。
+
+def validate_startup(
+    config: dict[str, Any],
+) -> tuple[Path, list[Path], TabularPredictor | None, dict[str, int]]:
+    """统一准备启动状态，返回模型路径、候选影像、模型和类别编码。
+
+    顺序：配置与路径检查→日志→年份读取→影像发现→CUDA→模型加载与检查。
+    无候选影像时返回 (model_path, [], None, {})，不检查 CUDA 或加载模型。
+    直接合并配置、CUDA 和模型检查；保留年份读取函数及其格式检查。
+    不修改 config；模型驻留和逐幅预测由 pipeline 负责。
     """
-    if MODEL_DIR.name != "autogluon":
-        raise ValueError("MODEL_DIR must end in autogluon")
-    run_timestamp = MODEL_DIR.parent.name
+    run_timestamp = config["MODEL_DIR"]
     try:
         parsed = datetime.strptime(run_timestamp, RUN_TIMESTAMP_FORMAT)
     except ValueError as exc:
-        raise ValueError("MODEL_DIR must contain a valid training timestamp") from exc
+        raise ValueError("MODEL_DIR must be a valid training timestamp name") from exc
     if parsed.strftime(RUN_TIMESTAMP_FORMAT) != run_timestamp:
         raise ValueError("Training timestamp does not match RUN_TIMESTAMP_FORMAT")
-    if not MODEL_DIR.is_dir():
-        raise ValueError(f"Model directory does not exist: {MODEL_DIR}")
-    if not INPUT_ROOT.is_dir():
-        raise ValueError(f"Input directory does not exist: {INPUT_ROOT}")
-    if UTM_ZONES is not None and (
-        not UTM_ZONES
-        or any(not isinstance(zone, str) or not zone for zone in UTM_ZONES)
+    model_path = Path(f"sync/predictors/{run_timestamp}/autogluon")
+    if not model_path.is_dir():
+        raise ValueError(f"Model directory does not exist: {model_path}")
+    input_root = config["INPUT_ROOT"]
+    if not input_root.is_dir():
+        raise ValueError(f"Input directory does not exist: {input_root}")
+    utm_zones = config["UTM_ZONES"]
+    if not isinstance(utm_zones, list) or any(
+        not isinstance(zone, str) or not zone for zone in utm_zones
     ):
-        raise ValueError("UTM_ZONES must be None or contain nonempty zone names")
-    if TARGET_LEVEL not in ("species", "genus"):
+        raise ValueError("UTM_ZONES must be a list of nonempty zone names")
+    if config["TARGET_LEVEL"] not in ("species", "genus"):
         raise ValueError("TARGET_LEVEL must be species or genus")
-    if MODEL_GROUP not in MODEL_GROUP_TARGET_LULC:
-        raise ValueError(f"Unknown MODEL_GROUP: {MODEL_GROUP}")
-    for name, value in (
-        ("READ_WINDOW_SIZE", READ_WINDOW_SIZE),
-        ("PREDICTION_BATCH_SIZE", PREDICTION_BATCH_SIZE),
-        ("GDAL_CACHEMAX_MB", GDAL_CACHEMAX_MB),
-    ):
+    model_group = config["MODEL_GROUP"]
+    if model_group not in MODEL_GROUP_TARGET_LULC:
+        raise ValueError(f"Unknown MODEL_GROUP: {model_group}")
+    for name in ("READ_WINDOW_SIZE", "PREDICTION_BATCH_SIZE"):
+        value = config[name]
         if type(value) is not int or value <= 0:
             raise ValueError(f"{name} must be a positive integer")
-    if not np.isfinite(PERSIST_MAX_MEMORY) or not 0 < PERSIST_MAX_MEMORY <= 1:
+    persist_max_memory = config["PERSIST_MAX_MEMORY"]
+    if not np.isfinite(persist_max_memory) or not 0 < persist_max_memory <= 1:
         raise ValueError("PERSIST_MAX_MEMORY must be in (0, 1]")
-    return run_timestamp
 
+    configure_logging(config["OUTPUT_ROOT"] / run_timestamp / "log")
+    supported_years = load_supported_years(model_path)
+    logger.info(
+        f"Range: supported_years={supported_years} UTM={utm_zones} group={model_group}"
+    )
+    tiles = discover_input_tiles(input_root, supported_years, utm_zones)
+    if not tiles:
+        logger.warning("No input tiles found for supported years")
+        return model_path, [], None, {}
 
-def validate_cuda() -> str:
-    """仅在有候选影像时检查 CUDA，返回 GPU 名称；不可用时抛出 RuntimeError。"""
     import torch
 
     if not torch.cuda.is_available():
         raise RuntimeError("CUDA is unavailable; GPU inference is required")
-    return torch.cuda.get_device_name()
+    gpu_name = torch.cuda.get_device_name()
+    logger.info(f"Model: {model_path}; GPU: {gpu_name}")
+    predictor = TabularPredictor.load(str(model_path))
+    if predictor.problem_type != "multiclass":
+        raise ValueError("problem_type must be multiclass")
+    if tuple(predictor.features()) != AEF_BAND_NAMES:
+        raise ValueError("features must be ordered A00 through A63")
+    labels = list(predictor.class_labels)
+    if len(labels) < 2 or any(
+        not isinstance(label, str) or not label for label in labels
+    ):
+        raise ValueError(
+            "class_labels must contain at least two nonempty string labels"
+        )
+    if len(set(labels)) != len(labels):
+        raise ValueError("class_labels must be unique")
+    if len(labels) - int("background" in labels) > np.iinfo(np.int16).max:
+        raise ValueError("Class codes exceed int16 capacity")
+    class_codes = {}
+    next_code = 1
+    for label in labels:
+        class_codes[label] = 0 if label == "background" else next_code
+        if label != "background":
+            next_code += 1
+    return model_path, tiles, predictor, class_codes
 
 
 def load_supported_years(model_dir: Path) -> tuple[int, ...]:
@@ -167,36 +212,6 @@ def configure_logging(log_path: Path) -> None:
         logger.addHandler(handler)
 
 
-def validate_model(predictor: TabularPredictor) -> dict[str, int]:
-    """检查 multiclass、A00-A63 和类别编码容量，返回有序的 标签→编码 字典。
-
-    字典插入顺序就是 class_labels 顺序；background=0，其余依序从1起。
-    后续函数共用此字典，不再单独包装标签和编码对象或重复校验。
-    """
-    if predictor.problem_type != "multiclass":
-        raise ValueError("problem_type must be multiclass")
-    if tuple(predictor.features()) != AEF_BAND_NAMES:
-        raise ValueError("features must be ordered A00 through A63")
-    labels = list(predictor.class_labels)
-    if len(labels) < 2 or any(
-        not isinstance(label, str) or not label for label in labels
-    ):
-        raise ValueError(
-            "class_labels must contain at least two nonempty string labels"
-        )
-    if len(set(labels)) != len(labels):
-        raise ValueError("class_labels must be unique")
-    if len(labels) - int("background" in labels) > np.iinfo(np.int16).max:
-        raise ValueError("Class codes exceed int16 capacity")
-    class_codes = {}
-    next_code = 1
-    for label in labels:
-        class_codes[label] = 0 if label == "background" else next_code
-        if label != "background":
-            next_code += 1
-    return class_codes
-
-
 # 2. 输出元数据、输入发现和输出路径。
 def build_dataset_tags(
     class_codes: dict[str, int], model_dir: Path, target_level: str, model_group: str
@@ -222,16 +237,16 @@ def build_dataset_tags(
 def discover_input_tiles(
     input_root: Path,
     supported_years: Sequence[int],
-    utm_zones: tuple[str, ...] | None = None,
+    utm_zones: list[str],
 ) -> list[Path]:
     """自动扫描首层规范正整数年份目录，仅发现模型支持年份的 TIFF 文件。
 
     目录名必须等于对应正整数的 str 值，排除前导零、符号和非 ASCII 数字。
     记录发现年份和跳过原因；根目录 TIFF、非年份目录和不支持年份不进入预测。
-    支持年份按整数排序，年内文件按路径排序；排除目录及 .tmp.tif，保留 UTM 筛选。
+    支持年份按整数排序，年内文件按路径排序；排除目录及 .tmp.tif，空 UTM 列表表示全部分区。
     """
     supported = set(supported_years)
-    selected_zones = set(utm_zones) if utm_zones is not None else None
+    selected_zones = set(utm_zones)
     year_roots = []
     for child in sorted(input_root.iterdir()):
         if not child.is_dir():
@@ -259,7 +274,7 @@ def discover_input_tiles(
             if not path.is_file() or path.name.endswith(".tmp.tif"):
                 continue
             parts = path.relative_to(year_root).parts
-            if selected_zones is not None and parts[0] not in selected_zones:
+            if selected_zones and parts[0] not in selected_zones:
                 continue
             tiles.append(path)
     return tiles
@@ -281,6 +296,10 @@ def process_tile(
     output_path: Path,
     dataset_tags: dict[str, str],
     overwrite_existing: bool,
+    *,
+    input_root: Path,
+    read_window_size: int,
+    prediction_batch_size: int,
 ) -> tuple[str, str | None]:
     """返回 (状态,原因)，状态为 written/skipped/failed；成功原因为 None。
 
@@ -291,6 +310,7 @@ def process_tile(
     概率波段 tags 含 class_label、class_code，文件标签含 source_tile_path。
     临时 TIFF 成功后原子发布；空结果跳过，覆盖模式删除旧空结果对应文件。
     finally 清理临时文件；失败保留已有正式输出，清理错误不得遮盖原异常。
+    input_root 用于源路径元数据；窗口边长和预测批量由调用方显式传入。
     """
     if not overwrite_existing and output_path.exists():
         return "skipped", "output already exists"
@@ -313,7 +333,7 @@ def process_tile(
             output.offsets = (0,) * (len(class_codes) + 1)
             output.update_tags(
                 **dataset_tags,
-                source_tile_path=tile_path.relative_to(INPUT_ROOT).as_posix(),
+                source_tile_path=tile_path.relative_to(input_root).as_posix(),
             )
             for band, (label, code) in enumerate(class_codes.items(), 1):
                 output.update_tags(band, class_label=label, class_code=str(code))
@@ -321,7 +341,7 @@ def process_tile(
             logger.exception(f"Could not initialize tile {tile_path}")
             return "failed", str(exc)
 
-        for window in read_windows(source.width, source.height):
+        for window in read_windows(source.width, source.height, read_window_size):
             try:
                 values = source.read(window=window)
                 lulc = values[AEF_BAND_COUNT]
@@ -339,7 +359,7 @@ def process_tile(
                 values[AEF_BAND_COUNT],
                 target_lulc,
                 class_codes,
-                PREDICTION_BATCH_SIZE,
+                prediction_batch_size,
             )
             has_predictions |= bool((result[-1] != OUTPUT_NODATA).any())
             del values
@@ -428,15 +448,15 @@ def build_output_profile(source_profile: dict, class_count: int) -> dict:
     }
 
 
-def read_windows(width: int, height: int) -> Iterator[Window]:
-    """按 READ_WINDOW_SIZE 惰性遍历并截断边界窗口。"""
-    for row in range(0, height, READ_WINDOW_SIZE):
-        for col in range(0, width, READ_WINDOW_SIZE):
+def read_windows(width: int, height: int, window_size: int) -> Iterator[Window]:
+    """按显式 window_size 惰性遍历并截断边界窗口。"""
+    for row in range(0, height, window_size):
+        for col in range(0, width, window_size):
             yield Window(
                 col,
                 row,
-                min(READ_WINDOW_SIZE, width - col),
-                min(READ_WINDOW_SIZE, height - row),
+                min(window_size, width - col),
+                min(window_size, height - row),
             )
 
 
@@ -522,51 +542,51 @@ def validate_probabilities(
 
 
 # 5. 顶层编排与程序入口。
-def pipeline() -> None:
-    """配置校验→日志→年份读取/输入发现→CUDA→模型校验/驻留→串行影像循环。
+def pipeline(config: dict[str, Any]) -> None:
+    """启动准备→一次模型驻留→显式传参的串行影像循环。
 
-    日志为 OUTPUT_ROOT/时间戳/log；rasterio.Env 缓存参数由 MB 换算字节。
-    模型加载与 persist 各一次；输出映射使用 validate_model 返回的字典。
+    validate_startup 返回模型路径、候选影像、模型和映射；无候选时直接返回。
+    GDAL 缓存由进程环境设置，本函数不覆盖。config 只读，不更新模块全局变量。
     统计 written/skipped/failed，影像失败最终汇总为 RuntimeError；
     推理异常记录当前影像及此前失败明细后原样抛出，立即终止。无影像警告正常退出。
     记录最佳模型、GPU、映射、范围和各影像耗时，不限制线程数。
     """
-    run_timestamp = validate_startup()
-    configure_logging(OUTPUT_ROOT / run_timestamp / "log")
-    supported_years = load_supported_years(MODEL_DIR)
-    logger.info(
-        f"Range: supported_years={supported_years} UTM={UTM_ZONES} group={MODEL_GROUP}"
-    )
-    tiles = discover_input_tiles(INPUT_ROOT, supported_years, UTM_ZONES)
+    model_path, tiles, predictor, class_codes = validate_startup(config)
     if not tiles:
-        logger.warning("No input tiles found for supported years")
         return
-    gpu_name = validate_cuda()
-    logger.info(f"Model: {MODEL_DIR}; GPU: {gpu_name}")
-    predictor = TabularPredictor.load(str(MODEL_DIR))
-    class_codes = validate_model(predictor)
-    predictor.persist(models="best", with_ancestors=True, max_memory=PERSIST_MAX_MEMORY)
+    run_timestamp = config["MODEL_DIR"]
+    input_root = config["INPUT_ROOT"]
+    output_root = config["OUTPUT_ROOT"]
+    model_group = config["MODEL_GROUP"]
+    predictor.persist(
+        models="best", with_ancestors=True, max_memory=config["PERSIST_MAX_MEMORY"]
+    )
     resident_models = predictor.model_names(persisted=True)
     if not resident_models:
         logger.warning(
             "No models are resident in memory after persist(); continuing with disk loading."
         )
     logger.info(f"Best model: {predictor.model_best}; class mapping: {class_codes}")
-    dataset_tags = build_dataset_tags(class_codes, MODEL_DIR, TARGET_LEVEL, MODEL_GROUP)
+    dataset_tags = build_dataset_tags(
+        class_codes, model_path, config["TARGET_LEVEL"], model_group
+    )
     counts = {"written": 0, "skipped": 0, "failed": 0}
     failures = []
-    with rasterio.Env(GDAL_CACHEMAX=GDAL_CACHEMAX_MB * 1024 * 1024):
+    with rasterio.Env():
         for tile in tiles:
             started = time.perf_counter()
             try:
                 status, reason = process_tile(
                     tile,
                     predictor,
-                    MODEL_GROUP_TARGET_LULC[MODEL_GROUP],
+                    MODEL_GROUP_TARGET_LULC[model_group],
                     class_codes,
-                    relative_output_path(tile, INPUT_ROOT, OUTPUT_ROOT, run_timestamp),
+                    relative_output_path(tile, input_root, output_root, run_timestamp),
                     dataset_tags,
                     OVERWRITE_EXISTING,
+                    input_root=input_root,
+                    read_window_size=config["READ_WINDOW_SIZE"],
+                    prediction_batch_size=config["PREDICTION_BATCH_SIZE"],
                 )
             except Exception:
                 failure_details = "\n".join(failures) or "[]"
@@ -589,9 +609,10 @@ def pipeline() -> None:
 
 
 def main() -> None:
-    """记录成功或失败；失败重新抛出，不运行外部脚本。"""
+    """解析外部参数并传入 pipeline；记录结果，失败重新抛出。"""
+    config = _parse_args()
     try:
-        pipeline()
+        pipeline(config)
     except Exception:
         logger.exception("Prediction failed")
         raise
