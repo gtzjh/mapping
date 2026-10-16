@@ -154,6 +154,7 @@ def _launch_fake_python(
     elif [[ "$1" == activate ]]; then
         printf '%s\\n' "$2" > "$CAPTURE_ACTIVATION"
         export FAKE_ACTIVATED=1
+        export CONDA_PREFIX="$2"
         export HF_ENDPOINT=stale HF_HOME=stale HF_HUB_CACHE=stale
         export HF_ASSETS_CACHE=stale HF_HUB_DOWNLOAD_TIMEOUT=1
         export HF_HUB_ETAG_TIMEOUT=1 HF_HUB_VERBOSITY=error
@@ -166,6 +167,12 @@ def _launch_fake_python(
         return 91
     fi
 }
+# Capture the preload passed to Python without loading the remote Linux library.
+exec() {
+    printf 'LD_PRELOAD=%s\\n' "${LD_PRELOAD:-}" > "$CAPTURE_ENV"
+    unset LD_PRELOAD
+    builtin exec "$@"
+}
 """,
     )
     _write_shell(
@@ -176,7 +183,7 @@ set -euo pipefail
 [[ "$1" == model0/multiclass_train.py ]]
 printf '%s\\0' "$@" > "$CAPTURE_ARGS"
 pwd > "$CAPTURE_CWD"
-env > "$CAPTURE_ENV"
+env >> "$CAPTURE_ENV"
 exit "$FAKE_PYTHON_EXIT_CODE"
 """,
     )
@@ -230,10 +237,10 @@ def test_launcher_activates_then_passes_cli_config_and_executes_python(
     tmp_path: Path, python_exit_code: int
 ) -> None:
     paths = _launch_fake_python(tmp_path, python_exit_code, [])
-    assert paths["CAPTURE_ACTIVATION"].read_text().strip() == (
-        "/cpfs01/projects-HDD/cfff-ef56444dc2d8_HDD/zjh_25110740047/"
-        ".conda/envs/ag161-cuda124"
+    conda_env = (
+        "/cpfs01/projects-HDD/cfff-ef56444dc2d8_HDD/zjh_25110740047/.conda/envs/ag161"
     )
+    assert paths["CAPTURE_ACTIVATION"].read_text().strip() == conda_env
     assert paths["CAPTURE_ARGS"].read_bytes().decode().split("\0")[:-1] == [
         "model0/multiclass_train.py",
         *_task_arguments(),
@@ -249,7 +256,12 @@ def test_launcher_activates_then_passes_cli_config_and_executes_python(
     cache_root = (
         "/cpfs01/projects-HDD/cfff-ef56444dc2d8_HDD/zjh_25110740047/.cache/huggingface"
     )
+    expected_preload = f"{conda_env}/lib/libstdc++.so.6"
+    if previous_preload := os.environ.get("LD_PRELOAD"):
+        expected_preload = f"{expected_preload}:{previous_preload}"
     expected = {
+        "CONDA_PREFIX": conda_env,
+        "LD_PRELOAD": expected_preload,
         "CUDA_VISIBLE_DEVICES": "3",
         "HF_ENDPOINT": "https://hf-mirror.com",
         "HF_HOME": cache_root,
