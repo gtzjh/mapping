@@ -25,7 +25,7 @@
 ## 云服务器运行前检查
 
 - 云服务器配置为 120C 400G，环境为debian，已安装 AutoGluon，DuckDB 的 `spatial` 模块已准备好。
-- 从项目根目录运行 `python model0/main_binary.py` 或 `python model0/main_multiclass.py`，不需要额外处理包导入。
+- 从项目根目录运行 `python model0/multiclass_train.py`，不需要额外处理包导入。
 - `train.sh` 训练结束后直接退出，不自动启动 CPU 保活；需要时手动运行 `bash ./keepcpualive.sh 50`。
 - `sync` 目录由用户手动同步
 - 不要在本地运行空间切分测试。

@@ -1,3 +1,5 @@
+"""Check the current four-family, nine-candidate strategy with model substitutes."""
+
 from __future__ import annotations
 
 import importlib
@@ -18,18 +20,14 @@ if str(PROJECT_ROOT) not in sys.path:
 PORTFOLIO_NAMES = (
     "noncommercial_2026_08_05",
     "zeroshot_2025_12_18_gpu",
-    "zeroshot_2025_12_18_cpu",
 )
 EXPECTED_COUNTS = {
     "TABPFN-3": 1,
     "TABICL": 1,
     "TABDPT-TURBO": 1,
-    "REALMLP": 2,
     "TABM": 6,
-    "NN_TORCH": 11,
-    "FASTAI": 10,
-    "FT_TRANSFORMER": 1,
 }
+EXPECTED_TOTAL_CANDIDATES = 9
 EXCLUDED_FAMILIES = (
     "CAT",
     "GBM",
@@ -40,6 +38,10 @@ EXCLUDED_FAMILIES = (
     "AG_AUTOMM",
     "TABPFN",
     "TABDPT",
+    "REALMLP",
+    "NN_TORCH",
+    "FASTAI",
+    "FT_TRANSFORMER",
 )
 EXPECTED_FIT_OPTIONS = {
     "presets": "noncommercial",
@@ -68,6 +70,7 @@ def _official_candidate(index=0, **parameters):
 
 
 def _official_portfolios():
+    """Provide two source portfolios, including excluded-family sentinels."""
     excluded = {name: [{"excluded_sentinel": name}] for name in EXCLUDED_FAMILIES}
     return {
         PORTFOLIO_NAMES[0]: {
@@ -75,18 +78,10 @@ def _official_portfolios():
             "TABPFN-3": [_official_candidate(n_estimators=8)],
             "TABICL": [_official_candidate(n_estimators=8, norm_methods="none")],
             "TABDPT-TURBO": [_official_candidate(n_ensembles=8, clip_sigma=8)],
-            "REALMLP": [_official_candidate(hidden_sizes="rectangular", lr=0.02)],
         },
         PORTFOLIO_NAMES[1]: {
             **deepcopy(excluded),
             "TABM": [_official_candidate(i, n_blocks=i + 2) for i in range(5)],
-        },
-        PORTFOLIO_NAMES[2]: {
-            **deepcopy(excluded),
-            "NN_TORCH": [
-                _official_candidate(i, learning_rate=0.001 * (i + 1)) for i in range(11)
-            ],
-            "FASTAI": [_official_candidate(i, layers=[100 + i, 50]) for i in range(10)],
         },
     }
 
@@ -158,15 +153,12 @@ def _load_models_module(monkeypatch: pytest.MonkeyPatch):
 
 
 def _expected_candidates(upstream):
+    """Expect the three foundation families and default plus tuned TabM candidates."""
     foundation = upstream[PORTFOLIO_NAMES[0]]
     result = {}
     for family in ("TABPFN-3", "TABICL", "TABDPT-TURBO"):
         result[family] = deepcopy(foundation[family])
-    result["REALMLP"] = [{}] + deepcopy(foundation["REALMLP"])
     result["TABM"] = [{}] + deepcopy(upstream[PORTFOLIO_NAMES[1]]["TABM"])
-    for family in ("NN_TORCH", "FASTAI"):
-        result[family] = deepcopy(upstream[PORTFOLIO_NAMES[2]][family])
-    result["FT_TRANSFORMER"] = [{}]
     return result
 
 
@@ -178,7 +170,7 @@ def test_fixed_portfolio_preserves_official_parameters(monkeypatch, num_gpus):
     assert {
         family: len(candidates) for family, candidates in portfolio.items()
     } == EXPECTED_COUNTS
-    assert sum(map(len, portfolio.values())) == 33
+    assert sum(map(len, portfolio.values())) == EXPECTED_TOTAL_CANDIDATES
     assert set(portfolio).isdisjoint(EXCLUDED_FAMILIES)
     expected = _expected_candidates(upstream)
     priorities = []
@@ -204,12 +196,13 @@ def test_fixed_portfolio_preserves_official_parameters(monkeypatch, num_gpus):
             )
             assert actual == baseline
         assert len(set(names)) == len(names)
-    assert len(set(priorities)) == 33
+    assert len(set(priorities)) == EXPECTED_TOTAL_CANDIDATES
     assert priorities == sorted(priorities, reverse=True)
     assert upstream == _official_portfolios()
 
 
 def test_portfolio_candidates_calls_and_constants_are_isolated(monkeypatch):
+    """Check separate calls and TabM default/tuned candidates do not share state."""
     models, upstream, requested_configs = _load_models_module(monkeypatch)
     constants = {
         name: deepcopy(getattr(models, name))
@@ -220,12 +213,10 @@ def test_portfolio_candidates_calls_and_constants_are_isolated(monkeypatch):
     assert first == second
     first["TABPFN-3"][0]["nested_settings"]["values"].append("changed")
     first["TABPFN-3"][0]["ag_args_fit"]["max_memory_usage_ratio"] = -1
-    first["REALMLP"][1]["nested_settings"]["values"].append("changed")
-    first["REALMLP"][0]["ag_args_fit"]["num_gpus"] = -1
-    first["FASTAI"][0]["layers"].append(-1)
-    first["FT_TRANSFORMER"][0]["ag_args_fit"]["num_gpus"] = -1
-    assert first["REALMLP"][1]["ag_args_fit"]["num_gpus"] == 1
-    assert first["FASTAI"][1]["layers"] == [101, 50]
+    first["TABM"][1]["nested_settings"]["values"].append("changed")
+    first["TABM"][0]["ag_args_fit"]["num_gpus"] = -1
+    assert first["TABM"][1]["ag_args_fit"]["num_gpus"] == 1
+    assert first["TABM"][2]["nested_settings"]["values"] == [1]
     assert second == models._build_hyperparameters(1)
     assert upstream == _official_portfolios()
     assert all(getattr(models, name) == value for name, value in constants.items())
@@ -348,7 +339,8 @@ def test_logs_counts_configuration_and_outcomes_without_training_data(
     assert "private_feature_column" not in caplog.text
     for expected in (
         *EXPECTED_COUNTS,
-        "33",
+        "Model families: 4;",
+        "total candidates: 9",
         "SkippedCandidate",
         "RecordedError",
         "BaseModel",

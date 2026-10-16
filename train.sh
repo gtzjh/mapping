@@ -7,8 +7,8 @@ source ./init.sh
 TARGET_LEVEL=genus  # 分类级别：genus（属）或 species（种）；在此修改以同步分类名单。
 
 # 加载 Bash 分类单元配置，再复制当前分类级别的数组。
-source model0/target_taxon.sh
-source model0/exclude_taxon.sh
+source model0/taxon_target.sh
+source model0/taxon_exclude.sh
 EXCLUDE_TAXON=()
 TARGET_TAXON=()
 case "$TARGET_LEVEL" in
@@ -50,4 +50,4 @@ training_args=(
 )
 
 # 附加参数放在最后，覆盖前面的任务默认值。
-exec python model0/main_multiclass.py "${training_args[@]}" "$@"
+exec python model0/multiclass_train.py "${training_args[@]}" "$@"

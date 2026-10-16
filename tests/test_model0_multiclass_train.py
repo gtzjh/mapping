@@ -16,7 +16,7 @@ import pandas as pd
 import pytest
 
 PROJECT_ROOT = Path(__file__).resolve().parents[1]
-MAIN_PATH = PROJECT_ROOT / "model0" / "main_multiclass.py"
+MAIN_PATH = PROJECT_ROOT / "model0" / "multiclass_train.py"
 CSV_NAMES = (
     "metrics",
     "predictions",
@@ -189,7 +189,7 @@ def _load_main_module(
         monkeypatch.setitem(sys.modules, "taxon_config", None)
         monkeypatch.setitem(sys.modules, "yaml", None)
     spec = importlib.util.spec_from_file_location(
-        "main_multiclass_under_test", MAIN_PATH
+        "multiclass_train_under_test", MAIN_PATH
     )
     module = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(module)

@@ -52,7 +52,7 @@ TARGET_TAXA = {
     "species": ["Fagus sylvatica", "Quercus robur", "Fagus sylvatica"],
 }
 TAXON_SHELL = {
-    "exclude_taxon.sh": """EXCLUDE_GENUS=(
+    "taxon_exclude.sh": """EXCLUDE_GENUS=(
     # tree
     "Excluded genus"
     "NA"  # Keep the literal name.
@@ -61,7 +61,7 @@ TAXON_SHELL = {
 )
 EXCLUDE_SPECIES=()
 """,
-    "target_taxon.sh": """TARGET_GENUS=(
+    "taxon_target.sh": """TARGET_GENUS=(
     # tree
     "Beech"
     # herb
@@ -173,7 +173,7 @@ def _launch_fake_python(
         """#!/usr/bin/env bash
 set -euo pipefail
 [[ "${FAKE_ACTIVATED:-}" == 1 ]]
-[[ "$1" == model0/main_multiclass.py ]]
+[[ "$1" == model0/multiclass_train.py ]]
 printf '%s\\0' "$@" > "$CAPTURE_ARGS"
 pwd > "$CAPTURE_CWD"
 env > "$CAPTURE_ENV"
@@ -235,7 +235,7 @@ def test_launcher_activates_then_passes_cli_config_and_executes_python(
         ".conda/envs/ag161-cuda124"
     )
     assert paths["CAPTURE_ARGS"].read_bytes().decode().split("\0")[:-1] == [
-        "model0/main_multiclass.py",
+        "model0/multiclass_train.py",
         *_task_arguments(),
     ]
     cwd = paths["CAPTURE_CWD"].read_text().strip()
@@ -287,7 +287,7 @@ def test_launcher_passes_quoted_overrides_after_defaults(tmp_path: Path) -> None
     paths = _launch_fake_python(tmp_path, 0, overrides)
     arguments = paths["CAPTURE_ARGS"].read_bytes().decode().split("\0")[:-1]
     assert arguments == [
-        "model0/main_multiclass.py",
+        "model0/multiclass_train.py",
         *_task_arguments(extra_arguments=overrides),
     ]
     assert not paths["CAPTURE_UNEXPECTED_FINALIZE"].exists()
@@ -308,7 +308,7 @@ def test_launcher_uses_configured_arrays_and_passes_overrides_last(
     paths = _launch_fake_python(tmp_path, 0, overrides, target_level=level)
     arguments = paths["CAPTURE_ARGS"].read_bytes().decode().split("\0")[:-1]
     assert arguments == [
-        "model0/main_multiclass.py",
+        "model0/multiclass_train.py",
         *_task_arguments(level, extra_arguments=overrides),
     ]
 
@@ -319,12 +319,12 @@ def test_launcher_keeps_empty_bash_arrays_empty(tmp_path):
         0,
         [],
         shell_sources={
-            "exclude_taxon.sh": "EXCLUDE_GENUS=()\nEXCLUDE_SPECIES=()\n",
-            "target_taxon.sh": "TARGET_GENUS=()\nTARGET_SPECIES=()\n",
+            "taxon_exclude.sh": "EXCLUDE_GENUS=()\nEXCLUDE_SPECIES=()\n",
+            "taxon_target.sh": "TARGET_GENUS=()\nTARGET_SPECIES=()\n",
         },
     )
     arguments = paths["CAPTURE_ARGS"].read_bytes().decode().split("\0")[:-1]
-    assert arguments == ["model0/main_multiclass.py", *_task_arguments(empty=True)]
+    assert arguments == ["model0/multiclass_train.py", *_task_arguments(empty=True)]
 
 
 @pytest.mark.parametrize(
@@ -337,12 +337,12 @@ def test_launcher_passes_duplicate_and_empty_taxon_overrides_at_end(
     paths = _launch_fake_python(tmp_path, 0, overrides)
     arguments = paths["CAPTURE_ARGS"].read_bytes().decode().split("\0")[:-1]
     assert arguments == [
-        "model0/main_multiclass.py",
+        "model0/multiclass_train.py",
         *_task_arguments(extra_arguments=overrides),
     ]
 
 
-@pytest.mark.parametrize("filename", ["exclude_taxon.sh", "target_taxon.sh"])
+@pytest.mark.parametrize("filename", ["taxon_exclude.sh", "taxon_target.sh"])
 @pytest.mark.parametrize("source", [None, 'BROKEN_ARRAY=("unfinished"\n'])
 def test_launcher_stops_before_training_when_bash_source_fails(
     tmp_path, filename, source

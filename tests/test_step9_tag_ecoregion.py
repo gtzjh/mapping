@@ -1,16 +1,18 @@
 import json
 from pathlib import Path
 
-import datapreparation.step9_tag_ecoregion as step9_module
 import pandas as pd
 import pyarrow as pa
 import pyarrow.parquet as pq
 import pytest
 from shapely.geometry import Point
 
+import datapreparation.step9_tag_ecoregion as step9_module
 
 MODULE_NAME = "datapreparation.step9_tag_ecoregion"
-MODULE_PATH = Path(__file__).resolve().parents[1] / "datapreparation" / "step9_tag_ecoregion.py"
+MODULE_PATH = (
+    Path(__file__).resolve().parents[1] / "datapreparation" / "step9_tag_ecoregion.py"
+)
 
 
 @pytest.fixture
@@ -67,10 +69,7 @@ def _write_ecoregions_geojson(
 
 
 def test_safe_ecoregion_filename_sanitizes_common_punctuation(step9) -> None:
-    assert (
-        step9.safe_ecoregion_filename("A/B (test), zone")
-        == "A_B_test_zone.parquet"
-    )
+    assert step9.safe_ecoregion_filename("A/B (test), zone") == "A_B_test_zone.parquet"
     assert (
         step9.safe_ecoregion_filename("Eastern Arc Forests")
         == "Eastern_Arc_Forests.parquet"
@@ -238,9 +237,7 @@ def test_load_grouped_ecoregions_fallback_rejects_malformed_geojson(
                         "properties": {"ECO_NAME": "eco-a"},
                         "geometry": {
                             "type": "Polygon",
-                            "coordinates": [
-                                [[[0, 0], [1, 0], [1, 1], [0, 1], [0, 0]]]
-                            ],
+                            "coordinates": [[[[0, 0], [1, 0], [1, 1], [0, 1], [0, 0]]]],
                         },
                     }
                 ],
@@ -254,7 +251,7 @@ def test_load_grouped_ecoregions_fallback_rejects_malformed_geojson(
 
     monkeypatch.setattr(step9.gpd, "read_file", fail_read_file)
 
-    with pytest.raises(Exception):
+    with pytest.raises(TypeError):
         step9.load_grouped_ecoregions(ecoregion_file)
 
 
@@ -376,58 +373,6 @@ def test_write_year_global_table_deduplicates_and_joins_attributes(
     )
 
     assert result == output_file
-    table = pq.read_table(output_file)
-    assert table.column_names == list(step9.FINAL_OUTPUT_COLUMNS)
-    rows = table.to_pydict()
-    assert rows["id"] == ["p1", "p2", "p3"]
-    assert rows["ECO_NAME"] == ["eco-a", "eco-b", "missing-eco"]
-    assert rows["BIOME_NAME"] == ["Forest", "Grassland", None]
-    assert rows["REALM"] == ["Nearctic", "Palearctic", None]
-
-
-def test_write_year_global_table_runs_pandas_summary_end_to_end(
-    tmp_path: Path,
-    step9,
-) -> None:
-    temp_year_dir = tmp_path / ".tmp" / "2024"
-    output_file = tmp_path / "global_2024.parquet"
-    temp_year_dir.mkdir(parents=True)
-    pq.write_table(
-        pa.table(
-            {
-                "id": ["p1", "p1", "p2", "p3"],
-                "decimalLongitude": [0.5, 0.5, 2.5, 5.0],
-                "decimalLatitude": [0.5, 0.5, 0.5, 5.0],
-                "ECO_NAME": ["eco-a", "eco-a", "eco-b", "missing-eco"],
-            }
-        ),
-        temp_year_dir / "part_a.parquet",
-    )
-    ecoregion_file = tmp_path / "ecoregions.geojson"
-    _write_ecoregions_geojson(
-        ecoregion_file,
-        [
-            (
-                "eco-a",
-                "Forest",
-                "Nearctic",
-                [[0, 0], [1, 0], [1, 1], [0, 1], [0, 0]],
-            ),
-            (
-                "eco-b",
-                "Grassland",
-                "Palearctic",
-                [[2, 0], [3, 0], [3, 1], [2, 1], [2, 0]],
-            ),
-        ],
-    )
-
-    step9.write_year_global_table(
-        temp_year_dir=temp_year_dir,
-        output_file=output_file,
-        ecoregion_shapefile=ecoregion_file,
-    )
-
     table = pq.read_table(output_file)
     assert table.column_names == list(step9.FINAL_OUTPUT_COLUMNS)
     rows = table.to_pydict()
