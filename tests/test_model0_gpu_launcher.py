@@ -7,14 +7,14 @@ from pathlib import Path
 
 import pytest
 
-LAUNCHER_PATH = Path(__file__).resolve().parents[1] / "run_multiclass_gpu.sh"
+LAUNCHER_PATH = Path(__file__).resolve().parents[1] / "train.sh"
 TASK_ARGUMENTS = [
     "--random-state",
     "42",
     "--target-level",
     "genus",
     "--year",
-    "[[2022,2023,2024],[2020,2021,2022,2023,2024],[2017,2018,2019,2020,2021,2022,2023,2024]]",
+    "[[2020,2021,2022,2023,2024]]",
     "--model-groups",
     '["tree"]',
     "--bounding-box",
