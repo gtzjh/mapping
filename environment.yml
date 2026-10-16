@@ -2,7 +2,7 @@ channels:
   - conda-forge
   - defaults
 dependencies:
-  - python=3.12
+  - python=3.10.20
   - pyarrow=24.0
   - geopandas
   - rasterio
