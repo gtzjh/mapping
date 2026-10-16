@@ -81,7 +81,7 @@ def startup(monkeypatch, tmp_path):
     monkeypatch.setattr(mp, "configure_logging", Mock())
     monkeypatch.setattr(torch.cuda, "is_available", lambda: True)
     monkeypatch.setattr(torch.cuda, "get_device_name", lambda *args: "fake GPU")
-    return {
+    config = {
         "MODEL_DIR": stamp,
         "INPUT_ROOT": root,
         "OUTPUT_ROOT": tmp_path / "out",
@@ -92,6 +92,8 @@ def startup(monkeypatch, tmp_path):
         "PREDICTION_BATCH_SIZE": 3,
         "PERSIST_MAX_MEMORY": 0.4,
     }
+    monkeypatch.setattr(mp, "_parse_args", Mock(return_value=config))
+    return config
 
 
 @pytest.fixture
@@ -697,7 +699,7 @@ def test_writer_failure_after_creation_cleans_temp(
     assert not list(tmp_path.glob("*.tmp.tif"))
 
 
-def test_no_input_returns_normally(startup, monkeypatch):
+def test_no_input_returns_normally(startup, monkeypatch, caplog):
     predictor = Predictor()
     load = Mock(return_value=predictor)
     monkeypatch.setattr(mp, "TabularPredictor", SimpleNamespace(load=load))
@@ -706,6 +708,8 @@ def test_no_input_returns_normally(startup, monkeypatch):
     monkeypatch.setattr(mp, "process_tile", process)
     cuda = Mock(side_effect=AssertionError("CUDA must not run without candidates"))
     monkeypatch.setattr(torch.cuda, "is_available", cuda)
+    monkeypatch.setattr(mp.logger, "propagate", True)
+    caplog.set_level(logging.INFO, logger=mp.__name__)
     config_before = copy.deepcopy(startup)
     assert mp.validate_startup(startup) == (
         Path("sync/predictors") / startup["MODEL_DIR"] / "autogluon",
@@ -713,7 +717,11 @@ def test_no_input_returns_normally(startup, monkeypatch):
         None,
         {},
     )
-    mp.pipeline(startup)
+    assert mp.main() is None
+    mp._parse_args.assert_called_once_with()
+    assert [record.getMessage() for record in caplog.records].count(
+        "Prediction completed successfully"
+    ) == 1
     assert startup == config_before
     process.assert_not_called()
     cuda.assert_not_called()
@@ -747,7 +755,7 @@ def test_real_discovery_without_candidates_skips_cuda_and_model(
     process = Mock()
     monkeypatch.setattr(mp, "TabularPredictor", SimpleNamespace(load=load))
     monkeypatch.setattr(mp, "process_tile", process)
-    mp.pipeline(startup)
+    mp.main()
     torch.cuda.is_available.assert_not_called()
     load.assert_not_called()
     predictor.persist.assert_not_called()
@@ -755,7 +763,7 @@ def test_real_discovery_without_candidates_skips_cuda_and_model(
 
 
 @pytest.mark.parametrize("content", [None, "[false]"])
-def test_pipeline_metadata_error_precedes_discovery_cuda_and_model(
+def test_main_metadata_error_precedes_discovery_cuda_and_model(
     startup, monkeypatch, tmp_path, content
 ):
     path = (
@@ -774,15 +782,15 @@ def test_pipeline_metadata_error_precedes_discovery_cuda_and_model(
     monkeypatch.setattr(mp, "TabularPredictor", SimpleNamespace(load=load))
     monkeypatch.setattr(mp, "process_tile", process)
     with pytest.raises(FileNotFoundError if content is None else ValueError):
-        mp.pipeline(startup)
+        mp.main()
     discover.assert_not_called()
     cuda.assert_not_called()
     load.assert_not_called()
     process.assert_not_called()
 
 
-def test_pipeline_reads_metadata_then_discovers_before_cuda_load_and_persist(
-    startup, monkeypatch, tmp_path
+def test_main_reads_metadata_then_discovers_before_cuda_load_and_persist(
+    startup, monkeypatch, tmp_path, caplog
 ):
     model_path = Path("sync/predictors") / startup["MODEL_DIR"] / "autogluon"
     metadata = model_path / mp.SUPPORTED_YEARS_FILENAME
@@ -826,8 +834,14 @@ def test_pipeline_reads_metadata_then_discovers_before_cuda_load_and_persist(
     monkeypatch.setattr(torch.cuda, "is_available", cuda)
     monkeypatch.setattr(mp, "TabularPredictor", SimpleNamespace(load=load))
     monkeypatch.setattr(mp, "process_tile", process)
+    monkeypatch.setattr(mp.logger, "propagate", True)
+    caplog.set_level(logging.INFO, logger=mp.__name__)
     config_before = copy.deepcopy(startup)
-    mp.pipeline(startup)
+    assert mp.main() is None
+    mp._parse_args.assert_called_once_with()
+    assert [record.getMessage() for record in caplog.records].count(
+        "Prediction completed successfully"
+    ) == 1
     assert events == [
         "logging",
         "metadata",
@@ -863,7 +877,7 @@ def test_pipeline_reads_metadata_then_discovers_before_cuda_load_and_persist(
 @pytest.mark.parametrize(
     "error", [OSError("model IO failed"), ValueError("invalid probabilities")]
 )
-def test_pipeline_fatal_logs_current_tile_and_prior_failures(
+def test_main_fatal_logs_current_tile_and_prior_failures(
     startup, monkeypatch, tmp_path, caplog, error
 ):
     predictor = Predictor()
@@ -880,10 +894,17 @@ def test_pipeline_fatal_logs_current_tile_and_prior_failures(
     process = Mock(side_effect=[("failed", "earlier read failure"), error])
     monkeypatch.setattr(mp, "process_tile", process)
     with pytest.raises(type(error)) as caught:
-        mp.pipeline(startup)
+        mp.main()
     assert caught.value is error
     assert process.call_count == 2
     errors = [record for record in caplog.records if record.levelno >= logging.ERROR]
+    assert any(
+        record.getMessage() == "Prediction failed"
+        and record.exc_info
+        and record.exc_info[1] is error
+        for record in errors
+    )
+    assert "Prediction completed successfully" not in caplog.messages
     assert any(str(tiles[1]) in record.getMessage() for record in errors)
     assert any(record.exc_info and record.exc_info[1] is error for record in errors)
     assert any(
@@ -920,7 +941,7 @@ def test_invalid_lulc_fails_before_inference_preserves_old_and_continues(
     startup["OUTPUT_ROOT"] = tmp_path / "pipeline_out"
     monkeypatch.setattr(mp, "discover_input_tiles", lambda *args: [source, second])
     with pytest.raises(RuntimeError, match="LULC"):
-        mp.pipeline(startup)
+        mp.main()
     assert predictor.calls
     assert (
         startup["OUTPUT_ROOT"] / startup["MODEL_DIR"] / "2024/29N/valid.tif"
@@ -948,7 +969,7 @@ def test_persist_empty_warns_and_continues(
     )
     process = Mock(return_value=("written", None))
     monkeypatch.setattr(mp, "process_tile", process)
-    mp.pipeline(startup)
+    mp.main()
     predictor.model_names.assert_called_once_with(persisted=True)
     assert predictor.persist.call_count == process.call_count == 1
     warnings = [
@@ -958,7 +979,7 @@ def test_persist_empty_warns_and_continues(
 
 
 @pytest.mark.parametrize("inference_failure", [False, True])
-def test_pipeline_serial_failure_policy_and_one_load(
+def test_main_serial_failure_policy_and_one_load(
     startup, monkeypatch, tmp_path, inference_failure
 ):
     predictor = Predictor()
@@ -989,7 +1010,7 @@ def test_pipeline_serial_failure_policy_and_one_load(
 
     monkeypatch.setattr(mp.rasterio, "Env", Env)
     with pytest.raises(OSError if inference_failure else RuntimeError) as caught:
-        mp.pipeline(startup)
+        mp.main()
     if inference_failure:
         assert caught.value is error
     assert process.call_count == (1 if inference_failure else 3)
@@ -1001,7 +1022,9 @@ def test_pipeline_serial_failure_policy_and_one_load(
     assert all("GDAL_CACHEMAX" not in kwargs for kwargs in cache)
 
 
-def test_no_process_thread_or_keepalive_and_main_propagates(monkeypatch, cli_args):
+def test_no_process_thread_or_keepalive_and_main_propagates(
+    monkeypatch, cli_args, caplog
+):
     source = inspect.getsource(mp)
     tree = ast.parse(source)
     imports = [
@@ -1017,19 +1040,31 @@ def test_no_process_thread_or_keepalive_and_main_propagates(monkeypatch, cli_arg
         for name in ("subprocess", "multiprocessing", "concurrent.futures", "threading")
     )
     assert not any(isinstance(node, ast.ClassDef) for node in ast.walk(tree))
-    pipeline = Mock()
+    assert not inspect.signature(mp.main).parameters
+    assert not hasattr(mp, "pipeline")
     config = mp._parse_args(cli_args)
+    validate = Mock(return_value=(Path("autogluon"), [], None, {}))
     parse = Mock(return_value=config)
     monkeypatch.setattr(mp, "_parse_args", parse)
-    monkeypatch.setattr(mp, "pipeline", pipeline)
-    mp.main()
+    monkeypatch.setattr(mp, "validate_startup", validate)
+    monkeypatch.setattr(mp.logger, "propagate", True)
+    caplog.set_level(logging.INFO, logger=mp.__name__)
+    assert mp.main() is None
     parse.assert_called_once_with()
-    pipeline.assert_called_once_with(config)
+    validate.assert_called_once_with(config)
+    caplog.clear()
     error = OSError("fatal")
-    pipeline.side_effect = error
+    validate.side_effect = error
     with pytest.raises(OSError) as caught:
         mp.main()
     assert caught.value is error
+    assert any(
+        record.getMessage() == "Prediction failed"
+        and record.exc_info
+        and record.exc_info[1] is error
+        for record in caplog.records
+    )
+    assert "Prediction completed successfully" not in caplog.messages
 
 
 def test_runtime_config_is_not_stored_in_module_globals():
@@ -1050,9 +1085,7 @@ def test_runtime_config_is_not_stored_in_module_globals():
         assert not hasattr(mp, name), name
 
 
-def test_pipeline_uses_alternate_config_and_honors_gdal_cache(
-    startup, source, monkeypatch
-):
+def test_main_uses_alternate_config_and_honors_gdal_cache(startup, source, monkeypatch):
     startup.update(
         {
             "UTM_ZONES": [],
@@ -1085,7 +1118,7 @@ def test_pipeline_uses_alternate_config_and_honors_gdal_cache(
 
     monkeypatch.setattr(mp, "process_tile", process)
     with rasterio.Env(GDAL_CACHEMAX=67108864):
-        mp.pipeline(startup)
+        mp.main()
         assert rasterio.env.get_gdal_config("GDAL_CACHEMAX") == 67108864
     assert startup == before
     load.assert_called_once()

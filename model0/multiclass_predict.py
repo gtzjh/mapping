@@ -98,7 +98,7 @@ def validate_startup(
     顺序：配置与路径检查→日志→年份读取→影像发现→CUDA→模型加载与检查。
     无候选影像时返回 (model_path, [], None, {})，不检查 CUDA 或加载模型。
     直接合并配置、CUDA 和模型检查；保留年份读取函数及其格式检查。
-    不修改 config；模型驻留和逐幅预测由 pipeline 负责。
+    不修改 config；模型驻留和逐幅预测由 main 负责。
     """
     run_timestamp = config["MODEL_DIR"]
     try:
@@ -542,77 +542,76 @@ def validate_probabilities(
 
 
 # 5. 顶层编排与程序入口。
-def pipeline(config: dict[str, Any]) -> None:
-    """启动准备→一次模型驻留→显式传参的串行影像循环。
+def main() -> None:
+    """解析命令行参数→启动准备→一次模型驻留→串行影像循环。
 
-    validate_startup 返回模型路径、候选影像、模型和映射；无候选时直接返回。
+    validate_startup 返回模型路径、候选影像、模型和映射；无候选时记录成功并返回。
     GDAL 缓存由进程环境设置，本函数不覆盖。config 只读，不更新模块全局变量。
     统计 written/skipped/failed，影像失败最终汇总为 RuntimeError；
     推理异常记录当前影像及此前失败明细后原样抛出，立即终止。无影像警告正常退出。
     记录最佳模型、GPU、映射、范围和各影像耗时，不限制线程数。
+    启动或推理失败时记录失败日志并原样抛出；正常结束时记录成功日志。
     """
-    model_path, tiles, predictor, class_codes = validate_startup(config)
-    if not tiles:
-        return
-    run_timestamp = config["MODEL_DIR"]
-    input_root = config["INPUT_ROOT"]
-    output_root = config["OUTPUT_ROOT"]
-    model_group = config["MODEL_GROUP"]
-    predictor.persist(
-        models="best", with_ancestors=True, max_memory=config["PERSIST_MAX_MEMORY"]
-    )
-    resident_models = predictor.model_names(persisted=True)
-    if not resident_models:
-        logger.warning(
-            "No models are resident in memory after persist(); continuing with disk loading."
-        )
-    logger.info(f"Best model: {predictor.model_best}; class mapping: {class_codes}")
-    dataset_tags = build_dataset_tags(
-        class_codes, model_path, config["TARGET_LEVEL"], model_group
-    )
-    counts = {"written": 0, "skipped": 0, "failed": 0}
-    failures = []
-    with rasterio.Env():
-        for tile in tiles:
-            started = time.perf_counter()
-            try:
-                status, reason = process_tile(
-                    tile,
-                    predictor,
-                    MODEL_GROUP_TARGET_LULC[model_group],
-                    class_codes,
-                    relative_output_path(tile, input_root, output_root, run_timestamp),
-                    dataset_tags,
-                    OVERWRITE_EXISTING,
-                    input_root=input_root,
-                    read_window_size=config["READ_WINDOW_SIZE"],
-                    prediction_batch_size=config["PREDICTION_BATCH_SIZE"],
-                )
-            except Exception:
-                failure_details = "\n".join(failures) or "[]"
-                logger.exception(
-                    f"Fatal inference error for tile {tile}; "
-                    f"accumulated image failures: {failure_details}; counts: {counts}"
-                )
-                raise
-            counts[status] += 1
-            logger.info(
-                f"{tile}: {status} ({reason or 'success'}), "
-                f"{time.perf_counter() - started:.1f}s"
-            )
-            if status == "failed":
-                failures.append(f"{tile}: {reason}")
-    logger.info(f"Prediction summary: {counts}")
-    if failures:
-        details = "\n".join(failures)
-        raise RuntimeError(f"{len(failures)} tile(s) failed:\n{details}")
-
-
-def main() -> None:
-    """解析外部参数并传入 pipeline；记录结果，失败重新抛出。"""
     config = _parse_args()
     try:
-        pipeline(config)
+        model_path, tiles, predictor, class_codes = validate_startup(config)
+        if not tiles:
+            logger.info("Prediction completed successfully")
+            return
+        run_timestamp = config["MODEL_DIR"]
+        input_root = config["INPUT_ROOT"]
+        output_root = config["OUTPUT_ROOT"]
+        model_group = config["MODEL_GROUP"]
+        predictor.persist(
+            models="best", with_ancestors=True, max_memory=config["PERSIST_MAX_MEMORY"]
+        )
+        resident_models = predictor.model_names(persisted=True)
+        if not resident_models:
+            logger.warning(
+                "No models are resident in memory after persist(); continuing with disk loading."
+            )
+        logger.info(f"Best model: {predictor.model_best}; class mapping: {class_codes}")
+        dataset_tags = build_dataset_tags(
+            class_codes, model_path, config["TARGET_LEVEL"], model_group
+        )
+        counts = {"written": 0, "skipped": 0, "failed": 0}
+        failures = []
+        with rasterio.Env():
+            for tile in tiles:
+                started = time.perf_counter()
+                try:
+                    status, reason = process_tile(
+                        tile,
+                        predictor,
+                        MODEL_GROUP_TARGET_LULC[model_group],
+                        class_codes,
+                        relative_output_path(
+                            tile, input_root, output_root, run_timestamp
+                        ),
+                        dataset_tags,
+                        OVERWRITE_EXISTING,
+                        input_root=input_root,
+                        read_window_size=config["READ_WINDOW_SIZE"],
+                        prediction_batch_size=config["PREDICTION_BATCH_SIZE"],
+                    )
+                except Exception:
+                    failure_details = "\n".join(failures) or "[]"
+                    logger.exception(
+                        f"Fatal inference error for tile {tile}; "
+                        f"accumulated image failures: {failure_details}; counts: {counts}"
+                    )
+                    raise
+                counts[status] += 1
+                logger.info(
+                    f"{tile}: {status} ({reason or 'success'}), "
+                    f"{time.perf_counter() - started:.1f}s"
+                )
+                if status == "failed":
+                    failures.append(f"{tile}: {reason}")
+        logger.info(f"Prediction summary: {counts}")
+        if failures:
+            details = "\n".join(failures)
+            raise RuntimeError(f"{len(failures)} tile(s) failed:\n{details}")
     except Exception:
         logger.exception("Prediction failed")
         raise
