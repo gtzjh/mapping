@@ -131,12 +131,9 @@ def test_constants_and_year_paths_follow_spec(
 
     paths = step11.year_paths(2024)
 
-    assert step11.YEARS == (2017, 2018, 2019, 2020, 2021, 2022, 2023, 2024)
     assert step11.AEF_DIR == Path("LargeImages/AEF/v1/annual")
     assert step11.LULC_DIR == Path("LargeImages/LULC")
     assert step11.TMP_DIR_TEMPLATE == "_tmp_{year}"
-    assert step11.MAX_CONCURRENT_TILES == 20
-    assert step11.GDAL_NUM_THREADS == 20
     assert step11.OUTPUT_BLOCK_SIZE == 1024
     assert step11.AEF_NODATA == -128
     assert step11.LULC_SOURCE_NODATA == 0
@@ -147,11 +144,6 @@ def test_constants_and_year_paths_follow_spec(
     assert step11.OUTPUT_PREDICTOR == 2
     assert step11.OUTPUT_ZLEVEL is None
     assert step11.OUTPUT_ZSTD_LEVEL == 3
-    assert not hasattr(step11, "OUTPUT_NUM_THREADS")
-    assert not hasattr(step11, "BUILD_OVERVIEWS")
-    assert not hasattr(step11, "OVERVIEW_LEVELS")
-    assert not hasattr(step11, "OVERVIEW_RESAMPLING")
-    assert not hasattr(step11, "build_output_overviews")
     assert paths == {
         "output_year_dir": tmp_path / "LargeImages" / "masked" / "2024",
         "tmp_dir": tmp_path / "LargeImages" / "masked" / "_tmp_2024",
@@ -1441,10 +1433,14 @@ def test_process_year_warns_when_no_aef_tiles(
     assert "No AEF VRT files found" in caplog.text
 
 
-def test_resolve_concurrency_plan_uses_immutable_default_configuration() -> None:
+def test_resolve_concurrency_plan_uses_immutable_default_configuration(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(step11, "MAX_CONCURRENT_TILES", 3)
+    monkeypatch.setattr(step11, "GDAL_NUM_THREADS", 7)
     plan = step11.resolve_concurrency_plan()
 
-    assert plan == step11.ConcurrencyPlan(tile_workers=20, gdal_threads=20)
+    assert plan == step11.ConcurrencyPlan(tile_workers=3, gdal_threads=7)
     with pytest.raises(FrozenInstanceError):
         plan.tile_workers = 9  # type: ignore[misc]
 

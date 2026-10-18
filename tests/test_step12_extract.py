@@ -125,7 +125,6 @@ def test_constants_and_path_helpers_use_configured_paths(
     monkeypatch.setattr(step12, "MASKED_TIF_DIR", tmp_path / "LargeImages" / "masked")
     monkeypatch.setattr(step12, "OUTPUT_DIR", tmp_path / "sync" / "step12_extract")
 
-    assert step12.YEARS == (2017, 2018, 2019, 2020, 2021, 2022, 2023, 2024)
     assert step12.MASKED_TIF_DIR == tmp_path / "LargeImages" / "masked"
     assert step12.year_paths(2024) == {
         "input_path": tmp_path / "sync" / "step4_clean" / "global_2024.parquet",

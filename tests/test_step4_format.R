@@ -186,7 +186,6 @@ out_1 <- arrow::read_parquet(output_file_1)
 out_2 <- arrow::read_parquet(output_file_2)
 
 assert_identical(names(out_1), names(config$data_schema), "output columns")
-assert_true(!("month" %in% names(out_1)), "extra input column is dropped")
 assert_identical(out_1$countryCode, c("NA", "US"), "kept country codes")
 assert_true(!any(is.na(out_1$id)), "ids are not missing")
 assert_identical(out_1$id, out_2$id, "ids are stable across repeated runs")

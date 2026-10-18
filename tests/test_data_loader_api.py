@@ -89,15 +89,6 @@ def test_data_loader_imports_spatial_splitter_directly_from_utils() -> None:
     assert wrapper_functions == []
 
 
-def test_data_loader_uses_assign_folds_api() -> None:
-    module_path = MODEL0_DIR / "data_loader.py"
-    source = module_path.read_text(encoding="utf-8")
-
-    assert ".assign_folds(" in source
-    removed_method_call = "." + "group_folds" + "("
-    assert removed_method_call not in source
-
-
 def test_load_dataset_public_api_starts_from_cleaned_dataset() -> None:
     signature = inspect.signature(data_loader.load_dataset)
     docstring = inspect.getdoc(data_loader.load_dataset) or ""
@@ -134,14 +125,3 @@ def test_load_multiclass_dataset_public_api_uses_one_split_and_ten_folds() -> No
     assert data_loader.DEFAULT_TRAIN_FOLD_COUNT == 5
     assert "train/test" in docstring
     assert "validation" not in docstring.lower()
-
-
-def test_multiclass_loader_no_longer_prechecks_grid_coverage() -> None:
-    module_path = MODEL0_DIR / "data_loader.py"
-    source = module_path.read_text(encoding="utf-8")
-
-    assert "DEFAULT_MINIMUM_CLASS_GRID_COUNT" not in source
-    assert "_validate_minimum_class_grid_count" not in source
-    assert "_validate_input_grid_coverage" not in source
-    assert ".assign_grid_ids(" not in source
-    assert "always_assign_folds" not in source

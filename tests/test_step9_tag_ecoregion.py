@@ -9,11 +9,6 @@ from shapely.geometry import Point
 
 import datapreparation.step9_tag_ecoregion as step9_module
 
-MODULE_NAME = "datapreparation.step9_tag_ecoregion"
-MODULE_PATH = (
-    Path(__file__).resolve().parents[1] / "datapreparation" / "step9_tag_ecoregion.py"
-)
-
 
 @pytest.fixture
 def step9():
@@ -286,10 +281,8 @@ def test_process_ecoregion_writes_four_columns_and_removes_zero_match_output(
     step9,
 ) -> None:
     input_file = tmp_path / "points.parquet"
-    output_dir = tmp_path / "out"
+    output_dir = tmp_path / ".tmp" / "2024"
     stale_output = output_dir / "eco_b.parquet"
-    output_dir.mkdir()
-    stale_output.write_text("stale", encoding="utf-8")
     _write_points_parquet(
         input_file,
         [
@@ -308,12 +301,15 @@ def test_process_ecoregion_writes_four_columns_and_removes_zero_match_output(
     )
     grouped = step9.load_grouped_ecoregions(ecoregion_file)
 
+    assert not output_dir.exists()
     eco_a_output = step9.process_ecoregion(
         input_file,
         "eco-a",
         grouped.loc[grouped[step9.ECO_NAME_COLUMN] == "eco-a", "geometry"].iloc[0],
         output_dir,
     )
+    assert output_dir.is_dir()
+    stale_output.write_text("stale", encoding="utf-8")
     eco_b_output = step9.process_ecoregion(
         input_file,
         "eco-b",
@@ -494,12 +490,6 @@ def test_read_ecoregion_attributes_rejects_conflicting_attributes(
         step9.read_ecoregion_attributes(ecoregion_file)
 
 
-def test_module_source_does_not_reference_duckdb(step9) -> None:
-    source = MODULE_PATH.read_text(encoding="utf-8").lower()
-
-    assert "duckdb" not in source
-
-
 def test_process_year_file_resets_output_dir_and_writes_ecoregion_files(
     tmp_path: Path,
     step9,
@@ -600,38 +590,3 @@ def test_main_processes_configured_year_files(
     output_files = step9.main()
 
     assert output_files == [output_dir / "global_2024.parquet"]
-
-
-def test_process_ecoregion_keeps_temporary_four_column_output(
-    tmp_path: Path,
-    step9,
-) -> None:
-    input_file = tmp_path / "points.parquet"
-    temp_year_dir = tmp_path / ".tmp" / "2024"
-    _write_points_parquet(
-        input_file,
-        [{"id": "inside", "decimalLongitude": 0.5, "decimalLatitude": 0.5}],
-    )
-    ecoregion_file = tmp_path / "ecoregions.geojson"
-    _write_ecoregions_geojson(
-        ecoregion_file,
-        [
-            (
-                "eco-a",
-                "Forest",
-                "Nearctic",
-                [[0, 0], [1, 0], [1, 1], [0, 1], [0, 0]],
-            )
-        ],
-    )
-    geometry = step9.load_grouped_ecoregions(ecoregion_file)["geometry"].iloc[0]
-
-    output_file = step9.process_ecoregion(
-        input_file,
-        "eco-a",
-        geometry,
-        temp_year_dir,
-    )
-
-    assert output_file == temp_year_dir / "eco_a.parquet"
-    assert pq.read_table(output_file).column_names == list(step9.OUTPUT_COLUMNS)

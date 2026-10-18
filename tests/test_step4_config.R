@@ -113,11 +113,6 @@ if (!grepl("MIN_YEAR", conditionMessage(error), fixed = TRUE)) {
 assert_identical(config$data_schema[["lifeform"]], "STRING", "data_schema lifeform type")
 schema_names <- names(config$data_schema)
 assert_identical(
-  schema_names[which(schema_names == "lifeform")],
-  "lifeform",
-  "lifeform present in schema"
-)
-assert_identical(
   which(schema_names == "lifeform") == which(schema_names == "species") + 1L,
   TRUE,
   "lifeform immediately follows species"

@@ -146,7 +146,7 @@ def test_public_api_exposes_cleaner_without_top_level_data_clean() -> None:
 
 
 def test_path_constants_use_pipeline_directories() -> None:
-    assert data_clean2.STEP4_DIR == Path("sync/step4_clean")
+    assert data_clean2.STEP4_DIR == Path("sync/step8_spThin")
     assert data_clean2.STEP9_DIR == Path("sync/step9_tag_ecoregion")
     assert data_clean2.STEP12_DIR == Path("sync/step12_extract")
     assert data_clean2.PARQUET_FILE_PATTERN == "global_*.parquet"
@@ -226,14 +226,6 @@ def test_clean_normalizes_public_config_and_caches_same_parameters() -> None:
     )
 
     assert second.empty
-
-
-def test_clean_rejects_changed_parameters_after_cache() -> None:
-    cleaner = data_clean2.Cleaner(target_level="species")
-    cleaner.clean(year=(2024,))
-
-    with pytest.raises(RuntimeError, match="different config"):
-        cleaner.clean(year=(2023,))
 
 
 def test_clean_retries_after_initial_read_failure(
@@ -1469,19 +1461,23 @@ def test_clean_reuses_cache_for_same_parameters_and_returns_copy(
     assert second.loc["shared-a", data_clean2.SPECIES_COLUMN] == "Target species"
 
 
+@pytest.mark.parametrize("has_source_rows", [False, True], ids=["empty", "nonempty"])
 def test_clean_rejects_changed_parameters_after_cache_exists(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
+    has_source_rows: bool,
 ) -> None:
     paths = patch_input_dirs(monkeypatch, tmp_path)
-    write_complete_sources(
-        paths,
-        step4_rows=[step4_row("shared-a", species="Target species")],
-        step9_rows=[step9_row("shared-a")],
-        step12_rows=[step12_row("shared-a", lulc=2)],
-    )
+    if has_source_rows:
+        write_complete_sources(
+            paths,
+            step4_rows=[step4_row("shared-a", species="Target species")],
+            step9_rows=[step9_row("shared-a")],
+            step12_rows=[step12_row("shared-a", lulc=2)],
+        )
     cleaner = data_clean2.Cleaner(target_level="species")
-    cleaner.clean(year=(2024,), minimum_records=1)
+    result = cleaner.clean(year=(2024,), minimum_records=1)
+    assert result.empty == (not has_source_rows)
 
     with pytest.raises(RuntimeError, match="different config"):
         cleaner.clean(year=(2023,), minimum_records=1)
