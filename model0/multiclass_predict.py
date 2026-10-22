@@ -22,16 +22,22 @@
 8. 异常处理：影像校验或读写失败记录后继续；模型或概率契约错误立即终止。
 9. 文件发布：临时文件完整关闭后原子发布，默认跳过已有输出。
 10. 结束行为：不运行 keepcpualive.sh。
+11. 诊断：记录实际配置、版本、模型加载和驻留、逐窗口及逐批耗时；AutoGluon
+    日志写入同一文件。长阶段默认 120 秒输出线程栈，0 可禁用；默认不做 CUDA 同步。
+    CUDA 内存仅统计本进程 PyTorch 已初始化设备的分配、保留和峰值，不代表整卡用量。
 """
 
 from __future__ import annotations
 
 import argparse
+import faulthandler
 import json
 import logging
+import platform
 import time
 from collections.abc import Iterator, Sequence
-from datetime import datetime
+from contextlib import contextmanager, suppress
+from importlib.metadata import version
 from pathlib import Path
 from typing import Any
 
@@ -44,6 +50,9 @@ from rasterio.windows import Window
 # 保留输出发布和日志设置；其他运行配置由命令行显式传入。
 OVERWRITE_EXISTING = False  # 默认跳过已存在输出；True 时原子替换。
 LOG_LEVEL = logging.INFO  # 终端与 UTF-8 文件日志级别。
+AUTOGLUON_VERBOSITY = 4  # AutoGluon 加载诊断详细度，默认 4。
+TRACEBACK_DELAY_SECONDS = 120  # 长阶段线程栈等待秒数；0 表示禁用。
+CUDA_SYNCHRONIZE = False  # 默认关闭；开启后仅在预测调用前后同步 CUDA。
 
 AEF_BAND_COUNT = 64
 AEF_BAND_NAMES = tuple(f"A{i:02d}" for i in range(AEF_BAND_COUNT))
@@ -59,6 +68,9 @@ OUTPUT_BLOCK_SIZE = 1024
 RUN_TIMESTAMP_FORMAT = "%Y%m%d_%H%M%S_%f"
 SUPPORTED_YEARS_FILENAME = "supported_years.json"  # 模型目录内必需的预测年份列表。
 logger = logging.getLogger(__name__)
+_owned_handlers: list[logging.Handler] = []
+_autogluon_level: int | None = None
+_traceback_active = False
 
 
 # 1. 外部参数、启动检查、日志和模型类别准备。
@@ -95,18 +107,12 @@ def validate_startup(
 ) -> tuple[Path, list[Path], TabularPredictor | None, dict[str, int]]:
     """统一准备启动状态，返回模型路径、候选影像、模型和类别编码。
 
-    顺序：配置与路径检查→日志→年份读取→影像发现→CUDA→模型加载与检查。
+    顺序：路径检查→日志→年份读取→影像发现→CUDA→模型加载与检查。
     无候选影像时返回 (model_path, [], None, {})，不检查 CUDA 或加载模型。
-    直接合并配置、CUDA 和模型检查；保留年份读取函数及其格式检查。
+    信任用户配置值；保留路径、年份文件、CUDA 和模型契约检查。
     不修改 config；模型驻留和逐幅预测由 main 负责。
     """
     run_timestamp = config["MODEL_DIR"]
-    try:
-        parsed = datetime.strptime(run_timestamp, RUN_TIMESTAMP_FORMAT)
-    except ValueError as exc:
-        raise ValueError("MODEL_DIR must be a valid training timestamp name") from exc
-    if parsed.strftime(RUN_TIMESTAMP_FORMAT) != run_timestamp:
-        raise ValueError("Training timestamp does not match RUN_TIMESTAMP_FORMAT")
     model_path = Path(f"sync/predictors/{run_timestamp}/autogluon")
     if not model_path.is_dir():
         raise ValueError(f"Model directory does not exist: {model_path}")
@@ -114,24 +120,33 @@ def validate_startup(
     if not input_root.is_dir():
         raise ValueError(f"Input directory does not exist: {input_root}")
     utm_zones = config["UTM_ZONES"]
-    if not isinstance(utm_zones, list) or any(
-        not isinstance(zone, str) or not zone for zone in utm_zones
-    ):
-        raise ValueError("UTM_ZONES must be a list of nonempty zone names")
-    if config["TARGET_LEVEL"] not in ("species", "genus"):
-        raise ValueError("TARGET_LEVEL must be species or genus")
     model_group = config["MODEL_GROUP"]
-    if model_group not in MODEL_GROUP_TARGET_LULC:
-        raise ValueError(f"Unknown MODEL_GROUP: {model_group}")
-    for name in ("READ_WINDOW_SIZE", "PREDICTION_BATCH_SIZE"):
-        value = config[name]
-        if type(value) is not int or value <= 0:
-            raise ValueError(f"{name} must be a positive integer")
-    persist_max_memory = config["PERSIST_MAX_MEMORY"]
-    if not np.isfinite(persist_max_memory) or not 0 < persist_max_memory <= 1:
-        raise ValueError("PERSIST_MAX_MEMORY must be in (0, 1]")
 
     configure_logging(config["OUTPUT_ROOT"] / run_timestamp / "log")
+    logger.info("Execution start; config=%s", config)
+    logger.info(
+        "Diagnostics: autogluon_verbosity=%s traceback_delay_seconds=%s "
+        "cuda_synchronize=%s overwrite_existing=%s",
+        AUTOGLUON_VERBOSITY,
+        TRACEBACK_DELAY_SECONDS,
+        CUDA_SYNCHRONIZE,
+        OVERWRITE_EXISTING,
+    )
+    versions = {"python": platform.python_version(), "gdal": rasterio.__gdal_version__}
+    for package in (
+        "autogluon.tabular",
+        "torch",
+        "numpy",
+        "pandas",
+        "rasterio",
+        "tabicl",
+        "tabpfn",
+        "tabdpt",
+    ):
+        versions[package] = "unavailable"
+        with suppress(Exception):
+            versions[package] = version(package)
+    logger.info("Package versions: %s", versions)
     supported_years = load_supported_years(model_path)
     logger.info(
         f"Range: supported_years={supported_years} UTM={utm_zones} group={model_group}"
@@ -147,7 +162,11 @@ def validate_startup(
         raise RuntimeError("CUDA is unavailable; GPU inference is required")
     gpu_name = torch.cuda.get_device_name()
     logger.info(f"Model: {model_path}; GPU: {gpu_name}")
-    predictor = TabularPredictor.load(str(model_path))
+    with diagnostic_stage("load", model_path=model_path):
+        predictor = TabularPredictor.load(
+            str(model_path), verbosity=AUTOGLUON_VERBOSITY
+        )
+    log_cuda_memory("after_load")
     if predictor.problem_type != "multiclass":
         raise ValueError("problem_type must be multiclass")
     if tuple(predictor.features()) != AEF_BAND_NAMES:
@@ -196,20 +215,128 @@ def load_supported_years(model_dir: Path) -> tuple[int, ...]:
 
 
 def configure_logging(log_path: Path) -> None:
-    """配置本模块终端和 UTF-8 文件日志，不修改其他模块 handler。"""
+    """共享本次文件 handler 给 AutoGluon；只管理本模块创建的 handler。"""
+    global _autogluon_level
+    close_logging()
     log_path.parent.mkdir(parents=True, exist_ok=True)
-    for handler in logger.handlers[:]:
-        logger.removeHandler(handler)
-        handler.close()
     logger.setLevel(LOG_LEVEL)
     logger.propagate = False
-    formatter = logging.Formatter("%(asctime)s %(levelname)s %(message)s")
-    for handler in (
-        logging.StreamHandler(),
-        logging.FileHandler(log_path, encoding="utf-8"),
-    ):
+    formatter = logging.Formatter(
+        "%(asctime)s %(levelname)s pid=%(process)d %(message)s"
+    )
+    file_handler = logging.FileHandler(log_path, encoding="utf-8")
+    _owned_handlers.extend((logging.StreamHandler(), file_handler))
+    for handler in _owned_handlers:
         handler.setFormatter(formatter)
         logger.addHandler(handler)
+    autogluon_logger = logging.getLogger("autogluon")
+    _autogluon_level = autogluon_logger.level
+    autogluon_logger.setLevel(logging.DEBUG)
+    autogluon_logger.addHandler(file_handler)
+
+
+def close_logging() -> None:
+    """先取消线程栈定时器，再分离并关闭自有 handler，恢复库日志级别。"""
+    global _autogluon_level, _traceback_active
+    if _traceback_active:
+        with suppress(Exception):
+            faulthandler.cancel_dump_traceback_later()
+    _traceback_active = False
+    autogluon_logger = logging.getLogger("autogluon")
+    for handler in _owned_handlers:
+        logger.removeHandler(handler)
+        autogluon_logger.removeHandler(handler)
+        with suppress(Exception):
+            handler.flush()
+        with suppress(Exception):
+            handler.close()
+    _owned_handlers.clear()
+    if _autogluon_level is not None:
+        autogluon_logger.setLevel(_autogluon_level)
+        _autogluon_level = None
+
+
+@contextmanager
+def diagnostic_stage(name: str, **details: Any) -> Iterator[dict[str, float]]:
+    """记录阶段时间；诊断失败不改变业务异常，嵌套阶段不覆盖外层定时器。"""
+    global _traceback_active
+    started = time.perf_counter()
+    elapsed = {}
+    failed = True
+    timer_owned = False
+    synchronize = None
+    with suppress(Exception):
+        logger.info("Stage begin: %s %s", name, details)
+        if TRACEBACK_DELAY_SECONDS and not _traceback_active:
+            stream = next(
+                (
+                    handler.stream
+                    for handler in _owned_handlers
+                    if isinstance(handler, logging.FileHandler)
+                ),
+                None,
+            )
+            faulthandler.dump_traceback_later(
+                TRACEBACK_DELAY_SECONDS, file=stream, exit=False
+            )
+            _traceback_active = timer_owned = True
+    if name == "predict_proba" and CUDA_SYNCHRONIZE:
+        with suppress(Exception):
+            import torch
+
+            if torch.cuda.is_initialized():
+                synchronize = torch.cuda.synchronize
+    try:
+        if synchronize is not None:
+            with suppress(Exception):
+                logger.info("CUDA sync begin: before predict_proba")
+            synchronize()
+            with suppress(Exception):
+                logger.info("CUDA sync end: before predict_proba")
+        yield elapsed
+        if synchronize is not None:
+            with suppress(Exception):
+                logger.info("CUDA sync begin: after predict_proba")
+            synchronize()
+            with suppress(Exception):
+                logger.info("CUDA sync end: after predict_proba")
+        failed = False
+    finally:
+        if timer_owned:
+            with suppress(Exception):
+                faulthandler.cancel_dump_traceback_later()
+            _traceback_active = False
+        elapsed["seconds"] = time.perf_counter() - started
+        with suppress(Exception):
+            logger.info(
+                "Stage %s: %s elapsed=%.6fs %s",
+                "failed" if failed else "end",
+                name,
+                elapsed["seconds"],
+                details,
+            )
+
+
+def log_cuda_memory(stage: str, reset_peak: bool = False) -> None:
+    """只读取已初始化的 CUDA；此处统计仅代表本进程 PyTorch 内存。"""
+    try:
+        import torch
+
+        if not torch.cuda.is_initialized():
+            return
+        if reset_peak:
+            torch.cuda.reset_peak_memory_stats()
+        logger.info(
+            "CUDA memory: stage=%s scope=PyTorch-process bytes "
+            "allocated=%s reserved=%s max_allocated=%s",
+            stage,
+            torch.cuda.memory_allocated(),
+            torch.cuda.memory_reserved(),
+            torch.cuda.max_memory_allocated(),
+        )
+    except Exception:
+        with suppress(Exception):
+            logger.warning("CUDA memory diagnostics failed: %s", stage, exc_info=True)
 
 
 # 2. 输出元数据、输入发现和输出路径。
@@ -312,6 +439,8 @@ def process_tile(
     finally 清理临时文件；失败保留已有正式输出，清理错误不得遮盖原异常。
     input_root 用于源路径元数据；窗口边长和预测批量由调用方显式传入。
     """
+    with suppress(Exception):
+        logger.info("Tile begin: input=%s output=%s", tile_path, output_path)
     if not overwrite_existing and output_path.exists():
         return "skipped", "output already exists"
     tmp_path = output_path.with_name(f"{output_path.stem}.tmp.tif")
@@ -319,12 +448,24 @@ def process_tile(
     has_predictions = False
     try:
         try:
-            source = rasterio.open(tile_path)
+            with diagnostic_stage("open", path=tile_path):
+                source = rasterio.open(tile_path)
+            with suppress(Exception):
+                logger.info(
+                    "Tile profile: shape=%s count=%s blocks=%s compression=%s",
+                    source.shape,
+                    source.count,
+                    source.block_shapes,
+                    source.profile.get("compress"),
+                )
             validate_source(source)
             output_path.parent.mkdir(parents=True, exist_ok=True)
-            output = rasterio.open(
-                tmp_path, "w", **build_output_profile(source.profile, len(class_codes))
-            )
+            with diagnostic_stage("output_open", path=tmp_path):
+                output = rasterio.open(
+                    tmp_path,
+                    "w",
+                    **build_output_profile(source.profile, len(class_codes)),
+                )
             output.descriptions = (
                 *(f"probability_{label}" for label in class_codes),
                 "predicted_class",
@@ -341,18 +482,38 @@ def process_tile(
             logger.exception(f"Could not initialize tile {tile_path}")
             return "failed", str(exc)
 
-        for window in read_windows(source.width, source.height, read_window_size):
+        total_windows = ((source.width + read_window_size - 1) // read_window_size) * (
+            (source.height + read_window_size - 1) // read_window_size
+        )
+        for window_index, window in enumerate(
+            read_windows(source.width, source.height, read_window_size), 1
+        ):
+            window_started = time.perf_counter()
+            with suppress(Exception):
+                logger.info(
+                    "Window begin: index=%s/%s col_off=%s row_off=%s width=%s height=%s",
+                    window_index,
+                    total_windows,
+                    window.col_off,
+                    window.row_off,
+                    window.width,
+                    window.height,
+                )
+            log_cuda_memory("window_start", reset_peak=True)
             try:
-                values = source.read(window=window)
-                lulc = values[AEF_BAND_COUNT]
-                allowed = (SOURCE_NODATA, *MODEL_GROUP_TARGET_LULC.values())
-                invalid = np.unique(lulc[~np.isin(lulc, allowed)])
-                if invalid.size:
-                    raise ValueError(f"invalid LULC values: {invalid.tolist()}")
+                with diagnostic_stage("read") as read_elapsed:
+                    values = source.read(window=window)
+                with diagnostic_stage("lulc_validation") as lulc_elapsed:
+                    lulc = values[AEF_BAND_COUNT]
+                    allowed = (SOURCE_NODATA, *MODEL_GROUP_TARGET_LULC.values())
+                    invalid = np.unique(lulc[~np.isin(lulc, allowed)])
+                    if invalid.size:
+                        raise ValueError(f"invalid LULC values: {invalid.tolist()}")
             except Exception as exc:
                 logger.exception(f"Could not read tile {tile_path}")
                 return "failed", str(exc)
             # 模型异常必须原样传播，不能进入影像读写的捕获范围。
+            process_window_started = time.perf_counter()
             result = process_window(
                 predictor,
                 values[:AEF_BAND_COUNT],
@@ -361,26 +522,44 @@ def process_tile(
                 class_codes,
                 prediction_batch_size,
             )
+            process_window_elapsed = time.perf_counter() - process_window_started
             has_predictions |= bool((result[-1] != OUTPUT_NODATA).any())
             del values
             try:
-                output.write(result, window=window)
+                with diagnostic_stage("write") as write_elapsed:
+                    output.write(result, window=window)
             except Exception as exc:
                 logger.exception(f"Could not write tile {tile_path}")
                 return "failed", str(exc)
+            log_cuda_memory("after_window")
+            with suppress(Exception):
+                logger.info(
+                    "Window summary: index=%s/%s read=%.6fs lulc_validation=%.6fs "
+                    "process_window=%.6fs write=%.6fs total=%.6fs",
+                    window_index,
+                    total_windows,
+                    read_elapsed["seconds"],
+                    lulc_elapsed["seconds"],
+                    process_window_elapsed,
+                    write_elapsed["seconds"],
+                    time.perf_counter() - window_started,
+                )
 
         try:
             # 完成关闭也属于写入成功条件，关闭失败时不得发布临时文件。
-            output.close()
+            with diagnostic_stage("close", resource="output"):
+                output.close()
             output = None
-            source.close()
+            with diagnostic_stage("close", resource="source"):
+                source.close()
             source = None
             if not has_predictions:
                 tmp_path.unlink(missing_ok=True)
                 if overwrite_existing:
                     output_path.unlink(missing_ok=True)
                 return "skipped", "no valid target pixels"
-            tmp_path.replace(output_path)
+            with diagnostic_stage("publish", path=output_path):
+                tmp_path.replace(output_path)
         except Exception as exc:
             logger.exception(f"Could not finalize tile {tile_path}")
             return "failed", str(exc)
@@ -390,7 +569,8 @@ def process_tile(
         for dataset in (output, source):
             if dataset is not None:
                 try:
-                    dataset.close()
+                    with diagnostic_stage("close", resource="cleanup"):
+                        dataset.close()
                 except Exception:
                     logger.exception(f"Could not close tile resource for {tile_path}")
         try:
@@ -475,22 +655,76 @@ def process_window(
     按字典顺序写概率；原始概率 argmax 后映射编码，最后再量化概率。
     不捕获推理异常，未参与预测的像元全部波段填 NoData。
     """
-    result = np.full(
-        (len(class_codes) + 1, *lulc_window.shape), OUTPUT_NODATA, dtype=OUTPUT_DTYPE
-    )
-    positions, features = prepare_features(aef_window, lulc_window, target_lulc)
+    with diagnostic_stage("output_allocation") as allocation_elapsed:
+        result = np.full(
+            (len(class_codes) + 1, *lulc_window.shape),
+            OUTPUT_NODATA,
+            dtype=OUTPUT_DTYPE,
+        )
+    with diagnostic_stage("feature_preparation") as feature_elapsed:
+        positions, features = prepare_features(aef_window, lulc_window, target_lulc)
     flat_result = result.reshape(len(class_codes) + 1, -1)
     codes = np.asarray(list(class_codes.values()), dtype=OUTPUT_DTYPE)
-    for start in range(0, len(positions), batch_size):
-        selected = positions[start : start + batch_size]
-        data = pd.DataFrame(
-            features[start : start + batch_size], columns=AEF_BAND_NAMES
+    total_batches = (len(positions) + batch_size - 1) // batch_size
+    with suppress(Exception):
+        logger.info(
+            "Features ready: shape=%s dtype=%s nbytes=%s valid_rows=%s total_batches=%s",
+            features.shape,
+            features.dtype,
+            features.nbytes,
+            len(positions),
+            total_batches,
         )
-        prediction = predictor.predict_proba(data, as_multiclass=True)
-        probabilities = validate_probabilities(prediction, data.index, class_codes)
-        flat_result[-1, selected] = codes[np.argmax(probabilities, axis=1)]
-        flat_result[:-1, selected] = (
-            np.rint(probabilities * PROBABILITY_SCALE_FACTOR).astype(OUTPUT_DTYPE).T
+    timings = {
+        "dataframe": 0.0,
+        "predict_proba": 0.0,
+        "probability_validation": 0.0,
+        "packing": 0.0,
+    }
+    for batch_index, start in enumerate(range(0, len(positions), batch_size), 1):
+        selected = positions[start : start + batch_size]
+        details = {
+            "batch": batch_index,
+            "total_batches": total_batches,
+            "rows": len(selected),
+            "completed_window_rows": start,
+            "window_rows": len(positions),
+        }
+        with diagnostic_stage("dataframe", **details) as elapsed:
+            data = pd.DataFrame(
+                features[start : start + batch_size], columns=AEF_BAND_NAMES
+            )
+        timings["dataframe"] += elapsed["seconds"]
+        with diagnostic_stage("predict_proba", **details) as elapsed:
+            prediction = predictor.predict_proba(data, as_multiclass=True)
+        timings["predict_proba"] += elapsed["seconds"]
+        with diagnostic_stage("probability_validation", **details) as elapsed:
+            probabilities = validate_probabilities(prediction, data.index, class_codes)
+        timings["probability_validation"] += elapsed["seconds"]
+        with diagnostic_stage("packing", **details) as elapsed:
+            flat_result[-1, selected] = codes[np.argmax(probabilities, axis=1)]
+            flat_result[:-1, selected] = (
+                np.rint(probabilities * PROBABILITY_SCALE_FACTOR).astype(OUTPUT_DTYPE).T
+            )
+        timings["packing"] += elapsed["seconds"]
+        with suppress(Exception):
+            logger.info(
+                "Batch complete: index=%s/%s rows=%s cumulative_window_rows=%s/%s",
+                batch_index,
+                total_batches,
+                len(selected),
+                start + len(selected),
+                len(positions),
+            )
+    with suppress(Exception):
+        logger.info(
+            "Window inference summary: rows=%s batches=%s output_allocation=%.6fs "
+            "feature_preparation=%.6fs batch_seconds=%s",
+            len(positions),
+            total_batches,
+            allocation_elapsed["seconds"],
+            feature_elapsed["seconds"],
+            timings,
         )
     return result
 
@@ -562,10 +796,19 @@ def main() -> None:
         input_root = config["INPUT_ROOT"]
         output_root = config["OUTPUT_ROOT"]
         model_group = config["MODEL_GROUP"]
-        predictor.persist(
-            models="best", with_ancestors=True, max_memory=config["PERSIST_MAX_MEMORY"]
-        )
+        with diagnostic_stage("persist", max_memory=config["PERSIST_MAX_MEMORY"]):
+            persisted = predictor.persist(
+                models="best",
+                with_ancestors=True,
+                max_memory=config["PERSIST_MAX_MEMORY"],
+            )
         resident_models = predictor.model_names(persisted=True)
+        logger.info(
+            "Persist returned: %s; final resident models: %s",
+            persisted,
+            resident_models,
+        )
+        log_cuda_memory("after_persist")
         if not resident_models:
             logger.warning(
                 "No models are resident in memory after persist(); continuing with disk loading."
@@ -615,7 +858,10 @@ def main() -> None:
     except Exception:
         logger.exception("Prediction failed")
         raise
-    logger.info("Prediction completed successfully")
+    else:
+        logger.info("Prediction completed successfully")
+    finally:
+        close_logging()
 
 
 if __name__ == "__main__":

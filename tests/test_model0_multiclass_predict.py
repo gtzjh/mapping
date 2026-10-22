@@ -1,6 +1,7 @@
 """Synthetic acceptance checks for the serial multiclass raster entry point."""
 
 import ast
+import builtins
 import copy
 import inspect
 import json
@@ -218,48 +219,6 @@ def test_parser_keeps_utm_values_as_strings_without_json(cli_args):
     assert mp._parse_args(cli_args + ["--utm-zones", '["29N"]'])["UTM_ZONES"] == [
         '["29N"]'
     ]
-
-
-@pytest.mark.parametrize(
-    "name,value",
-    [
-        ("PREDICTION_BATCH_SIZE", 0),
-        ("PREDICTION_BATCH_SIZE", -1),
-        ("READ_WINDOW_SIZE", 0),
-        ("READ_WINDOW_SIZE", -1),
-        ("PERSIST_MAX_MEMORY", 0),
-        ("PERSIST_MAX_MEMORY", -0.1),
-        ("PERSIST_MAX_MEMORY", 1.1),
-        ("PERSIST_MAX_MEMORY", float("nan")),
-        ("PERSIST_MAX_MEMORY", float("inf")),
-        ("MODEL_GROUP", "unknown"),
-        ("TARGET_LEVEL", "family"),
-    ],
-)
-def test_invalid_config(startup, name, value):
-    startup[name] = value
-    with pytest.raises(ValueError):
-        mp.validate_startup(startup)
-
-
-@pytest.mark.parametrize(
-    "name",
-    [
-        "REPLACE_WITH_TRAINING_TIMESTAMP",
-        "20261310_120000_123456",
-        "20260230_120000_123456",
-        "20261010_250000_123456",
-        "20261010_120000_12345",
-        "20261010_120000_123456/autogluon",
-        "sync/predictors/20261010_120000_123456/autogluon",
-        "../20261010_120000_123456",
-        "20261010_120000_123456\\autogluon",
-    ],
-)
-def test_invalid_model_timestamp_name(startup, name):
-    startup["MODEL_DIR"] = name
-    with pytest.raises(ValueError):
-        mp.validate_startup(startup)
 
 
 @pytest.mark.parametrize("name", ["INPUT_ROOT", "MODEL_DIR"])
@@ -818,9 +777,10 @@ def test_main_reads_metadata_then_discovers_before_cuda_load_and_persist(
         events.append("cuda")
         return True
 
-    def load(path):
+    def load(path, *, verbosity):
         events.append("load")
         assert path == str(model_path)
+        assert verbosity == mp.AUTOGLUON_VERBOSITY
         return predictor
 
     predictor.persist.side_effect = lambda **kwargs: events.append("persist")
@@ -1125,6 +1085,359 @@ def test_main_uses_alternate_config_and_honors_gdal_cache(startup, source, monke
     predictor.persist.assert_called_once_with(
         models="best", with_ancestors=True, max_memory=1.0
     )
+
+
+@pytest.mark.parametrize("failure", [False, True])
+def test_diagnostic_stage_times_and_cancels_without_false_success(
+    monkeypatch, caplog, failure
+):
+    arm = Mock()
+    cancel = Mock()
+    monkeypatch.setattr(mp.faulthandler, "dump_traceback_later", arm)
+    monkeypatch.setattr(mp.faulthandler, "cancel_dump_traceback_later", cancel)
+    monkeypatch.setattr(mp, "_traceback_active", False)
+    caplog.set_level(logging.INFO, logger=mp.__name__)
+    primary = OSError("model read failed")
+    elapsed = {}
+    try:
+        with mp.diagnostic_stage("predict_proba", batch=1) as elapsed:
+            assert "Stage begin: predict_proba" in caplog.text
+            if failure:
+                raise primary
+    except OSError as caught:
+        assert failure and caught is primary
+    assert elapsed["seconds"] >= 0
+    arm.assert_called_once_with(mp.TRACEBACK_DELAY_SECONDS, file=None, exit=False)
+    cancel.assert_called_once_with()
+    assert mp._traceback_active is False
+    assert ("Stage end: predict_proba" in caplog.text) is (not failure)
+    assert ("Stage failed: predict_proba" in caplog.text) is failure
+
+
+def test_traceback_disabled_and_nested_stage_preserves_outer_timer(monkeypatch):
+    arm, cancel = Mock(), Mock()
+    monkeypatch.setattr(mp.faulthandler, "dump_traceback_later", arm)
+    monkeypatch.setattr(mp.faulthandler, "cancel_dump_traceback_later", cancel)
+    monkeypatch.setattr(mp, "_traceback_active", False)
+    with mp.diagnostic_stage("load"):
+        with mp.diagnostic_stage("nested"):
+            pass
+        cancel.assert_not_called()
+        assert mp._traceback_active
+    assert arm.call_count == cancel.call_count == 1
+    monkeypatch.setattr(mp, "TRACEBACK_DELAY_SECONDS", 0)
+    with mp.diagnostic_stage("load"):
+        pass
+    assert arm.call_count == cancel.call_count == 1
+
+
+@pytest.mark.parametrize("fault", ["arm", "cancel", "logging"])
+def test_diagnostics_failure_preserves_model_error(monkeypatch, fault):
+    arm, cancel = Mock(), Mock()
+    monkeypatch.setattr(mp.faulthandler, "dump_traceback_later", arm)
+    monkeypatch.setattr(mp.faulthandler, "cancel_dump_traceback_later", cancel)
+    monkeypatch.setattr(mp, "_traceback_active", False)
+    if fault == "logging":
+        monkeypatch.setattr(mp.logger, "info", Mock(side_effect=OSError("log failed")))
+    else:
+        (arm if fault == "arm" else cancel).side_effect = OSError("timer failed")
+    primary = ValueError("model contract failed")
+    with pytest.raises(ValueError) as caught, mp.diagnostic_stage("predict_proba"):
+        raise primary
+    assert caught.value is primary
+
+
+def test_logging_shares_file_without_duplicates_and_restores_library_level(
+    monkeypatch, tmp_path
+):
+    library = logging.getLogger("autogluon")
+    previous_level = library.level
+    foreign = logging.NullHandler()
+    foreign_close = Mock()
+    monkeypatch.setattr(foreign, "close", foreign_close)
+    library.addHandler(foreign)
+    log_path = tmp_path / "diagnostics.log"
+    try:
+        library.setLevel(logging.ERROR)
+        mp.configure_logging(log_path)
+        first_handlers = mp._owned_handlers.copy()
+        mp.configure_logging(log_path)
+        assert all(handler not in library.handlers for handler in first_handlers)
+        assert foreign in library.handlers
+        owned_files = [
+            handler
+            for handler in mp._owned_handlers
+            if isinstance(handler, logging.FileHandler)
+        ]
+        assert len(owned_files) == 1
+        file_handler = owned_files[0]
+        assert file_handler.level == logging.NOTSET
+        assert library.handlers.count(file_handler) == 1
+        logging.getLogger("autogluon.tabular").debug("load details appear once")
+        events = []
+        close = file_handler.close
+
+        def close_file():
+            assert file_handler not in library.handlers
+            events.append("close")
+            close()
+
+        monkeypatch.setattr(file_handler, "close", close_file)
+        monkeypatch.setattr(
+            mp.faulthandler,
+            "cancel_dump_traceback_later",
+            Mock(side_effect=lambda: events.append("cancel")),
+        )
+        monkeypatch.setattr(mp, "_traceback_active", True)
+        mp.close_logging()
+        assert events == ["cancel", "close"]
+        mp.close_logging()
+        assert events == ["cancel", "close"]
+        assert library.level == logging.ERROR
+        assert foreign in library.handlers
+        foreign_close.assert_not_called()
+        content = log_path.read_text(encoding="utf-8")
+        assert content.count("load details appear once") == 1
+        assert f"pid={os.getpid()}" in content
+        assert not mp._owned_handlers
+    finally:
+        mp.close_logging()
+        library.removeHandler(foreign)
+        library.setLevel(previous_level)
+        mp.logger.propagate = True
+
+
+@pytest.mark.parametrize("initialized", [False, True])
+def test_cuda_memory_uses_initialized_guard_and_reports_process_stats(
+    monkeypatch, caplog, initialized
+):
+    monkeypatch.setattr(torch.cuda, "is_initialized", lambda: initialized)
+    available = Mock(side_effect=AssertionError("must not initialize CUDA"))
+    monkeypatch.setattr(torch.cuda, "is_available", available)
+    methods = {}
+    for name, value in (
+        ("reset_peak_memory_stats", None),
+        ("memory_allocated", 10),
+        ("memory_reserved", 20),
+        ("max_memory_allocated", 30),
+    ):
+        methods[name] = Mock(return_value=value)
+        monkeypatch.setattr(torch.cuda, name, methods[name])
+    caplog.set_level(logging.INFO, logger=mp.__name__)
+    mp.log_cuda_memory("window_start", reset_peak=True)
+    available.assert_not_called()
+    assert all(method.call_count == int(initialized) for method in methods.values())
+    if initialized:
+        assert (
+            "scope=PyTorch-process bytes allocated=10 reserved=20 max_allocated=30"
+            in caplog.text
+        )
+
+
+def test_cuda_memory_failure_is_best_effort(monkeypatch, caplog):
+    monkeypatch.setattr(torch.cuda, "is_initialized", lambda: True)
+    monkeypatch.setattr(
+        torch.cuda, "memory_allocated", Mock(side_effect=RuntimeError("stats failed"))
+    )
+    mp.log_cuda_memory("after_load")
+    assert "CUDA memory diagnostics failed: after_load" in caplog.text
+
+
+@pytest.mark.parametrize(
+    "enabled,initialized,failure",
+    [
+        (False, True, False),
+        (True, False, False),
+        (True, True, False),
+        (True, True, True),
+    ],
+)
+def test_optional_sync_is_confined_to_predict_and_skips_after_failed_call(
+    monkeypatch, caplog, enabled, initialized, failure
+):
+    monkeypatch.setattr(mp, "CUDA_SYNCHRONIZE", enabled)
+    monkeypatch.setattr(mp, "TRACEBACK_DELAY_SECONDS", 0)
+    monkeypatch.setattr(torch.cuda, "is_initialized", lambda: initialized)
+    sync = Mock()
+    monkeypatch.setattr(torch.cuda, "synchronize", sync)
+    caplog.set_level(logging.INFO, logger=mp.__name__)
+    with mp.diagnostic_stage("load"):
+        pass
+    sync.assert_not_called()
+    primary = OSError("prediction failed")
+    try:
+        with mp.diagnostic_stage("predict_proba"):
+            if enabled and initialized:
+                assert sync.call_count == 1
+                assert "CUDA sync end: before predict_proba" in caplog.text
+            if failure:
+                raise primary
+    except OSError as caught:
+        assert caught is primary
+    assert sync.call_count == ((1 if failure else 2) if enabled and initialized else 0)
+    assert ("CUDA sync begin: after predict_proba" in caplog.text) is (
+        enabled and initialized and not failure
+    )
+
+
+def test_no_input_does_not_import_torch_or_check_cuda(startup, monkeypatch):
+    original_import = builtins.__import__
+
+    def guarded_import(name, *args, **kwargs):
+        if name in ("torch", "tabicl", "tabpfn", "tabdpt"):
+            pytest.fail("No-input startup must not import CUDA or model backends")
+        return original_import(name, *args, **kwargs)
+
+    monkeypatch.setattr(builtins, "__import__", guarded_import)
+    monkeypatch.setattr(
+        torch.cuda, "is_initialized", Mock(side_effect=AssertionError("CUDA checked"))
+    )
+    mp.main()
+    torch.cuda.is_initialized.assert_not_called()
+
+
+@pytest.mark.parametrize("phase", ["before", "after"])
+def test_cuda_sync_failure_is_fatal_and_never_reports_success(
+    monkeypatch, caplog, phase
+):
+    primary = RuntimeError("asynchronous CUDA error")
+    monkeypatch.setattr(mp, "CUDA_SYNCHRONIZE", True)
+    monkeypatch.setattr(mp, "TRACEBACK_DELAY_SECONDS", 0)
+    monkeypatch.setattr(torch.cuda, "is_initialized", lambda: True)
+    sync = Mock(side_effect=[primary] if phase == "before" else [None, primary])
+    monkeypatch.setattr(torch.cuda, "synchronize", sync)
+    predict = Mock()
+    caplog.set_level(logging.INFO, logger=mp.__name__)
+    with pytest.raises(RuntimeError) as caught, mp.diagnostic_stage("predict_proba"):
+        predict()
+    assert caught.value is primary
+    assert predict.call_count == int(phase == "after")
+    assert f"CUDA sync begin: {phase} predict_proba" in caplog.text
+    assert f"CUDA sync end: {phase} predict_proba" not in caplog.text
+    assert "Stage failed: predict_proba" in caplog.text
+    assert "Stage end: predict_proba" not in caplog.text
+
+
+def test_load_persist_diagnostics_and_main_cleanup(
+    startup, source, monkeypatch, caplog
+):
+    predictor = Predictor()
+    predictor.persist.return_value = ["ancestor"]
+    predictor.model_names.return_value = ["ancestor", "best_model"]
+    load = Mock(return_value=predictor)
+    monkeypatch.setattr(mp, "TabularPredictor", SimpleNamespace(load=load))
+    monkeypatch.setattr(mp, "process_tile", Mock(return_value=("written", None)))
+    close = Mock()
+    monkeypatch.setattr(mp, "close_logging", close)
+    caplog.set_level(logging.INFO, logger=mp.__name__)
+    mp.main()
+    load.assert_called_once_with(
+        str(Path("sync/predictors") / startup["MODEL_DIR"] / "autogluon"),
+        verbosity=mp.AUTOGLUON_VERBOSITY,
+    )
+    close.assert_called_once_with()
+    assert (
+        sum("Execution start; config=" in message for message in caplog.messages) == 1
+    )
+    assert sum("Package versions:" in message for message in caplog.messages) == 1
+    for package in ("tabicl", "tabpfn", "tabdpt"):
+        assert f"'{package}':" in caplog.text
+    assert (
+        "Persist returned: ['ancestor']; final resident models: ['ancestor', 'best_model']"
+        in caplog.text
+    )
+    for stage in ("load", "persist"):
+        assert f"Stage begin: {stage}" in caplog.text
+        assert f"Stage end: {stage}" in caplog.text
+
+
+def test_tile_and_batch_diagnostics_match_serial_progress(
+    source, tmp_path, monkeypatch, caplog
+):
+    predictor = Predictor()
+    original_predict = predictor.predict_proba
+    begun = 0
+
+    def predict(data, **kwargs):
+        nonlocal begun
+        begun += 1
+        messages = caplog.messages
+        assert (
+            sum("Stage begin: predict_proba" in message for message in messages)
+            == begun
+        )
+        assert (
+            sum("Stage end: predict_proba" in message for message in messages)
+            == begun - 1
+        )
+        assert any("Features ready:" in message for message in messages)
+        return original_predict(data, **kwargs)
+
+    predictor.predict_proba = predict
+    monkeypatch.setattr(mp, "TRACEBACK_DELAY_SECONDS", 0)
+    memory = Mock()
+    monkeypatch.setattr(mp, "log_cuda_memory", memory)
+    caplog.set_level(logging.INFO, logger=mp.__name__)
+    assert run_tile(source, tmp_path / "out.tif", predictor) == ("written", None)
+    assert "Tile profile: shape=(3, 5) count=65 blocks=" in caplog.text
+    assert "Window begin: index=6/6 col_off=4 row_off=2 width=1 height=1" in caplog.text
+    assert sum("Window summary:" in message for message in caplog.messages) == 6
+    assert all(
+        "process_window=" in message and "inference=" not in message
+        for message in caplog.messages
+        if "Window summary:" in message
+    )
+    assert (
+        sum("Window inference summary:" in message for message in caplog.messages) == 6
+    )
+    assert "Batch complete: index=2/2 rows=1 cumulative_window_rows=4/4" in caplog.text
+    assert (
+        "Features ready: shape=(4, 64) dtype=float64 nbytes=2048 valid_rows=4 total_batches=2"
+        in caplog.text
+    )
+    for stage in (
+        "read",
+        "lulc_validation",
+        "output_allocation",
+        "feature_preparation",
+        "dataframe",
+        "predict_proba",
+        "probability_validation",
+        "packing",
+        "write",
+        "close",
+        "publish",
+    ):
+        assert f"Stage end: {stage}" in caplog.text
+    assert memory.call_args_list == [
+        call
+        for _ in range(6)
+        for call in [
+            (("window_start",), {"reset_peak": True}),
+            (("after_window",), {}),
+        ]
+    ]
+
+
+@pytest.mark.parametrize(
+    "error", [OSError("load failed"), RuntimeError("persist failed")]
+)
+def test_fatal_startup_or_persist_always_closes_diagnostics(
+    startup, source, monkeypatch, error
+):
+    predictor = Predictor()
+    load = Mock(return_value=predictor)
+    if isinstance(error, OSError):
+        load.side_effect = error
+    else:
+        predictor.persist.side_effect = error
+    monkeypatch.setattr(mp, "TabularPredictor", SimpleNamespace(load=load))
+    close = Mock()
+    monkeypatch.setattr(mp, "close_logging", close)
+    with pytest.raises(type(error)) as caught:
+        mp.main()
+    assert caught.value is error
+    close.assert_called_once_with()
 
 
 @pytest.fixture
