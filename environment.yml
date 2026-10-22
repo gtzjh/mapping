@@ -14,5 +14,10 @@ dependencies:
   - s5cmd
   - pygbif
   - mamba
+  - requests
+  - beautifulsoup4
+  - pip
+  - pip:
+      - fake-useragent==2.2.0
 
   # 另外用 mamba 安装 autogluon

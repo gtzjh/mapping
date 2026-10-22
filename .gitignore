@@ -1,4 +1,5 @@
 # Self-defined files
+/.tmp/
 .worktrees
 .worktree
 .DS_Store
