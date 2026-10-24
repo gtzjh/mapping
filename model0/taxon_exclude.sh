@@ -84,5 +84,3 @@ EXCLUDE_GENUS=(
     "Potentilla"
     "Sedum"
 )
-
-EXCLUDE_SPECIES=()
