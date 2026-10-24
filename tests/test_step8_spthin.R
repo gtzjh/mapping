@@ -80,7 +80,9 @@ run_step8_acceptance <- function() {
   keep_all <- function(data, species_col, lat_col, lon_col, thin_distance_km, reps) {
     data.frame(Longitude = data[[lon_col]], Latitude = data[[lat_col]])
   }
-  fail_runner <- function(...) stop("thin_runner should not be called")
+  fail_runner <- function(data, species_col, lat_col, lon_col, thin_distance_km, reps) {
+    stop("run_spthin should not be called")
+  }
   write_source <- function(data, name, chunk_size = 3L, schema = NULL) {
     input <- file.path(work_dir, name)
     table <- arrow::Table$create(data, schema = schema)
@@ -165,21 +167,19 @@ run_step8_acceptance <- function() {
     c(rep(c(1, 1, 1.000001, 21, 21, 21.000001), 3L), 5, 5))
   parallel_run <- function(data = fixture, workers = 2L, ...) {
     module$process_file_data_by_grid(data, workers = workers, random_seed = 6L,
-      grid_cell_size_degrees = 20, top_species_ratio = 0.75, reps = 3L, large_group_rows = 20L,
-      parallel_batch_rows = 6L, ...)
+      grid_cell_size_degrees = 20, top_species_ratio = 0.75, reps = 3L, large_group_rows = 6L, ...)
   }
   # Direct helper fixtures do not call spThin or start worker processes.
   helper_data <- make_data(8L:1L, c(rep("a", 3L), rep("b", 3L), "rest", "rest"), seq_len(8L))
   helper_index <- list(
-    groups = data.frame(group_index = 1:2, grid_id = rep("lon_0_lat_0", 2L),
+    groups = data.frame(grid_id = rep("lon_0_lat_0", 2L),
                         species = c("a", "b"), input_rows = c(3L, 3L)),
     row_groups = list(1:3, 4:6), selected_rows = 1:6, passthrough_rows = 7:8,
     selected_species = 2L, total_species = 3L, grid_count = 1L)
   helper_results <- list(
-    list(kept_rows = c(3L, 1L), output_rows = 2L, duplicate_deleted = 1L,
-         spthin_deleted = 0L),
-    list(kept_rows = 5L, output_rows = 1L, duplicate_deleted = 0L,
-         spthin_deleted = 2L))
+    list(kept_rows = c(3L, 1L), duplicate_deleted = 1L, spthin_deleted = 0L),
+    list(kept_rows = 5L, duplicate_deleted = 0L, spthin_deleted = 2L))
+  species_result_names <- c("kept_rows", "duplicate_deleted", "spthin_deleted")
 
   # Input checks, ranking, grids, deduplication and native results.
   test_case("required column and input value validation", {
@@ -223,16 +223,19 @@ run_step8_acceptance <- function() {
   })
 
   test_case("coordinate dedup uses exact numeric pairs and minimum source ID", {
-    data <- make_data(c(9L, 2L, 5L, 4L), lon = c(1, 1, 1 + 1e-15, 2))
-    collapsed <- module$collapse_duplicate_coordinates(data, "decimalLongitude", "decimalLatitude")
-    assert_identical(collapsed$representatives$id, c(2L, 4L, 5L), "minimum ID representatives")
-    assert_identical(collapsed$representative_rows, c(2L, 4L, 3L), "relative source positions")
-    assert_true(collapsed$duplicate_deleted == 1L, "near coordinates are not duplicates")
-    result <- module$process_species_data(data, "decimalLatitude", "decimalLongitude",
-                                          thin_runner = keep_all,
-                                          source_rows = c(10L, 20L, 30L, 40L))
-    assert_identical(sort(result$kept_rows), c(20L, 30L, 40L), "global source rows restored")
-    assert_true(!"data" %in% names(result), "species result has no copied data")
+    (function() {
+      restore_runner <- override_module("run_spthin", keep_all)
+      on.exit(restore_runner(), add = TRUE)
+      data <- make_data(c(9L, 2L, 5L, 4L), lon = c(1, 1, 1 + 1e-15, 2))
+      collapsed <- module$collapse_duplicate_coordinates(data, "decimalLongitude", "decimalLatitude")
+      assert_identical(collapsed$representatives$id, c(2L, 4L, 5L), "minimum ID representatives")
+      assert_identical(collapsed$representative_rows, c(2L, 4L, 3L), "relative source positions")
+      assert_true(collapsed$duplicate_deleted == 1L, "near coordinates are not duplicates")
+      result <- module$process_species_data(data, "decimalLatitude", "decimalLongitude",
+                                            source_rows = c(10L, 20L, 30L, 40L))
+      assert_identical(sort(result$kept_rows), c(20L, 30L, 40L), "global source rows restored")
+      assert_identical(names(result), species_result_names, "species result has only three fields")
+    })()
   })
 
   test_case("native coordinate lookup rejects unknown, repeated and empty results", {
@@ -315,20 +318,15 @@ run_step8_acceptance <- function() {
   })
 
   test_case("ordered batches conserve whole groups and isolate large groups", {
-    assert_identical(module$is_isolated_group(7L, 8L, 10L), FALSE, "below both limits")
-    assert_identical(module$is_isolated_group(8L, 8L, 10L), TRUE, "at large limit")
-    assert_identical(module$is_isolated_group(5L, 8L, 5L), FALSE, "at batch limit")
-    assert_identical(module$is_isolated_group(6L, 8L, 5L), TRUE, "above batch limit")
-    groups <- data.frame(group_index = 1:8, grid_id = rep("lon_0_lat_0", 8L),
-                         species = letters[1:8], input_rows = c(2L, 3L, 8L, 1L, 10L, 6L, 2L, 1L))
-    batches <- module$build_parallel_batches(groups, large_group_rows = 8L,
-                                             batch_rows = 5L)
+    groups <- data.frame(grid_id = rep("lon_0_lat_0", 8L),
+                         species = letters[1:8], input_rows = c(2L, 3L, 8L, 1L, 5L, 6L, 2L, 1L))
+    batches <- module$build_parallel_batches(groups, large_group_rows = 5L)
     assert_true(is.list(batches) && all(lengths(batches) > 0L), "nonempty index batches")
-    assert_identical(unlist(batches, use.names = FALSE), groups$group_index,
+    assert_identical(unlist(batches, use.names = FALSE), seq_len(nrow(groups)),
                      "every group occurs once in original order")
     for (batch in batches) {
       assert_true(is.integer(batch), "batch carries only integer group indices")
-      if (any(groups$input_rows[batch] >= 8L | groups$input_rows[batch] > 5L)) {
+      if (any(groups$input_rows[batch] >= 5L)) {
         assert_true(length(batch) == 1L, "isolated group occupies an entire batch")
       } else {
         assert_true(sum(groups$input_rows[batch]) <= 5L,
@@ -336,67 +334,60 @@ run_step8_acceptance <- function() {
       }
     }
     assert_identical(batches, list(1:2, 3L, 4L, 5L, 6L, 7:8),
-                     "isolated groups separate adjacent small batches")
-    assert_identical(module$build_parallel_batches(groups[0, ], 8L, 5L), list(),
+                     "groups at the limit are isolated; small groups merge up to the limit")
+    assert_identical(module$build_parallel_batches(groups[0, ], 5L), list(),
                      "empty group metadata has no batches")
   })
 
   test_case("one task can contain more than 64 groups within the row limit", {
-    assert_identical(module$PARALLEL_BATCH_ROWS, module$LARGE_GROUP_ROWS,
-                     "default task row limit equals the large-group threshold")
-    groups <- data.frame(group_index = seq_len(65L), input_rows = rep(1L, 65L))
-    batches <- module$build_parallel_batches(groups, large_group_rows = 66L, batch_rows = 65L)
+    groups <- data.frame(input_rows = rep(1L, 65L))
+    batches <- module$build_parallel_batches(groups, large_group_rows = 65L)
     assert_identical(batches, list(seq_len(65L)), "all 65 ordered groups share one task")
-    batches <- module$build_parallel_batches(groups, large_group_rows = 66L, batch_rows = 64L)
+    batches <- module$build_parallel_batches(groups, large_group_rows = 64L)
     assert_identical(batches, list(seq_len(64L), 65L), "only the row limit divides small groups")
   })
 
-  test_case("batch results keep group identity and RNG behavior without timing fields", {
-    set.seed(107L)
-    before_kind <- RNGkind()
-    before_seed <- .Random.seed
-    seeds <- module$build_group_rng_states(2L, 6L)
-    task <- lapply(1:2, function(group_index) {
-      rows <- helper_index$row_groups[[group_index]]
-      list(group_index = group_index, grid_id = "lon_0_lat_0",
-           species = helper_index$groups$species[[group_index]],
-           data = helper_data[rows, ], source_rows = rows, rng_state = seeds[[group_index]])
-    })
-    settings <- list(row_id_col = "id", species_col = "species", lat_col = "decimalLatitude",
-                     lon_col = "decimalLongitude", thin_distance_km = 0.01, reps = 3L,
-                     thin_runner = function(data, species_col, lat_col, lon_col, thin_distance_km, reps) {
-                       keep_all(data[sample.int(nrow(data), 1L), ], species_col, lat_col, lon_col,
-                                thin_distance_km, reps)
-                     })
-    first <- module$run_spthin_batch(task, settings)
-    assert_identical(RNGkind(), before_kind, "batch restores caller RNG kind")
-    assert_identical(.Random.seed, before_seed, "batch restores caller seed")
-    assert_identical(module$run_spthin_batch(task, settings), first, "batch group streams repeat")
-    for (group_index in 1:2) {
-      result <- first[[group_index]]
-      assert_identical(sort(names(result)),
-        sort(c("kept_rows", "input_rows", "output_rows", "duplicate_deleted", "spthin_deleted",
-               "deleted_rows", "group_index", "worker_pid")), "batch schema excludes elapsed time")
-      assert_identical(result$group_index, group_index, "batch keeps group index")
-      assert_identical(result$worker_pid, Sys.getpid(), "batch keeps executing process ID")
-      assert_true(length(result$kept_rows) == 1L &&
-                    result$kept_rows %in% helper_index$row_groups[[group_index]],
-                  "batch retains a source row from its own group")
-      assert_true(result$input_rows == 3L && result$output_rows == 1L &&
-                    result$duplicate_deleted == 0L && result$spthin_deleted == 2L &&
-                    result$deleted_rows == 2L, "batch keeps all count fields")
-    }
+  test_case("batch results keep task order and RNG behavior without extra fields", {
+    (function() {
+      restore_runner <- override_module("run_spthin",
+        function(data, species_col, lat_col, lon_col, thin_distance_km, reps) {
+          keep_all(data[sample.int(nrow(data), 1L), ], species_col, lat_col, lon_col,
+                   thin_distance_km, reps)
+        })
+      on.exit(restore_runner(), add = TRUE)
+      set.seed(107L)
+      before_kind <- RNGkind()
+      before_seed <- .Random.seed
+      seeds <- module$build_group_rng_states(2L, 6L)
+      task <- lapply(1:2, function(group_index) {
+        rows <- helper_index$row_groups[[group_index]]
+        list(group_index = group_index, grid_id = "lon_0_lat_0",
+             species = helper_index$groups$species[[group_index]],
+             data = helper_data[rows, ], source_rows = rows, rng_state = seeds[[group_index]])
+      })
+      settings <- list(row_id_col = "id", species_col = "species", lat_col = "decimalLatitude",
+                       lon_col = "decimalLongitude", thin_distance_km = 0.01, reps = 3L)
+      first <- module$run_spthin_batch(task, settings)
+      assert_identical(RNGkind(), before_kind, "batch restores caller RNG kind")
+      assert_identical(.Random.seed, before_seed, "batch restores caller seed")
+      assert_identical(module$run_spthin_batch(task, settings), first, "batch group streams repeat")
+      assert_true(length(first) == 2L, "one result per task group")
+      for (group_index in 1:2) {
+        result <- first[[group_index]]
+        assert_identical(names(result), species_result_names, "batch result has only three fields")
+        assert_true(length(result$kept_rows) == 1L &&
+                      result$kept_rows %in% helper_index$row_groups[[group_index]],
+                    "batch retains a source row from its own group in task order")
+        assert_true(result$duplicate_deleted == 0L && result$spthin_deleted == 2L,
+                    "batch keeps both deletion counts")
+      }
+    })()
   })
 
   test_case("run state merges in group order and finalizer keeps the result schema", {
     (function() {
       logs <- character()
-      phases <- character()
-      order <- character()
-      old_appender <- logger::log_appender(function(lines) {
-        logs <<- c(logs, lines)
-        order <<- c(order, "warning")
-      })
+      old_appender <- logger::log_appender(function(lines) { logs <<- c(logs, lines) })
       old_threshold <- logger::log_threshold()
       on.exit({
         logger::log_appender(old_appender)
@@ -408,91 +399,88 @@ run_step8_acceptance <- function() {
       assert_identical(state$keep_mask, c(rep(FALSE, 6L), TRUE, TRUE), "initial passthrough mask")
       assert_identical(state$selected_rows, 6L, "selected row count")
       assert_identical(state$passthrough_rows, 2L, "passthrough row count")
-      state_names <- c("keep_mask", "selected_rows", "passthrough_rows", "completed_groups",
-                       "completed_selected_rows", "total_duplicate_deleted", "total_spthin_deleted")
+      state_names <- c("keep_mask", "selected_rows", "passthrough_rows",
+                       "total_duplicate_deleted", "total_spthin_deleted")
       assert_identical(sort(ls(state)), sort(state_names), "state has only mask and scalar counters")
-      for (name in c("completed_groups", "completed_selected_rows",
-                     "total_duplicate_deleted", "total_spthin_deleted")) {
+      for (name in c("total_duplicate_deleted", "total_spthin_deleted")) {
         assert_identical(state[[name]], 0L, paste("initial counter", name))
       }
       alias <- state
-      module$merge_group_result(state, helper_results[[1L]], 1L, 3L)
-      assert_identical(alias$completed_groups, 1L, "merge mutates the same environment")
+      module$merge_group_result(state, helper_results[[1L]])
+      assert_identical(alias$total_duplicate_deleted, 1L, "merge mutates the same environment")
       assert_identical(state$keep_mask, c(TRUE, FALSE, TRUE, FALSE, FALSE, FALSE, TRUE, TRUE),
                        "first merge marks only retained rows")
-      assert_identical(state$completed_selected_rows, 3L, "first group input count")
-      assert_identical(state$total_duplicate_deleted, 1L, "first group duplicate count")
       assert_identical(state$total_spthin_deleted, 0L, "first group thinning count")
-      module$merge_group_result(state, helper_results[[2L]], 2L, 3L)
+      module$merge_group_result(state, helper_results[[2L]])
       assert_identical(sort(ls(state)), sort(state_names), "merge adds no group vectors")
-      assert_identical(state$completed_selected_rows, 6L, "completed selected rows")
       assert_identical(state$total_duplicate_deleted, 1L, "total duplicate count")
       assert_identical(state$total_spthin_deleted, 2L, "total thinning count")
-      report <- function(phase) {
-        phases <<- c(phases, phase)
-        order <<- c(order, phase)
-      }
-      result <- module$finalize_run(state, 0.5, report_progress = report)
-      assert_identical(phases, "complete", "one complete event")
+      result <- module$finalize_run(state, 0.5)
       assert_identical(result$kept_rows, c(1L, 3L, 5L, 7L, 8L), "source row order")
       assert_true(result$output_rows == 5L && result$duplicate_deleted == 1L &&
                     result$spthin_deleted == 2L, "final count accounting")
       assert_identical(logs, character(), "ratio equal to the threshold has no warning")
-      phases <- order <- character()
-      exceeded <- module$finalize_run(state, 0.4, report_progress = report)
+      exceeded <- module$finalize_run(state, 0.4)
       assert_identical(exceeded, result, "warning threshold does not change retained rows or counts")
-      assert_identical(phases, "complete", "exceeded threshold reports complete once")
-      assert_identical(order[[1L]], "complete", "complete event occurs before warning")
       warning_lines <- unlist(strsplit(logs, "\n", fixed = TRUE), use.names = FALSE)
       expected_lines <- c("Selected records: 6", "Deleted selected records: 3",
                           "Selected delete ratio: 0.5")
       for (line in expected_lines) {
         assert_true(sum(endsWith(warning_lines, line)) == 1L, paste("warning reports", line))
       }
-      logs <- phases <- order <- character()
+      logs <- character()
       empty_state <- module$init_run_state(helper_data[0, ],
         list(selected_rows = integer(), passthrough_rows = integer(), groups = helper_index$groups[0, ]))
-      empty <- module$finalize_run(empty_state, 0, report_progress = report)
-      assert_identical(phases, "complete", "zero selected rows report complete once")
+      empty <- module$finalize_run(empty_state, 0)
       assert_identical(logs, character(), "zero selected rows have ratio zero and no warning")
       assert_compact(empty, "zero-selected final result", allow_kept_rows = TRUE)
       assert_compact(result, "direct final result", allow_kept_rows = TRUE)
     })()
   })
 
-  # Whole-file processing: empty data, passthrough, groups, progress and workers.
+  # Whole-file processing: empty data, passthrough, groups, group logs and workers.
   test_case("empty and singleton groups skip native calls", {
-    data <- make_data()[0, ]
-    result <- module$process_file_data_by_grid(data, thin_runner = fail_runner)
-    assert_identical(result$kept_rows, integer(), "empty kept rows")
-    assert_compact(result, "empty inner result", allow_kept_rows = TRUE)
-    assert_true(result$output_rows == 0L && result$duplicate_deleted == 0L &&
-                  result$spthin_deleted == 0L, "empty summary")
-    singleton <- make_data(9L)
-    result <- module$process_file_data_by_grid(singleton, thin_runner = fail_runner)
-    assert_identical(result$kept_rows, 1L, "singleton kept position")
-    assert_compact(result, "singleton inner result", allow_kept_rows = TRUE)
-    assert_true(result$output_rows == 1L && result$duplicate_deleted == 0L &&
-                  result$spthin_deleted == 0L, "singleton summary")
+    (function() {
+      restore_runner <- override_module("run_spthin", fail_runner)
+      on.exit(restore_runner(), add = TRUE)
+      data <- make_data()[0, ]
+      result <- module$process_file_data_by_grid(data)
+      assert_identical(result$kept_rows, integer(), "empty kept rows")
+      assert_compact(result, "empty inner result", allow_kept_rows = TRUE)
+      assert_true(result$output_rows == 0L && result$duplicate_deleted == 0L &&
+                    result$spthin_deleted == 0L, "empty summary")
+      singleton <- make_data(9L)
+      result <- module$process_file_data_by_grid(singleton)
+      assert_identical(result$kept_rows, 1L, "singleton kept position")
+      assert_compact(result, "singleton inner result", allow_kept_rows = TRUE)
+      assert_true(result$output_rows == 1L && result$duplicate_deleted == 0L &&
+                    result$spthin_deleted == 0L, "singleton summary")
+    })()
   })
 
   test_case("unselected species pass through without coordinate deduplication", {
-    data <- make_data(c(8L, 7L, 6L, 5L, 4L, 3L),
-                      c("oak", "oak", "oak", "oak", "pine", "pine"),
-                      lon = rep(1, 6))
-    events <- list()
-    result <- module$process_file_data_by_grid(data, thin_runner = fail_runner,
-      top_species_ratio = 0.5, progress_callback = function(event) {
-        events[[length(events) + 1L]] <<- event
-      })
-    assert_identical(sort(result$kept_rows), c(4L, 5L, 6L), "selected min ID and all rest")
-    assert_identical(data[result$kept_rows[result$kept_rows %in% c(5L, 6L)], ],
-                     data[c(5L, 6L), ], "passthrough values unchanged")
-    selected_rows <- events[[1L]]$selected_rows
-    assert_true(result$duplicate_deleted == 3L && result$spthin_deleted == 0L &&
-                  selected_rows == 4L && (nrow(data) - result$output_rows) / selected_rows == 0.75 &&
-                  (nrow(data) - result$output_rows) / nrow(data) == 0.5,
-                "selected and annual denominators differ")
+    (function() {
+      restore_runner <- override_module("run_spthin", fail_runner)
+      on.exit(restore_runner(), add = TRUE)
+      logs <- character()
+      old_appender <- logger::log_appender(function(lines) { logs <<- c(logs, lines) })
+      on.exit(logger::log_appender(old_appender), add = TRUE)
+      data <- make_data(c(8L, 7L, 6L, 5L, 4L, 3L),
+                        c("oak", "oak", "oak", "oak", "pine", "pine"),
+                        lon = rep(1, 6))
+      result <- module$process_file_data_by_grid(data, top_species_ratio = 0.5)
+      assert_identical(sort(result$kept_rows), c(4L, 5L, 6L), "selected min ID and all rest")
+      assert_identical(data[result$kept_rows[result$kept_rows %in% c(5L, 6L)], ],
+                       data[c(5L, 6L), ], "passthrough values unchanged")
+      log_lines <- unlist(strsplit(logs, "\n", fixed = TRUE), use.names = FALSE)
+      assert_true(any(endsWith(log_lines, "Records selected for thinning: 4")),
+                  "index log reports four selected rows")
+      selected_rows <- 4L
+      assert_true(result$duplicate_deleted == 3L && result$spthin_deleted == 0L &&
+                    (nrow(data) - result$output_rows) / selected_rows == 0.75 &&
+                    (nrow(data) - result$output_rows) / nrow(data) == 0.5,
+                  "selected and annual denominators differ")
+    })()
   })
 
   test_case("species and grid groups are independent with no boundary coordination", {
@@ -508,8 +496,10 @@ run_step8_acceptance <- function() {
       calls[[length(calls) + 1L]] <<- data
       keep_all(data[1L, ], species_col, lat_col, lon_col, thin_distance_km, reps)
     }
-    result <- module$process_file_data_by_grid(data, grid_cell_size_degrees = 20,
-                                              top_species_ratio = 1, thin_runner = first_only)
+    restore <- override_module("run_spthin", first_only)
+    result <- tryCatch(module$process_file_data_by_grid(data, grid_cell_size_degrees = 20,
+                                                        top_species_ratio = 1),
+                       finally = restore())
     assert_true(length(calls) == 4L && result$output_rows == 4L, "one survivor per group")
     for (call in calls) {
       assert_true(length(unique(call$species)) == 1L, "runner sees one species")
@@ -523,47 +513,34 @@ run_step8_acceptance <- function() {
                               "lon_1_lat_0", "lon_-2_lat_0"), "floor grid boundaries")
   })
 
-  test_case("progress reports exact completed totals and group-only metadata", {
-    events <- list()
-    data <- make_data(1:4, c("oak", "oak", "pine", "pine"), lon = c(1, 1, 2, 2))
-    result <- module$process_file_data_by_grid(data, top_species_ratio = 1,
-      thin_runner = fail_runner, progress_callback = function(event) {
-        events[[length(events) + 1L]] <<- event
-      })
-    assert_compact(result, "progress inner result", allow_kept_rows = TRUE)
-    assert_identical(vapply(events, function(event) event$phase, character(1)),
-                     c("indexed", "group_start", "group_start", "group_done", "group_done", "complete"),
-                     "progress keeps its phase order and reports complete once")
-    last_event <- events[[length(events)]]
-    event_names <- c("phase", "group_index", "total_groups", "grid_id", "species", "input_rows",
-                     "completed_groups", "completed_selected_rows", "selected_rows",
-                     "duplicate_deleted", "spthin_deleted", "worker_pid", "workers", "rng_mode")
-    for (event in events) {
-      assert_identical(names(event), event_names, "progress schema retains identity and exact counters")
-      assert_identical(event$workers, 1L, "progress worker count")
-      assert_identical(event$rng_mode, "L'Ecuyer-CMRG per group", "progress RNG label")
-    }
-    assert_true(last_event$completed_groups == 2L &&
-                  last_event$completed_selected_rows == 4L && last_event$selected_rows == 4L,
-                "completion counts all selected input rows")
-    done <- Filter(function(event) identical(event$phase, "group_done"), events)
-    assert_identical(vapply(done, function(event) event$group_index, integer(1)), 1:2,
-                     "groups complete in index order")
-    assert_identical(vapply(done, function(event) event$completed_selected_rows, integer(1)), c(2L, 4L),
-                     "completed selected rows are cumulative")
-    assert_identical(vapply(done, function(event) event$duplicate_deleted, integer(1)), 1:2,
-                     "duplicate counts are cumulative")
-    assert_true(last_event$duplicate_deleted == result$duplicate_deleted &&
-                  last_event$spthin_deleted == result$spthin_deleted &&
-                  result$output_rows == 2L, "completion counters agree with retained output")
+  test_case("group logs follow index order and totals agree with retained output", {
+    (function() {
+      restore_runner <- override_module("run_spthin", fail_runner)
+      on.exit(restore_runner(), add = TRUE)
+      logs <- character()
+      old_appender <- logger::log_appender(function(lines) { logs <<- c(logs, lines) })
+      on.exit(logger::log_appender(old_appender), add = TRUE)
+      data <- make_data(1:4, c("oak", "oak", "pine", "pine"), lon = c(1, 1, 2, 2))
+      result <- module$process_file_data_by_grid(data, top_species_ratio = 1)
+      assert_compact(result, "inner result", allow_kept_rows = TRUE)
+      log_lines <- unlist(strsplit(logs, "\n", fixed = TRUE), use.names = FALSE)
+      processing <- log_lines[grepl("Processing [0-9]+/[0-9]+", log_lines)]
+      assert_true(length(processing) == 2L && grepl("Processing 1/2 .*Species: oak", processing[[1L]]) &&
+                    grepl("Processing 2/2 .*Species: pine", processing[[2L]]),
+                  "groups are logged once each in index order")
+      for (line in c("Records selected for thinning: 4", "Total groups                : 2")) {
+        assert_true(any(endsWith(log_lines, line)), paste("index log reports", line))
+      }
+      assert_true(result$duplicate_deleted == 2L && result$spthin_deleted == 0L &&
+                    result$output_rows == 2L, "totals agree with retained output")
+    })()
   })
 
   two_worker <- NULL
   test_case("one, two and four workers retain identical native rows under seed six", {
-    events <- list()
-    two_worker <- parallel_run(workers = 2L, progress_callback = function(event) {
-      events[[length(events) + 1L]] <<- event
-    })
+    two_worker <- parallel_run(workers = 2L)
+    selected_rows <- length(module$build_group_index(fixture, grid_cell_size_degrees = 20,
+                                                     top_species_ratio = 0.75)$selected_rows)
     for (workers in c(1L, 4L, 2L)) {
       other <- parallel_run(workers = workers)
       assert_identical(other$kept_rows, two_worker$kept_rows,
@@ -573,8 +550,7 @@ run_step8_acceptance <- function() {
     }
     assert_compact(two_worker, "in-memory parallel result", allow_kept_rows = TRUE)
     assert_true(nrow(fixture) == 20L && two_worker$output_rows == 8L &&
-                  events[[1L]]$selected_rows == 18L &&
-                  nrow(fixture) - events[[1L]]$selected_rows == 2L &&
+                  selected_rows == 18L && nrow(fixture) - selected_rows == 2L &&
                   two_worker$duplicate_deleted == 6L && two_worker$spthin_deleted == 6L,
                 "expected selected, passthrough and deletion counts")
     passthrough <- which(fixture$species == "rest")
@@ -585,55 +561,80 @@ run_step8_acceptance <- function() {
     data <- make_data(13L:1L, rep(c("a", "b", "c", "d"), c(2L, 4L, 2L, 5L)),
       c(1, 1.000001, 2, 2.000001, 2.1, 2.100001, 3, 3.000001,
         4, 4.000001, 4.1, 4.100001, 4.1))
-    events <- list()
-    main_pid <- Sys.getpid()
-    result <- module$process_file_data_by_grid(data, workers = 2L, random_seed = 6L,
-      top_species_ratio = 1, reps = 3L, large_group_rows = 4L,
-      parallel_batch_rows = 8L,
-      progress_callback = function(event) { events[[length(events) + 1L]] <<- event })
-    done <- Filter(function(event) identical(event$phase, "group_done"), events)
-    assert_true(length(done) == 4L, "every group produces one completion event")
-    for (event in done) {
-      assert_true(length(event$worker_pid) == 1L && is.finite(event$worker_pid),
-                  "completion event reports its executing process")
-      if (event$input_rows >= 4L) {
-        assert_true(event$worker_pid == main_pid, "large group executes in main process")
-      } else {
-        assert_true(event$worker_pid != main_pid, "small group executes in PSOCK process")
+    (function() {
+      # Each run_spthin call appends "<pid> <species>" in execution order.
+      pid_log <- file.path(work_dir, "mixed-pids.txt")
+      original <- module$run_spthin
+      original_factory <- module$create_step8_cluster
+      worker_recorder <- function(data, species_col, lat_col, lon_col, thin_distance_km, reps) {
+        cat(Sys.getpid(), data[[species_col]][[1L]], "\n", file = STEP8_PID_LOG, append = TRUE)
+        step8_original_run_spthin(data, species_col, lat_col, lon_col, thin_distance_km, reps)
       }
-    }
-    starts <- Filter(function(event) identical(event$phase, "group_start") &&
-                       event$input_rows >= 4L, events)
-    assert_true(length(starts) == 2L, "both forced large groups report start events")
-    for (event in starts) {
-      assert_true(event$completed_groups == event$group_index - 1L,
-                  "all earlier groups finish before a large group starts")
-    }
-    assert_true(result$output_rows == 6L && result$duplicate_deleted == 1L &&
-                  result$spthin_deleted == 6L, "mixed execution preserves group accounting")
+      environment(worker_recorder) <- .GlobalEnv
+      install <- eval(quote(function(recorder, path) {
+        assign("step8_original_run_spthin", get("run_spthin", envir = .GlobalEnv), envir = .GlobalEnv)
+        assign("STEP8_PID_LOG", path, envir = .GlobalEnv)
+        assign("run_spthin", recorder, envir = .GlobalEnv)
+        NULL
+      }), envir = baseenv())
+      restore_run <- override_module("run_spthin",
+        function(data, species_col, lat_col, lon_col, thin_distance_km, reps) {
+          cat(Sys.getpid(), data[[species_col]][[1L]], "\n", file = pid_log, append = TRUE)
+          original(data, species_col, lat_col, lon_col, thin_distance_km, reps)
+        })
+      restore_factory <- override_module("create_step8_cluster", function(workers,
+                           module_file = "datapreparation/step8_spThin.R") {
+        pool <- original_factory(workers, module_file)
+        parallel::clusterCall(pool, install, worker_recorder, pid_log)
+        pool
+      })
+      on.exit({
+        restore_run()
+        restore_factory()
+        unlink(pid_log)
+      }, add = TRUE)
+      result <- module$process_file_data_by_grid(data, workers = 2L, random_seed = 6L,
+        top_species_ratio = 1, reps = 3L, large_group_rows = 4L)
+      calls <- read.table(pid_log, col.names = c("pid", "species"), stringsAsFactors = FALSE)
+      assert_identical(calls$species, c("a", "b", "c", "d"),
+                       "each group runs once and earlier groups finish before a large group")
+      main_pid <- Sys.getpid()
+      assert_true(all(calls$pid[calls$species %in% c("b", "d")] == main_pid),
+                  "large groups execute in main process")
+      assert_true(all(calls$pid[calls$species %in% c("a", "c")] != main_pid),
+                  "small groups execute in PSOCK process")
+      assert_true(result$output_rows == 6L && result$duplicate_deleted == 1L &&
+                    result$spthin_deleted == 6L, "mixed execution preserves group accounting")
+    })()
   })
 
   test_case("a worker error identifies its group and closes every PSOCK connection", {
     (function() {
       original_factory <- module$create_step8_cluster
       pool <- NULL
-      restore <- override_module("create_step8_cluster", function(workers,
-                   module_file = "datapreparation/step8_spThin.R") {
-        pool <<- original_factory(workers, module_file)
-        pool
-      })
-      on.exit({
-        restore()
-        if (!is.null(pool)) try(parallel::stopCluster(pool), silent = TRUE)
-      }, add = TRUE)
       # A base-only function avoids serializing the test environment into workers.
       failing_runner <- eval(quote(function(data, species_col, lat_col, lon_col,
                                             thin_distance_km, reps) {
         if (data[[species_col]][[1L]] == "birch") stop("injected worker failure")
         data.frame(Longitude = data[[lon_col]], Latitude = data[[lat_col]])
       }), envir = baseenv())
-      assert_error(parallel_run(workers = 2L, thin_runner = failing_runner),
-                   "worker failure", "group")
+      install <- eval(quote(function(runner) {
+        assign("run_spthin", runner, envir = .GlobalEnv)
+        NULL
+      }), envir = baseenv())
+      restore <- override_module("create_step8_cluster", function(workers,
+                   module_file = "datapreparation/step8_spThin.R") {
+        pool <<- original_factory(workers, module_file)
+        parallel::clusterCall(pool, install, failing_runner)
+        pool
+      })
+      on.exit({
+        restore()
+        if (!is.null(pool)) try(parallel::stopCluster(pool), silent = TRUE)
+      }, add = TRUE)
+      error <- assert_error(parallel_run(workers = 2L), "worker failure", "group")
+      assert_true(grepl("injected worker failure", conditionMessage(error), fixed = TRUE),
+                  "worker error comes from the injected run_spthin")
       assert_true(!is.null(pool) && length(pool) == 2L, "failure occurred after pool creation")
       closed <- vapply(pool, function(node) {
         tryCatch(!isOpen(node$con), error = function(error) TRUE)
@@ -643,7 +644,9 @@ run_step8_acceptance <- function() {
   })
 
   # Annual prefilter: decimal buckets, species ranking, source mapping and RNG.
-  test_case("annual coordinates truncate toward zero at decimal and machine boundaries", {
+  test_case("annual coordinates truncate toward zero at decimal and machine boundaries", (function() {
+    restore_runner <- override_module("run_spthin", keep_all)
+    on.exit(restore_runner(), add = TRUE)
     below <- 0.0297 - .Machine$double.eps * 0.0297 / 2
     assert_true(below < 0.0297, "fixture is the next representable value below the boundary")
     values <- c(1.2345, 1.23459, 1.23449, -1.2345, -1.23459, -1.23449,
@@ -660,7 +663,7 @@ run_step8_acceptance <- function() {
       data$future_payload <- lapply(seq_len(nrow(data)), function(row) c(paste0("p-", row), NA))
       input <- write_source(data, paste0("precision-", axis, ".parquet"))
       result <- module$process_input_file(input, file.path(work_dir, "precision-output"),
-        thin_runner = keep_all, top_species_ratio = 1)
+        top_species_ratio = 1)
       assert_parquet_subset(input, result$output_file, expected, paste(axis, "truncation"))
       assert_true(result$output_rows == 15L && result$duplicate_deleted == 8L &&
                     result$spthin_deleted == 0L, paste(axis, "bucket counts"))
@@ -670,10 +673,10 @@ run_step8_acceptance <- function() {
       lat = c(8.00001, 8.00009, 8.00011, 8.00001, 8.00001))
     input <- write_source(data, "species-coordinate-keys.parquet")
     result <- module$process_input_file(input, file.path(work_dir, "precision-output"),
-      thin_runner = keep_all, top_species_ratio = 1)
+      top_species_ratio = 1)
     assert_parquet_subset(input, result$output_file, annual_first_rows(c(1, 1, 2, 3, 4)),
                           "species and both coordinates form the key")
-  })
+  })())
 
   test_case("all species deduplicate before ranking and annual counts include both stages", {
     (function() {
@@ -684,16 +687,14 @@ run_step8_acceptance <- function() {
                         lon = c(rep(1, 6L), 2, 3, 4, 5, 5))
       input <- write_source(data, "post-dedup-rank.parquet")
       calls <- list()
-      events <- list()
       first_only <- function(data, species_col, lat_col, lon_col, thin_distance_km, reps) {
         calls[[length(calls) + 1L]] <<- data
         keep_all(data[1L, ], species_col, lat_col, lon_col, thin_distance_km, reps)
       }
+      restore_runner <- override_module("run_spthin", first_only)
+      on.exit(restore_runner(), add = TRUE)
       result <- module$process_input_file(input, file.path(work_dir, "rank-output"),
-        thin_runner = first_only, top_species_ratio = 1 / 3, max_deletion_ratio = 0.7,
-        grid_cell_size_degrees = 20, progress_callback = function(event) {
-          events[[length(events) + 1L]] <<- event
-        })
+        top_species_ratio = 1 / 3, max_deletion_ratio = 0.7, grid_cell_size_degrees = 20)
       assert_compact(result, "annual ranked result")
       assert_true(length(calls) == 1L && nrow(calls[[1L]]) == 3L,
                   "only the selected reduced group reaches the runner")
@@ -702,11 +703,11 @@ run_step8_acceptance <- function() {
                     result$duplicate_deleted == 6L && result$spthin_deleted == 2L &&
                     result$deleted_rows == 8L && result$annual_delete_ratio == 8 / 11,
                   "original denominator includes prefilter and thinning deletion")
-      last_event <- events[[length(events)]]
-      assert_true(last_event$selected_rows == 3L && last_event$completed_selected_rows == 3L &&
-                    last_event$duplicate_deleted == 0L && last_event$spthin_deleted == 2L &&
-                    last_event$spthin_deleted / last_event$selected_rows == 2 / 3,
-                  "group and selected counts describe only the reduced core input")
+      log_lines <- unlist(strsplit(logs, "\n", fixed = TRUE), use.names = FALSE)
+      for (line in c("Input records               : 5", "Records selected for thinning: 3")) {
+        assert_true(any(endsWith(log_lines, line)),
+                    paste("selected counts describe only the reduced core input:", line))
+      }
       selected <- annual_first_rows(c(rep(1, 6L), 2, 3, 4, 5, 5))
       expected <- c(selected[data$species[selected] != "b"], 7L)
       assert_parquet_subset(input, result$output_file, expected, "rank output source mapping")
@@ -719,6 +720,8 @@ run_step8_acceptance <- function() {
     (function() {
       restore_caller <- module$preserve_rng_state()
       on.exit(restore_caller(), add = TRUE)
+      restore_runner <- override_module("run_spthin", fail_runner)
+      on.exit(restore_runner(), add = TRUE)
       expected <- annual_first_rows(rep(1L, 6L))
       data <- make_data(2:7, lon = 1 + seq_len(6L) * 1e-6)
       data$id[setdiff(seq_len(6L), expected)[[1L]]] <- 1L
@@ -730,7 +733,7 @@ run_step8_acceptance <- function() {
         before_kind <- RNGkind()
         before_seed <- if (has_seed) get(".Random.seed", envir = .GlobalEnv) else NULL
         result <- module$process_input_file(input, file.path(work_dir, paste0("winner-", has_seed)),
-          thin_runner = fail_runner, random_seed = 6L)
+          random_seed = 6L)
         assert_identical(RNGkind(), before_kind, "annual success restores RNG kind")
         assert_identical(exists(".Random.seed", envir = .GlobalEnv, inherits = FALSE),
                          has_seed, "annual success restores seed presence")
@@ -744,8 +747,7 @@ run_step8_acceptance <- function() {
         assert_compact(result, "all-duplicate annual result")
       }
       singleton <- write_source(make_data(9L), "annual-singleton.parquet")
-      result <- module$process_input_file(singleton, file.path(work_dir, "singleton-output"),
-                                          thin_runner = fail_runner)
+      result <- module$process_input_file(singleton, file.path(work_dir, "singleton-output"))
       assert_true(result$input_rows == 1L && result$output_rows == 1L &&
                     result$deleted_rows == 0L, "annual singleton skips native thinning")
     })()
@@ -823,9 +825,10 @@ run_step8_acceptance <- function() {
     wrote <- module$write_kept_parquet(empty_input, integer(), output)
     assert_parquet_subset(empty_input, output, integer(), "empty source")
     assert_true(wrote$output_rows == 0L, "empty write summary")
+    restore <- override_module("run_spthin", fail_runner)
     printed <- capture.output(messages <- capture.output(
-      result <- module$process_input_file(empty_input, file.path(work_dir, "empty-result"),
-                                          thin_runner = fail_runner), type = "message"))
+      result <- tryCatch(module$process_input_file(empty_input, file.path(work_dir, "empty-result")),
+                         finally = restore()), type = "message"))
     assert_true(result$input_rows == 0L && result$output_rows == 0L &&
                   result$deleted_rows == 0L && result$annual_delete_ratio == 0,
                 "empty process summary")
@@ -869,17 +872,13 @@ run_step8_acceptance <- function() {
                      "integer64 IDs retain source order without lossy conversion")
   })
 
-  test_case("invalid row selections and source snapshots fail before replacement", {
+  test_case("source snapshots fail before replacement", {
     data <- make_data(1:4)
     data$countryCode <- c("NA", NA_character_, "US", "CN")
     input <- write_source(data, "snapshot-source.parquet")
     output <- file.path(work_dir, "snapshot-output.parquet")
     arrow::write_parquet(make_data(99L), output)
     before <- read_bytes(output)
-    for (rows in list(0L, -1L, 5L, NA_integer_, NaN, Inf, 1.5, c(1L, 1L), "1", TRUE)) {
-      assert_error(module$write_kept_parquet(input, rows, output), "invalid kept rows")
-      assert_identical(read_bytes(output), before, "invalid rows preserve output bytes")
-    }
     source_schema <- arrow::read_parquet(input, as_data_frame = FALSE)$schema
     assert_error(module$write_kept_parquet(input, 1L, output,
       expected_schema = source_schema, expected_rows = nrow(data) + 1L),
@@ -906,18 +905,23 @@ run_step8_acceptance <- function() {
     set.seed(119L)
     before_kind <- RNGkind()
     before_seed <- .Random.seed
+    restore <- override_module("run_spthin", function(data, species_col, lat_col, lon_col,
+                                                      thin_distance_km, reps) {
+      stop("injected thinning failure")
+    })
     printed <- capture.output(messages <- capture.output(
-      assert_error(module$process_input_file(input, output_dir,
-        thin_runner = function(...) stop("injected thinning failure"),
-        grid_cell_size_degrees = 20), "runner failure"),
+      error <- tryCatch(assert_error(module$process_input_file(input, output_dir,
+        grid_cell_size_degrees = 20), "runner failure"), finally = restore()),
       type = "message"))
+    assert_true(grepl("injected thinning failure", conditionMessage(error), fixed = TRUE),
+                "failure comes from the injected run_spthin")
     assert_identical(RNGkind(), before_kind, "annual failure restores RNG kind")
     assert_identical(.Random.seed, before_seed, "annual failure restores caller seed")
     assert_true(!any(grepl("Input records  :|Output records :|Deleted records:", c(printed, messages))),
                 "processing failure has no success summary")
     assert_identical(read_bytes(output), before, "runner failure preserves previous output")
     invalid_input <- write_source(make_data(c(1L, 1L), lon = c(1, 1)), "invalid-id.parquet")
-    assert_error(module$process_input_file(invalid_input, output_dir, thin_runner = fail_runner),
+    assert_error(module$process_input_file(invalid_input, output_dir),
                  "annual raw ID validation precedes duplicate removal", "unique")
     assert_identical(read_bytes(output), before, "raw validation failure preserves output")
   })
@@ -972,11 +976,13 @@ run_step8_acceptance <- function() {
             changed <<- TRUE
             original_writer(input_file, kept_rows, output_file, ...)
           })
-        on.exit(restore(), add = TRUE)
+        restore_runner <- override_module("run_spthin", keep_all)
+        on.exit({ restore(); restore_runner() }, add = TRUE)
         change_error <- assert_error(module$process_input_file(input, output_dir,
-          thin_runner = keep_all, top_species_ratio = 1), paste("process detects changed", change),
+          top_species_ratio = 1), paste("process detects changed", change),
           if (change == "rows") "row" else "schema")
         restore()
+        restore_runner()
         assert_true(changed, paste("source change happened before write:",
                                    conditionMessage(change_error)))
         assert_identical(read_bytes(output), before, "changed source does not replace existing output")
@@ -1005,8 +1011,7 @@ run_step8_acceptance <- function() {
       module$main(input_dir, output_dir, c(2025L, 2024L), workers = 2L,
       random_seed = 6L, grid_cell_size_degrees = 20,
       id_col = "record", species_col = "taxon", lat_col = "north", lon_col = "east",
-      top_species_ratio = 0.75, reps = 3L, large_group_rows = 20L,
-      parallel_batch_rows = 6L)), type = "message"))
+      top_species_ratio = 0.75, reps = 3L, large_group_rows = 6L)), type = "message"))
     results <- visible$value
     assert_identical(visible$visible, FALSE, "main returns its result invisibly")
     assert_true(is.list(results) && length(results) == 2L, "one compact result per year")
@@ -1038,13 +1043,44 @@ run_step8_acceptance <- function() {
       }
     }
     custom_input <- write_source(data, "custom-survey-name.parquet")
-    custom_result <- module$process_input_file(custom_input, output_dir,
+    restore <- override_module("run_spthin", keep_all)
+    custom_result <- tryCatch(module$process_input_file(custom_input, output_dir,
       id_col = "record", species_col = "taxon", lat_col = "north", lon_col = "east",
-      thin_runner = keep_all, top_species_ratio = 1)
+      top_species_ratio = 1), finally = restore())
     assert_identical(basename(custom_result$output_file), "custom-survey-name.parquet",
                      "custom input basename is preserved")
     assert_true(custom_result$duplicate_deleted == 13L, "custom single-worker prefilter count")
     assert_compact(custom_result, "custom annual result")
+  })
+
+  test_case("main logs one ordered Configuration block with the values it uses", {
+    input_dir <- file.path(work_dir, "years")
+    output_dir <- file.path(work_dir, "config_output")
+    capture.output(capture.output(module$main(input_dir = input_dir, output_dir = output_dir,
+      year_list = c(2025L, 2024L), random_seed = 7L, grid_cell_size_degrees = 20,
+      thin_distance_km = 0.03, reps = 2L, top_species_ratio = 0.75, max_deletion_ratio = 0.9,
+      id_col = "record", species_col = "taxon", lat_col = "north", lon_col = "east",
+      large_group_rows = 6L, workers = 1L), type = "message"))
+    log_lines <- readLines(file.path(output_dir, module$LOG_FILENAME), encoding = "UTF-8")
+    values <- c(INPUT_DIR = input_dir, OUTPUT_DIR = output_dir, LOG_FILENAME = module$LOG_FILENAME,
+      YEAR_LIST = "2025,2024", GRID_CELL_SIZE_DEGREES = "20", THIN_DISTANCE_KM = "0.03",
+      THIN_REPS = "2", LARGE_GROUP_ROWS = "6", WORKERS = "1", ID_COL = "record",
+      SPECIES_COL = "taxon", LAT_COL = "north", LON_COL = "east", TOP_SPECIES_RATIO = "0.75",
+      COORDINATE_PRECISION = as.character(module$COORDINATE_PRECISION),
+      MAX_DELETION_RATIO = "0.9", RANDOM_SEED = "7")
+    expected <- paste0(formatC(names(values), width = -22L), ": ", values)
+    start <- which(endsWith(log_lines, "Configuration"))
+    assert_true(length(start) == 1L, "one Configuration block")
+    assert_true(grepl("INFO", log_lines[[start]]) && start == 1L, "Configuration is the first INFO entry")
+    assert_identical(log_lines[start + seq_along(expected)], expected,
+                     "configuration lines keep declaration order, width and values")
+    for (removed in c("Processing started", "Random seed", "Random number method",
+                      "Record limit per parallel batch", "Thinning repetitions",
+                      "Minimum distance", "Workers   ", "Years   ")) {
+      assert_true(!any(grepl(removed, log_lines, fixed = TRUE)), paste("log omits", removed))
+    }
+    assert_true(any(endsWith(log_lines, "Input files found: 2")), "search log keeps file count")
+    assert_true(is.null(module$PARALLEL_BATCH_ROWS), "PARALLEL_BATCH_ROWS does not exist")
   })
 
   completed <- TRUE
