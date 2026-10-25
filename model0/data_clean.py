@@ -15,12 +15,7 @@ import pyarrow.dataset as ds
 from utils.sampler import Sampler
 
 logger = logging.getLogger(__name__)
-if not logging.getLogger().handlers:
-    logging.basicConfig(
-        level=logging.INFO,
-        format="%(asctime)s %(levelname)s %(message)s",
-        handlers=[logging.StreamHandler()],
-    )
+logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(message)s")
 
 TargetLevel = Literal["species", "genus", "family"]
 StratifiedColumn = Literal["family", "genus", "species"]
