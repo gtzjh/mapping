@@ -22,16 +22,16 @@ library(dplyr)
 library(spThin)
 
 INPUT_DIR <- "sync/step4_clean"  # 年度输入文件目录，相对于工作目录。
-OUTPUT_DIR <- "sync/step8_spThin_50m" # 结果文件和日志的输出目录。
+OUTPUT_DIR <- "sync/step8_spThin" # 结果文件和日志的输出目录。
 LOG_FILENAME <- "step8_spThin.log" # 追加写入的日志文件名。
 # 待处理年份，按列表顺序执行。
 YEAR_LIST <- c(
-  # 2025L, 2024L, 2023L, 2022L, 2021L, 2020L,
-  # 2018L, 2017L,
-  2019L
+  2025L, 2024L, 2023L,
+  2022L, 2021L, 2020L,
+  2019L, 2018L, 2017L
 )
-GRID_CELL_SIZE_DEGREES <- 1     # 经纬度网格边长，单位：度。
-THIN_DISTANCE_KM <- 0.05         # 传给 spThin 的组内距离阈值，单位：千米。
+GRID_CELL_SIZE_DEGREES <- 20     # 经纬度网格边长，单位：度。
+THIN_DISTANCE_KM <- 0.01          # 传给 spThin 的组内距离阈值，单位：千米。
 THIN_REPS <- 100L                # 每组调用 spThin 的重复次数。
 LARGE_GROUP_ROWS <- 10000L       # 组行数达到此值时，由主进程单独处理。
 WORKERS <- 6L                    # 子进程数；设为 1 时仅使用主进程。
