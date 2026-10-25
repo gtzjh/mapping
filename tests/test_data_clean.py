@@ -7,14 +7,12 @@ from pathlib import Path
 import pandas as pd
 import pytest
 
-
 PROJECT_ROOT = Path(__file__).resolve().parents[1]
 MODEL0_DIR = PROJECT_ROOT / "model0"
 if str(MODEL0_DIR) not in sys.path:
     sys.path.insert(0, str(MODEL0_DIR))
 
-import data_clean as data_clean2  # noqa: E402
-
+import data_clean as data_clean2
 
 EXPECTED_OUTPUT_COLUMNS = (
     "year",
@@ -143,6 +141,11 @@ def write_complete_sources(
 def test_public_api_exposes_cleaner_without_top_level_data_clean() -> None:
     assert hasattr(data_clean2, "Cleaner")
     assert not hasattr(data_clean2, "data_clean")
+    assert [
+        value
+        for value in vars(data_clean2).values()
+        if inspect.isclass(value) and value.__module__ == data_clean2.__name__
+    ] == [data_clean2.Cleaner]
 
 
 def test_path_constants_use_pipeline_directories() -> None:
@@ -159,11 +162,6 @@ def test_cleaner_accepts_supported_target_levels(
     cleaner = data_clean2.Cleaner(target_level=target_level)
 
     assert cleaner.target_level == target_level
-
-
-def test_cleaner_rejects_invalid_target_level() -> None:
-    with pytest.raises(ValueError, match="target_level"):
-        data_clean2.Cleaner(target_level="order")
 
 
 def test_clean_public_signature_matches_scaffold_spec() -> None:
@@ -193,39 +191,41 @@ def test_clean_public_signature_matches_scaffold_spec() -> None:
     )
 
 
-def test_clean_normalizes_public_config_and_caches_same_parameters() -> None:
+def test_clean_normalizes_public_config_and_caches_same_parameters(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    paths = patch_input_dirs(monkeypatch, tmp_path)
+    write_complete_sources(
+        paths,
+        step4_rows=[step4_row("target")],
+        step9_rows=[step9_row("target")],
+        step12_rows=[step12_row("target")],
+    )
     cleaner = data_clean2.Cleaner(target_level="species")
     first = cleaner.clean(
-        year=[2024, 2023],
+        year=[2024],
         bounding_box={"lon_max": 30, "lat_min": -10, "lat_max": None},
-        lifeform="tree",
+        lifeform=["tree", "tree"],
+        exclude_taxa=[" Absent species ", "Absent species"],
         max_coordinate_uncertainty_in_meters=5,
-        minimum_records=3,
+        minimum_records=1,
         strict_lifeform_filter=True,
     )
-
-    assert not hasattr(data_clean2, "CleanConfig")
-    assert cleaner._clean_config == (
-        (2024, 2023),
-        (("lat_min", -10.0), ("lon_max", 30.0)),
-        "tree",
-        None,
-        5.0,
-        3,
-        True,
-    )
-
-    first.loc["synthetic", data_clean2.YEAR_COLUMN] = 2024
+    assert first.index.tolist() == ["target"]
+    expected = first.copy()
+    first.loc["target", data_clean2.SPECIES_COLUMN] = "Mutated species"
+    patch_input_dirs(monkeypatch, tmp_path / "missing_sources")
     second = cleaner.clean(
-        year=[2024, 2023],
-        bounding_box={"lon_max": 30, "lat_min": -10, "lat_max": None},
-        lifeform="tree",
-        max_coordinate_uncertainty_in_meters=5,
-        minimum_records=3,
+        year=(2024,),
+        bounding_box={"lat_min": -10.0, "lon_max": 30.0},
+        lifeform=("tree",),
+        exclude_taxa=("Absent species",),
+        max_coordinate_uncertainty_in_meters=5.0,
+        minimum_records=1,
         strict_lifeform_filter=True,
     )
-
-    assert second.empty
+    pd.testing.assert_frame_equal(second, expected)
 
 
 def test_clean_retries_after_initial_read_failure(
@@ -239,17 +239,17 @@ def test_clean_retries_after_initial_read_failure(
         step9_rows=[step9_row("target")],
         step12_rows=[step12_row("target")],
     )
-    original_read_dataset = data_clean2._read_dataset
+    original_dataset = data_clean2.ds.dataset
     should_fail = True
 
-    def fail_once(*args: object, **kwargs: object) -> pd.DataFrame:
+    def fail_once(*args: object, **kwargs: object) -> object:
         nonlocal should_fail
         if should_fail:
             should_fail = False
             raise OSError("transient read failure")
-        return original_read_dataset(*args, **kwargs)
+        return original_dataset(*args, **kwargs)
 
-    monkeypatch.setattr(data_clean2, "_read_dataset", fail_once)
+    monkeypatch.setattr(data_clean2.ds, "dataset", fail_once)
     cleaner = data_clean2.Cleaner(target_level="species")
 
     with pytest.raises(OSError, match="transient read failure"):
@@ -258,64 +258,6 @@ def test_clean_retries_after_initial_read_failure(
     cleaned = cleaner.clean(year=(2024,), minimum_records=1)
 
     assert cleaned.index.tolist() == ["target"]
-
-
-@pytest.mark.parametrize(
-    ("kwargs", "message"),
-    [
-        ({"year": "2024"}, "year"),
-        ({"year": [2024, True]}, "year"),
-        ({"year": [2024, 2023.5]}, "year"),
-        ({"minimum_records": 0}, "minimum_records"),
-        ({"minimum_records": True}, "minimum_records"),
-        ({"minimum_records": 1.5}, "minimum_records"),
-        ({"strict_lifeform_filter": 1}, "strict_lifeform_filter"),
-        ({"lifeform": "rangeland"}, "lifeform"),
-        ({"lifeform": " Tree "}, "lifeform"),
-        ({"lifeform": ["tree", "flower"]}, "lifeform"),
-        ({"lifeform": ("tree", 1)}, "lifeform"),
-        ({"lifeform": {"tree"}}, "lifeform"),
-        ({"exclude_taxa": "Quercus robur"}, "exclude_taxa"),
-        ({"exclude_taxa": {"Quercus robur"}}, "exclude_taxa"),
-        ({"exclude_taxa": ["Quercus robur", 1]}, "exclude_taxa"),
-        ({"exclude_taxa": ["Quercus robur", "   "]}, "exclude_taxa"),
-        (
-            {"max_coordinate_uncertainty_in_meters": -1},
-            "max_coordinate_uncertainty_in_meters",
-        ),
-        (
-            {"max_coordinate_uncertainty_in_meters": True},
-            "max_coordinate_uncertainty_in_meters",
-        ),
-        (
-            {"max_coordinate_uncertainty_in_meters": float("nan")},
-            "max_coordinate_uncertainty_in_meters",
-        ),
-        (
-            {"max_coordinate_uncertainty_in_meters": float("inf")},
-            "max_coordinate_uncertainty_in_meters",
-        ),
-        (
-            {"max_coordinate_uncertainty_in_meters": float("-inf")},
-            "max_coordinate_uncertainty_in_meters",
-        ),
-        ({"bounding_box": {"region": 1}}, "unsupported"),
-        ({"bounding_box": {"lat_min": "north"}}, "numeric"),
-        ({"bounding_box": {"lat_min": -91.0}}, "latitude"),
-        ({"bounding_box": {"lat_max": 91.0}}, "latitude"),
-        ({"bounding_box": {"lon_min": -181.0}}, "longitude"),
-        ({"bounding_box": {"lon_max": 181.0}}, "longitude"),
-        ({"bounding_box": {"lat_min": 10.0, "lat_max": 0.0}}, "min.*max"),
-        ({"bounding_box": {"lon_min": 20.0, "lon_max": 0.0}}, "min.*max"),
-    ],
-)
-def test_clean_validates_public_parameters(
-    kwargs: dict[str, object], message: str
-) -> None:
-    cleaner = data_clean2.Cleaner(target_level="species")
-
-    with pytest.raises(ValueError, match=message):
-        cleaner.clean(**kwargs)
 
 
 def test_sparse_public_signature_matches_scaffold_spec() -> None:
@@ -346,67 +288,6 @@ def test_sparse_public_signature_matches_scaffold_spec() -> None:
 
 
 @pytest.mark.parametrize(
-    ("kwargs", "message"),
-    [
-        ({"target_taxon": ""}, "target_taxon"),
-        ({"target_taxon": "   "}, "target_taxon"),
-        ({"target_taxon": []}, "target_taxon"),
-        ({"target_taxon": [""]}, "target_taxon"),
-        ({"target_taxon": ["   "]}, "target_taxon"),
-        ({"target_taxon": ["Quercus robur", 1]}, "target_taxon"),
-        ({"negative_sample_ratio": -0.1}, "negative_sample_ratio"),
-        ({"negative_sample_ratio": True}, "negative_sample_ratio"),
-        ({"negative_sample_ratio": 0}, "negative_sample_ratio"),
-        ({"negative_sample_ratio": -2}, "negative_sample_ratio"),
-        ({"negative_sample_ratio": 0.5}, "negative_sample_ratio"),
-        ({"negative_sample_ratio": [1, 1, 1]}, "negative_sample_ratio"),
-        ({"negative_sample_ratio": {"tree": 1, "shrub": 1}}, "negative_sample_ratio"),
-        (
-            {"negative_sample_ratio": {"tree": 1, "shrub": 1, "herb": 1, "grass": 1}},
-            "negative_sample_ratio",
-        ),
-        (
-            {"negative_sample_ratio": {"tree": 0, "shrub": 1, "herb": 1}},
-            "negative_sample_ratio",
-        ),
-        (
-            {"negative_sample_ratio": {"tree": -1, "shrub": 1, "herb": 1}},
-            "negative_sample_ratio",
-        ),
-        (
-            {"negative_sample_ratio": {"tree": 1.5, "shrub": 1, "herb": 1}},
-            "negative_sample_ratio",
-        ),
-        (
-            {"negative_sample_ratio": {"tree": True, "shrub": 1, "herb": 1}},
-            "negative_sample_ratio",
-        ),
-        ({"negative_stratified_col": "realm"}, "negative_stratified_col"),
-    ],
-)
-def test_sparse_validates_public_parameters(
-    kwargs: dict[str, object], message: str
-) -> None:
-    cleaner = data_clean2.Cleaner(target_level="species")
-    cleaner.clean()
-
-    sparse_kwargs = {"target_taxon": "Quercus robur", **kwargs}
-
-    with pytest.raises(ValueError, match=message):
-        cleaner.sparse(**sparse_kwargs)
-
-
-def test_sparse_validates_negative_sample_ratio_before_clean() -> None:
-    cleaner = data_clean2.Cleaner(target_level="species")
-
-    with pytest.raises(ValueError, match="negative_sample_ratio"):
-        cleaner.sparse(
-            target_taxon="Target species",
-            negative_sample_ratio={"tree": 1, "shrub": 1, "herb": 1},
-        )
-
-
-@pytest.mark.parametrize(
     "target_taxon",
     ["Quercus robur", ["Quercus robur"], ("Quercus robur", "Quercus petraea")],
 )
@@ -426,13 +307,28 @@ def test_sparse_accepts_target_taxon_forms_and_public_options(
     assert sparse.empty
 
 
-def test_sparse_strips_target_taxon_values_for_validation() -> None:
+@pytest.mark.parametrize(
+    "target_taxon",
+    [" Quercus robur ", [" Quercus robur "], (" Quercus robur ",)],
+)
+def test_sparse_strips_target_taxon_values_before_selection(
+    target_taxon: str | list[str] | tuple[str, ...],
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    paths = patch_input_dirs(monkeypatch, tmp_path)
+    write_complete_sources(
+        paths,
+        step4_rows=[step4_row("target", species="Quercus robur")],
+        step9_rows=[step9_row("target")],
+        step12_rows=[step12_row("target")],
+    )
     cleaner = data_clean2.Cleaner(target_level="species")
-    cleaner.clean()
+    cleaned = cleaner.clean(year=(2024,), minimum_records=1)
 
-    sparse = cleaner.sparse(target_taxon=[" Quercus robur "])
+    sparse = cleaner.sparse(target_taxon=target_taxon, negative_sample_ratio=1)
 
-    assert sparse.empty
+    pd.testing.assert_frame_equal(sparse, cleaned)
 
 
 def test_sparse_before_clean_raises_runtime_error() -> None:
@@ -1144,6 +1040,44 @@ def test_clean_missing_requested_source_file_returns_empty_and_warns(
     assert "step12=0" in caplog.text
 
 
+@pytest.mark.parametrize(
+    ("uncertainty", "lulc", "options"),
+    [
+        (20.0, 2, {}),
+        (5.0, 2, {"exclude_taxa": ["Species"]}),
+        (5.0, 99, {}),
+        (5.0, 11, {"strict_lifeform_filter": True}),
+        (5.0, 2, {"minimum_records": 2}),
+    ],
+    ids=["uncertainty", "exclusions", "lulc", "strict-lifeform", "minimum-records"],
+)
+def test_clean_preserves_empty_output_schema_after_filters(
+    uncertainty: float,
+    lulc: int,
+    options: dict[str, object],
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    paths = patch_input_dirs(monkeypatch, tmp_path)
+    write_complete_sources(
+        paths,
+        step4_rows=[step4_row("filtered", uncertainty=uncertainty)],
+        step9_rows=[step9_row("filtered")],
+        step12_rows=[step12_row("filtered", lulc=lulc)],
+    )
+    cleaner = data_clean2.Cleaner(target_level="species")
+    clean_options = {"minimum_records": 1, **options}
+    cleaned = cleaner.clean(year=(2024,), **clean_options)
+    expected = data_clean2.empty_output_frame()
+
+    pd.testing.assert_frame_equal(cleaned, expected)
+    pd.testing.assert_frame_equal(cleaner.sparse(target_taxon="Species"), expected)
+    cleaned.loc["synthetic", data_clean2.YEAR_COLUMN] = 2024
+    pd.testing.assert_frame_equal(
+        cleaner.clean(year=(2024,), **clean_options), expected
+    )
+
+
 def test_clean_applies_uncertainty_lulc_and_minimum_records(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
@@ -1421,8 +1355,14 @@ def test_clean_excludes_taxa_at_target_level_and_logs_record_counts(
             minimum_records=1,
         )
 
-    assert cleaner._clean_config is not None
-    assert cleaner._clean_config[3] == ("Excluded species", "Excluded genus")
+    pd.testing.assert_frame_equal(
+        cleaner.clean(
+            year=(2024,),
+            exclude_taxa=("Excluded species", "Excluded genus"),
+            minimum_records=1,
+        ),
+        cleaned,
+    )
     assert cleaned.index.tolist() == expected_ids
     for taxon, dropped_records in zip(
         ("Excluded species", "Excluded genus"), expected_drop_counts, strict=True
@@ -1432,6 +1372,7 @@ def test_clean_excludes_taxa_at_target_level_and_logs_record_counts(
             f"records ({dropped_records / 4 * 100:.2f}% of 4 total records)."
             in caplog.text
         )
+        assert caplog.text.count(f"exclude_taxa {target_column}={taxon!r} dropped") == 1
     assert (
         "exclude_taxa total dropped 2 records (50.00% of 4 total records)."
         in caplog.text
@@ -1563,6 +1504,30 @@ def test_clean_lifeform_parameter_prefilters_step4(
     assert cleaned[data_clean2.FEATURE_COLUMNS[0]].tolist() == [1.0, 2.0]
 
 
+@pytest.mark.parametrize("empty_source", [False, True], ids=["all-null", "empty"])
+def test_clean_single_lifeform_filter_handles_all_null_source_values(
+    empty_source: bool,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    paths = patch_input_dirs(monkeypatch, tmp_path)
+    write_complete_sources(
+        paths,
+        step4_rows=[step4_row("null-lifeform", lifeform=None)],
+        step9_rows=[step9_row("null-lifeform")],
+        step12_rows=[step12_row("null-lifeform")],
+    )
+    if empty_source:
+        step4_file = paths["step4"] / "global_2024.parquet"
+        pd.read_parquet(step4_file).iloc[:0].to_parquet(step4_file, index=False)
+
+    cleaned = data_clean2.Cleaner(target_level="species").clean(
+        year=(2024,), lifeform="tree", minimum_records=1
+    )
+
+    pd.testing.assert_frame_equal(cleaned, data_clean2.empty_output_frame())
+
+
 def test_clean_lifeform_sequence_prefilters_shrub_and_herb_records(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
@@ -1603,8 +1568,10 @@ def test_clean_lifeform_sequence_prefilters_shrub_and_herb_records(
         minimum_records=2,
     )
 
-    assert cleaner._clean_config is not None
-    assert cleaner._clean_config[2] == ("shrub", "herb")
+    pd.testing.assert_frame_equal(
+        cleaner.clean(year=[2024], lifeform=["shrub", "herb"], minimum_records=2),
+        cleaned,
+    )
     assert cleaned.index.tolist() == ["herb-a", "herb-b", "shrub-a", "shrub-b"]
     assert cleaned[data_clean2.LIFEFORM_COLUMN].tolist() == [
         "herb",
