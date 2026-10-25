@@ -1,8 +1,4 @@
-"""Read, filter, join, cache, and sample model0 source data.
-
-``Cleaner`` accepts valid user parameters and normalizes them for cache reuse.
-The output has a string id index and the columns in ``OUTPUT_COLUMNS``.
-"""
+"""Read, filter, join, and cache model0 data; legacy sparse() is disabled below."""
 
 from __future__ import annotations
 
@@ -12,13 +8,11 @@ from typing import Literal
 
 import pandas as pd
 import pyarrow.dataset as ds
-from utils.sampler import Sampler
 
 logger = logging.getLogger(__name__)
 logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(message)s")
 
 TargetLevel = Literal["species", "genus", "family"]
-StratifiedColumn = Literal["family", "genus", "species"]
 Lifeform = Literal["tree", "shrub", "herb"]
 LifeformFilter = str | list[Lifeform] | tuple[Lifeform, ...] | None
 ExcludedTaxa = list[str] | tuple[str, ...] | None
@@ -68,7 +62,6 @@ STEP4_COLUMNS = (
 )
 STEP9_COLUMNS = (INDEX_COLUMN, ECO_NAME_COLUMN, BIOME_NAME_COLUMN, REALM_COLUMN)
 STEP12_COLUMNS = (INDEX_COLUMN, *FEATURE_COLUMNS, LULC_COLUMN)
-SAMPLE_LIFEFORMS: tuple[Lifeform, ...] = ("tree", "shrub", "herb")
 PARQUET_FILE_PATTERN = "global_*.parquet"
 
 
@@ -225,7 +218,7 @@ def _filter_minimum_records(
 
 
 class Cleaner:
-    """Cache a clean dataset for a configured target level."""
+    """Cache clean data; legacy sparse() is disabled below."""
 
     def __init__(self, *, target_level: TargetLevel) -> None:
         self.target_level = target_level
@@ -362,16 +355,18 @@ class Cleaner:
         )
         return self._cleaned_dataset.copy()
 
+    """
     def sparse(
         self,
         *,
         target_taxon: str | list[str] | tuple[str, ...],
         negative_sample_ratio: int | None = None,
-        negative_stratified_col: StratifiedColumn = SPECIES_COLUMN,
+        negative_stratified_col: Literal["family", "genus", "species"] = SPECIES_COLUMN,
         exclude_target_genus: bool = False,
         random_state: int = 0,
     ) -> pd.DataFrame:
-        """Return targets and background samples without changing the cache."""
+        # Return targets and background samples without changing the cache.
+        from utils.sampler import Sampler
 
         dataset = self._cleaned_dataset
         if dataset is None:
@@ -412,7 +407,7 @@ class Cleaner:
             sampled_parts.append(sampling_candidates.loc[same_genus_mask])
             sampling_candidates = sampling_candidates.loc[~same_genus_mask]
 
-        for lifeform in SAMPLE_LIFEFORMS:
+        for lifeform in ("tree", "shrub", "herb"):
             positive_count = int((target_records[LIFEFORM_COLUMN] == lifeform).sum())
             lifeform_candidates = sampling_candidates.loc[
                 sampling_candidates[LIFEFORM_COLUMN] == lifeform
@@ -441,3 +436,4 @@ class Cleaner:
             len(dataset),
         )
         return sparse_dataset
+    """
