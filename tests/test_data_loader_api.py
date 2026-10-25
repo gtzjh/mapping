@@ -1,127 +1,129 @@
 from __future__ import annotations
 
 import ast
+import importlib.util
 import inspect
 import sys
-import types
 from pathlib import Path
+from types import SimpleNamespace
 from typing import get_args
+from unittest.mock import Mock, patch
+
+import pytest
+
+MODEL0_DIR = Path(__file__).resolve().parents[1] / "model0"
 
 
-PROJECT_ROOT = Path(__file__).resolve().parents[1]
-MODEL0_DIR = PROJECT_ROOT / "model0"
-if str(MODEL0_DIR) not in sys.path:
-    sys.path.insert(0, str(MODEL0_DIR))
+def _load_module(name):
+    spec = importlib.util.spec_from_file_location(
+        f"_{name}_api_test", MODEL0_DIR / f"{name}.py"
+    )
+    module = importlib.util.module_from_spec(spec)
+    with (
+        patch.object(sys, "path", [str(MODEL0_DIR), *sys.path]),
+        patch.dict(
+            sys.modules,
+            {"utils.spatialSplit": SimpleNamespace(SpatialSplitter=Mock())},
+        ),
+    ):
+        spec.loader.exec_module(module)
+    return module
 
 
-class ImportOnlySpatialSplitter:
-    pass
+data_clean = _load_module("data_clean")
+data_loader = _load_module("data_loader")
 
 
-spatial_split_module = types.ModuleType("utils.spatialSplit")
-spatial_split_module.SpatialSplitter = ImportOnlySpatialSplitter
-sys.modules["utils.spatialSplit"] = spatial_split_module
-
-import data_clean  # noqa: E402
-import data_loader  # noqa: E402
-
-
-def _project_import_roots(module_path: Path) -> set[str]:
-    tree = ast.parse(module_path.read_text(encoding="utf-8"))
-
-    import_roots: set[str] = set()
-    for node in ast.walk(tree):
-        if isinstance(node, ast.Import):
-            import_roots.update(
-                alias.name.split(".", maxsplit=1)[0] for alias in node.names
-            )
-        elif isinstance(node, ast.ImportFrom) and node.module is not None:
-            import_roots.add(node.module.split(".", maxsplit=1)[0])
-
-    return import_roots
-
-
-def test_data_clean_and_data_loader_only_import_utils_from_project_modules() -> None:
+def test_data_clean_and_data_loader_only_import_utils_from_project_modules():
     project_modules = {path.stem for path in MODEL0_DIR.glob("*.py")}
     project_modules.update(
         path.name for path in MODEL0_DIR.iterdir() if (path / "__init__.py").exists()
     )
-    allowed_project_imports = {"utils"}
-
-    for module_name in ("data_clean", "data_loader"):
-        module_path = MODEL0_DIR / f"{module_name}.py"
-        forbidden_imports = (
-            _project_import_roots(module_path)
-            .intersection(project_modules)
-            .difference(allowed_project_imports)
-        )
-
-        assert forbidden_imports == set()
+    for name in ("data_clean", "data_loader"):
+        tree = ast.parse((MODEL0_DIR / f"{name}.py").read_text(encoding="utf-8"))
+        roots = set()
+        for node in ast.walk(tree):
+            if isinstance(node, ast.Import):
+                roots.update(alias.name.split(".")[0] for alias in node.names)
+            elif isinstance(node, ast.ImportFrom) and node.module:
+                roots.add(node.module.split(".")[0])
+        assert roots.intersection(project_modules) <= {"utils"}
 
 
-def test_data_clean_and_data_loader_share_common_dataframe_contract_values() -> None:
+def test_data_clean_and_data_loader_share_common_dataframe_contract_values():
     assert get_args(data_clean.TargetLevel) == get_args(data_loader.TargetLevel)
-    assert data_clean.SPECIES_COLUMN == data_loader.SPECIES_COLUMN
-    assert data_clean.GENUS_COLUMN == data_loader.GENUS_COLUMN
-    assert data_clean.FAMILY_COLUMN == data_loader.FAMILY_COLUMN
-    assert data_clean.LATITUDE_COLUMN == data_loader.LATITUDE_COLUMN
-    assert data_clean.LONGITUDE_COLUMN == data_loader.LONGITUDE_COLUMN
-    assert data_clean.FEATURE_COLUMNS == data_loader.FEATURE_COLUMNS
+    for name in (
+        "SPECIES_COLUMN",
+        "GENUS_COLUMN",
+        "FAMILY_COLUMN",
+        "LATITUDE_COLUMN",
+        "LONGITUDE_COLUMN",
+        "FEATURE_COLUMNS",
+    ):
+        assert getattr(data_clean, name) == getattr(data_loader, name)
 
 
-def test_data_loader_imports_spatial_splitter_directly_from_utils() -> None:
-    module_path = MODEL0_DIR / "data_loader.py"
-    tree = ast.parse(module_path.read_text(encoding="utf-8"))
-
-    has_direct_import = any(
+def test_data_loader_imports_spatial_splitter_directly_and_defines_no_classes():
+    tree = ast.parse((MODEL0_DIR / "data_loader.py").read_text(encoding="utf-8"))
+    assert any(
         isinstance(node, ast.ImportFrom)
         and node.module == "utils.spatialSplit"
         and any(alias.name == "SpatialSplitter" for alias in node.names)
         for node in tree.body
     )
-    wrapper_functions = [
-        node
+    assert not any(isinstance(node, ast.ClassDef) for node in ast.walk(tree))
+    assert not any(
+        isinstance(node, ast.FunctionDef) and node.name == "SpatialSplitter"
         for node in tree.body
-        if isinstance(node, ast.FunctionDef) and node.name == "SpatialSplitter"
-    ]
-
-    assert has_direct_import
-    assert wrapper_functions == []
-
-
-def test_load_dataset_public_api_starts_from_cleaned_dataset() -> None:
-    signature = inspect.signature(data_loader.load_dataset)
-    docstring = inspect.getdoc(data_loader.load_dataset) or ""
-
-    assert next(iter(signature.parameters)) == "dataset"
-
-    for removed_parameter in (
-        "dataset_path",
-        "year",
-        "continent",
-        "bounding_box",
-        "negative_sample_ratio",
-        "negative_stratified_col",
-    ):
-        assert removed_parameter not in signature.parameters
-        assert removed_parameter not in docstring
-
-    assert "negative_keep_records_per_grid" not in signature.parameters
-    assert "negative_keep_records_per_grid" not in docstring
-
-
-def test_load_multiclass_dataset_public_api_uses_one_split_and_ten_folds() -> None:
-    signature = inspect.signature(data_loader.load_multiclass_dataset)
-    docstring = inspect.getdoc(data_loader.load_multiclass_dataset) or ""
-
-    assert next(iter(signature.parameters)) == "dataset"
-    assert "minimum_class_grid_count" not in signature.parameters
-    assert "validation_size" not in signature.parameters
-    assert (
-        signature.parameters["train_fold_count"].default
-        == data_loader.DEFAULT_MULTICLASS_TRAIN_FOLD_COUNT
-        == 10
     )
-    assert data_loader.DEFAULT_TRAIN_FOLD_COUNT == 5
-    assert "train/test" in docstring
-    assert "validation" not in docstring.lower()
+
+
+@pytest.mark.parametrize(
+    "name",
+    [
+        "load_dataset",
+        "_split_labeled_dataset",
+        "DEFAULT_VALIDATION_SIZE",
+        "DEFAULT_TRAIN_FOLD_COUNT",
+    ],
+)
+def test_data_loader_has_no_binary_api(name):
+    assert not hasattr(data_loader, name)
+
+
+def test_load_multiclass_dataset_keeps_public_signature_and_defaults():
+    parameters = inspect.signature(data_loader.load_multiclass_dataset).parameters
+    assert list(parameters) == [
+        "dataset",
+        "target_level",
+        "spatial_grid_size",
+        "spatial_crs",
+        "spatial_buffer_distance",
+        "test_size",
+        "train_fold_count",
+        "train_group_col",
+        "random_state",
+        "target_taxa",
+    ]
+    assert parameters["dataset"].kind == inspect.Parameter.POSITIONAL_OR_KEYWORD
+    assert parameters["target_level"].default is inspect.Parameter.empty
+    assert all(
+        parameter.kind == inspect.Parameter.KEYWORD_ONLY
+        for name, parameter in parameters.items()
+        if name != "dataset"
+    )
+    assert {
+        name: parameter.default
+        for name, parameter in parameters.items()
+        if name not in {"dataset", "target_level"}
+    } == {
+        "spatial_grid_size": 10_000,
+        "spatial_crs": 3035,
+        "spatial_buffer_distance": 500,
+        "test_size": 0.2,
+        "train_fold_count": data_loader.DEFAULT_MULTICLASS_TRAIN_FOLD_COUNT,
+        "train_group_col": None,
+        "random_state": 42,
+        "target_taxa": None,
+    }
+    assert data_loader.DEFAULT_MULTICLASS_TRAIN_FOLD_COUNT == 10
