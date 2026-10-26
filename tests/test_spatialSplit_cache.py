@@ -1,7 +1,9 @@
 """Check region geometry, cache lifetime, and cache failure behavior."""
 
+import importlib.util
 import json
 import os
+import sys
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
@@ -38,7 +40,7 @@ def assign(splitter, xs=(0.2,)):
     return splitter._prepare_data(data, "lon", "lat")
 
 
-@pytest.mark.parametrize("workers", [1, 4])
+@pytest.mark.parametrize("workers", [1, 4, 8])
 @pytest.mark.parametrize(
     ("geometry", "names", "expected", "tie"),
     [
@@ -445,3 +447,31 @@ def test_geojson_crs_parse_errors_and_file_errors_stay_distinct(tmp_path):
     path.unlink()
     with pytest.raises(FileNotFoundError):
         spatial._geojson_has_top_level_crs(path)
+
+
+@pytest.mark.parametrize("entry", ["script", "interactive", "stdin"])
+def test_defaults_follow_python_entry_directory(tmp_path, monkeypatch, entry):
+    entry_module = sys.modules["__main__"]
+    launch_dir = tmp_path / "launch"
+    launch_dir.mkdir()
+    monkeypatch.chdir(launch_dir)
+    if entry == "script":
+        script = tmp_path / "app" / "main.py"
+        script.parent.mkdir()
+        monkeypatch.setattr(entry_module, "__file__", str(script), raising=False)
+        expected = script.parent
+    elif entry == "interactive":
+        monkeypatch.delattr(entry_module, "__file__", raising=False)
+        expected = launch_dir
+    else:
+        monkeypatch.setattr(entry_module, "__file__", "<stdin>", raising=False)
+        expected = launch_dir
+    spec = importlib.util.spec_from_file_location("spatial_defaults_test", spatial.__file__)
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    assert module.REGION_CACHE_DIR == expected / ".cache/spatial_split"
+    assert module.INTERSECTION_WORKERS == 8
+    assert not module.REGION_CACHE_DIR.exists()
+    splitter = module.SpatialSplitter(1, region_path=source(tmp_path), region_col="region")
+    assign(splitter)
+    assert len(list(module.REGION_CACHE_DIR.glob("*.parquet"))) == 1

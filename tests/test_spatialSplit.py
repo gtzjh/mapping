@@ -16,6 +16,12 @@ from model0.utils.spatialSplit import (
 )
 
 
+@pytest.fixture(autouse=True)
+def isolated_region_cache(tmp_path, monkeypatch):
+    """Keep pytest's cache out of the test runner's installation directory."""
+    monkeypatch.setattr(split_module, "REGION_CACHE_DIR", tmp_path / "spatial-cache")
+
+
 def _rectangle_polygon(
     min_lon: float,
     min_lat: float,

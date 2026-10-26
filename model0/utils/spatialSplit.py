@@ -8,6 +8,7 @@ import logging
 import math
 import os
 import platform
+import sys
 import tempfile
 from collections import Counter
 from collections.abc import Sequence
@@ -26,9 +27,9 @@ from sklearn.model_selection import GroupShuffleSplit
 
 logger = logging.getLogger(__name__)
 
-REGION_CACHE_DIR = Path(__file__).resolve().parents[2] / 'results/cache/spatial_split'
-INTERSECTION_WORKERS = 4
-
+_ENTRY_FILE = getattr(sys.modules["__main__"], "__file__", None)
+REGION_CACHE_DIR = (Path(_ENTRY_FILE).resolve().parent if _ENTRY_FILE else Path.cwd()) / ".cache/spatial_split"
+INTERSECTION_WORKERS = 8
 
 _LON_ORIGIN = -180.0
 _LAT_ORIGIN = -90.0
