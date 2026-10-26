@@ -449,8 +449,14 @@ def test_geojson_crs_parse_errors_and_file_errors_stay_distinct(tmp_path):
         spatial._geojson_has_top_level_crs(path)
 
 
-@pytest.mark.parametrize("entry", ["script", "interactive", "stdin"])
-def test_defaults_follow_python_entry_directory(tmp_path, monkeypatch, entry):
+@pytest.mark.parametrize(
+    ("entry", "available_cpus", "expected_workers"),
+    [("script", 120, 60), ("interactive", 3, 1), ("stdin", 1, 1)],
+)
+def test_defaults_follow_python_entry_directory(
+    tmp_path, monkeypatch, entry, available_cpus, expected_workers,
+):
+    monkeypatch.setattr("joblib.cpu_count", lambda: available_cpus)
     entry_module = sys.modules["__main__"]
     launch_dir = tmp_path / "launch"
     launch_dir.mkdir()
@@ -470,7 +476,7 @@ def test_defaults_follow_python_entry_directory(tmp_path, monkeypatch, entry):
     module = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(module)
     assert module.REGION_CACHE_DIR == expected / ".cache/spatial_split"
-    assert module.INTERSECTION_WORKERS == 8
+    assert module.INTERSECTION_WORKERS == expected_workers
     assert not module.REGION_CACHE_DIR.exists()
     splitter = module.SpatialSplitter(1, region_path=source(tmp_path), region_col="region")
     assign(splitter)

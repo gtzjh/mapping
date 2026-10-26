@@ -23,13 +23,15 @@ import pyarrow as pa
 import pyogrio
 import pyproj
 import shapely
+from joblib import cpu_count
 from sklearn.model_selection import GroupShuffleSplit
 
 logger = logging.getLogger(__name__)
 
 _ENTRY_FILE = getattr(sys.modules["__main__"], "__file__", None)
 REGION_CACHE_DIR = (Path(_ENTRY_FILE).resolve().parent if _ENTRY_FILE else Path.cwd()) / ".cache/spatial_split"
-INTERSECTION_WORKERS = 8
+# Use half the logical CPUs available under affinity and container CPU limits.
+INTERSECTION_WORKERS = max(1, cpu_count() // 2)
 
 _LON_ORIGIN = -180.0
 _LAT_ORIGIN = -90.0
