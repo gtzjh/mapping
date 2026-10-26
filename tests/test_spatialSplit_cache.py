@@ -399,7 +399,7 @@ def test_publication_removes_temporary_task_directory(tmp_path, monkeypatch, fai
     assert not created[0].exists()
 
 
-def test_projected_split_and_folds_preserve_input_types_and_nanoseconds():
+def test_projected_public_methods_preserve_input_types_and_nanoseconds():
     data = pd.DataFrame({
         "lon": np.arange(12) + .2,
         "lat": [50.2] * 12,
@@ -413,6 +413,9 @@ def test_projected_split_and_folds_preserve_input_types_and_nanoseconds():
     })
     original = data.copy(deep=True)
     splitter = spatial.SpatialSplitter(100000, crs=3857)
+    grid_ids = splitter.assign_grid_ids(data, "lon", "lat")
+    pd.testing.assert_index_equal(grid_ids.index, original.index)
+    pd.testing.assert_frame_equal(data, original, check_exact=True)
     train, test = splitter.split(data, "lon", "lat", label_col="label", test_size=.25)
     for frame in (train, test):
         pd.testing.assert_frame_equal(frame, original.loc[frame.index], check_exact=True)

@@ -10,10 +10,7 @@ import pandas as pd
 import pytest
 
 import model0.utils.spatialSplit as split_module
-from model0.utils.spatialSplit import (
-    SpatialSplitter,
-    _add_projected_grid_coordinates,
-)
+from model0.utils.spatialSplit import SpatialSplitter
 
 
 @pytest.fixture(autouse=True)
@@ -386,71 +383,11 @@ def test_assign_folds_returns_lightweight_assignment_series() -> None:
     assert assignment.name is None
     assert assignment.index.tolist() == df.index.tolist()
     assert assignment.index.name == "sample_id"
+    assert assignment.index.is_unique
+    assert not assignment.empty
+    assert not assignment.isna().any()
     assert set(assignment) == {0, 1}
     assert pd.api.types.is_integer_dtype(assignment)
-
-
-@pytest.mark.parametrize(
-    ("fold_assignment", "error_type", "match"),
-    [
-        (
-            pd.DataFrame({"fold": [0, 1]}, index=[0, 1]),
-            TypeError,
-            "pandas Series",
-        ),
-        (
-            pd.Series([0, 1], index=[0, 1], name="fold"),
-            ValueError,
-            "must be unnamed",
-        ),
-        (
-            pd.Series([0, 1], index=[0, 0]),
-            ValueError,
-            "unique",
-        ),
-        (
-            pd.Series([], dtype="int64"),
-            ValueError,
-            "empty",
-        ),
-        (
-            pd.Series([0, None], index=[0, 1]),
-            ValueError,
-            "missing values",
-        ),
-    ],
-)
-def test_assign_folds_validates_assignment_series_before_return(
-    fold_assignment: object,
-    error_type: type[Exception],
-    match: str,
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    """Validate fold assignment shape and values at the assign_folds boundary."""
-    df = pd.DataFrame(
-        {
-            "lon": [0.2, 1.2],
-            "lat": [1.2, 1.2],
-            "label": ["a", "b"],
-        },
-        index=[0, 1],
-    )
-    splitter = SpatialSplitter(grid_size=1.0)
-
-    monkeypatch.setattr(
-        split_module,
-        "_expand_fold_assignments",
-        lambda data, grid_folds: fold_assignment,
-    )
-
-    with pytest.raises(error_type, match=match):
-        splitter.assign_folds(
-            df,
-            lon_col="lon",
-            lat_col="lat",
-            n_splits=2,
-            label_col="label",
-        )
 
 
 def test_fold_grid_metadata_does_not_store_row_ids() -> None:
@@ -687,13 +624,18 @@ def test_group_none_splits_all_grids_globally(many_grid_df: pd.DataFrame) -> Non
     ("n_groups", "test_size", "expected"),
     [(5, 2, 2), (5, 0.2, 1), (5, 0.21, 2)],
 )
-def test_test_group_count_uses_group_count_semantics(
+def test_split_uses_integer_and_fractional_group_counts(
     n_groups: int,
     test_size: float,
     expected: int,
 ) -> None:
-    """Count requested test groups from integer and fractional sizes."""
-    assert split_module._test_group_count(n_groups, test_size) == expected
+    """Select the requested grid count for integer and fractional test sizes."""
+    df = pd.DataFrame({"lon": [value + 0.2 for value in range(n_groups)], "lat": 1.2})
+    train_df, test_df = _split(df, test_size=test_size)
+
+    assert len(_grid_keys(test_df)) == expected
+    assert len(_grid_keys(train_df)) == n_groups - expected
+    _assert_core_split_invariants(train_df, test_df)
 
 
 def test_region_split_stratifies_each_region_when_possible(
@@ -860,10 +802,7 @@ def test_rejects_input_columns_that_use_internal_reserved_names(
     reserved_name: str,
 ) -> None:
     """Raise a value error when user columns collide with internal names."""
-    assert (
-        split_module._ACTIVE_RESERVED_COLUMNS | split_module._LEGACY_RESERVED_COLUMNS
-        == split_module._INTERNAL_RESERVED_COLUMNS
-    )
+    assert reserved_name in split_module._INTERNAL_RESERVED_COLUMNS
     df = many_grid_df.assign(**{reserved_name: "existing"})
     with pytest.raises(ValueError, match=reserved_name):
         _split(df)
@@ -1036,16 +975,20 @@ def test_all_missing_labels_raise_after_warning(
     _assert_warning_logged(caplog, "missing labels")
 
 
+@pytest.mark.parametrize("invalid_lon", [999, None])
+@pytest.mark.parametrize("drop_na_coords", [True, False])
 def test_missing_label_rows_are_removed_before_coordinate_validation(
-    many_grid_df: pd.DataFrame, caplog: pytest.LogCaptureFixture
+    many_grid_df: pd.DataFrame, caplog: pytest.LogCaptureFixture,
+    invalid_lon: float | None, drop_na_coords: bool,
 ) -> None:
     """Remove missing-label rows before validating their coordinates."""
     df = many_grid_df.assign(species="known")
     df.loc[0, "species"] = None
-    df.loc[0, "lon"] = 999
+    df.loc[0, "lon"] = invalid_lon
 
-    train_df, test_df = _split(df, label_col="species")
-    _assert_warning_logged(caplog, "missing labels")
+    train_df, test_df = _split(df, label_col="species", drop_na_coords=drop_na_coords)
+    _assert_warning_logged(caplog, "Dropped 1 rows with missing labels")
+    assert "missing lon/lat coordinates" not in caplog.text
 
     combined = _combined(train_df, test_df)
     assert 0 not in set(combined.index)
@@ -1706,7 +1649,7 @@ def test_assign_folds_projected_crs_uses_projected_grid_coordinates() -> None:
     assert fold_counts_per_grid.max() == 1
 
 
-def test_projected_coordinate_helper_preserves_non_default_index_alignment() -> None:
+def test_projected_preparation_preserves_non_default_index_alignment() -> None:
     """Restore projected coordinates to their original non-default row indexes."""
     df = pd.DataFrame(
         {
@@ -1715,13 +1658,9 @@ def test_projected_coordinate_helper_preserves_non_default_index_alignment() -> 
         },
         index=[30, 10, 40, 20],
     )
+    original = df.copy(deep=True)
     splitter = SpatialSplitter(grid_size=100_000, crs=3857)
-    projected = _add_projected_grid_coordinates(
-        df,
-        splitter=splitter,
-        lon_col="lon",
-        lat_col="lat",
-    )
+    projected = splitter._prepare_data(df, lon_col="lon", lat_col="lat")
     expected = _project_points(df[["lon", "lat"]], crs=3857)
     expected.index = df.index
 
@@ -1734,6 +1673,7 @@ def test_projected_coordinate_helper_preserves_non_default_index_alignment() -> 
         projected["_spatialsplit_y"],
         expected["y"].rename("_spatialsplit_y"),
     )
+    pd.testing.assert_frame_equal(df, original, check_exact=True)
 
 
 def test_reused_splitter_keeps_grid_ids_stable() -> None:
