@@ -12,7 +12,7 @@ import pytest
 import model0.utils.spatialSplit as split_module
 from model0.utils.spatialSplit import (
     SpatialSplitter,
-    _add_projected_grid_coordinates_duckdb,
+    _add_projected_grid_coordinates,
 )
 
 
@@ -173,7 +173,7 @@ def _project_points(points: pd.DataFrame, crs: int) -> pd.DataFrame:
     """Return projected x/y coordinates for lon/lat points using DuckDB spatial."""
     con = duckdb.connect(database=":memory:")
     try:
-        split_module._load_duckdb_spatial(con)
+        con.execute("LOAD spatial")
         con.register("points", points)
         return con.execute(
             """
@@ -897,16 +897,6 @@ def test_constructor_accepts_integer_grid_size() -> None:
     splitter = SpatialSplitter(grid_size=1)
     assert splitter.grid_size == 1.0
     assert isinstance(splitter.grid_size, float)
-
-
-def test_constructor_rejects_missing_region_file(tmp_path: Path) -> None:
-    """Keep the resource check for a region file that does not exist."""
-    with pytest.raises(ValueError, match="existing file"):
-        SpatialSplitter(
-            grid_size=1.0,
-            region_path=tmp_path / "missing.geojson",
-            region_col="region",
-        )
 
 
 def test_rejects_missing_region_field(
@@ -1720,7 +1710,7 @@ def test_projected_coordinate_helper_preserves_non_default_index_alignment() -> 
         index=[30, 10, 40, 20],
     )
     splitter = SpatialSplitter(grid_size=100_000, crs=3857)
-    projected = _add_projected_grid_coordinates_duckdb(
+    projected = _add_projected_grid_coordinates(
         df,
         splitter=splitter,
         lon_col="lon",

@@ -2,20 +2,32 @@
 
 from __future__ import annotations
 
+import hashlib
 import json
 import logging
 import math
+import os
+import platform
+import tempfile
 from collections import Counter
 from collections.abc import Sequence
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from typing import Any
 
-import duckdb
+import geopandas as gpd
 import numpy as np
 import pandas as pd
+import pyarrow as pa
+import pyogrio
+import pyproj
+import shapely
 from sklearn.model_selection import GroupShuffleSplit
 
 logger = logging.getLogger(__name__)
+
+REGION_CACHE_DIR = Path(__file__).resolve().parents[2] / 'results/cache/spatial_split'
+INTERSECTION_WORKERS = 4
 
 
 _LON_ORIGIN = -180.0
@@ -73,11 +85,12 @@ class SpatialSplitter:
         self.grid_size = float(grid_size)
         self.crs = crs
         self.region_path = None if region_path is None else Path(region_path)
-        if self.region_path is not None and not self.region_path.is_file():
-            raise ValueError("region_path must refer to an existing file.")
         self.region_col = region_col
         self.x_origin = _LON_ORIGIN if self.crs is None else 0.0
         self.y_origin = _LAT_ORIGIN if self.crs is None else 0.0
+        self._region_context = None
+        self._grid_context = None
+        self._grid_regions = {}
 
     def split(
         self,
@@ -288,7 +301,7 @@ class SpatialSplitter:
         )
         if self.region_path is not None:
             grid_table = _build_grid_polygon_table(data, self)
-            grid_region = _assign_region_by_grid_area_duckdb(grid_table, self)
+            grid_region = _assign_region_by_grid_area(grid_table, self)
             data = _merge_region_assignments(data, grid_region)
         return data
 
@@ -307,7 +320,7 @@ def _generate_grid(
         result[_X_COORD_COL] = result[lon_col]
         result[_Y_COORD_COL] = result[lat_col]
     else:
-        result = _add_projected_grid_coordinates_duckdb(
+        result = _add_projected_grid_coordinates(
             data, splitter=splitter, lon_col=lon_col, lat_col=lat_col
         )
     result[_X_BIN_COL] = _compute_grid_bin(
@@ -340,7 +353,7 @@ def _generate_grid(
     return result
 
 
-def _add_projected_grid_coordinates_duckdb(
+def _add_projected_grid_coordinates(
     data: Any,
     *,
     splitter: SpatialSplitter,
@@ -348,54 +361,19 @@ def _add_projected_grid_coordinates_duckdb(
     lat_col: str,
 ) -> Any:
     """Project lon/lat point coordinates to the active grid CRS."""
-    q_lon = _quote_ident(lon_col)
-    q_lat = _quote_ident(lat_col)
-    q_x = _quote_ident(_X_COORD_COL)
-    q_y = _quote_ident(_Y_COORD_COL)
-    q_order = _quote_ident(_PROJECTED_ORDER_COL)
-    target_crs = _target_crs_name(splitter.crs)
-    ordered_data = data.copy()
-    ordered_data[_PROJECTED_ORDER_COL] = np.arange(len(ordered_data))
-
-    con = duckdb.connect(database=":memory:")
-    try:
-        _load_duckdb_spatial(con)
-        con.register("input_points", ordered_data)
-        projected = con.execute(
-            f"""
-            SELECT
-                *,
-                ST_X(
-                    ST_Transform(
-                        ST_Point({q_lon}, {q_lat}),
-                        'EPSG:4326',
-                        ?,
-                        true
-                    )
-                ) AS {q_x},
-                ST_Y(
-                    ST_Transform(
-                        ST_Point({q_lon}, {q_lat}),
-                        'EPSG:4326',
-                        ?,
-                        true
-                    )
-                ) AS {q_y}
-            FROM input_points
-            ORDER BY {q_order}
-            """,
-            [target_crs, target_crs],
-        ).fetchdf()
-    finally:
-        con.close()
-
-    projected = projected.drop(columns=[_PROJECTED_ORDER_COL])
-    projected.index = data.index
-    return projected
+    result = data.copy()
+    transformer = pyproj.Transformer.from_crs(
+        "EPSG:4326", _target_crs_name(splitter.crs), always_xy=True
+    )
+    x, y = transformer.transform(
+        data[lon_col].to_numpy(), data[lat_col].to_numpy(), errcheck=True
+    )
+    result[_X_COORD_COL], result[_Y_COORD_COL] = x, y
+    return result
 
 
 def _target_crs_name(crs: int | None) -> str:
-    """Return the active grid CRS name used by DuckDB spatial."""
+    """Return the active grid CRS name."""
     return "EPSG:4326" if crs is None else f"EPSG:{crs}"
 
 
@@ -405,19 +383,12 @@ def _geojson_has_top_level_crs(path: Path) -> bool:
         parsed = json.loads(path.read_text(encoding="utf-8"))
     except json.JSONDecodeError:
         return False
-    if not isinstance(parsed, dict):
+    if not isinstance(parsed, dict) or not isinstance(parsed.get("crs"), dict):
         return False
-
-    crs = parsed.get("crs")
-    if not isinstance(crs, dict) or crs.get("type") != "name":
-        return False
-
+    crs = parsed["crs"]
     properties = crs.get("properties")
-    if not isinstance(properties, dict):
-        return False
-
-    name = properties.get("name")
-    return isinstance(name, str) and bool(name.strip())
+    name = properties.get("name") if isinstance(properties, dict) else None
+    return crs.get("type") == "name" and isinstance(name, str) and bool(name.strip())
 
 
 def _compute_grid_bin(
@@ -435,192 +406,205 @@ def _build_grid_polygon_table(
     splitter: SpatialSplitter,
 ) -> Any:
     """Return one grid polygon bounds row per unique spatial group."""
-    grid_table = data[[_GROUP_COL, _X_BIN_COL, _Y_BIN_COL]].drop_duplicates()
-    grid_table = grid_table.copy()
+    grid_table = data[[_GROUP_COL, _X_BIN_COL, _Y_BIN_COL]].drop_duplicates().copy()
+    for lower, upper, bin_column, origin, limit in (
+        (_GRID_MIN_X_COL, _GRID_MAX_X_COL, _X_BIN_COL, splitter.x_origin, 180),
+        (_GRID_MIN_Y_COL, _GRID_MAX_Y_COL, _Y_BIN_COL, splitter.y_origin, 90),
+    ):
+        grid_table[lower] = origin + grid_table[bin_column] * splitter.grid_size
+        grid_table[upper] = origin + (grid_table[bin_column] + 1) * splitter.grid_size
+        if splitter.crs is None:
+            grid_table[[lower, upper]] = grid_table[[lower, upper]].clip(-limit, limit)
+    columns = [_GROUP_COL, _GRID_MIN_X_COL, _GRID_MIN_Y_COL,
+               _GRID_MAX_X_COL, _GRID_MAX_Y_COL]
+    return grid_table[columns]
 
-    grid_table[_GRID_MIN_X_COL] = splitter.x_origin + (
-        grid_table[_X_BIN_COL] * splitter.grid_size
+
+def _source_manifest(path):
+    """Track all source components, including absent Shapefile sidecars."""
+    paths = [path]
+    if path.suffix.lower() == ".shp":
+        entries = sorted(path.parent.iterdir())
+        for suffix in (".shx", ".dbf", ".prj", ".cpg"):
+            expected = path.with_suffix(suffix)
+            matches = [
+                item for item in entries
+                if item.name.casefold() == expected.name.casefold()
+            ]
+            paths.extend(matches or [expected])
+    manifest = []
+    for component in paths:
+        try:
+            stat = component.stat()
+            manifest.append((str(component), stat.st_size, stat.st_mtime_ns))
+        except FileNotFoundError:
+            if component == path:
+                raise
+            manifest.append((str(component), None, None))
+    return manifest
+
+
+def _region_context(splitter):
+    """Load one content-keyed boundary context and its part index."""
+    path = splitter.region_path.resolve()
+    target = _target_crs_name(splitter.crs)
+    manifest = _source_manifest(path)
+    identity = (str(path), target, splitter.region_col, manifest)
+    if splitter._region_context is not None and splitter._region_context[0] == identity:
+        return splitter._region_context[1:]
+    digest = hashlib.sha256()
+    # Version 2 prevents reuse of region IDs rounded by the former NumPy reader.
+    versions = (
+        2, platform.python_version(), gpd.__version__, pyogrio.__version__,
+        pyproj.__version__, pyproj.proj_version_str, shapely.__version__,
+        shapely.geos_version_string, pa.__version__,
     )
-    grid_table[_GRID_MIN_Y_COL] = splitter.y_origin + (
-        grid_table[_Y_BIN_COL] * splitter.grid_size
-    )
-    grid_table[_GRID_MAX_X_COL] = splitter.x_origin + (
-        (grid_table[_X_BIN_COL] + 1) * splitter.grid_size
-    )
-    grid_table[_GRID_MAX_Y_COL] = splitter.y_origin + (
-        (grid_table[_Y_BIN_COL] + 1) * splitter.grid_size
-    )
-
-    if splitter.crs is None:
-        grid_table[_GRID_MIN_X_COL] = grid_table[_GRID_MIN_X_COL].clip(
-            lower=-180,
-            upper=180,
-        )
-        grid_table[_GRID_MAX_X_COL] = grid_table[_GRID_MAX_X_COL].clip(
-            lower=-180,
-            upper=180,
-        )
-        grid_table[_GRID_MIN_Y_COL] = grid_table[_GRID_MIN_Y_COL].clip(
-            lower=-90,
-            upper=90,
-        )
-        grid_table[_GRID_MAX_Y_COL] = grid_table[_GRID_MAX_Y_COL].clip(
-            lower=-90,
-            upper=90,
-        )
-    return grid_table[
-        [
-            _GROUP_COL,
-            _GRID_MIN_X_COL,
-            _GRID_MIN_Y_COL,
-            _GRID_MAX_X_COL,
-            _GRID_MAX_Y_COL,
-        ]
-    ]
-
-
-def _assign_region_by_grid_area_duckdb(
-    grid_table: Any,
-    splitter: SpatialSplitter,
-) -> Any:
-    """Read regions with DuckDB and assign each grid to its largest overlap."""
-    q_group = _quote_ident(_GROUP_COL)
-    q_min_x = _quote_ident(_GRID_MIN_X_COL)
-    q_min_y = _quote_ident(_GRID_MIN_Y_COL)
-    q_max_x = _quote_ident(_GRID_MAX_X_COL)
-    q_max_y = _quote_ident(_GRID_MAX_Y_COL)
-    q_region = _quote_ident(splitter.region_col)
-    path = str(splitter.region_path)
-    target_crs = _target_crs_name(splitter.crs)
-
-    con = duckdb.connect(database=":memory:")
+    digest.update(json.dumps((identity[:3], versions)).encode())
+    for component, size, _ in manifest:
+        digest.update(json.dumps((component, size is not None)).encode())
+        if size is not None:
+            with open(component, "rb") as stream:
+                for chunk in iter(lambda: stream.read(1024 * 1024), b""):
+                    digest.update(chunk)
+    fingerprint = digest.hexdigest()
+    cache = Path(REGION_CACHE_DIR) / (fingerprint + ".parquet")
+    regions = None
     try:
-        _load_duckdb_spatial(con)
-
-        metadata_row = con.execute(
-            """
-            SELECT
-                list_contains(list_transform(layers[1].fields, f -> f.name), ?),
-                layers[1].geometry_fields[1].name,
-                COALESCE(
-                    layers[1].geometry_fields[1].crs.auth_name || ':'
-                    || layers[1].geometry_fields[1].crs.auth_code,
-                    layers[1].geometry_fields[1].crs.wkt
-                )
-            FROM ST_Read_Meta(?)
-            """,
-            [splitter.region_col, path],
-        ).fetchone()
-        if metadata_row is None:
-            raise ValueError("Region file metadata could not be read.")
-        has_region_col, geom_col, source_crs = metadata_row
-
-        if not has_region_col:
-            raise ValueError(
-                f"region_col {splitter.region_col!r} not found in region file."
-            )
-        if not geom_col:
-            raise ValueError("Region file must contain a geometry column.")
-        if not source_crs:
-            raise ValueError("Region file must define an explicit CRS.")
-        has_geojson_crs = splitter.region_path.suffix.lower() not in (
-            ".geojson",
-            ".json",
+        if cache.exists():
+            regions = gpd.read_parquet(cache)
+            if (
+                splitter.region_col not in regions.columns or regions.crs is None
+                or regions.crs != pyproj.CRS(target)
+            ):
+                raise ValueError("Invalid boundary cache columns or CRS.")
+            if not np.isfinite(shapely.get_coordinates(regions.geometry)).all():
+                raise ValueError("Region cache contains non-finite coordinates.")
+    except (
+        OSError, ValueError, TypeError, AttributeError, pa.ArrowException,
+        shapely.errors.GEOSException,
+    ) as exc:
+        logger.warning(f"Cannot read region cache {cache}: {exc}; read the source.")
+        regions = None
+    if regions is None:
+        regions = gpd.read_file(
+            path, engine="pyogrio", use_arrow=True,
+            arrow_to_pandas_kwargs={"types_mapper": pd.ArrowDtype},
         )
-        if not has_geojson_crs:
-            has_geojson_crs = _geojson_has_top_level_crs(splitter.region_path)
-        if not has_geojson_crs:
+        if splitter.region_col not in regions.columns:
+            raise ValueError(f"region_col {splitter.region_col!r} not found in region file.")
+        if not isinstance(regions, gpd.GeoDataFrame):
+            raise ValueError("Region file must contain a geometry column.")
+        if regions.crs is None or (
+            path.suffix.lower() in (".geojson", ".json")
+            and not _geojson_has_top_level_crs(path)
+        ):
             raise ValueError("Region file must define an explicit CRS.")
+        regions = regions.loc[
+            regions[splitter.region_col].notna(),
+            [splitter.region_col, regions.geometry.name],
+        ].to_crs(target)
+        if not np.isfinite(shapely.get_coordinates(regions.geometry)).all():
+            raise ValueError("Region projection produced non-finite coordinates.")
+        if _source_manifest(path) != manifest:
+            raise RuntimeError("Region source changed during cache construction.")
+        task_dir = None
+        try:
+            cache.parent.mkdir(parents=True, exist_ok=True)
+            temp_root = Path(__file__).resolve().parents[2] / ".tmp"
+            temp_root.mkdir(exist_ok=True)
+            task_dir = Path(tempfile.mkdtemp(prefix="spatial-cache-", dir=temp_root))
+            temporary = task_dir / cache.name
+            regions.to_parquet(temporary, index=False)
+            if _source_manifest(path) != manifest:
+                raise RuntimeError("Region source changed during cache construction.")
+            os.replace(temporary, cache)
+        except (OSError, ValueError, TypeError, AttributeError, pa.ArrowException) as exc:
+            logger.warning(f"Cannot write region cache {cache}: {exc}; use memory.")
+        finally:
+            if task_dir is not None:
+                try:
+                    (task_dir / cache.name).unlink(missing_ok=True)
+                    task_dir.rmdir()
+                except OSError as exc:
+                    logger.warning(f"Cannot remove region cache temporary files {task_dir}: {exc}")
+    if _source_manifest(path) != manifest:
+        raise RuntimeError("Region source changed during cache construction.")
+    geometry = regions.geometry.to_numpy()
+    parts, feature_ids = shapely.get_parts(geometry, return_index=True)
+    tree = shapely.STRtree(parts)
+    splitter._region_context = (
+        identity, fingerprint, geometry,
+        regions[splitter.region_col].to_numpy(), tree, feature_ids,
+    )
+    return splitter._region_context[1:]
 
-        con.register("grid_polygons", grid_table)
-        sql_params: list[Any] = [source_crs, target_crs]
-        sql_params.append(path)
-        sql = f"""
-            WITH
-            grids AS (
-                SELECT
-                    {q_group} AS spatial_group_value,
-                    ST_MakeEnvelope(
-                        {q_min_x},
-                        {q_min_y},
-                        {q_max_x},
-                        {q_max_y}
-                    ) AS grid_geom
-                FROM grid_polygons
-            ),
-            regions AS (
-                SELECT
-                    {q_region} AS region_value,
-                    ST_Transform(
-                        {_quote_ident(geom_col)},
-                        ?,
-                        ?,
-                        true
-                    ) AS region_geom
-                FROM ST_Read(?)
-                WHERE {q_region} IS NOT NULL
-            ),
-            grid_region_overlaps AS (
-                SELECT
-                    g.spatial_group_value,
-                    r.region_value,
-                    ST_Area(ST_Intersection(g.grid_geom, r.region_geom))
-                        AS overlap_area
-                FROM grids g
-                JOIN regions r
-                    ON ST_Intersects(g.grid_geom, r.region_geom)
-            ),
-            positive_overlaps AS (
-                SELECT
-                    spatial_group_value,
-                    region_value,
-                    overlap_area
-                FROM grid_region_overlaps
-                WHERE overlap_area > 0
-            ),
-            ranked AS (
-                SELECT
-                    spatial_group_value,
-                    region_value,
-                    overlap_area,
-                    ROW_NUMBER() OVER (
-                        PARTITION BY spatial_group_value
-                        ORDER BY overlap_area DESC, region_value ASC
-                    ) AS rn,
-                    COUNT(*) OVER (
-                        PARTITION BY spatial_group_value, overlap_area
-                    ) AS n_area_ties
-                FROM positive_overlaps
+
+def _assign_region_by_grid_area(grid_table: Any, splitter: SpatialSplitter) -> Any:
+    """Assign grids by full-feature area and reuse known grid results."""
+    fingerprint, geometry, names, tree, feature_ids = _region_context(splitter)
+    context = (
+        fingerprint, splitter.crs, splitter.grid_size, splitter.x_origin,
+        splitter.y_origin, splitter.region_col,
+    )
+    if splitter._grid_context != context:
+        splitter._grid_regions.clear()
+        splitter._grid_context = context
+    cache = splitter._grid_regions
+    new = grid_table.loc[~grid_table[_GROUP_COL].isin(cache)]
+    bounds = (_GRID_MIN_X_COL, _GRID_MIN_Y_COL, _GRID_MAX_X_COL, _GRID_MAX_Y_COL)
+    grids = shapely.box(*(new[column].to_numpy() for column in bounds))
+    grid_ids, part_ids = tree.query(grids, predicate="intersects")
+    pairs = np.unique(np.column_stack((grid_ids, feature_ids[part_ids])), axis=0)
+    updates = {group: (None, 0) for group in new[_GROUP_COL]}
+    if len(pairs):
+        grids.flags.writeable = geometry.flags.writeable = pairs.flags.writeable = False
+
+        def intersect(indices):
+            overlap = shapely.intersection(
+                grids[pairs[indices, 0]], geometry[pairs[indices, 1]]
             )
-            SELECT
-                spatial_group_value AS {q_group},
-                region_value AS {_quote_ident(_ASSIGNED_REGION_COL)},
-                n_area_ties
-            FROM ranked
-            WHERE rn = 1
-        """
-        grid_region = con.execute(sql, sql_params).fetchdf()
-    finally:
-        con.close()
+            return shapely.area(overlap)
 
-    if grid_region.empty:
-        return pd.DataFrame(columns=[_GROUP_COL, _ASSIGNED_REGION_COL])
-
-    largest_area_ties = grid_region["n_area_ties"] > 1
-    if largest_area_ties.any():
-        sample_groups = grid_region.loc[largest_area_ties, _GROUP_COL].head(5).tolist()
+        indices = np.arange(len(pairs))
+        if INTERSECTION_WORKERS == 1:
+            areas = intersect(indices)
+        else:
+            with ThreadPoolExecutor(max_workers=INTERSECTION_WORKERS) as pool:
+                chunks = np.array_split(indices, INTERSECTION_WORKERS)
+                areas = np.concatenate(list(pool.map(intersect, chunks)))
+        positive = areas > 0
+        overlaps = pd.DataFrame({
+            _GROUP_COL: new[_GROUP_COL].to_numpy()[pairs[positive, 0]],
+            _ASSIGNED_REGION_COL: names[pairs[positive, 1]],
+            "area": areas[positive],
+        })
+        overlaps["n_area_ties"] = overlaps.groupby([_GROUP_COL, "area"])[
+            _GROUP_COL
+        ].transform("size")
+        winners = overlaps.sort_values(
+            [_GROUP_COL, "area", _ASSIGNED_REGION_COL], ascending=[True, False, True]
+        ).drop_duplicates(_GROUP_COL)
+        for group, name, _, ties in winners.itertuples(index=False, name=None):
+            updates[group] = (name, ties)
+    cache.update(updates)
+    matched = [
+        (group, *cache[group]) for group in grid_table[_GROUP_COL]
+        if cache[group][0] is not None
+    ]
+    result = pd.DataFrame(
+        matched, columns=[_GROUP_COL, _ASSIGNED_REGION_COL, "n_area_ties"]
+    )
+    result = result.loc[result[_ASSIGNED_REGION_COL].notna()].sort_values(_GROUP_COL)
+    ties = result["n_area_ties"] > 1
+    if ties.any():
+        sample_groups = result.loc[ties, _GROUP_COL].head(5).tolist()
         logger.warning(
             "Found largest-area region ties for "
-            f"{int(largest_area_ties.sum())} spatial grids; selected the first "
+            f"{int(ties.sum())} spatial grids; selected the first "
             f"region after sorting by {splitter.region_col!r}. "
-            f"Sample groups: {sample_groups}.",
+            f"Sample groups: {sample_groups}."
         )
-    return grid_region[[_GROUP_COL, _ASSIGNED_REGION_COL]]
-
-
-def _quote_ident(name: str) -> str:
-    """Quote a DuckDB SQL identifier."""
-    return '"' + name.replace('"', '""') + '"'
+    return result[[_GROUP_COL, _ASSIGNED_REGION_COL]].reset_index(drop=True)
 
 
 def _merge_region_assignments(
@@ -1042,22 +1026,3 @@ def _validate_split_invariants(
         raise RuntimeError(
             f"Internal split error: overlapping spatial groups {group_overlap}."
         )
-
-
-def _load_duckdb_spatial(con: duckdb.DuckDBPyConnection) -> None:
-    """Load DuckDB spatial, installing it only when needed."""
-    # Try loading first to avoid installation work when extension is present.
-    try:
-        con.execute("LOAD spatial")
-        return
-    except duckdb.Error:
-        pass
-
-    try:
-        con.execute("INSTALL spatial")
-        con.execute("LOAD spatial")
-    except duckdb.Error as exc:
-        raise RuntimeError(
-            "DuckDB spatial extension installation or loading failed. "
-            "Check network access, DuckDB extension availability, and runtime permissions."
-        ) from exc

@@ -5,6 +5,9 @@ dependencies:
   - python=3.10.20
   - pyarrow=24.0
   - geopandas
+  - pyogrio
+  - pyproj
+  - shapely>=2
   - rasterio
   - duckdb=1.5
   - tenacity=9.1
