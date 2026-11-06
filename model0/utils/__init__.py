@@ -2,9 +2,7 @@
 
 from typing import Any
 
-from .sampler import Sampler
-
-__all__ = ["Sampler", "SpatialSplitter"]
+__all__ = ["SpatialSplitter"]
 
 
 def __getattr__(name: str) -> Any:
