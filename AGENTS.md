@@ -2,7 +2,7 @@
 
 通用规则适用于仓库内的所有变更；专门章节仅在其声明的任务、目录或模块范围内生效。
 
-- 本地 Python 脚本、测试和 Ruff 检查使用 `conda run -n ag <command>`（或等效的显式环境激活方式）；服务器使用 `init.sh` 配置的 Conda 环境。
+- 本地 Python 脚本、测试及 Ruff、Pylint 检查使用 `conda run -n ag <command>`（或等效的显式环境激活方式）；服务器使用 `init.sh` 配置的 Conda 环境。
 - 不做 `mypy` 检查，不运行 `py_compile`。
 - R 脚本和测试从项目根目录使用 `Rscript <file>` 运行，不需要 `conda`。
 
@@ -28,3 +28,40 @@
 - `train.sh` 训练结束后直接退出，不自动启动保活任务。
 - `sync` 目录由用户手动同步。
 - 不要在本地运行空间切分测试；本地选择 pytest 测试范围时须排除相关测试。
+
+## Ruff、Pylint 检查与修正
+
+- 每次新建或修改 `.py` 文件后，对目标文件执行 Ruff 检查、自动修复和格式化，并执行 Pylint 检查、修正发现的问题。
+- Ruff 和 Pylint 配置分别以 `pyproject.toml` 中的 `[tool.ruff]`、`[tool.pylint]` 及其子表为准。
+- `ruff check`、`ruff format --check` 和 `pylint` 均通过后，才能进行动态测试；之后再次修改代码，须重新执行以下流程，直到全部通过。
+- Pylint 不提供自动修复；须根据检查结果修改代码，再重新执行完整流程。
+- 将示例路径替换为实际目标文件；多个文件用空格分隔。
+
+```bash
+conda run -n ag ruff check path/to/file.py --fix
+conda run -n ag ruff format path/to/file.py
+conda run -n ag ruff check path/to/file.py
+conda run -n ag ruff format path/to/file.py --check
+conda run -n ag pylint path/to/file.py
+```
+
+**"禁止使用静态检查与格式化抑制标记：** 严禁在代码中新增、保留或使用任何用于跳过、禁用、忽略 Ruff 和 Pylint 检查或格式化的注释标记，包括但不限于 `# noqa`、`# ruff: ignore`、`# ruff: disable`、`# ruff: file-ignore`、`# fmt: skip`、`# fmt: off/on`、`# isort: skip`、`# pylint: disable`、`# pylint: skip-file` 等。遇到检查错误时，必须通过修改代码解决根本问题，不得通过添加抑制标记、修改检查配置、排除检查文件或绕过质量检查流程规避问题。如果确实无法合理修复，必须向用户说明原因并请求明确授权，严禁自行降低代码质量标准。"
+
+## Tach 架构检查
+
+以下任一变动完成后，必须在项目根目录执行 Tach：
+
+- 新增、修改、删除或重命名 `predictor/` 下的 Python 文件。
+- 新增、修改、删除或重命名 `tests/predictor/` 下的 Python 文件，或 Tach 已登记的其他 Python 模块，当前包括 `model0/multiclass_predict.py` 和 `model0/tabm_gpu.py`。
+- 修改 `pyproject.toml` 中的 `[tool.tach]` 及其子表。
+- 在其他 Python 文件中新增、修改或删除对 `predictor` 的导入，或新增、删除、重命名包含此类导入的文件；包括 `TYPE_CHECKING` 内的导入和动态导入。
+
+```bash
+conda run -n ag tach check
+```
+
+涉及新建或修改 Python 文件时，先按“Ruff、Pylint 检查与修正”完成静态检查，再运行 Tach；仅删除文件或修改 Tach 配置时，直接运行 Tach。发生上述变动时，在相应动态测试、提交代码或发起 PR 前，Tach 必须以退出码 0 通过。检查通过后再次发生上述变动，须重新执行。
+
+Tach 配置以 `pyproject.toml` 的 `[tool.tach]` 及其子表为准。由于当前 `root_module = "ignore"`，新增的 `predictor` 消费模块须登记到 Tach 模块配置并声明允许的依赖；不得通过排除文件、忽略违规或无依据地放宽依赖来绕过检查。
+
+Tach 不能完整检查模块属性、动态导入和回调。审查时仍须确认跨模块只调用已登记的公开函数，不访问私有函数或模块变量、常量；Tach 通过不代表这些访问均已自动检查。

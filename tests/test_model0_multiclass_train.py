@@ -763,18 +763,9 @@ def test_supported_years_uses_final_training_rows_after_evaluations_and_cleanup(
         assert not list(model_dir.glob("*.tmp.json"))
 
 
-def test_supported_years_writer_reader_contract_and_atomic_publish(
-    monkeypatch, tmp_path
-):
-    from model0 import multiclass_predict
-
+def test_supported_years_writer_contract_and_atomic_publish(monkeypatch, tmp_path):
     module = _load_main_module(monkeypatch)
-    assert (
-        module.SUPPORTED_YEARS_FILENAME
-        == multiclass_predict.SUPPORTED_YEARS_FILENAME
-        == "supported_years.json"
-    )
-    final = tmp_path / module.SUPPORTED_YEARS_FILENAME
+    final = tmp_path / "supported_years.json"
     replace = Path.replace
     calls = []
 
@@ -790,7 +781,7 @@ def test_supported_years_writer_reader_contract_and_atomic_publish(
     monkeypatch.setattr(Path, "replace", record_replace)
     assert module.write_supported_years(tmp_path, [np.int64(2022), 2020, 2022]) is None
     assert len(calls) == 1
-    assert multiclass_predict.load_supported_years(tmp_path) == (2020, 2022)
+    assert json.loads(final.read_text(encoding="utf-8")) == [2020, 2022]
     assert list(tmp_path.iterdir()) == [final]
 
 

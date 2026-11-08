@@ -1,0 +1,344 @@
+# Google Python Style 的 Ruff 近似配置；无法单靠 Ruff 覆盖整个指南。
+# 五项 PEP 8 选择：代码 79、文档 72、E701、E731、E741。
+# 已用 Ruff 0.16.6 验证；规则有误报、漏报，升级 Ruff 后应重新检查。
+
+[tool.ruff]
+# 如项目未声明最低 Python 版本，请按实际需要取消注释并修改：
+# target-version = "py310"
+line-length = 79
+indent-width = 4
+
+[tool.ruff.lint]
+# 使用 B909、D421、DOC201、DOC402、FURB118 等预览规则。
+# 即使只显式选择预览规则，预览模式也可能改变稳定规则的行为或修复。
+preview = true
+explicit-preview-rules = true
+
+select = [
+    "E4", "E7", "E9", "F",  # 基础检查；E7 含 E701、E731、E741
+    "E501", "W505",          # 代码 79；独立注释和文档字符串 72
+    "I", "N", "D",          # 导入排序、命名和 Google 文档字符串
+    "D421",                  # 属性文档措辞；预览规则
+    "DOC201", "DOC402",      # 返回值、生成值文档；预览规则
+    "B006", "B008",          # 可变默认值、默认参数中的函数调用
+    "B009", "B010",          # 部分常量名称的 getattr / setattr
+    "B909",                  # 部分遍历时修改容器的情况；预览规则
+    "BLE001",                # 部分过宽的异常捕获
+    "C417",                  # 部分 map(lambda ...) 用法
+    "C901",                  # 函数圈复杂度上限
+    "G001", "G002", "G003", "G004",  # 日志消息延迟格式化
+    "PLE1205", "PLE1206",   # 部分日志模板参数数量问题
+    "ANN001", "ANN002", "ANN003",  # 参数标注；也会检查私有函数
+    "ANN201", "ANN205", "ANN206",  # 部分函数和方法的返回类型标注
+    "ARG001", "ARG002", "ARG003", "ARG004", "ARG005",  # 未使用参数
+    "PLC0415",               # 部分函数、类内导入
+    "PLC1802", "PLW0603",   # 容器判空、global 声明
+    "SIM115", "SIM118",     # 部分文件上下文管理器、字典成员检查
+    "FURB118", "FURB129",   # 部分简单运算函数与 readlines() 循环
+    "UP019", "RUF013",      # typing.Text、部分隐式 Optional
+    "PYI026", "PYI033",      # 部分类别名、旧式类型注释
+    "S307",                  # 内置 eval；合理例外需人工处理
+    "EXE003", "EXE004", "EXE005",  # 部分 shebang 问题
+    "TID252",                # 相对导入
+    "TD004", "TD005", "TD006", "TD007",  # TODO 的部分格式要求
+]
+
+# 新增：参考 Google pylintrc 补充的检查
+extend-select = [
+    "A001", "A002",
+    "PLE0307", "PLE0604", "PLE0605", "PLE0643", "PLE1507",
+    "PLW0127", "PLW0128", "PLW0133", "PLW0177", "PLW0711",
+    "PLW1501", "PLW1508", "PLW1514", "PLW2101",
+    # 异常控制流与异常链
+    "B012", "B904",
+    # HTTP 请求超时与证书验证
+    "S113", "S501",
+]
+
+# 不启用 TD003：Ruff 0.16.6 会误报 Google 指南中的无协议 TODO 链接。
+# 不启用 S101：Google 允许测试断言和不影响关键逻辑的断言。
+# 不启用 DOC501：Google 不要求记录违反 API 前置条件时抛出的异常。
+ignore = ["D206", "D207", "D208", "D300"]
+
+# 这些修复可能改变求值、迭代或对象行为；由人检查后处理。
+unfixable = ["B009", "B010", "PLC1802", "FURB118", "FURB129", "SIM118", "C417"]
+
+# 如项目封装了其他日志对象，请按实际模块名在此补充。
+logger-objects = ["absl.logging", "tensorflow.io.logging"]
+
+[tool.ruff.lint.mccabe]
+max-complexity = 10
+
+[tool.ruff.lint.pycodestyle]
+max-doc-length = 72
+
+[tool.ruff.lint.pydocstyle]
+convention = "google"
+
+[tool.ruff.lint.pydoclint]
+# Google 允许信息充分的一行文档省略 Args、Returns、Yields 等段落。
+ignore-one-line-docstrings = true
+
+[tool.ruff.lint.flake8-tidy-imports]
+ban-relative-imports = "all"
+
+[tool.ruff.lint.isort]
+force-sort-within-sections = true
+order-by-type = false
+case-sensitive = false
+# 尽量按 Google 指南分行；可能与 Ruff 格式化器发生冲突。
+force-single-line = true
+single-line-exclusions = ["collections.abc", "typing", "typing_extensions"]
+
+[tool.ruff.lint.per-file-ignores]
+# 近似处理测试文档与类型标注例外；也会放宽测试文件中的辅助代码。
+"test_*.py" = ["D100", "D101", "D102", "D103", "ANN001", "ANN002", "ANN003", "ANN201", "ANN205", "ANN206"]
+"*_test.py" = ["D100", "D101", "D102", "D103", "ANN001", "ANN002", "ANN003", "ANN201", "ANN205", "ANN206"]
+
+[tool.ruff.format]
+# 预览模式只为 lint 启用；格式化器仍使用稳定样式。
+preview = false
+indent-style = "space"
+quote-style = "double"
+skip-magic-trailing-comma = false
+line-ending = "auto"
+docstring-code-format = true
+
+
+[tool.pylint.main]
+# Pylint 自带扩展，用于检查 try 块中的语句是否过多。
+load-plugins = ["pylint.extensions.broad_try_clause"]
+
+[tool.pylint.messages_control]
+# 使用白名单，只启用下面列出的检查。
+disable = ["all"]
+enable = [
+    # 异常处理
+    "try-except-raise",
+    "too-many-try-statements",
+
+    # 冗余逻辑与包装
+    "no-else-return",
+    "no-else-raise",
+    "no-else-break",
+    "no-else-continue",
+    "useless-return",
+    "unnecessary-lambda",
+    "useless-parent-delegation",
+
+    # 逻辑复杂度
+    "too-many-nested-blocks",
+    "too-many-branches",
+    "too-many-boolean-expressions",
+
+    # 函数规模与接口复杂度
+    "too-many-statements",
+    "too-many-locals",
+    "too-many-arguments",
+    "too-many-positional-arguments",
+
+    # 类设计
+    "too-many-ancestors",
+    "too-many-instance-attributes",
+    "too-many-public-methods",
+
+    # 模块依赖与访问边界
+    "cyclic-import",
+    "protected-access",
+]
+
+[tool.pylint.design]
+max-args = 6
+max-positional-arguments = 4
+max-locals = 15
+max-branches = 10
+max-statements = 50
+max-bool-expr = 5
+max-parents = 3
+max-attributes = 10
+max-public-methods = 12
+
+[tool.pylint.refactoring]
+max-nested-blocks = 3
+
+[tool.pylint.broad_try_clause]
+max-try-statements = 5
+
+[tool.pylint.reports]
+reports = false
+score = false
+
+[tool.tach]
+# 仅登记 predictor、现有测试消费者及兼容入口。
+# pipeline 编排各模块；其他生产模块之间不允许依赖。
+# Tach 不检查模块属性、动态查找及回调实际访问的对象。
+source_roots = ["."]
+root_module = "ignore"
+forbid_circular_dependencies = true
+ignore_type_checking_imports = false
+exact = false
+
+[[tool.tach.modules]]
+path = "predictor"
+depends_on = []
+
+[[tool.tach.modules]]
+path = "predictor.reader"
+depends_on = []
+
+[[tool.tach.modules]]
+path = "predictor.writer"
+depends_on = []
+
+[[tool.tach.modules]]
+path = "predictor.processor"
+depends_on = []
+
+[[tool.tach.modules]]
+path = "predictor.auditor"
+depends_on = []
+
+[[tool.tach.modules]]
+path = "predictor.pipeline"
+depends_on = ["predictor", "predictor.reader", "predictor.writer", "predictor.processor", "predictor.auditor"]
+
+[[tool.tach.modules]]
+path = "tests.predictor.test_predictor_audit_backend"
+depends_on = ["predictor.auditor", "predictor.pipeline", "predictor.processor", "predictor.writer"]
+
+[[tool.tach.modules]]
+path = "tests.predictor.test_predictor_core"
+depends_on = ["predictor", "predictor.pipeline", "predictor.processor", "predictor.reader", "predictor.writer"]
+
+[[tool.tach.modules]]
+path = "tests.predictor.test_predictor_gpu_window"
+depends_on = ["predictor.processor"]
+
+[[tool.tach.modules]]
+path = "tests.predictor.test_predictor_selected"
+depends_on = ["predictor.pipeline", "predictor.processor", "predictor.reader"]
+
+[[tool.tach.modules]]
+path = "tests.predictor.test_predictor_tabm_gpu"
+depends_on = ["predictor.processor"]
+
+[[tool.tach.modules]]
+path = "tests.predictor.test_predictor_window_io"
+depends_on = ["predictor.reader", "predictor.writer"]
+
+[[tool.tach.modules]]
+path = "tests.predictor.test_predictor_window_pipeline"
+depends_on = ["predictor.pipeline", "predictor.processor", "predictor.reader", "predictor.writer"]
+
+[[tool.tach.modules]]
+path = "tests.predictor.test_predictor_year_pipeline"
+depends_on = ["predictor", "predictor.auditor", "predictor.pipeline", "predictor.processor", "predictor.reader", "predictor.writer"]
+
+[[tool.tach.modules]]
+path = "model0.multiclass_predict"
+depends_on = ["predictor.pipeline"]
+
+[[tool.tach.modules]]
+path = "model0.tabm_gpu"
+depends_on = ["predictor.processor"]
+
+# 每个提供模块仅公开计划中的函数名；变量和私有名称不列入接口。
+
+[[tool.tach.interfaces]]
+from = ['^predictor$']
+expose = [
+    '^configure_logging$',
+    '^close_logging$',
+    '^diagnostic_stage$',
+    '^take$',
+    '^put$',
+    '^window_timing$',
+]
+
+[[tool.tach.interfaces]]
+from = ['^predictor\.reader$']
+expose = [
+    '^prepare_inputs$',
+    '^validate_source$',
+    '^read_windows$',
+    '^read_window$',
+    '^validate_lulc$',
+    '^feed_windows$',
+    '^load_supported_years$',
+    '^discover_input_tiles$',
+]
+
+[[tool.tach.interfaces]]
+from = ['^predictor\.writer$']
+expose = [
+    '^prepare_output$',
+    '^configure_output$',
+    '^write_window$',
+    '^consume_windows$',
+    '^build_dataset_tags$',
+    '^build_output_profile$',
+]
+
+[[tool.tach.interfaces]]
+from = ['^predictor\.processor$']
+expose = [
+    '^load_model$',
+    '^prepare_prediction$',
+    '^run_window$',
+    '^predict_reference$',
+    '^log_cuda_memory$',
+    '^is_unrecoverable_cuda_error$',
+    '^prepare_features$',
+    '^prepare_gpu_features$',
+    '^validate_probabilities$',
+    '^process_window$',
+    '^process_gpu_window$',
+    '^load_selected$',
+    '^predict_proba$',
+    '^prepare_child$',
+    '^interpolate$',
+    '^transform_features$',
+    '^predict_child$',
+    '^predict_child_gpu$',
+]
+
+[[tool.tach.interfaces]]
+from = ['^predictor\.auditor$']
+expose = [
+    '^build_model_identity$',
+    '^completion_matches$',
+    '^prepare_year_audit$',
+    '^begin_audit$',
+    '^check_window$',
+    '^check_reference$',
+    '^finish_audit$',
+    '^select_year_samples$',
+]
+
+[[tool.tach.interfaces]]
+from = ['^predictor\.pipeline$']
+expose = [
+    '^main$',
+    '^run$',
+    '^process_tile$',
+    '^relative_output_path$',
+    '^run_year$',
+    '^run_years$',
+    '^run_window_pipeline$',
+    '^stage_pipeline_output$',
+    '^source_identity$',
+    '^save_state$',
+    '^cleanup_task_directory$',
+    '^audit_tile$',
+    '^audit_year$',
+    '^build_dataset_tags$',
+    '^build_output_profile$',
+    '^close_logging$',
+    '^diagnostic_stage$',
+    '^log_cuda_memory$',
+    '^prepare_prediction$',
+    '^process_window$',
+    '^read_windows$',
+    '^validate_source$',
+    '^validate_startup$',
+]
