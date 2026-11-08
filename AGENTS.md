@@ -52,7 +52,7 @@ conda run -n ag pylint path/to/file.py
 以下任一变动完成后，必须在项目根目录执行 Tach：
 
 - 新增、修改、删除或重命名 `predictor/` 下的 Python 文件。
-- 新增、修改、删除或重命名 `tests/predictor/` 下的 Python 文件，或 Tach 已登记的其他 Python 模块，当前包括 `model0/multiclass_predict.py` 和 `model0/tabm_gpu.py`。
+- 新增、修改、删除或重命名 `tests/predictor/` 下的 Python 文件，或 Tach 已登记的其他 Python 模块。
 - 修改 `pyproject.toml` 中的 `[tool.tach]` 及其子表。
 - 在其他 Python 文件中新增、修改或删除对 `predictor` 的导入，或新增、删除、重命名包含此类导入的文件；包括 `TYPE_CHECKING` 内的导入和动态导入。
 

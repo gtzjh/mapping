@@ -6,7 +6,6 @@ from contextlib import ExitStack
 from contextlib import nullcontext
 import copy
 import faulthandler
-import importlib
 import json
 import logging
 import os
@@ -142,22 +141,6 @@ def completion_records(config):
     )
     assert len(paths) == 1
     return json.loads(paths[0].read_text(encoding="utf-8"))
-
-
-def test_legacy_modules_expose_public_operations():
-    legacy_pipeline = importlib.import_module("model0.multiclass_predict")
-    legacy_tabm = importlib.import_module("model0.tabm_gpu")
-    root = Path("input")
-    result = legacy_pipeline.relative_output_path(
-        root / "2024/29N/tile.tif", root, Path("output"), "model"
-    )
-    assert result == Path("output/model/2024/29N/tile.tif")
-    values = torch.tensor([[0.5]])
-    quantiles = torch.tensor([[0.0, 1.0]])
-    references = torch.tensor([0.0, 1.0])
-    torch.testing.assert_close(
-        legacy_tabm.interpolate(values, quantiles, references), values
-    )
 
 
 def make_predictor(labels=("oak", "background", "pine"), error=None):

@@ -219,10 +219,6 @@ path = "tests.predictor.test_predictor_selected"
 depends_on = ["predictor.pipeline", "predictor.processor", "predictor.reader"]
 
 [[tool.tach.modules]]
-path = "tests.predictor.test_predictor_tabm_gpu"
-depends_on = ["predictor.processor"]
-
-[[tool.tach.modules]]
 path = "tests.predictor.test_predictor_window_io"
 depends_on = ["predictor.reader", "predictor.writer"]
 
@@ -233,14 +229,6 @@ depends_on = ["predictor.pipeline", "predictor.processor", "predictor.reader", "
 [[tool.tach.modules]]
 path = "tests.predictor.test_predictor_year_pipeline"
 depends_on = ["predictor", "predictor.auditor", "predictor.pipeline", "predictor.processor", "predictor.reader", "predictor.writer"]
-
-[[tool.tach.modules]]
-path = "model0.multiclass_predict"
-depends_on = ["predictor.pipeline"]
-
-[[tool.tach.modules]]
-path = "model0.tabm_gpu"
-depends_on = ["predictor.processor"]
 
 # 每个提供模块仅公开计划中的函数名；变量和私有名称不列入接口。
 
