@@ -20,20 +20,26 @@ from joblib import cpu_count
 import numpy as np
 import pandas as pd
 import pyarrow as pa
-from pyarrow import ArrowException as ArrowError
+from pyarrow import ArrowException
 import pyogrio
 import pyproj
 import shapely
 from sklearn.model_selection import GroupShuffleSplit
 
 logger = logging.getLogger(__name__)
-_CACHE_ERRORS = (OSError, ValueError, TypeError, AttributeError, ArrowError)
+_CACHE_ERRORS = (
+    OSError,
+    ValueError,
+    TypeError,
+    AttributeError,
+    ArrowException,
+)
 _READ_CACHE_ERRORS = (*_CACHE_ERRORS, shapely.errors.GEOSException)
 
 # 项目缓存根目录；未设置或为空时使用模块自身的默认缓存目录。
 _CACHE_ROOT = os.getenv("MAPPING_CACHE_ROOT")
 REGION_CACHE_DIR = (
-    Path(_CACHE_ROOT).expanduser().resolve() / "spatial-split"
+    Path(_CACHE_ROOT).expanduser().resolve() / ".cache-spatial-split"
     if _CACHE_ROOT
     else Path(__file__).resolve().parent / ".cache-spatial-split"
 )
@@ -48,15 +54,15 @@ _X = "_spatialsplit_x"
 _Y = "_spatialsplit_y"
 _XB = "_spatialsplit_x_bin"
 _YB = "_spatialsplit_y_bin"
-_GROUP_COL = _GROUP = "_spatialsplit_group"
+_GROUP_COL = "_spatialsplit_group"
 _GRID_ID = "grid_id"
-_ASSIGNED_REGION_COL = _REGION = "_spatialsplit_region"
+_ASSIGNED_REGION_COL = "_spatialsplit_region"
 _XMIN = "_spatialsplit_grid_min_x"
 _YMIN = "_spatialsplit_grid_min_y"
 _XMAX = "_spatialsplit_grid_max_x"
 _YMAX = "_spatialsplit_grid_max_y"
 # Reserve internal columns added to the sample data.
-_RESERVED = frozenset((_X, _Y, _XB, _YB, _GROUP, _REGION))
+_RESERVED = frozenset((_X, _Y, _XB, _YB, _GROUP_COL, _ASSIGNED_REGION_COL))
 
 
 class SpatialSplitter:
@@ -102,7 +108,7 @@ class SpatialSplitter:
             drop_na_coords=drop_na_coords,
             warn_singleton_groups=True,
         )
-        test_mask = data[_GROUP].isin(
+        test_mask = data[_GROUP_COL].isin(
             _split_pool(
                 data,
                 test_size if isinstance(test_size, int) else float(test_size),
@@ -126,7 +132,7 @@ class SpatialSplitter:
             _warn_unseen(train, test, label_col)
         if keep_grid_id:
             for frame in (train, test):
-                frame[_GRID_ID] = frame[_GROUP]
+                frame[_GRID_ID] = frame[_GROUP_COL]
         return tuple(
             frame.drop(columns=list(_RESERVED), errors="ignore")
             for frame in (train, test)
@@ -144,7 +150,7 @@ class SpatialSplitter:
         data = self._prepare_data(
             df, lon_col, lat_col, drop_na_coords=drop_na_coords
         )
-        grid_ids = data[_GROUP].rename(_GRID_ID)
+        grid_ids = data[_GROUP_COL].rename(_GRID_ID)
         grid_ids.index.name = df.index.name
         return grid_ids
 
@@ -176,11 +182,10 @@ class SpatialSplitter:
         )
         _warn_folds(metadata, grid_folds, n_splits)
         folds = pd.Series(
-            data[_GROUP].map(grid_folds).to_numpy(dtype=np.int64),
+            data[_GROUP_COL].map(grid_folds).to_numpy(dtype=np.int64),
             index=data.index,
             name=None,
         )
-        folds.index.name = data.index.name
         return folds
 
     def _prepare_data(
@@ -189,7 +194,7 @@ class SpatialSplitter:
         warn = options.pop("warn_singleton_groups", False)
         data = self._prepare_grid(df, lon_col, lat_col, **options)
         if warn:
-            group_sizes = data[_GROUP].value_counts()
+            group_sizes = data[_GROUP_COL].value_counts()
             if (group_sizes == 1).any() and (group_sizes > 1).any():
                 logger.warning(
                     "One or more spatial groups contain a single sample."
@@ -197,10 +202,10 @@ class SpatialSplitter:
         if self.region_path is not None:
             table = _build_grid_polygon_table(data, self)
             grid_region = self.assign_regions(table)
-            data = data.join(grid_region.set_index(_GROUP), on=_GROUP)
-            unmatched = data[_REGION].isna()
+            data = data.join(grid_region.set_index(_GROUP_COL), on=_GROUP_COL)
+            unmatched = data[_ASSIGNED_REGION_COL].isna()
             if unmatched.any():
-                n_groups = data.loc[unmatched, _GROUP].nunique()
+                n_groups = data.loc[unmatched, _GROUP_COL].nunique()
                 n_rows = int(unmatched.sum())
                 logger.warning(
                     "Dropped unmatched spatial grids with no region "
@@ -296,20 +301,25 @@ class SpatialSplitter:
             self._grid_regions.clear()
             self._grid_context = context
         cache = self._grid_regions
-        new = table.loc[~table[_GROUP].isin(cache)]
-        cache.update(
-            _updates(new, geometry, names, tree, feature_ids=feature_ids)
-        )
+        new = table.loc[~table[_GROUP_COL].isin(cache)]
+        if not new.empty:
+            cache.update(
+                _updates(new, geometry, names, tree, feature_ids=feature_ids)
+            )
         matched = [
             (group, *cache[group])
-            for group in table[_GROUP]
+            for group in table[_GROUP_COL]
             if cache[group][0] is not None
         ]
-        result = pd.DataFrame(matched, columns=[_GROUP, _REGION, "ties"])
-        result = result.loc[result[_REGION].notna()].sort_values(_GROUP)
+        result = pd.DataFrame(
+            matched, columns=[_GROUP_COL, _ASSIGNED_REGION_COL, "ties"]
+        )
+        result = result.loc[result[_ASSIGNED_REGION_COL].notna()].sort_values(
+            _GROUP_COL
+        )
         ties = result["ties"] > 1
         if ties.any():
-            sample_groups = result.loc[ties, _GROUP].head(5).tolist()
+            sample_groups = result.loc[ties, _GROUP_COL].head(5).tolist()
             logger.warning(
                 "Found largest-area region ties for %s spatial grids; "
                 "selected the first region after sorting by %r. "
@@ -318,7 +328,9 @@ class SpatialSplitter:
                 self.region_col,
                 sample_groups,
             )
-        return result[[_GROUP, _REGION]].reset_index(drop=True)
+        return result[[_GROUP_COL, _ASSIGNED_REGION_COL]].reset_index(
+            drop=True
+        )
 
 
 def _validate(
@@ -409,7 +421,7 @@ def _grid(
             data.loc[np.isclose(data[column], limit), bin_id] = int(
                 math.ceil((limit - origin) / splitter.grid_size) - 1
             )
-    data[_GROUP] = data[_XB].astype(str) + "_" + data[_YB].astype(str)
+    data[_GROUP_COL] = data[_XB].astype(str) + "_" + data[_YB].astype(str)
     return data
 
 
@@ -437,7 +449,7 @@ def _geojson_has_top_level_crs(path: Path) -> bool:
 
 
 def _build_grid_polygon_table(data: Any, splitter: SpatialSplitter) -> Any:
-    table = data[[_GROUP, _XB, _YB]].drop_duplicates()
+    table = data[[_GROUP_COL, _XB, _YB]].drop_duplicates()
     for lower, upper, bin_column, origin, limit in (
         (_XMIN, _XMAX, _XB, splitter.x_origin, 180),
         (_YMIN, _YMAX, _YB, splitter.y_origin, 90),
@@ -446,7 +458,7 @@ def _build_grid_polygon_table(data: Any, splitter: SpatialSplitter) -> Any:
         table[upper] = origin + (table[bin_column] + 1) * splitter.grid_size
         if splitter.crs is None:
             table[[lower, upper]] = table[[lower, upper]].clip(-limit, limit)
-    return table[[_GROUP, _XMIN, _YMIN, _XMAX, _YMAX]]
+    return table[[_GROUP_COL, _XMIN, _YMIN, _XMAX, _YMAX]]
 
 
 def _source_manifest(path: Path):
@@ -559,7 +571,7 @@ def _areas(grids: Any, geometry: Any, pairs: Any) -> Any:
 def _updates(
     new: Any, geometry: Any, names: Any, tree: Any, *, feature_ids: Any
 ) -> dict[Any, tuple[Any, int]]:
-    updates = {group: (None, 0) for group in new[_GROUP]}
+    updates = {group: (None, 0) for group in new[_GROUP_COL]}
     grids = shapely.box(*new[[_XMIN, _YMIN, _XMAX, _YMAX]].to_numpy().T)
     hits = tree.query(grids, predicate="intersects")
     pairs = np.unique(np.column_stack((hits[0], feature_ids[hits[1]])), axis=0)
@@ -572,17 +584,20 @@ def _updates(
     positive = areas > 0
     scores = pd.DataFrame(
         {
-            _GROUP: new[_GROUP].to_numpy()[pairs[positive, 0]],
-            _REGION: names[pairs[positive, 1]],
+            _GROUP_COL: new[_GROUP_COL].to_numpy()[pairs[positive, 0]],
+            _ASSIGNED_REGION_COL: names[pairs[positive, 1]],
             "area": areas[positive],
         }
     )
-    scores["ties"] = scores.groupby([_GROUP, "area"])[_GROUP].transform("size")
+    scores["ties"] = scores.groupby([_GROUP_COL, "area"])[
+        _GROUP_COL
+    ].transform("size")
     for row in (
         scores.sort_values(
-            [_GROUP, "area", _REGION], ascending=[True, False, True]
+            [_GROUP_COL, "area", _ASSIGNED_REGION_COL],
+            ascending=[True, False, True],
         )
-        .drop_duplicates(_GROUP)
+        .drop_duplicates(_GROUP_COL)
         .itertuples(index=False, name=None)
     ):
         updates[row[0]] = (row[1], row[3])
@@ -593,9 +608,11 @@ def _split_pool(data: Any, size: float, seed: int, regional: bool) -> set[str]:
     rng = np.random.default_rng(seed)
     test_groups: set[str] = set()
     for region, pool in (
-        data.groupby(_REGION, sort=True) if regional else [(None, data)]
+        data.groupby(_ASSIGNED_REGION_COL, sort=True)
+        if regional
+        else [(None, data)]
     ):
-        groups = int(pool[_GROUP].nunique())
+        groups = int(pool[_GROUP_COL].nunique())
         n_test_groups = (
             size if isinstance(size, int) else math.ceil(groups * size)
         )
@@ -618,9 +635,9 @@ def _split_pool(data: Any, size: float, seed: int, regional: bool) -> set[str]:
                     n_splits=1,
                     test_size=size,
                     random_state=int(rng.integers(0, 2**32 - 1)),
-                ).split(pool, groups=pool[_GROUP])
+                ).split(pool, groups=pool[_GROUP_COL])
             )
-            test_groups.update(pool.iloc[test_pos][_GROUP].unique())
+            test_groups.update(pool.iloc[test_pos][_GROUP_COL].unique())
             continue
         logger.warning(
             "%s has %s%s were assigned to test.",
@@ -628,14 +645,16 @@ def _split_pool(data: Any, size: float, seed: int, regional: bool) -> set[str]:
             reason,
             "all rows for that region" if regional else "all rows",
         )
-        test_groups.update(pool[_GROUP].unique())
+        test_groups.update(pool[_GROUP_COL].unique())
     return test_groups
 
 
 def _build_fold_grid_metadata(
     data: Any, label_col: str, n_splits: int, has_regions: bool
 ) -> Any:
-    columns = [_GROUP, _REGION] if has_regions else [_GROUP]
+    columns = (
+        [_GROUP_COL, _ASSIGNED_REGION_COL] if has_regions else [_GROUP_COL]
+    )
     metadata = (
         data.groupby(columns, sort=True)[label_col]
         .agg(lambda values: frozenset(values.dropna().unique()))
@@ -643,7 +662,7 @@ def _build_fold_grid_metadata(
         .reset_index()
     )
     if not has_regions:
-        metadata.insert(1, _REGION, None)
+        metadata.insert(1, _ASSIGNED_REGION_COL, None)
     if metadata.empty:
         raise ValueError("No spatial grids remain after filtering.")
     if len(metadata) < n_splits:
@@ -662,7 +681,9 @@ def _fold_groups(
     counts = [0 for _ in range(n)]
     assignments: dict[str, int] = {}
     for region, pool in (
-        data.groupby(_REGION, sort=True) if regions else [(None, data)]
+        data.groupby(_ASSIGNED_REGION_COL, sort=True)
+        if regions
+        else [(None, data)]
     ):
         if len(pool) < n:
             logger.warning(
@@ -678,7 +699,7 @@ def _fold_groups(
                 np.lexsort((rng.permutation(n), counts))[: len(pool) % n]
             ] += 1
         for group, labels in pool.loc[
-            _grid_order(pool, rng), [_GROUP, "labels"]
+            _grid_order(pool, rng), [_GROUP_COL, "labels"]
         ].itertuples(index=False, name=None):
             eligible = np.flatnonzero(remaining)
             if not len(eligible):
@@ -715,8 +736,8 @@ def _grid_order(pool: Any, rng: np.random.Generator) -> list[Any]:
 
 
 def _warn_folds(metadata: Any, folds: dict[str, int], n: int) -> None:
-    all_labels: set[Any] = set().union(*metadata["labels"].tolist())
     class_counts = Counter(chain.from_iterable(metadata["labels"]))
+    all_labels = set(class_counts)
     rare = sorted(
         [label for label in all_labels if class_counts[label] < n], key=str
     )
@@ -728,12 +749,12 @@ def _warn_folds(metadata: Any, folds: dict[str, int], n: int) -> None:
         )
     labels_by_fold = [set() for _ in range(n)]
     for _, row in metadata.iterrows():
-        labels_by_fold[folds[row[_GROUP]]].update(row["labels"])
-    missing = {
-        fold: sorted(all_labels.difference(labels), key=str)
-        for fold, labels in enumerate(labels_by_fold)
-        if all_labels.difference(labels)
-    }
+        labels_by_fold[folds[row[_GROUP_COL]]].update(row["labels"])
+    missing = {}
+    for fold, labels in enumerate(labels_by_fold):
+        absent = all_labels.difference(labels)
+        if absent:
+            missing[fold] = sorted(absent, key=str)
     if missing:
         logger.warning(
             "Some spatial folds do not contain every class: %s.", missing

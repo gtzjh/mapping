@@ -818,7 +818,7 @@ def test_environment_config_controls_cache_and_workers(
         monkeypatch.setenv("MAPPING_NUM_CPUS", cpu_setting)
     module = load_spatial_module(tmp_path)
     expected_cache = (
-        tmp_path / cache_root / "spatial-split"
+        tmp_path / cache_root / ".cache-spatial-split"
         if cache_root
         else Path(module.__file__).parent / ".cache-spatial-split"
     )
