@@ -6,6 +6,11 @@
 - 不做 `mypy` 检查，不运行 `py_compile`。
 - R 脚本和测试从项目根目录使用 `Rscript <file>` 运行，不需要 `conda`。
 
+## 项目全局环境变量
+
+- `MAPPING_CACHE_ROOT`：缓存根目录；默认空，使用各模块默认位置。空间切分缓存为指定根目录下的 `.cache-spatial-split/`，未指定时为 `model0/utils/.cache-spatial-split/`。
+- `MAPPING_NUM_CPUS`：CPU 并行核心数上限；默认 `-1` 使用全部可用逻辑核心，正整数指定上限。目前用于空间切分的交集并行；在导入模块前设置，`init.sh` 会保留外部设置值。
+
 ## 国家和地区代码
 
 - 处理国家或地区代码列时，必须显式设置缺失值策略。`"NA"` 是 Namibia 合法的 ISO 3166-1 alpha-2 代码，不是缺失值。pandas 使用 `keep_default_na=False`；R 显式设置 `na.strings`，并确保合法的 `"NA"` 不被识别为缺失。
