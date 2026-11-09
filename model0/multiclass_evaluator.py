@@ -1,33 +1,35 @@
-"""多分类评估方式：
+"""Evaluate multiclass predictions overall and by year.
 
-1. 对传入的训练集或测试集预测一次，取最大概率类别，分别统计总体及各年份结果。
+1. 对传入的训练集或测试集预测一次，取最大概率类别，
+   分别统计总体及各年份结果。
 2. 汇总指标：support、OA，以及宏平均 AP、recall、precision、F1。
-3. 类别指标：support、AP、recall、precision、F1；AP 使用类别概率按一类对其余类别计算。
+3. 类别指标：support、AP、recall、precision、F1。
+   AP 使用类别概率，按一类对其余类别计算。
 4. 宏平均包含全部模型类别（含 background）；缺失类别指标记 0。
 5. 空年度保留记录，support 为 0，其余指标留空；年份仅用于分组。
-6. 保存 5 个 CSV：汇总指标表、类别指标表、预测明细（含 ID、年份、是否正确及
-   前 5 名类别和概率，类别不足 5 个时补 NA）、整体混淆矩阵、误分类组合（保留
-   全部非零非对角组合，按数量降序，不截断）。
-7. 返回结果中的 balanced_accuracy 仅对 support > 0 的类别取 recall 平均，口径
-   不同于宏平均 recall，且不写入 CSV。
+6. 保存 5 个 CSV：汇总指标表、类别指标表、预测明细，
+   整体混淆矩阵、误分类组合。
+   预测明细含 ID、年份、是否正确及前 5 名类别和概率；
+   类别不足 5 个时补 NA。误分类组合保留全部非零非对角组合，
+   按数量降序，不截断。
+7. 返回结果中的 balanced_accuracy 仅对 support > 0 的类别
+   取 recall 平均，口径不同于宏平均 recall，且不写入 CSV。
 """
 
 from __future__ import annotations
 
-import logging
 from collections.abc import Sequence
+import logging
 from numbers import Integral
 from pathlib import Path
 from typing import Any
 
 import numpy as np
 import pandas as pd
-from sklearn.metrics import (
-    accuracy_score,
-    average_precision_score,
-    confusion_matrix,
-    precision_recall_fscore_support,
-)
+from sklearn.metrics import accuracy_score
+from sklearn.metrics import average_precision_score
+from sklearn.metrics import confusion_matrix
+from sklearn.metrics import precision_recall_fscore_support
 
 logger = logging.getLogger(__name__)
 
@@ -39,20 +41,24 @@ class MulticlassEvaluator:
     """Evaluate a fitted predictor using its multiclass probabilities.
 
     Args:
-        predictor: Fitted predictor with a callable ``predict_proba`` method and
-            an ordered ``class_labels`` sequence.
+        predictor: Fitted predictor with ``predict_proba`` and an
+            ordered ``class_labels`` sequence.
 
     Raises:
-        ValueError: If ``class_labels`` has fewer than two classes or contains
-            duplicates. Unhashable labels raise ``TypeError`` naturally when
-            building the underlying set.
+        ValueError: If ``class_labels`` has fewer than two classes or
+            contains duplicates. Unhashable labels naturally raise
+            ``TypeError`` when building the underlying set.
     """
 
     def __init__(self, *, predictor: Any) -> None:
+        """Store the predictor and its validated class order."""
         class_labels = tuple(predictor.class_labels)
-        if len(class_labels) < 2 or len(set(class_labels)) != len(class_labels):
+        if len(class_labels) < 2 or len(set(class_labels)) != len(
+            class_labels
+        ):
             raise ValueError(
-                "predictor.class_labels must contain at least two unique classes."
+                "predictor.class_labels must contain at least two "
+                "unique classes."
             )
         self.predictor = predictor
         self.class_labels = class_labels
@@ -66,7 +72,7 @@ class MulticlassEvaluator:
         evaluation_years: Sequence[int],
         output_paths: Sequence[Path],
     ) -> tuple[int, ...]:
-        """Run pre-prediction checks and return sorted unique evaluation years."""
+        """Validate metadata and return sorted unique years."""
         if (
             data.empty
             or not data.index.is_unique
@@ -81,14 +87,14 @@ class MulticlassEvaluator:
                 "true labels must be known predictor classes and not missing."
             )
         configured = set(evaluation_years or ())
+        invalid_configured_years = not configured or any(
+            isinstance(year, (bool, np.bool_))
+            or not isinstance(year, Integral)
+            or year <= 0
+            for year in configured
+        )
         if (
-            not configured
-            or any(
-                isinstance(year, (bool, np.bool_))
-                or not isinstance(year, Integral)
-                or year <= 0
-                for year in configured
-            )
+            invalid_configured_years
             or not isinstance(year_values, pd.Series)
             or not year_values.index.equals(data.index)
             or not pd.api.types.is_integer_dtype(year_values)
@@ -100,7 +106,7 @@ class MulticlassEvaluator:
             )
         return tuple(sorted(int(year) for year in configured))
 
-    def evaluate(
+    def evaluate(  # pylint: disable=too-many-arguments
         self,
         *,
         split_name: str,
@@ -114,53 +120,66 @@ class MulticlassEvaluator:
         confusion_matrix_csv_path: Path,
         top_confusion_pairs_csv_path: Path,
     ) -> dict[str, Any]:
-        """Evaluate overall and annual groups using one probability prediction.
+        """Evaluate overall and annual groups with one prediction.
 
-        Year metadata must align exactly with data and stays outside features.
-        Configured years include empty years; CSV macro metrics use all classes.
+        Year metadata must align exactly with data and stays outside
+        features.
+        Configured years include empty years; CSV macro metrics use all
+        classes.
+
+        Returns:
+            Summary metrics and the five CSV output paths.
         """
+        output_paths = (
+            metrics_csv_path,
+            prediction_csv_path,
+            per_class_csv_path,
+            confusion_matrix_csv_path,
+            top_confusion_pairs_csv_path,
+        )
         normalized_years = self._validate(
             data=data,
             y_name=y_name,
             year_values=year_values,
             evaluation_years=evaluation_years,
-            output_paths=(
-                metrics_csv_path,
-                prediction_csv_path,
-                per_class_csv_path,
-                confusion_matrix_csv_path,
-                top_confusion_pairs_csv_path,
-            ),
+            output_paths=output_paths,
+        )
+        tables = self._evaluation_tables(
+            data, y_name, year_values, normalized_years
+        )
+        self._write_reports(tables, output_paths)
+        return self._evaluation_result(
+            split_name, len(data), tables, output_paths
         )
 
+    def _evaluation_tables(
+        self,
+        data: pd.DataFrame,
+        y_name: str,
+        year_values: pd.Series,
+        evaluation_years: tuple[int, ...],
+    ) -> dict[str, pd.DataFrame]:
+        """Build five reports from one probability prediction."""
         y_true = data[y_name]
         probability_values = self._predict_probabilities(data)
         ranked_indices = np.argsort(-probability_values, axis=1, kind="stable")
-        predicted_indices = ranked_indices[:, 0]
         predicted_labels = np.asarray(self.class_labels, dtype=object)[
-            predicted_indices
+            ranked_indices[:, 0]
         ]
-        predicted_probabilities = probability_values[
-            np.arange(len(data)), predicted_indices
-        ]
-
         y_true_values = y_true.to_numpy()
         metrics_data, per_class_data = self._grouped_reports(
             y_true=y_true_values,
             predicted_labels=predicted_labels,
             probability_values=probability_values,
             year_values=year_values,
-            evaluation_years=normalized_years,
-        )
-        overall = metrics_data.iloc[0]
-        overall_classes = per_class_data[per_class_data["scope"] == "overall"]
-        balanced_accuracy = float(
-            overall_classes.loc[overall_classes["support"] > 0, "recall"].mean()
+            evaluation_years=evaluation_years,
         )
         prediction_data = self._prediction_data(
             y_true=y_true,
             predicted_labels=predicted_labels,
-            predicted_probabilities=predicted_probabilities,
+            predicted_probabilities=probability_values[
+                np.arange(len(data)), ranked_indices[:, 0]
+            ],
             probability_values=probability_values,
             ranked_indices=ranked_indices,
         )
@@ -169,21 +188,43 @@ class MulticlassEvaluator:
         confusion_data, top_confusion_pairs = self._confusion_data(
             y_true_values, predicted_labels
         )
+        return {
+            "metrics": metrics_data,
+            "predictions": prediction_data,
+            "per_class": per_class_data,
+            "confusion": confusion_data,
+            "top_confusion_pairs": top_confusion_pairs,
+        }
 
-        outputs = (
-            (metrics_csv_path, metrics_data, False),
-            (prediction_csv_path, prediction_data, False),
-            (per_class_csv_path, per_class_data, False),
-            (confusion_matrix_csv_path, confusion_data, True),
-            (top_confusion_pairs_csv_path, top_confusion_pairs, False),
-        )
-        for output_path, output_data, include_index in outputs:
+    @staticmethod
+    def _write_reports(
+        tables: dict[str, pd.DataFrame], output_paths: Sequence[Path]
+    ) -> None:
+        """Write reports in order with their original CSV indexes."""
+        for output_path, name in zip(output_paths, tables):
             output_path.parent.mkdir(parents=True, exist_ok=True)
-            output_data.to_csv(output_path, index=include_index)
+            tables[name].to_csv(output_path, index=name == "confusion")
 
+    def _evaluation_result(
+        self,
+        split_name: str,
+        sample_count: int,
+        tables: dict[str, pd.DataFrame],
+        output_paths: Sequence[Path],
+    ) -> dict[str, Any]:
+        """Log group metrics and return the summary and paths."""
+        overall = tables["metrics"].iloc[0]
+        overall_classes = tables["per_class"][
+            tables["per_class"]["scope"] == "overall"
+        ]
+        balanced_accuracy = float(
+            overall_classes.loc[
+                overall_classes["support"] > 0, "recall"
+            ].mean()
+        )
         result = {
             "split_name": split_name,
-            "sample_count": len(data),
+            "sample_count": sample_count,
             "class_count": len(self.class_labels),
             "accuracy": float(overall["OA"]),
             "balanced_accuracy": balanced_accuracy,
@@ -191,22 +232,24 @@ class MulticlassEvaluator:
             "macro_precision": float(overall["precision"]),
             "macro_recall": float(overall["recall"]),
             "macro_ap": float(overall["AP"]),
-            "metrics_csv_path": metrics_csv_path,
-            "prediction_csv_path": prediction_csv_path,
-            "per_class_csv_path": per_class_csv_path,
-            "confusion_matrix_csv_path": confusion_matrix_csv_path,
-            "top_confusion_pairs_csv_path": top_confusion_pairs_csv_path,
+            "metrics_csv_path": output_paths[0],
+            "prediction_csv_path": output_paths[1],
+            "per_class_csv_path": output_paths[2],
+            "confusion_matrix_csv_path": output_paths[3],
+            "top_confusion_pairs_csv_path": output_paths[4],
         }
-        for row in metrics_data.itertuples(index=False):
+        for row in tables["metrics"].itertuples(index=False):
             if row.scope == "year" and row.support == 0:
                 logger.warning(
-                    "Evaluation %s has no samples for year=%s; metrics are missing.",
+                    "Evaluation %s has no samples for year=%s; "
+                    "metrics are missing.",
                     split_name,
                     row.year,
                 )
             logger.info(
                 "Evaluated %s: scope=%s, year=%s, support=%d, OA=%.6f, "
-                "macro_AP=%.6f, macro_recall=%.6f, macro_precision=%.6f, macro_F1=%.6f",
+                "macro_AP=%.6f, macro_recall=%.6f, "
+                "macro_precision=%.6f, macro_F1=%.6f",
                 split_name,
                 row.scope,
                 row.year,
@@ -226,10 +269,14 @@ class MulticlassEvaluator:
         predicted_labels: np.ndarray,
         probability_values: np.ndarray,
     ) -> tuple[dict[str, Any], pd.DataFrame]:
-        """Compute one group's summary and per-class metrics in model order.
+        """Compute group and per-class metrics in model order.
 
-        Nonempty groups use all classes, zero undefined metrics, and one-vs-rest
-        AP. Empty groups have support zero and all other metrics missing.
+        Nonempty groups use all classes, zero undefined metrics, and
+        one-vs-rest AP. Empty groups have support zero and all other
+        metrics missing.
+
+        Returns:
+            The summary dictionary and per-class table.
         """
         if len(y_true) == 0:
             support = np.zeros(len(self.class_labels), dtype=int)
@@ -286,16 +333,22 @@ class MulticlassEvaluator:
         year_values: pd.Series,
         evaluation_years: tuple[int, ...],
     ) -> tuple[pd.DataFrame, pd.DataFrame]:
-        """Assemble overall then annual reports using the shared group calculator.
+        """Assemble overall and annual metric tables.
 
-        Summary columns: scope, year, support, OA, AP, recall, precision, F1.
-        Class columns: scope, year, class_label, support, AP, recall, precision, F1.
+        Summary columns: scope, year, support, OA, AP, recall,
+        precision, F1.
+        Class columns: scope, year, class_label, support, AP, recall,
+        precision, F1.
+
+        Returns:
+            Overall and annual summary and per-class tables.
         """
         summary_rows = []
         class_frames = []
         groups = [("overall", "", np.ones(len(y_true), dtype=bool))]
         groups.extend(
-            ("year", year, year_values.to_numpy() == year) for year in evaluation_years
+            ("year", year, year_values.to_numpy() == year)
+            for year in evaluation_years
         )
         for scope, year, mask in groups:
             summary, per_class = self._group_metrics(
@@ -307,10 +360,14 @@ class MulticlassEvaluator:
             per_class.insert(0, "year", year)
             per_class.insert(0, "scope", scope)
             class_frames.append(per_class)
-        return pd.DataFrame(summary_rows), pd.concat(class_frames, ignore_index=True)
+        return pd.DataFrame(summary_rows), pd.concat(
+            class_frames, ignore_index=True
+        )
 
     def _predict_probabilities(self, data: pd.DataFrame) -> np.ndarray:
-        probability_data = self.predictor.predict_proba(data, as_multiclass=True)
+        probability_data = self.predictor.predict_proba(
+            data, as_multiclass=True
+        )
         if not probability_data.index.equals(data.index) or (
             probability_data.columns.tolist() != list(self.class_labels)
         ):
@@ -319,7 +376,9 @@ class MulticlassEvaluator:
                 "and predictor.class_labels order."
             )
         probability_values = probability_data.to_numpy(dtype=float)
-        if not ((probability_values >= 0.0) & (probability_values <= 1.0)).all():
+        if not (
+            (probability_values >= 0.0) & (probability_values <= 1.0)
+        ).all():
             raise ValueError(
                 "probability values must be finite and between 0.0 and 1.0."
             )
@@ -378,7 +437,9 @@ class MulticlassEvaluator:
     def _confusion_data(
         self, y_true: np.ndarray, predicted_labels: np.ndarray
     ) -> tuple[pd.DataFrame, pd.DataFrame]:
-        matrix = confusion_matrix(y_true, predicted_labels, labels=self.class_labels)
+        matrix = confusion_matrix(
+            y_true, predicted_labels, labels=self.class_labels
+        )
         confusion_data = pd.DataFrame(
             matrix,
             index=pd.Index(self.class_labels, name="true_label"),
@@ -391,8 +452,11 @@ class MulticlassEvaluator:
                 "count": int(matrix[true_index, predicted_index]),
             }
             for true_index, true_label in enumerate(self.class_labels)
-            for predicted_index, predicted_label in enumerate(self.class_labels)
-            if true_index != predicted_index and matrix[true_index, predicted_index] > 0
+            for predicted_index, predicted_label in enumerate(
+                self.class_labels
+            )
+            if true_index != predicted_index
+            and matrix[true_index, predicted_index] > 0
         ]
         top_confusion_pairs = pd.DataFrame(
             pairs, columns=["true_label", "predicted_label", "count"]

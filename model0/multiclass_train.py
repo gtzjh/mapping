@@ -1,8 +1,9 @@
-"""按年份任务和生活型训练、评估多分类 GPU 模型。
+"""Train and evaluate multiclass GPU models by year task and lifeform.
 
 1. 启动与配置：train.sh 加载 Bash 分类单元配置，按有效分类级别选择数组，
    设置全部命令行参数和本地模型缓存；附加参数可覆盖默认值。
-2. 核心流程：读取配置，按任务清洗与空间切分，联合训练，再按训练集和测试集评估。
+2. 核心流程：读取配置，按任务清洗与空间切分，联合训练，
+   再按训练集和测试集评估。
 3. 模型与集成：模型及参数由 models.py 配置，
    保留 L2 加权集成，关闭 stacking 和训练后重训。
 4. 年份任务：使用整数列表组成的 JSON 列表，按输入顺序执行，不去重。
@@ -14,7 +15,8 @@
    保存 log、autogluon/，以及训练集和测试集各五份 CSV。
    训练、两组评估和 save_space 全部成功后，在 autogluon/ 内原子写入
    supported_years.json；内容为最终训练样本年份去重、排序后的整数列表。
-7. 失败与日志处理：模块导入时统一设置日志，由 root 处理普通日志和 AutoGluon 输出；
+7. 失败与日志处理：模块导入时统一设置日志，
+   由 root 处理普通日志和 AutoGluon 输出；
    控制台和文件共用时间、级别、消息格式，日志时间使用系统本地时区；
    失败时保留日志并继续下一轮，每轮结束后移除并关闭文件日志处理器。
 """
@@ -22,10 +24,10 @@
 from __future__ import annotations
 
 import argparse
-import json
-import logging
 from collections.abc import Sequence
 from datetime import datetime
+import json
+import logging
 from numbers import Integral
 from pathlib import Path
 from time import perf_counter
@@ -44,7 +46,9 @@ TRAIN_GROUP_COL = (
 
 logger = logging.getLogger(__name__)
 logging.basicConfig(
-    level=logging.INFO, format="%(asctime)s %(levelname)s %(message)s", force=True
+    level=logging.INFO,
+    format="%(asctime)s %(levelname)s %(message)s",
+    force=True,
 )
 root_logger = logging.getLogger()
 autogluon_logger = logging.getLogger("autogluon")
@@ -54,7 +58,7 @@ LOG_FORMATTER = root_logger.handlers[0].formatter
 
 
 def _parse_args(argv: list[str] | None = None) -> dict[str, Any]:
-    """Parse flat CLI settings, JSON task lists and literal taxon name lists."""
+    """Parse CLI settings, JSON tasks, and literal taxon lists."""
     parser = argparse.ArgumentParser(
         description="按年份任务和生活型训练、评估多分类 GPU 模型。",
         allow_abbrev=False,
@@ -93,9 +97,10 @@ def _parse_args(argv: list[str] | None = None) -> dict[str, Any]:
 
 
 def write_supported_years(model_dir: Path, years: Sequence[int]) -> None:
-    """校验实际训练年份，排序去重并原子写入模型目录内的 UTF-8 JSON。
+    """Write validated training years as an atomic UTF-8 JSON file.
 
-    逐项校验后用集合去重，再排序为 Python int 列表；拒绝空列表、布尔值、非整数和非正数。
+    逐项校验后用集合去重，再排序为 Python int 列表。
+    拒绝空列表、布尔值、非整数和非正数。
     临时文件名从 SUPPORTED_YEARS_FILENAME 派生为 *.tmp.json。
     写入或发布失败向上传播；临时文件清理失败只记录，不覆盖原始异常。
     """
@@ -113,126 +118,173 @@ def write_supported_years(model_dir: Path, years: Sequence[int]) -> None:
     output_path = model_dir / SUPPORTED_YEARS_FILENAME
     temporary_path = output_path.with_suffix(".tmp.json")
     try:
-        temporary_path.write_text(json.dumps(normalized_years), encoding="utf-8")
+        temporary_path.write_text(
+            json.dumps(normalized_years), encoding="utf-8"
+        )
         temporary_path.replace(output_path)
     finally:
         try:
             temporary_path.unlink(missing_ok=True)
         except OSError:
             logger.warning(
-                f"Could not remove temporary supported years file: {temporary_path}",
+                "Could not remove temporary supported years file: %s",
+                temporary_path,
                 exc_info=True,
             )
-    logger.info(f"Saved supported years {normalized_years} to {output_path}")
+    logger.info(
+        "Saved supported years %s to %s", normalized_years, output_path
+    )
 
 
-def main():
-    """Parse settings and run year tasks and lifeform groups in order."""
+def _prepare_run_directory(model_root: Path) -> Path:
+    """Create and return a timestamped training output directory."""
+    run_dir = model_root / f"{datetime.now():%Y%m%d_%H%M%S_%f}"
+    run_dir.mkdir(parents=True, exist_ok=False)
+    return run_dir
+
+
+def _run_task(
+    config: dict[str, Any],
+    years: Sequence[int],
+    lifeform: str | list[str],
+    run_dir: Path,
+) -> None:
+    """Clean, split, train, evaluate, and publish one task in order."""
+    logger.info(
+        "Task: years=%s, lifeform=%s, output=%s\n"
+        "Configuration: %s\nTaxa: target=%s, exclude=%s",
+        years,
+        lifeform,
+        run_dir,
+        config,
+        config["TARGET_TAXON"],
+        config["EXCLUDE_TAXON"],
+    )
+    cleaned_dataset = Cleaner(target_level=config["TARGET_LEVEL"]).clean(
+        year=years,
+        bounding_box=config["BOUNDING_BOX"],
+        lifeform=lifeform,
+        exclude_taxa=config["EXCLUDE_TAXON"],
+        max_coordinate_uncertainty_in_meters=config[
+            "MAX_COORDINATE_UNCERTAINTY_IN_METERS"
+        ],
+        minimum_records=config["MINIMUM_CLASS_RECORDS"],
+        strict_lifeform_filter=config["STRICT_LIFEFORM_FILTER"],
+    )
+    datasets = load_multiclass_dataset(
+        dataset=cleaned_dataset,
+        target_level=config["TARGET_LEVEL"],
+        target_taxa=config["TARGET_TAXON"] or None,
+        spatial_grid_size=config["SPATIAL_GRID_SIZE"],
+        spatial_crs=config["SPATIAL_CRS"],
+        spatial_buffer_distance=config["SPATIAL_BUFFER_DISTANCE"],
+        train_fold_count=config["TRAIN_FOLD_COUNT"],
+        train_group_col=TRAIN_GROUP_COL,
+        random_state=config["RANDOM_STATE"],
+    )
+    train_data, test_data = datasets["train"], datasets["test"]
+    logger.info(
+        "Dataset: train_rows=%s, test_rows=%s, features=%s, "
+        "classes=%s, spatial_folds=%s",
+        len(train_data),
+        len(test_data),
+        len(
+            train_data.columns.difference(
+                [Y_NAME, TRAIN_GROUP_COL, "balance_weight"]
+            )
+        ),
+        train_data[Y_NAME].nunique(),
+        train_data[TRAIN_GROUP_COL].nunique(),
+    )
+    model_dir = run_dir / "autogluon"
+    predictor_kwargs = {
+        "label": Y_NAME,
+        "eval_metric": config["EVAL_METRIC"],
+        "sample_weight": "balance_weight",
+        "path": model_dir,
+        "groups": TRAIN_GROUP_COL,
+    }
+    predictor = run_autogluon(
+        train_data,
+        predictor_kwargs,
+        {
+            "num_cpus": config["NUM_CPUS"],
+            "num_gpus": config["NUM_GPUS"],
+            "memory_limit": config["MEMORY_LIMIT"],
+            "time_limit": config["TIME_LIMIT"],
+            "num_bag_folds": config["TRAIN_FOLD_COUNT"],
+        },
+        random_state=config["RANDOM_STATE"],
+    )
+    evaluator = MulticlassEvaluator(predictor=predictor)
+    for split_name, split_data in (
+        ("train", train_data),
+        ("test", test_data),
+    ):
+        started = perf_counter()
+        evaluator.evaluate(
+            split_name=split_name,
+            data=split_data,
+            y_name=Y_NAME,
+            year_values=cleaned_dataset.loc[split_data.index, "year"],
+            evaluation_years=years,
+            metrics_csv_path=run_dir / f"{split_name}_metrics.csv",
+            prediction_csv_path=run_dir / f"{split_name}_predictions.csv",
+            per_class_csv_path=run_dir / f"{split_name}_per_class_metrics.csv",
+            confusion_matrix_csv_path=run_dir
+            / f"{split_name}_confusion_matrix.csv",
+            top_confusion_pairs_csv_path=run_dir
+            / f"{split_name}_top_confusion_pairs.csv",
+        )
+        logger.info(
+            "Evaluation elapsed seconds (prediction, metrics and CSV): "
+            "split=%s, seconds=%.3f",
+            split_name,
+            perf_counter() - started,
+        )
+    predictor.save_space()
+    write_supported_years(
+        model_dir,
+        cleaned_dataset.loc[train_data.index, "year"].tolist(),
+    )
+    logger.info(
+        "Run completed: years=%s, lifeform=%s, output=%s",
+        years,
+        lifeform,
+        run_dir,
+    )
+
+
+def _run_logged_task(
+    config: dict[str, Any], years: Sequence[int], lifeform: str | list[str]
+) -> None:
+    """Log one task, handle failures, and close its file handler."""
+    handler = None
+    try:
+        run_dir = _prepare_run_directory(config["MODEL_ROOT"])
+        handler = logging.FileHandler(run_dir / "log", encoding="utf-8")
+        handler.setFormatter(LOG_FORMATTER)
+        root_logger.addHandler(handler)
+        _run_task(config, years, lifeform, run_dir)
+    except Exception:
+        logger.exception(
+            "Run failed: years=%s, lifeform=%s, seed=%s",
+            years,
+            lifeform,
+            config["RANDOM_STATE"],
+        )
+    finally:
+        if handler is not None:
+            root_logger.removeHandler(handler)
+            handler.close()
+
+
+def main():  # noqa: ANN201
+    """Run configured year tasks and lifeform groups in order."""
     config = _parse_args()
     for years in config["YEAR"]:
         for lifeform in config["MODEL_GROUPS"]:
-            handler = None
-            try:
-                run_dir = config["MODEL_ROOT"] / f"{datetime.now():%Y%m%d_%H%M%S_%f}"
-                run_dir.mkdir(parents=True, exist_ok=False)
-                handler = logging.FileHandler(run_dir / "log", encoding="utf-8")
-                handler.setFormatter(LOG_FORMATTER)
-                root_logger.addHandler(handler)
-                logger.info(
-                    f"Task: years={years}, lifeform={lifeform}, output={run_dir}\n"
-                    f"Configuration: {config}\n"
-                    f"Taxa: target={config['TARGET_TAXON']}, exclude={config['EXCLUDE_TAXON']}"
-                )
-                cleaned_dataset = Cleaner(target_level=config["TARGET_LEVEL"]).clean(
-                    year=years,
-                    bounding_box=config["BOUNDING_BOX"],
-                    lifeform=lifeform,
-                    exclude_taxa=config["EXCLUDE_TAXON"],
-                    max_coordinate_uncertainty_in_meters=config[
-                        "MAX_COORDINATE_UNCERTAINTY_IN_METERS"
-                    ],
-                    minimum_records=config["MINIMUM_CLASS_RECORDS"],
-                    strict_lifeform_filter=config["STRICT_LIFEFORM_FILTER"],
-                )
-                datasets = load_multiclass_dataset(
-                    dataset=cleaned_dataset,
-                    target_level=config["TARGET_LEVEL"],
-                    target_taxa=config["TARGET_TAXON"] or None,
-                    spatial_grid_size=config["SPATIAL_GRID_SIZE"],
-                    spatial_crs=config["SPATIAL_CRS"],
-                    spatial_buffer_distance=config["SPATIAL_BUFFER_DISTANCE"],
-                    train_fold_count=config["TRAIN_FOLD_COUNT"],
-                    train_group_col=TRAIN_GROUP_COL,
-                    random_state=config["RANDOM_STATE"],
-                )
-                train_data, test_data = datasets["train"], datasets["test"]
-                logger.info(
-                    f"Dataset: train_rows={len(train_data)}, test_rows={len(test_data)}, "
-                    f"features={len(train_data.columns.difference([Y_NAME, TRAIN_GROUP_COL, 'balance_weight']))}, "
-                    f"classes={train_data[Y_NAME].nunique()}, "
-                    f"spatial_folds={train_data[TRAIN_GROUP_COL].nunique()}"
-                )
-                model_dir = run_dir / "autogluon"
-                predictor_kwargs = {
-                    "label": Y_NAME,
-                    "eval_metric": config["EVAL_METRIC"],
-                    "sample_weight": "balance_weight",
-                    "path": model_dir,
-                    "groups": TRAIN_GROUP_COL,
-                }
-                predictor = run_autogluon(
-                    train_data,
-                    predictor_kwargs,
-                    {
-                        "num_cpus": config["NUM_CPUS"],
-                        "num_gpus": config["NUM_GPUS"],
-                        "memory_limit": config["MEMORY_LIMIT"],
-                        "time_limit": config["TIME_LIMIT"],
-                        "num_bag_folds": config["TRAIN_FOLD_COUNT"],
-                    },
-                    random_state=config["RANDOM_STATE"],
-                )
-                evaluator = MulticlassEvaluator(predictor=predictor)
-                for split_name, split_data in (
-                    ("train", train_data),
-                    ("test", test_data),
-                ):
-                    started = perf_counter()
-                    evaluator.evaluate(
-                        split_name=split_name,
-                        data=split_data,
-                        y_name=Y_NAME,
-                        year_values=cleaned_dataset.loc[split_data.index, "year"],
-                        evaluation_years=years,
-                        metrics_csv_path=run_dir / f"{split_name}_metrics.csv",
-                        prediction_csv_path=run_dir / f"{split_name}_predictions.csv",
-                        per_class_csv_path=run_dir
-                        / f"{split_name}_per_class_metrics.csv",
-                        confusion_matrix_csv_path=run_dir
-                        / f"{split_name}_confusion_matrix.csv",
-                        top_confusion_pairs_csv_path=run_dir
-                        / f"{split_name}_top_confusion_pairs.csv",
-                    )
-                    logger.info(
-                        "Evaluation elapsed seconds (prediction, metrics and CSV): "
-                        f"split={split_name}, seconds={perf_counter() - started:.3f}"
-                    )
-                predictor.save_space()
-                write_supported_years(
-                    model_dir,
-                    cleaned_dataset.loc[train_data.index, "year"].tolist(),
-                )
-                logger.info(
-                    f"Run completed: years={years}, lifeform={lifeform}, output={run_dir}"
-                )
-            except Exception:
-                logger.exception(
-                    f"Run failed: years={years}, lifeform={lifeform}, seed={config['RANDOM_STATE']}"
-                )
-            finally:
-                if handler is not None:
-                    root_logger.removeHandler(handler)
-                    handler.close()
+            _run_logged_task(config, years, lifeform)
 
 
 if __name__ == "__main__":

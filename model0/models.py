@@ -1,21 +1,24 @@
-"""使用 AutoGluon 1.6.x 的四类 GPU 模型、9 套官方或默认参数训练。
+"""Train four GPU model families with nine AutoGluon 1.6.x candidates.
 
 输入训练表、预测器和资源参数，输出已拟合的 TabularPredictor。
 保留 TabPFN-3、TabICLv2、TabDPT-Turbo，以及 TabM 默认和官方调优配置。
-沿用调用方空间折、指标和预算；顺序单轮 bagging、无 stacking/HPO，保留加权集成和早停。
-关闭训练后 refit_full，内部 refit_folds 沿用官方默认；样本、类别和内存限制可能跳过候选。
+沿用调用方空间折、指标和预算；顺序单轮 bagging、无 stacking/HPO。
+保留加权集成和早停，关闭训练后 refit_full。
+内部 refit_folds 沿用官方默认；样本、类别和内存限制可能跳过候选。
 下列常量配置官方参数来源、基础模型清单、GPU 预算和 TabICL 行数上限。
 """
 
 from __future__ import annotations
 
-import logging
 from copy import deepcopy
+import logging
 from time import perf_counter
 from typing import Any
 
 from autogluon.tabular import TabularPredictor
-from autogluon.tabular.configs.hyperparameter_configs import get_hyperparameter_config
+from autogluon.tabular.configs.hyperparameter_configs import (
+    get_hyperparameter_config,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -23,7 +26,8 @@ logger = logging.getLogger(__name__)
 FOUNDATION_PORTFOLIO = "noncommercial_2026_08_05"
 GPU_PORTFOLIO = "zeroshot_2025_12_18_gpu"
 
-# 每个候选最多使用一张 GPU，且不超过调用方预算；TabICL 最多接受 50 万行。
+# 每个候选最多使用一张 GPU，且不超过调用方预算。
+# TabICL 最多接受 50 万行。
 MODEL_NUM_GPUS = 1
 TABICL_MAX_ROWS = 500_000
 
@@ -45,7 +49,7 @@ FOLD_FITTING_STRATEGY = "sequential_local"
 
 
 def _build_hyperparameters(num_gpus: int) -> dict[str, list[dict[str, Any]]]:
-    """Build nine independent candidates, adjusting only caps, GPU budgets and names/priorities."""
+    """Build nine independent candidates with capped GPU budgets."""
     foundation = get_hyperparameter_config(FOUNDATION_PORTFOLIO)
     hyperparameters = deepcopy(
         {family: foundation[family] for family in FOUNDATION_MODELS}
@@ -64,7 +68,9 @@ def _build_hyperparameters(num_gpus: int) -> dict[str, list[dict[str, Any]]]:
                 num_gpus, MODEL_NUM_GPUS
             )
             ag_args = candidate.setdefault("ag_args", {})
-            ag_args["name_suffix"] = f"{ag_args.get('name_suffix', '')}_c{index:02d}"
+            ag_args["name_suffix"] = (
+                f"{ag_args.get('name_suffix', '')}_c{index:02d}"
+            )
             ag_args["priority"] = priority
             priority -= 1
     return hyperparameters
@@ -76,10 +82,12 @@ def run_autogluon(
     fit_kwargs: dict[str, Any],
     random_state: int,
 ) -> TabularPredictor:
-    """Fit sequential folds with caller budgets and seed variation; log all model results."""
+    """Fit sequential folds and log candidate and selected models."""
     resolved_predictor_kwargs = deepcopy(predictor_kwargs)
     resolved_predictor_kwargs["verbosity"] = 3
-    resolved_predictor_kwargs["learner_kwargs"] = {"random_state": random_state}
+    resolved_predictor_kwargs["learner_kwargs"] = {
+        "random_state": random_state
+    }
     resolved_fit_kwargs = deepcopy(fit_kwargs)
     resolved_fit_kwargs.update(deepcopy(FIT_OPTIONS))
     resolved_fit_kwargs.setdefault("time_limit", None)
@@ -96,7 +104,9 @@ def run_autogluon(
 
     family_counts = {
         family: len(candidates)
-        for family, candidates in resolved_fit_kwargs["hyperparameters"].items()
+        for family, candidates in resolved_fit_kwargs[
+            "hyperparameters"
+        ].items()
     }
     logger.info(
         "Model families: %s; candidate counts: %s; total candidates: %s",
@@ -111,9 +121,12 @@ def run_autogluon(
     start = perf_counter()
     predictor = predictor.fit(train_data=train_data, **resolved_fit_kwargs)
     logger.info("Fit time: %.2f seconds", perf_counter() - start)
-    logger.info("Leaderboard:\n%s", predictor.leaderboard().to_string(index=False))
     logger.info(
-        "Model failures:\n%s", predictor.model_failures().to_string(index=False)
+        "Leaderboard:\n%s", predictor.leaderboard().to_string(index=False)
+    )
+    logger.info(
+        "Model failures:\n%s",
+        predictor.model_failures().to_string(index=False),
     )
     logger.info("Selected model: %s", predictor.model_best)
     return predictor

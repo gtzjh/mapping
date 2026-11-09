@@ -1,9 +1,12 @@
-"""组装 model0 多分类空间隔离数据集。
+"""Build model0 multiclass datasets with spatial separation.
 
-输入为已清理的数据框，使用 species、genus 或 family 生成标签；指定目标时，
-目标各自成类，其余合为 background。只切分一次 train/test，再为训练集分配 fold。
-按训练 fold 覆盖数同步删除两侧覆盖不足两个 fold 的类别，不重新分配 fold。
-输出保留 A00–A63 和 label；可选训练分组列为 int64。保留原始行索引，不修改输入。
+输入为已清理的数据框，使用 species、genus 或 family 生成标签。
+指定目标时，目标各自成类，其余合为 background。
+只切分一次 train/test，再为训练集分配 fold。
+按训练 fold 覆盖数，同步删除两侧覆盖不足两个 fold 的类别，
+不重新分配 fold。
+输出保留 A00–A63 和 label；可选训练分组列为 int64。
+保留原始行索引，不修改输入。
 """
 
 from __future__ import annotations
@@ -15,7 +18,9 @@ import pandas as pd
 from utils.spatialSplit import SpatialSplitter
 
 logger = logging.getLogger(__name__)
-logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(message)s")
+logging.basicConfig(
+    level=logging.INFO, format="%(asctime)s %(levelname)s %(message)s"
+)
 
 TargetLevel = Literal["species", "genus", "family"]
 
@@ -39,7 +44,7 @@ DEFAULT_TEST_SIZE = 0.2  # 初始测试集比例
 DEFAULT_MULTICLASS_TRAIN_FOLD_COUNT = 10  # 训练集空间 fold 数量
 
 
-def load_multiclass_dataset(
+def load_multiclass_dataset(  # pylint: disable=too-many-arguments
     dataset: pd.DataFrame,
     *,
     target_level: TargetLevel,
@@ -52,27 +57,20 @@ def load_multiclass_dataset(
     random_state: int = 42,
     target_taxa: list[str] | tuple[str, ...] | None = None,
 ) -> dict[str, pd.DataFrame]:
-    """Build a spatial train/test split without changing the input frame.
+    """Build a spatial train/test split without changing input data.
 
-    Use each taxon as a label when target_taxa is None. Otherwise, keep each
-    target label and map other rows to background. Assign training folds once,
-    then remove classes with fewer than two training folds from both splits.
-    Return features and label, plus an optional int64 group column in train.
-    Keep source indices and the row order returned by fold assignment.
+    Use each taxon as a label when target_taxa is None. Otherwise,
+    retain target labels and map other rows to background. Assign folds
+    once, then remove classes covering fewer than two training folds
+    from both splits. Retain features, labels and source indices in the
+    row order returned by fold assignment.
+
+    Returns:
+        Training and test frames; train may include an int64 group.
     """
-    labels = dataset[target_level]
-    if target_taxa is not None:
-        labels = labels.astype(object).where(labels.isin(target_taxa), BACKGROUND_LABEL)
-    input_classes = pd.Index(labels.unique())
-    if input_classes.hasnans:
-        raise ValueError("Multiclass labels must not contain missing values.")
-    if any(isinstance(label, str) and not label.strip() for label in input_classes):
-        raise ValueError("Multiclass labels must not contain blank values.")
-    if target_taxa is None and BACKGROUND_LABEL in input_classes:
-        raise ValueError(f"Multiclass labels must not contain {BACKGROUND_LABEL!r}.")
-    if len(input_classes) < 2:
-        raise ValueError("Multiclass data must contain at least two classes.")
-    dataset = dataset.assign(**{LABEL_COLUMN: labels})
+    dataset, input_classes = _prepare_labels(
+        dataset, target_level, target_taxa
+    )
 
     splitter = SpatialSplitter(
         grid_size=spatial_grid_size,
@@ -97,6 +95,56 @@ def load_multiclass_dataset(
         label_col=LABEL_COLUMN,
         random_state=random_state,
     )
+    train_df, test_df, folds = _filter_fold_classes(
+        train_df,
+        test_df,
+        folds,
+        input_classes,
+        train_fold_count=train_fold_count,
+    )
+    if train_group_col is not None:
+        train_df[train_group_col] = folds.astype("int64")
+
+    _log_class_counts(train_df, test_df)
+    return {"train": train_df, "test": test_df}
+
+
+def _prepare_labels(
+    dataset: pd.DataFrame,
+    target_level: TargetLevel,
+    target_taxa: list[str] | tuple[str, ...] | None,
+) -> tuple[pd.DataFrame, pd.Index]:
+    """Return labeled data and the original class order."""
+    labels = dataset[target_level]
+    if target_taxa is not None:
+        labels = labels.astype(object).where(
+            labels.isin(target_taxa), BACKGROUND_LABEL
+        )
+    input_classes = pd.Index(labels.unique())
+    if input_classes.hasnans:
+        raise ValueError("Multiclass labels must not contain missing values.")
+    if any(
+        isinstance(label, str) and not label.strip() for label in input_classes
+    ):
+        raise ValueError("Multiclass labels must not contain blank values.")
+    if target_taxa is None and BACKGROUND_LABEL in input_classes:
+        raise ValueError(
+            f"Multiclass labels must not contain {BACKGROUND_LABEL!r}."
+        )
+    if len(input_classes) < 2:
+        raise ValueError("Multiclass data must contain at least two classes.")
+    return dataset.assign(**{LABEL_COLUMN: labels}), input_classes
+
+
+def _filter_fold_classes(
+    train_df: pd.DataFrame,
+    test_df: pd.DataFrame,
+    folds: pd.Series,
+    input_classes: pd.Index,
+    *,
+    train_fold_count: int,
+) -> tuple[pd.DataFrame, pd.DataFrame, pd.Series]:
+    """Filter classes and return both splits with their folds."""
     if not folds.index.symmetric_difference(train_df.index).empty:
         raise ValueError(
             "Spatial fold assignment must cover exactly the training rows."
@@ -110,7 +158,8 @@ def load_multiclass_dataset(
     removed = fold_counts[fold_counts < 2]
     if not removed.empty:
         logger.warning(
-            "Removed multiclass labels with fewer than two training folds: %s.",
+            "Removed multiclass labels with fewer than two "
+            "training folds: %s.",
             removed.to_dict(),
         )
     retained_classes = fold_counts.index[fold_counts >= 2]
@@ -124,11 +173,14 @@ def load_multiclass_dataset(
     train_df = train_df.loc[
         train_df[LABEL_COLUMN].isin(retained_classes), output_columns
     ].copy()
-    test_df = test_df.loc[test_df[LABEL_COLUMN].isin(retained_classes), output_columns]
+    test_df = test_df.loc[
+        test_df[LABEL_COLUMN].isin(retained_classes), output_columns
+    ]
     folds = folds.loc[train_df.index]
     if test_df.empty:
         raise ValueError(
-            "Multiclass test data must not be empty after fold-coverage filtering."
+            "Multiclass test data must not be empty after "
+            "fold-coverage filtering."
         )
     actual_fold_count = folds.nunique()
     if actual_fold_count != train_fold_count:
@@ -137,9 +189,12 @@ def load_multiclass_dataset(
             f"{train_fold_count} nonempty folds after class filtering; found "
             f"{actual_fold_count}."
         )
-    if train_group_col is not None:
-        train_df[train_group_col] = folds.astype("int64")
+    return train_df, test_df, folds
 
+
+def _log_class_counts(train_df: pd.DataFrame, test_df: pd.DataFrame) -> None:
+    """Log training and test label counts in the original order."""
     for name, frame in (("Training", train_df), ("Test", test_df)):
-        logger.info("%s set:\n%s", name, frame[LABEL_COLUMN].value_counts().to_string())
-    return {"train": train_df, "test": test_df}
+        logger.info(
+            "%s set:\n%s", name, frame[LABEL_COLUMN].value_counts().to_string()
+        )

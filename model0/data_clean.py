@@ -1,4 +1,4 @@
-"""Read, filter, join, and cache model0 data; legacy sparse() is disabled below."""
+"""Read, filter, join, and cache model0 data."""
 
 from __future__ import annotations
 
@@ -10,7 +10,9 @@ import pandas as pd
 import pyarrow.dataset as ds
 
 logger = logging.getLogger(__name__)
-logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(message)s")
+logging.basicConfig(
+    level=logging.INFO, format="%(asctime)s %(levelname)s %(message)s"
+)
 
 TargetLevel = Literal["species", "genus", "family"]
 Lifeform = Literal["tree", "shrub", "herb"]
@@ -60,14 +62,18 @@ STEP4_COLUMNS = (
     SPECIES_COLUMN,
     LIFEFORM_COLUMN,
 )
-STEP9_COLUMNS = (INDEX_COLUMN, ECO_NAME_COLUMN, BIOME_NAME_COLUMN, REALM_COLUMN)
+STEP9_COLUMNS = (
+    INDEX_COLUMN,
+    ECO_NAME_COLUMN,
+    BIOME_NAME_COLUMN,
+    REALM_COLUMN,
+)
 STEP12_COLUMNS = (INDEX_COLUMN, *FEATURE_COLUMNS, LULC_COLUMN)
 PARQUET_FILE_PATTERN = "global_*.parquet"
 
 
 def empty_output_frame() -> pd.DataFrame:
     """Return an empty cleaned dataset with the public output schema."""
-
     return pd.DataFrame(
         columns=list(OUTPUT_COLUMNS),
         index=pd.Index([], name=INDEX_COLUMN, dtype="object"),
@@ -101,19 +107,26 @@ def _dataset_filter(
     if year is not None:
         expression &= ds.field(YEAR_COLUMN).isin(year)
     for key, value in bounding_box or ():
-        field = ds.field(LATITUDE_COLUMN if key.startswith("lat") else LONGITUDE_COLUMN)
+        field = ds.field(
+            LATITUDE_COLUMN if key.startswith("lat") else LONGITUDE_COLUMN
+        )
         expression &= field >= value if key.endswith("min") else field <= value
     if lifeform is not None:
         field = ds.field(LIFEFORM_COLUMN)
-        # Scalar equality also supports an Arrow null-typed source column.
+        # Scalar equality also supports an Arrow null-typed source
+        # column.
         expression &= (
-            field == lifeform if isinstance(lifeform, str) else field.isin(lifeform)
+            field == lifeform
+            if isinstance(lifeform, str)
+            else field.isin(lifeform)
         )
     return expression
 
 
 def _log_drop(stage: str, dropped_records: int, total_records: int) -> None:
-    percentage = dropped_records / total_records * 100 if total_records else 0.0
+    percentage = (
+        dropped_records / total_records * 100 if total_records else 0.0
+    )
     logger.info(
         "%s dropped %s records (%.2f%% of %s records).",
         stage,
@@ -129,20 +142,24 @@ def _filter_excluded_taxa(
     target_level: TargetLevel,
     exclude_taxa: tuple[str, ...] | None,
 ) -> pd.DataFrame:
-    """Remove excluded target-level taxa and log individual and total losses."""
-
+    """Remove excluded taxa and log individual and total losses."""
     if exclude_taxa is None:
         return dataset
 
     total_records = len(dataset)
     keep_mask = ~dataset[target_level].isin(exclude_taxa)
     losses = [
-        (f"{target_level}={taxon!r}", int(dataset[target_level].eq(taxon).sum()))
+        (
+            f"{target_level}={taxon!r}",
+            int(dataset[target_level].eq(taxon).sum()),
+        )
         for taxon in exclude_taxa
     ]
     losses.append(("total", int((~keep_mask).sum())))
     for label, dropped_records in losses:
-        percentage = dropped_records / total_records * 100 if total_records else 0.0
+        percentage = (
+            dropped_records / total_records * 100 if total_records else 0.0
+        )
         logger.info(
             "exclude_taxa %s dropped %s records (%.2f%% of %s total records).",
             label,
@@ -162,8 +179,10 @@ def _filter_lulc_classes(
 
     S2TSLULC defines LULC class 2 as Tree and class 11 as Rangeland:
     https://gee-community-catalog.org/projects/S2TSLULC/
-    """
 
+    Returns:
+        Records retained by LULC and optional lifeform filtering.
+    """
     keep_mask = dataset[LULC_COLUMN].isin({2, 11})
     _log_drop("LULC classes", int((~keep_mask).sum()), len(dataset))
     filtered_dataset = dataset.loc[keep_mask]
@@ -192,8 +211,7 @@ def _filter_minimum_records(
     target_level: TargetLevel,
     minimum_records: int,
 ) -> pd.DataFrame:
-    """Keep taxa at the target level with at least ``minimum_records`` rows."""
-
+    """Keep taxa with at least ``minimum_records`` rows."""
     if dataset.empty:
         logger.info("minimum records filter received an empty dataset.")
         return dataset
@@ -217,15 +235,93 @@ def _filter_minimum_records(
     return dataset.loc[keep_mask]
 
 
+def _read_source_frame(
+    name: str,
+    files: list[Path],
+    columns: tuple[str, ...],
+    filters: tuple,
+    *,
+    maximum_uncertainty: float,
+) -> pd.DataFrame:
+    """Read a source and retain rows within uncertainty limits."""
+    year, bounds, lifeform = filters
+    frame = (
+        ds.dataset(files, format="parquet")
+        .to_table(
+            columns=list(columns),
+            filter=_dataset_filter(
+                year=year, bounding_box=bounds, lifeform=lifeform
+            ),
+        )
+        .to_pandas()
+    )
+    logger.info(
+        "%s candidate records after lazy filters: %s", name, len(frame)
+    )
+    if name == "Step4":
+        uncertainty_values = pd.to_numeric(
+            frame[COORDINATE_UNCERTAINTY_COLUMN], errors="coerce"
+        )
+        keep_mask = uncertainty_values <= maximum_uncertainty
+        _log_drop(
+            "coordinate uncertainty", int((~keep_mask).sum()), len(frame)
+        )
+        frame = frame.loc[keep_mask]
+    return frame.set_index(frame[INDEX_COLUMN].astype(str)).drop(
+        columns=INDEX_COLUMN
+    )
+
+
+def _load_clean_sources(
+    year: tuple[int, ...] | None,
+    bounds: tuple[tuple[str, float], ...] | None,
+    lifeform: str | tuple[Lifeform, ...] | None,
+    maximum_uncertainty: float,
+) -> list[pd.DataFrame] | None:
+    """Return source frames, or None for missing yearly files."""
+    sources = (
+        ("Step4", STEP4_DIR, STEP4_COLUMNS, year, lifeform),
+        ("Step9", STEP9_DIR, STEP9_COLUMNS, None, None),
+        ("Step12", STEP12_DIR, STEP12_COLUMNS, year, None),
+    )
+    file_sets = [
+        _source_files(directory, year) for _, directory, *_ in sources
+    ]
+    if any(not files or missing for files, missing in file_sets):
+        logger.warning(
+            "Missing requested yearly parquet files: %s",
+            " ".join(
+                f"{name.lower()}={len(files)} missing={missing}"
+                for (name, *_), (files, missing) in zip(
+                    sources, file_sets, strict=True
+                )
+            ),
+        )
+        return None
+    return [
+        _read_source_frame(
+            name,
+            files,
+            columns,
+            (row_year, bounds, row_lifeform),
+            maximum_uncertainty=maximum_uncertainty,
+        )
+        for (name, _, columns, row_year, row_lifeform), (files, _) in zip(
+            sources, file_sets, strict=True
+        )
+    ]
+
+
 class Cleaner:
-    """Cache clean data; legacy sparse() is disabled below."""
+    """Cache cleaned model0 data for repeated calls."""
 
     def __init__(self, *, target_level: TargetLevel) -> None:
+        """Store the target level and initialize the clean cache."""
         self.target_level = target_level
         self._clean_config: tuple | None = None
         self._cleaned_dataset: pd.DataFrame | None = None
 
-    def clean(
+    def clean(  # pylint: disable=too-many-arguments
         self,
         *,
         year: list[int] | tuple[int, ...] | None = None,
@@ -236,13 +332,15 @@ class Cleaner:
         minimum_records: int = 3,
         strict_lifeform_filter: bool = False,
     ) -> pd.DataFrame:
-        """Apply global cleaning parameters and return the cleaned dataset.
+        """Apply cleaning rules and return a copy of the cached data.
 
-        ``lifeform=("shrub", "herb")`` selects both shrub and herb records.
-        ``exclude_taxa`` removes matching names from the column selected by
-        ``target_level`` after source datasets are joined.
+        ``lifeform=("shrub", "herb")`` selects shrub and herb records.
+        ``exclude_taxa`` removes names from the ``target_level`` column
+        after joining the source datasets.
+
+        Returns:
+            A copy of cleaned data with the original output schema.
         """
-
         year = None if year is None else tuple(year)
         bounds = (
             None
@@ -258,7 +356,8 @@ class Cleaner:
         if not isinstance(lifeform, str):
             lifeform = tuple(dict.fromkeys(lifeform or ())) or None
         exclude_taxa = (
-            tuple(dict.fromkeys(taxon.strip() for taxon in exclude_taxa or ())) or None
+            tuple(dict.fromkeys(taxon.strip() for taxon in exclude_taxa or ()))
+            or None
         )
         max_coordinate_uncertainty_in_meters = float(
             max_coordinate_uncertainty_in_meters
@@ -280,55 +379,21 @@ class Cleaner:
             return self._cleaned_dataset.copy()
 
         self._clean_config = config
-        sources = (
-            ("Step4", STEP4_DIR, STEP4_COLUMNS, year, lifeform),
-            ("Step9", STEP9_DIR, STEP9_COLUMNS, None, None),
-            ("Step12", STEP12_DIR, STEP12_COLUMNS, year, None),
+        frames = _load_clean_sources(
+            year, bounds, lifeform, max_coordinate_uncertainty_in_meters
         )
-        file_sets = [_source_files(directory, year) for _, directory, *_ in sources]
-        if any(not files or missing for files, missing in file_sets):
-            logger.warning(
-                "Missing requested yearly parquet files: %s",
-                " ".join(
-                    f"{name.lower()}={len(files)} missing={missing}"
-                    for (name, *_), (files, missing) in zip(
-                        sources, file_sets, strict=True
-                    )
-                ),
-            )
+        if frames is None:
             self._cleaned_dataset = empty_output_frame()
             return self._cleaned_dataset.copy()
 
-        frames = []
-        for (name, _, columns, row_year, row_lifeform), (files, _) in zip(
-            sources, file_sets, strict=True
-        ):
-            frame = (
-                ds.dataset(files, format="parquet")
-                .to_table(
-                    columns=list(columns),
-                    filter=_dataset_filter(
-                        year=row_year, bounding_box=bounds, lifeform=row_lifeform
-                    ),
-                )
-                .to_pandas()
-            )
-            logger.info("%s candidate records after lazy filters: %s", name, len(frame))
-            if name == "Step4":
-                uncertainty_values = pd.to_numeric(
-                    frame[COORDINATE_UNCERTAINTY_COLUMN], errors="coerce"
-                )
-                keep_mask = uncertainty_values <= max_coordinate_uncertainty_in_meters
-                _log_drop("coordinate uncertainty", int((~keep_mask).sum()), len(frame))
-                frame = frame.loc[keep_mask]
-            frame = frame.set_index(frame[INDEX_COLUMN].astype(str)).drop(
-                columns=INDEX_COLUMN
-            )
-            frames.append(frame)
-
-        step4, step9, step12 = frames
-        joined = step4.join(step9, how="inner").join(step12, how="inner")
-        _log_drop("three-source inner join", len(step4) - len(joined), len(step4))
+        joined = (
+            frames[0].join(frames[1], how="inner").join(frames[2], how="inner")
+        )
+        _log_drop(
+            "three-source inner join",
+            len(frames[0]) - len(joined),
+            len(frames[0]),
+        )
         joined = _filter_excluded_taxa(
             joined,
             target_level=self.target_level,
@@ -336,14 +401,17 @@ class Cleaner:
         )
         if joined.empty:
             logger.warning(
-                "No records remain after joining source datasets and exclusions."
+                "No records remain after joining source datasets "
+                "and exclusions."
             )
         else:
             joined = _filter_lulc_classes(
                 joined, strict_lifeform_filter=strict_lifeform_filter
             )
             joined = _filter_minimum_records(
-                joined, target_level=self.target_level, minimum_records=minimum_records
+                joined,
+                target_level=self.target_level,
+                minimum_records=minimum_records,
             )
             if joined.empty:
                 logger.warning("No records remain after applying clean rules.")
@@ -354,86 +422,3 @@ class Cleaner:
             else joined.loc[:, OUTPUT_COLUMNS].sort_index()
         )
         return self._cleaned_dataset.copy()
-
-    """
-    def sparse(
-        self,
-        *,
-        target_taxon: str | list[str] | tuple[str, ...],
-        negative_sample_ratio: int | None = None,
-        negative_stratified_col: Literal["family", "genus", "species"] = SPECIES_COLUMN,
-        exclude_target_genus: bool = False,
-        random_state: int = 0,
-    ) -> pd.DataFrame:
-        # Return targets and background samples without changing the cache.
-        from utils.sampler import Sampler
-
-        dataset = self._cleaned_dataset
-        if dataset is None:
-            msg = "clean() must be called before sparse()"
-            raise RuntimeError(msg)
-
-        if dataset.empty:
-            logger.warning("Sparse sampling received an empty cleaned dataset.")
-            return empty_output_frame()
-
-        target_taxa = tuple(
-            taxon.strip()
-            for taxon in (
-                (target_taxon,) if isinstance(target_taxon, str) else target_taxon
-            )
-        )
-        target_mask = dataset[self.target_level].isin(target_taxa)
-        if not target_mask.any():
-            logger.warning(
-                "No positive target records found for target_taxon=%s at target_level=%s.",
-                target_taxa,
-                self.target_level,
-            )
-            return empty_output_frame()
-
-        if negative_sample_ratio is None:
-            return dataset.copy()
-
-        working_view = dataset.loc[
-            :, [FAMILY_COLUMN, GENUS_COLUMN, SPECIES_COLUMN, LIFEFORM_COLUMN]
-        ].copy()
-        target_records = working_view.loc[target_mask]
-        sampling_candidates = working_view.loc[~target_mask]
-        sampled_parts = [target_records]
-        if exclude_target_genus:
-            target_genera = target_records[GENUS_COLUMN].dropna().unique()
-            same_genus_mask = sampling_candidates[GENUS_COLUMN].isin(target_genera)
-            sampled_parts.append(sampling_candidates.loc[same_genus_mask])
-            sampling_candidates = sampling_candidates.loc[~same_genus_mask]
-
-        for lifeform in ("tree", "shrub", "herb"):
-            positive_count = int((target_records[LIFEFORM_COLUMN] == lifeform).sum())
-            lifeform_candidates = sampling_candidates.loc[
-                sampling_candidates[LIFEFORM_COLUMN] == lifeform
-            ]
-            if positive_count == 0:
-                if not lifeform_candidates.empty:
-                    logger.warning(
-                        "Skipping %s background sampling because no positive target records exist for that lifeform.",
-                        lifeform,
-                    )
-                continue
-            sampled_parts.append(
-                Sampler(
-                    dataset=lifeform_candidates, random_state=random_state
-                ).stratified_subsample(
-                    target_num=positive_count * negative_sample_ratio,
-                    stratified_col=negative_stratified_col,
-                )
-            )
-
-        sampled_index = pd.concat(sampled_parts).sort_index().index
-        sparse_dataset = dataset.loc[sampled_index, OUTPUT_COLUMNS].copy()
-        _log_drop(
-            "sparse downsampling",
-            len(dataset) - len(sparse_dataset),
-            len(dataset),
-        )
-        return sparse_dataset
-    """
