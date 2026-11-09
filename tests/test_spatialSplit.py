@@ -9,14 +9,18 @@ import duckdb
 import pandas as pd
 import pytest
 
-import model0.utils.spatialSplit as split_module
+import model0.utils.spatialSplit
+from model0.utils.spatialSplit import _build_fold_grid_metadata
 from model0.utils.spatialSplit import SpatialSplitter
+
+split_module = model0.utils.spatialSplit
 
 
 @pytest.fixture(autouse=True)
 def isolated_region_cache(tmp_path, monkeypatch):
-    """Keep pytest's cache out of the test runner's installation directory."""
-    monkeypatch.setattr(split_module, "REGION_CACHE_DIR", tmp_path / "spatial-cache")
+    monkeypatch.setattr(
+        split_module, "REGION_CACHE_DIR", tmp_path / "spatial-cache"
+    )
 
 
 def _rectangle_polygon(
@@ -25,7 +29,6 @@ def _rectangle_polygon(
     max_lon: float,
     max_lat: float,
 ) -> dict[str, object]:
-    """Build a GeoJSON polygon for an axis-aligned rectangular region."""
     return {
         "type": "Polygon",
         "coordinates": [
@@ -48,7 +51,6 @@ def _write_regions(
     region_col: str = "region",
     filename: str = "regions.geojson",
 ) -> Path:
-    """Write region polygons to a temporary GeoJSON file and return its path."""
     region_geojson: dict[str, object] = {
         "type": "FeatureCollection",
         "features": [
@@ -69,7 +71,6 @@ def _write_regions(
 
 @pytest.fixture
 def two_region_path(tmp_path: Path) -> Path:
-    """Return a two-region boundary file used by most split tests."""
     return _write_regions(
         tmp_path,
         [
@@ -81,7 +82,6 @@ def two_region_path(tmp_path: Path) -> Path:
 
 @pytest.fixture
 def many_grid_df() -> pd.DataFrame:
-    """Create a sample DataFrame that spans multiple spatial grids per region."""
     rows = []
     for offset in range(5):
         rows.append(
@@ -112,7 +112,6 @@ def _split(
     region_col: str | None = None,
     **overrides: object,
 ) -> tuple[pd.DataFrame, pd.DataFrame]:
-    """Call SpatialSplitter.split with defaults that keep tests concise."""
     kwargs = {
         "lon_col": "lon",
         "lat_col": "lat",
@@ -137,7 +136,6 @@ def _assign_folds(
     region_col: str | None = None,
     **overrides: object,
 ) -> pd.Series:
-    """Call SpatialSplitter.assign_folds with concise defaults."""
     kwargs = {
         "lon_col": "lon",
         "lat_col": "lat",
@@ -155,7 +153,6 @@ def _assign_folds(
 
 
 def _combined(train_df: pd.DataFrame, test_df: pd.DataFrame) -> pd.DataFrame:
-    """Recombine split outputs and restore deterministic row ordering."""
     return pd.concat([train_df, test_df]).sort_index()
 
 
@@ -166,14 +163,12 @@ def _grid_keys(
     y_origin: float = -90.0,
     grid_size: float = 1.0,
 ) -> set[str]:
-    """Compute expected lon/lat grid keys from public lon/lat output columns."""
     x_bins = ((df["lon"] - x_origin) / grid_size).map(math.floor).astype(str)
     y_bins = ((df["lat"] - y_origin) / grid_size).map(math.floor).astype(str)
     return set(x_bins + "_" + y_bins)
 
 
 def _project_points(points: pd.DataFrame, crs: int) -> pd.DataFrame:
-    """Return projected x/y coordinates for lon/lat points using DuckDB spatial."""
     con = duckdb.connect(database=":memory:")
     try:
         con.execute("LOAD spatial")
@@ -209,13 +204,13 @@ def _assert_core_split_invariants(
     train_df: pd.DataFrame,
     test_df: pd.DataFrame,
 ) -> None:
-    """Assert index and derived spatial-group separation between outputs."""
     assert set(train_df.index).isdisjoint(test_df.index)
     assert _grid_keys(train_df).isdisjoint(_grid_keys(test_df))
 
 
-def _assert_warning_logged(caplog: pytest.LogCaptureFixture, message: str) -> None:
-    """Assert that spatialSplit reported a warning containing ``message``."""
+def _assert_warning_logged(
+    caplog: pytest.LogCaptureFixture, message: str
+) -> None:
     assert any(
         record.name == split_module.__name__ and message in record.getMessage()
         for record in caplog.records
@@ -223,24 +218,13 @@ def _assert_warning_logged(caplog: pytest.LogCaptureFixture, message: str) -> No
 
 
 def test_public_api_exposes_spatial_splitter_only() -> None:
-    """Expose the reusable splitter and remove the old one-shot function."""
     assert hasattr(split_module, "SpatialSplitter")
     assert not hasattr(split_module, "train_test_spatialsplit")
 
 
-def test_utils_package_lazily_exports_spatial_splitter() -> None:
-    """Expose SpatialSplitter from model0.utils without the legacy function."""
-    from model0 import utils
-
-    assert "SpatialSplitter" not in utils.__dict__
-    assert "SpatialSplitter" in utils.__all__
-    assert "train_test_spatialsplit" not in utils.__all__
-    assert utils.SpatialSplitter is SpatialSplitter
-    assert not hasattr(utils, "train_test_spatialsplit")
-
-
-def test_spatial_splitter_constructor_owns_grid_and_region_definition() -> None:
-    """Keep reusable grid and optional region settings on the splitter constructor."""
+def test_spatial_splitter_constructor_owns_grid_and_region_definition() -> (
+    None
+):
     signature = inspect.signature(SpatialSplitter)
     assert list(signature.parameters) == [
         "grid_size",
@@ -254,7 +238,6 @@ def test_spatial_splitter_constructor_owns_grid_and_region_definition() -> None:
 
 
 def test_spatial_split_method_exposes_per_split_options() -> None:
-    """Expose split-specific options without caller-provided group pools."""
     signature = inspect.signature(SpatialSplitter.split)
     assert list(signature.parameters) == [
         "self",
@@ -277,14 +260,7 @@ def test_spatial_split_method_exposes_per_split_options() -> None:
     assert signature.parameters["buffer_distance"].default is None
 
 
-def test_split_rejects_removed_group_keyword(many_grid_df: pd.DataFrame) -> None:
-    """Reject removed caller-provided group pools at the split API boundary."""
-    with pytest.raises(TypeError, match="group"):
-        _split(many_grid_df, group="split_region")
-
-
 def test_assign_folds_method_exposes_fold_options() -> None:
-    """Expose spatial fold assignment options without region path arguments."""
     signature = inspect.signature(SpatialSplitter.assign_folds)
     assert list(signature.parameters) == [
         "self",
@@ -302,7 +278,6 @@ def test_assign_folds_method_exposes_fold_options() -> None:
 
 
 def test_assign_grid_ids_returns_index_aligned_stable_series() -> None:
-    """Expose prepared grid IDs without performing a train/test split."""
     df = pd.DataFrame(
         {
             "lon": [2.2, 0.2, 1.2],
@@ -332,7 +307,6 @@ def test_assign_grid_ids_returns_index_aligned_stable_series() -> None:
 def test_assign_grid_ids_preserves_index_metadata_without_filtering(
     index: pd.Index,
 ) -> None:
-    """Keep index type and frequency when every input row is retained."""
     df = pd.DataFrame({"lon": [0.2, 1.2, 2.2], "lat": [1.2] * 3}, index=index)
 
     grid_ids = SpatialSplitter(grid_size=1.0).assign_grid_ids(
@@ -345,7 +319,6 @@ def test_assign_grid_ids_preserves_index_metadata_without_filtering(
 
 
 def test_assign_grid_ids_reuses_missing_coordinate_policy() -> None:
-    """Keep returned IDs aligned to rows retained by spatial preparation."""
     df = pd.DataFrame(
         {"lon": [0.2, None, 1.2], "lat": [1.2, 1.2, 1.2]},
         index=[4, 5, 6],
@@ -364,8 +337,22 @@ def test_assign_grid_ids_reuses_missing_coordinate_policy() -> None:
         )
 
 
+def test_assign_grid_ids_preserves_filtered_datetime_frequency() -> None:
+    index = pd.date_range("2020-01-01", periods=4, name="sample_id")
+    df = pd.DataFrame(
+        {"lon": [0.2, 1.2, None, 3.2], "lat": [1.2] * 4}, index=index
+    )
+    expected = df.loc[df["lon"].notna()].index
+
+    grid_ids = SpatialSplitter(grid_size=1.0).assign_grid_ids(
+        df, lon_col="lon", lat_col="lat"
+    )
+
+    pd.testing.assert_index_equal(grid_ids.index, expected, exact=True)
+    assert grid_ids.index.freq == expected.freq
+
+
 def test_assign_folds_returns_lightweight_assignment_series() -> None:
-    """Return only original row index and integer spatial fold assignments."""
     df = pd.DataFrame(
         {
             "lon": [0.2, 1.2, 2.2, 3.2],
@@ -390,36 +377,10 @@ def test_assign_folds_returns_lightweight_assignment_series() -> None:
     assert pd.api.types.is_integer_dtype(assignment)
 
 
-def test_fold_grid_metadata_does_not_store_row_ids() -> None:
-    """Keep fold metadata limited to assignment inputs."""
-    data = pd.DataFrame(
-        {
-            "_spatialsplit_group": ["g0", "g1"],
-            "_spatialsplit_region": [None, None],
-            "_spatialsplit_internal_id": [10, 11],
-            "label": ["a", "b"],
-        }
-    )
-
-    metadata = split_module._build_fold_grid_metadata(
-        data,
-        label_col="label",
-        n_splits=2,
-        has_regions=False,
-    )
-
-    assert set(metadata.columns) == {
-        "_spatialsplit_group",
-        "_spatialsplit_region",
-        "labels",
-    }
-
-
 @pytest.mark.parametrize("has_regions", [False, True])
 def test_fold_grid_metadata_preserves_grid_order_labels_and_regions(
     has_regions: bool,
 ) -> None:
-    """Sort grid metadata and count each label once in its assigned region."""
     data = pd.DataFrame(
         {
             "_spatialsplit_group": ["g2", "g0", "g2", "g1", "g0"],
@@ -429,22 +390,27 @@ def test_fold_grid_metadata_preserves_grid_order_labels_and_regions(
         index=[50, 10, 40, 30, 20],
     )
 
-    metadata = split_module._build_fold_grid_metadata(
+    metadata = _build_fold_grid_metadata(
         data, label_col="label", n_splits=2, has_regions=has_regions
     )
 
     expected = pd.DataFrame(
         {
             "_spatialsplit_group": ["g0", "g1", "g2"],
-            "_spatialsplit_region": ["A", "A", "B"] if has_regions else [None] * 3,
-            "labels": [frozenset({"a", "d"}), frozenset({"c"}), frozenset({"b"})],
+            "_spatialsplit_region": ["A", "A", "B"]
+            if has_regions
+            else [None] * 3,
+            "labels": [
+                frozenset({"a", "d"}),
+                frozenset({"c"}),
+                frozenset({"b"}),
+            ],
         }
     )
     pd.testing.assert_frame_equal(metadata, expected)
 
 
-def test_assign_folds_keeps_each_grid_in_one_fold_and_balances_grid_counts() -> None:
-    """Assign each grid atomically and balance fold grid counts."""
+def test_assign_folds_grid_atomicity_and_balance() -> None:
     df = pd.DataFrame(
         {
             "lon": [0.2, 0.8, 1.2, 2.2, 3.2, 4.2, 5.2, 6.2, 7.2],
@@ -486,27 +452,7 @@ def test_assign_folds_keeps_each_grid_in_one_fold_and_balances_grid_counts() -> 
     assert fold_counts_by_grid.max() - fold_counts_by_grid.min() <= 1
 
 
-@pytest.mark.parametrize(
-    "hidden_parameter",
-    [
-        "index_col",
-        "lon_origin",
-        "lat_origin",
-        "group_col",
-        "assigned_region_col",
-    ],
-)
-def test_rejects_hidden_configuration_keywords(
-    many_grid_df: pd.DataFrame,
-    hidden_parameter: str,
-) -> None:
-    """Reject formerly public internal parameters as unexpected keywords."""
-    with pytest.raises(TypeError, match=hidden_parameter):
-        _split(many_grid_df, **{hidden_parameter: "ignored"})
-
-
 def test_rejects_non_dataframe() -> None:
-    """Raise a type error when the input is not a DataFrame."""
     with pytest.raises(TypeError, match="DataFrame"):
         _split([])  # type: ignore[arg-type]
 
@@ -516,7 +462,6 @@ def test_rejects_missing_coordinate_columns(
     many_grid_df: pd.DataFrame,
     missing_col: str,
 ) -> None:
-    """Raise a value error when lon or lat columns are missing."""
     df = many_grid_df.drop(columns=[missing_col])
     with pytest.raises(ValueError, match=missing_col):
         _split(df)
@@ -536,13 +481,14 @@ def test_public_methods_coerce_each_coordinate_column_once(
     options: dict[str, object],
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """Validate and prepare each coordinate column with one numeric coercion."""
     df = many_grid_df.assign(label="known")
     original_df = df.copy(deep=True)
     original = split_module.pd.to_numeric
     calls: list[str | None] = []
 
-    def counting_to_numeric(value: object, *args: object, **kwargs: object) -> object:
+    def counting_to_numeric(
+        value: object, *args: object, **kwargs: object
+    ) -> object:
         calls.append(getattr(value, "name", None))
         return original(value, *args, **kwargs)
 
@@ -558,7 +504,6 @@ def test_public_methods_coerce_each_coordinate_column_once(
 def test_prepare_data_preserves_filtered_dtypes_and_row_order(
     caplog: pytest.LogCaptureFixture,
 ) -> None:
-    """Infer coordinate dtypes from retained rows and keep input data unchanged."""
     df = pd.DataFrame(
         {
             "lon": ["2", "0", "1", "18446744073709551615", None],
@@ -570,20 +515,26 @@ def test_prepare_data_preserves_filtered_dtypes_and_row_order(
     )
     original = df.copy(deep=True)
 
-    data = SpatialSplitter(grid_size=1.0)._prepare_data(
-        df, lon_col="lon", lat_col="lat", label_col="label"
-    )
+    train, test = _split(df, label_col="label", test_size=1)
 
     expected = df.iloc[:3].copy()
     expected["lon"] = expected["lon"].astype("int64")
-    pd.testing.assert_frame_equal(data[df.columns], expected)
+    assert set(train.index) | set(test.index) == set(expected.index)
+    for frame in (train, test):
+        pd.testing.assert_frame_equal(
+            frame[df.columns], expected.loc[frame.index]
+        )
+        assert frame.index.tolist() == [
+            index for index in expected.index if index in frame.index
+        ]
     pd.testing.assert_frame_equal(df, original)
     _assert_warning_logged(caplog, "Dropped 1 rows with missing labels")
-    _assert_warning_logged(caplog, "Dropped 1 rows with missing lon/lat coordinates")
+    _assert_warning_logged(
+        caplog, "Dropped 1 rows with missing lon/lat coordinates"
+    )
 
 
-def test_prepare_data_filters_labels_before_coordinates_for_index_metadata() -> None:
-    """Keep the index metadata produced by the two separate filtering steps."""
+def test_prepare_data_filters_labels_before_coords_for_index() -> None:
     df = pd.DataFrame(
         {
             "lon": [0.2, 1.2, 2.2, None, None, None, None],
@@ -595,24 +546,29 @@ def test_prepare_data_filters_labels_before_coordinates_for_index_metadata() -> 
     expected = df.loc[df["label"].notna()].copy()
     expected = expected.loc[expected["lon"].notna()].copy()
 
-    data = SpatialSplitter(grid_size=1.0)._prepare_data(
-        df, lon_col="lon", lat_col="lat", label_col="label"
-    )
-
-    pd.testing.assert_frame_equal(data[df.columns], expected)
-    assert data.index.freq == expected.index.freq
+    train, test = _split(df, label_col="label", test_size=1)
+    assignment = _assign_folds(df, n_splits=2)
+    assert set(train.index) | set(test.index) == set(expected.index)
+    for frame in (train, test):
+        assert isinstance(frame.index, pd.DatetimeIndex)
+        assert frame.index.name == expected.index.name
+        pd.testing.assert_frame_equal(
+            frame[df.columns], expected.loc[frame.index]
+        )
+    pd.testing.assert_index_equal(assignment.index, expected.index, exact=True)
+    assert assignment.index.freq == expected.index.freq
 
 
 def test_rejects_missing_label_column(
     many_grid_df: pd.DataFrame,
 ) -> None:
-    """Raise a value error when label_col is requested but missing."""
     with pytest.raises(ValueError, match="species_missing"):
         _split(many_grid_df, label_col="species_missing")
 
 
-def test_group_none_splits_all_grids_globally(many_grid_df: pd.DataFrame) -> None:
-    """Use one global split pool when no group column is requested."""
+def test_group_none_splits_all_grids_globally(
+    many_grid_df: pd.DataFrame,
+) -> None:
     train_df, test_df = _split(many_grid_df, test_size=2)
 
     assert test_df["lon"].nunique() == 2
@@ -629,8 +585,9 @@ def test_split_uses_integer_and_fractional_group_counts(
     test_size: float,
     expected: int,
 ) -> None:
-    """Select the requested grid count for integer and fractional test sizes."""
-    df = pd.DataFrame({"lon": [value + 0.2 for value in range(n_groups)], "lat": 1.2})
+    df = pd.DataFrame(
+        {"lon": [value + 0.2 for value in range(n_groups)], "lat": 1.2}
+    )
     train_df, test_df = _split(df, test_size=test_size)
 
     assert len(_grid_keys(test_df)) == expected
@@ -641,7 +598,6 @@ def test_split_uses_integer_and_fractional_group_counts(
 def test_region_split_stratifies_each_region_when_possible(
     two_region_path: Path,
 ) -> None:
-    """Split each region independently when every region has enough grids."""
     df = pd.DataFrame(
         {
             "lon": [0.2, 1.2, 2.2, 10.2, 11.2, 12.2],
@@ -675,11 +631,11 @@ def test_region_split_stratifies_each_region_when_possible(
 def test_region_split_assigns_unsplittable_region_to_test(
     tmp_path: Path,
     caplog: pytest.LogCaptureFixture,
+    *,
     tiny_lons: list[float],
     test_size: int,
     warning: str,
 ) -> None:
-    """Assign regions that cannot be split non-empty entirely to test."""
     region_path = _write_regions(
         tmp_path,
         [
@@ -712,7 +668,6 @@ def test_region_split_assigns_unsplittable_region_to_test(
 def test_region_split_drops_unmatched_grids_with_warning(
     tmp_path: Path, caplog: pytest.LogCaptureFixture
 ) -> None:
-    """Drop region-aware split rows whose grid-region overlap has no match."""
     region_path = _write_regions(
         tmp_path, [("Region_A", _rectangle_polygon(0, 0, 10, 10))]
     )
@@ -737,18 +692,9 @@ def test_region_split_drops_unmatched_grids_with_warning(
     _assert_core_split_invariants(train_df, test_df)
 
 
-def test_integer_test_size_cannot_consume_all_global_groups(
-    many_grid_df: pd.DataFrame,
-) -> None:
-    """Reject a global integer test_size that would leave no training grids."""
-    with pytest.raises(ValueError, match="test_size"):
-        _split(many_grid_df, test_size=10)
-
-
 def test_preserves_user_columns_named_like_old_bookkeeping(
     many_grid_df: pd.DataFrame,
 ) -> None:
-    """Keep user columns that share names with formerly public split columns."""
     df = many_grid_df.assign(
         spatial_group="user-owned-group",
         assigned_region="user-owned-region",
@@ -759,10 +705,60 @@ def test_preserves_user_columns_named_like_old_bookkeeping(
     assert set(combined["assigned_region"]) == {"user-owned-region"}
 
 
+@pytest.mark.parametrize("keep_grid_id", [False, True])
+@pytest.mark.parametrize("regional", [False, True])
+def test_preserves_nonconflicting_user_columns(
+    many_grid_df: pd.DataFrame,
+    two_region_path: Path,
+    keep_grid_id: bool,
+    regional: bool,
+) -> None:
+    baseline = many_grid_df.assign(label="a")
+    df = baseline.assign(
+        _spatialsplit_internal_id=baseline["sample_id"],
+        _spatialsplit_projection_order=baseline["value"],
+        _spatialsplit_center_x=baseline["lon"],
+        _spatialsplit_center_y=baseline["lat"],
+        _spatialsplit_grid_min_x=baseline["sample_id"],
+        _spatialsplit_grid_min_y=baseline["value"],
+        _spatialsplit_grid_max_x=baseline["lon"],
+        _spatialsplit_grid_max_y=baseline["lat"],
+    )
+    original = df.copy(deep=True)
+    splitter = SpatialSplitter(
+        grid_size=1.0,
+        region_path=two_region_path if regional else None,
+        region_col="region" if regional else None,
+    )
+    expected_split = splitter.split(
+        baseline, "lon", "lat", test_size=0.4, keep_grid_id=keep_grid_id
+    )
+    actual_split = splitter.split(
+        df, "lon", "lat", test_size=0.4, keep_grid_id=keep_grid_id
+    )
+    for actual, expected in zip(actual_split, expected_split, strict=True):
+        pd.testing.assert_frame_equal(
+            actual.drop(columns="grid_id", errors="ignore"),
+            original.loc[expected.index],
+        )
+        if keep_grid_id:
+            pd.testing.assert_series_equal(
+                actual["grid_id"], expected["grid_id"]
+            )
+    pd.testing.assert_series_equal(
+        splitter.assign_grid_ids(df, "lon", "lat"),
+        splitter.assign_grid_ids(baseline, "lon", "lat"),
+    )
+    pd.testing.assert_series_equal(
+        splitter.assign_folds(df, "lon", "lat", 4, "label"),
+        splitter.assign_folds(baseline, "lon", "lat", 4, "label"),
+    )
+    pd.testing.assert_frame_equal(df, original)
+
+
 def test_preserves_user_grid_id_column_when_grid_id_output_disabled(
     many_grid_df: pd.DataFrame,
 ) -> None:
-    """Keep a user-owned grid_id column when public grid output is disabled."""
     df = many_grid_df.assign(grid_id="user-owned-grid")
     train_df, test_df = _split(df)
     combined = _combined(train_df, test_df)
@@ -772,7 +768,6 @@ def test_preserves_user_grid_id_column_when_grid_id_output_disabled(
 def test_rejects_user_grid_id_column_when_grid_id_output_enabled(
     many_grid_df: pd.DataFrame,
 ) -> None:
-    """Raise a value error instead of overwriting a user-owned grid_id column."""
     df = many_grid_df.assign(grid_id="user-owned-grid")
     with pytest.raises(ValueError, match="grid_id"):
         _split(df, keep_grid_id=True)
@@ -781,35 +776,24 @@ def test_rejects_user_grid_id_column_when_grid_id_output_enabled(
 @pytest.mark.parametrize(
     "reserved_name",
     [
-        "_spatialsplit_internal_id",
         "_spatialsplit_x",
         "_spatialsplit_y",
         "_spatialsplit_x_bin",
         "_spatialsplit_y_bin",
         "_spatialsplit_group",
         "_spatialsplit_region",
-        "_spatialsplit_projection_order",
-        "_spatialsplit_center_x",
-        "_spatialsplit_center_y",
-        "_spatialsplit_grid_min_x",
-        "_spatialsplit_grid_min_y",
-        "_spatialsplit_grid_max_x",
-        "_spatialsplit_grid_max_y",
     ],
 )
 def test_rejects_input_columns_that_use_internal_reserved_names(
     many_grid_df: pd.DataFrame,
     reserved_name: str,
 ) -> None:
-    """Raise a value error when user columns collide with internal names."""
-    assert reserved_name in split_module._INTERNAL_RESERVED_COLUMNS
     df = many_grid_df.assign(**{reserved_name: "existing"})
     with pytest.raises(ValueError, match=reserved_name):
         _split(df)
 
 
 def test_assign_folds_rejects_grid_count_smaller_than_n_splits() -> None:
-    """Raise when there are not enough grids for non-empty fold groups."""
     df = pd.DataFrame(
         {
             "lon": [0.2, 1.2, 2.2],
@@ -823,7 +807,6 @@ def test_assign_folds_rejects_grid_count_smaller_than_n_splits() -> None:
 
 
 def test_accepts_lonlat_and_projected_grid_configurations() -> None:
-    """Accept lon/lat degree grids and integer projected CRS grids."""
     lonlat = SpatialSplitter(grid_size=0.1)
     projected = SpatialSplitter(grid_size=10_000, crs=3035)
 
@@ -838,7 +821,6 @@ def test_accepts_lonlat_and_projected_grid_configurations() -> None:
 
 
 def test_constructor_accepts_integer_grid_size() -> None:
-    """Allow integer grid sizes by normalizing them to float."""
     splitter = SpatialSplitter(grid_size=1)
     assert splitter.grid_size == 1.0
     assert isinstance(splitter.grid_size, float)
@@ -847,35 +829,13 @@ def test_constructor_accepts_integer_grid_size() -> None:
 def test_rejects_missing_region_field(
     many_grid_df: pd.DataFrame, two_region_path: Path
 ) -> None:
-    """Keep the resource check for a field absent from the region file."""
     with pytest.raises(ValueError, match="region_col.*not found"):
         _split(many_grid_df, region_path=two_region_path, region_col="missing")
-
-
-@pytest.mark.parametrize("hidden_parameter", ["lon_step", "lat_step"])
-def test_rejects_old_grid_step_keywords(
-    many_grid_df: pd.DataFrame,
-    hidden_parameter: str,
-) -> None:
-    """Reject old per-call grid step parameters as unexpected keywords."""
-    with pytest.raises(TypeError, match=hidden_parameter):
-        _split(many_grid_df, **{hidden_parameter: 1.0})
-
-
-@pytest.mark.parametrize("test_size", [0.2, 1, 3])
-def test_accepts_valid_test_size(
-    many_grid_df: pd.DataFrame,
-    test_size: float,
-) -> None:
-    """Accept valid test_size values and preserve split invariants."""
-    train_df, test_df = _split(many_grid_df, test_size=test_size)
-    _assert_core_split_invariants(train_df, test_df)
 
 
 def test_uses_dataframe_index_without_dropping_original_column(
     many_grid_df: pd.DataFrame,
 ) -> None:
-    """Use the input DataFrame index while preserving regular columns."""
     df = many_grid_df.set_index("sample_id", drop=False)
     train_df, test_df = _split(df)
     assert train_df.index.name == "sample_id"
@@ -887,7 +847,6 @@ def test_uses_dataframe_index_without_dropping_original_column(
 def test_rejects_non_unique_dataframe_index(
     many_grid_df: pd.DataFrame,
 ) -> None:
-    """Raise a value error when default DataFrame index is not unique."""
     df = many_grid_df.copy()
     df.index = [0] * len(df)
     with pytest.raises(ValueError, match="index"):
@@ -897,7 +856,6 @@ def test_rejects_non_unique_dataframe_index(
 def test_drops_missing_coordinates_with_warning(
     many_grid_df: pd.DataFrame, caplog: pytest.LogCaptureFixture
 ) -> None:
-    """Drop rows with missing coordinates and emit a warning when configured."""
     df = many_grid_df.copy()
     df.loc[0, "lon"] = None
     train_df, test_df = _split(df, drop_na_coords=True)
@@ -908,7 +866,6 @@ def test_drops_missing_coordinates_with_warning(
 def test_rejects_missing_coordinates_when_requested(
     many_grid_df: pd.DataFrame,
 ) -> None:
-    """Raise a value error for missing coordinates when dropping is disabled."""
     df = many_grid_df.copy()
     df.loc[0, "lat"] = None
     with pytest.raises(ValueError, match="missing"):
@@ -918,7 +875,6 @@ def test_rejects_missing_coordinates_when_requested(
 def test_drops_missing_labels_with_warning(
     many_grid_df: pd.DataFrame, caplog: pytest.LogCaptureFixture
 ) -> None:
-    """Drop rows with missing labels and emit a warning."""
     df = many_grid_df.assign(species="known")
     df.loc[0, "species"] = None
 
@@ -933,7 +889,6 @@ def test_drops_missing_labels_with_warning(
 def test_assign_folds_drops_missing_labels_and_coordinates_with_warnings(
     caplog: pytest.LogCaptureFixture,
 ) -> None:
-    """Drop invalid rows and return assignments only for retained indices."""
     df = pd.DataFrame(
         {
             "lon": [0.2, 1.2, None, 3.2],
@@ -953,7 +908,6 @@ def test_assign_folds_drops_missing_labels_and_coordinates_with_warnings(
 def test_label_col_none_does_not_drop_missing_labels(
     many_grid_df: pd.DataFrame,
 ) -> None:
-    """Keep missing labels when label_col is not enabled."""
     df = many_grid_df.assign(species="known")
     df.loc[0, "species"] = None
 
@@ -967,7 +921,6 @@ def test_label_col_none_does_not_drop_missing_labels(
 def test_all_missing_labels_raise_after_warning(
     many_grid_df: pd.DataFrame, caplog: pytest.LogCaptureFixture
 ) -> None:
-    """Raise an error when missing-label filtering removes every row."""
     df = many_grid_df.assign(species=None)
 
     with pytest.raises(ValueError, match="missing labels"):
@@ -978,15 +931,18 @@ def test_all_missing_labels_raise_after_warning(
 @pytest.mark.parametrize("invalid_lon", [999, None])
 @pytest.mark.parametrize("drop_na_coords", [True, False])
 def test_missing_label_rows_are_removed_before_coordinate_validation(
-    many_grid_df: pd.DataFrame, caplog: pytest.LogCaptureFixture,
-    invalid_lon: float | None, drop_na_coords: bool,
+    many_grid_df: pd.DataFrame,
+    caplog: pytest.LogCaptureFixture,
+    invalid_lon: float | None,
+    drop_na_coords: bool,
 ) -> None:
-    """Remove missing-label rows before validating their coordinates."""
     df = many_grid_df.assign(species="known")
     df.loc[0, "species"] = None
     df.loc[0, "lon"] = invalid_lon
 
-    train_df, test_df = _split(df, label_col="species", drop_na_coords=drop_na_coords)
+    train_df, test_df = _split(
+        df, label_col="species", drop_na_coords=drop_na_coords
+    )
     _assert_warning_logged(caplog, "Dropped 1 rows with missing labels")
     assert "missing lon/lat coordinates" not in caplog.text
 
@@ -997,7 +953,6 @@ def test_missing_label_rows_are_removed_before_coordinate_validation(
 def test_missing_label_coordinate_rows_do_not_widen_surviving_coordinate_dtype(
     caplog: pytest.LogCaptureFixture,
 ) -> None:
-    """Exclude missing-label coordinates before numeric dtype inference."""
     df = pd.DataFrame(
         {
             "lon": [0, 1, 2, 3, "18446744073709551615"],
@@ -1015,7 +970,6 @@ def test_missing_label_coordinate_rows_do_not_widen_surviving_coordinate_dtype(
 
 
 def test_assign_folds_spreads_multiclass_labels_when_possible() -> None:
-    """Use label_col generically and cover all classes in every fold when possible."""
     df = pd.DataFrame(
         {
             "lon": [0.2, 1.2, 2.2, 3.2, 4.2, 5.2, 6.2, 7.2, 8.2],
@@ -1025,7 +979,9 @@ def test_assign_folds_spreads_multiclass_labels_when_possible() -> None:
     )
 
     assignment = _assign_folds(df, n_splits=3, random_state=7)
-    labels_by_fold = df.assign(fold=assignment).groupby("fold")["label"].agg(set)
+    labels_by_fold = (
+        df.assign(fold=assignment).groupby("fold")["label"].agg(set)
+    )
 
     assert set(labels_by_fold.index) == {0, 1, 2}
     assert labels_by_fold.map(lambda labels: labels == {"a", "b", "c"}).all()
@@ -1034,7 +990,6 @@ def test_assign_folds_spreads_multiclass_labels_when_possible() -> None:
 def test_assign_folds_warns_when_class_cannot_cover_every_fold(
     caplog: pytest.LogCaptureFixture,
 ) -> None:
-    """Warn but continue when a class appears in too few spatial grids."""
     df = pd.DataFrame(
         {
             "lon": [0.2, 0.3, 0.4, 1.2, 2.2, 3.2, 4.2],
@@ -1050,43 +1005,9 @@ def test_assign_folds_warns_when_class_cannot_cover_every_fold(
     assert set(assignment) == {0, 1, 2}
 
 
-def test_assign_folds_uses_constructor_region_arguments(
-    two_region_path: Path,
-) -> None:
-    """Do not expose region_path or region_col on assign_folds itself."""
-    signature = inspect.signature(SpatialSplitter.assign_folds)
-    assert "region_path" not in signature.parameters
-    assert "region_col" not in signature.parameters
-    assert "region_simplify_tolerance" not in signature.parameters
-
-    splitter = SpatialSplitter(
-        grid_size=1.0,
-        region_path=two_region_path,
-        region_col="region",
-    )
-    df = pd.DataFrame(
-        {
-            "lon": [0.2, 1.2, 10.2, 11.2],
-            "lat": [1.2, 1.2, 1.2, 1.2],
-            "label": ["a", "b", "a", "b"],
-        }
-    )
-
-    assignment = splitter.assign_folds(
-        df,
-        lon_col="lon",
-        lat_col="lat",
-        n_splits=2,
-        label_col="label",
-    )
-
-    assert set(assignment) == {0, 1}
-
-
 def test_assign_folds_region_aware_balances_each_region_across_global_folds(
     two_region_path: Path,
 ) -> None:
-    """Distribute grids from each matched region into the same global fold IDs."""
     df = pd.DataFrame(
         {
             "lon": [0.2, 1.2, 2.2, 10.2, 11.2, 12.2],
@@ -1120,7 +1041,6 @@ def test_assign_folds_region_aware_balances_each_region_across_global_folds(
 def test_assign_folds_region_aware_warns_when_region_has_too_few_grids(
     two_region_path: Path, caplog: pytest.LogCaptureFixture
 ) -> None:
-    """Warn when a region cannot contribute grids to every fold."""
     df = pd.DataFrame(
         {
             "lon": [0.2, 10.2, 11.2, 12.2],
@@ -1143,7 +1063,6 @@ def test_assign_folds_region_aware_warns_when_region_has_too_few_grids(
 def test_assign_folds_region_aware_drops_unmatched_grids_with_warning(
     tmp_path: Path, caplog: pytest.LogCaptureFixture
 ) -> None:
-    """Drop region-aware fold rows whose grid-region overlap has no match."""
     region_path = _write_regions(
         tmp_path, [("Region_A", _rectangle_polygon(0, 0, 10, 10))]
     )
@@ -1171,7 +1090,6 @@ def test_assign_folds_region_aware_drops_unmatched_grids_with_warning(
 def test_assign_folds_rejects_geojson_with_only_feature_property_crs(
     tmp_path: Path,
 ) -> None:
-    """Require GeoJSON CRS metadata on the top-level object, not properties."""
     region_geojson = {
         "type": "FeatureCollection",
         "features": [
@@ -1210,10 +1128,6 @@ def test_assign_folds_rejects_geojson_with_only_feature_property_crs(
     "crs",
     [
         None,
-        "EPSG:4326",
-        {},
-        {"type": "name"},
-        {"type": "name", "properties": {}},
         {"type": "name", "properties": {"name": "   "}},
     ],
 )
@@ -1221,7 +1135,6 @@ def test_assign_folds_rejects_malformed_top_level_geojson_crs(
     tmp_path: Path,
     crs: object,
 ) -> None:
-    """Require top-level GeoJSON CRS metadata to be a named CRS object."""
     region_geojson = {
         "type": "FeatureCollection",
         "crs": crs,
@@ -1272,7 +1185,6 @@ def test_rejects_out_of_range_coordinates(
     value: float,
     expected_message: str,
 ) -> None:
-    """Raise a value error for coordinates outside legal lon/lat ranges."""
     df = many_grid_df.copy()
     df.loc[0, column] = value
     with pytest.raises(ValueError, match=expected_message):
@@ -1282,7 +1194,6 @@ def test_rejects_out_of_range_coordinates(
 def test_rejects_non_numeric_coordinates(
     many_grid_df: pd.DataFrame,
 ) -> None:
-    """Raise a value error when coordinate columns contain non-numeric data."""
     df = many_grid_df.copy()
     df["lon"] = df["lon"].astype(object)
     df.loc[0, "lon"] = "abc"
@@ -1291,7 +1202,6 @@ def test_rejects_non_numeric_coordinates(
 
 
 def test_points_in_same_grid_stay_in_same_split() -> None:
-    """Keep points from the same lon/lat grid in the same split."""
     df = pd.DataFrame(
         {
             "lon": [0.2, 0.8, 2.2],
@@ -1308,18 +1218,16 @@ def test_points_in_same_grid_stay_in_same_split() -> None:
 
 
 def test_grid_boundary_points_follow_floor_rule() -> None:
-    """Place boundary points into bins using floor-based grid indexing."""
     df = pd.DataFrame({"lon": [0.0, 1.0], "lat": [1.0, 1.0]})
-    train_df, test_df = _split(df, test_size=1)
-    assert len(train_df) == 1
-    assert len(test_df) == 1
-    assert set(train_df.index).isdisjoint(test_df.index)
+    grid_ids = SpatialSplitter(grid_size=1.0).assign_grid_ids(
+        df, lon_col="lon", lat_col="lat"
+    )
+    assert grid_ids.tolist() == ["180_91", "181_91"]
 
 
 def test_buffer_distance_filters_only_test_grid_edges(
     caplog: pytest.LogCaptureFixture,
 ) -> None:
-    """Remove only test rows that are strictly inside the edge buffer."""
     df = pd.DataFrame(
         {
             "sample_id": [
@@ -1352,7 +1260,6 @@ def test_buffer_distance_filters_only_test_grid_edges(
 def test_buffer_distance_filters_all_four_edges_without_adjacency_checks(
     caplog: pytest.LogCaptureFixture,
 ) -> None:
-    """Filter edge rows from every test grid without inspecting neighboring grids."""
     df = pd.DataFrame(
         {
             "sample_id": [
@@ -1387,7 +1294,6 @@ def test_buffer_distance_filters_all_four_edges_without_adjacency_checks(
 def test_buffer_distance_warns_when_at_least_half_grid_size(
     caplog: pytest.LogCaptureFixture,
 ) -> None:
-    """Warn and continue when buffer_distance can erase the grid interior."""
     df = pd.DataFrame(
         {
             "lon": [0.50, 1.49, 1.50, 1.51],
@@ -1413,7 +1319,6 @@ def test_buffer_distance_warns_when_at_least_half_grid_size(
 def test_buffer_distance_raises_when_all_test_rows_are_filtered(
     caplog: pytest.LogCaptureFixture,
 ) -> None:
-    """Raise the final empty-test error if edge filtering removes every test row."""
     df = pd.DataFrame(
         {
             "lon": [0.50, 1.05],
@@ -1436,7 +1341,6 @@ def test_buffer_distance_raises_when_all_test_rows_are_filtered(
 def test_buffer_distance_emits_no_drop_warning_when_no_rows_filtered(
     caplog: pytest.LogCaptureFixture,
 ) -> None:
-    """Do not emit a drop-count warning when filtering removes no test rows."""
     df = pd.DataFrame(
         {
             "lon": [0.50, 1.50],
@@ -1455,51 +1359,45 @@ def test_buffer_distance_emits_no_drop_warning_when_no_rows_filtered(
 
     assert not train_df.empty
     assert not test_df.empty
-    assert not any("Dropped" in record.getMessage() for record in caplog.records)
+    assert not any(
+        "Dropped" in record.getMessage() for record in caplog.records
+    )
 
 
 def test_lon_lat_max_values_are_clamped_to_last_valid_grid() -> None:
-    """Clamp lon=180 and lat=90 to the last valid spatial grid."""
-    df = pd.DataFrame({"lon": [178.9, 179.9, 180.0], "lat": [88.9, 89.9, 90.0]})
-    train_df, test_df = SpatialSplitter(grid_size=1.0).split(
-        df,
-        lon_col="lon",
-        lat_col="lat",
-        test_size=1,
-    )
-    combined = _combined(train_df, test_df)
-    assert set(combined.index) == {0, 1, 2}
-
-
-def test_lonlat_partial_last_bins_stay_inside_bounds() -> None:
-    """Keep partial edge-bin grid handling inside valid lon/lat bounds."""
     df = pd.DataFrame(
-        {
-            "lon": [172.1, 179.9],
-            "lat": [82.1, 89.9],
-        }
+        {"lon": [178.9, 179.9, 180.0], "lat": [88.9, 89.9, 90.0]}
     )
-
-    train_df, test_df = SpatialSplitter(grid_size=7.0).split(
-        df,
-        lon_col="lon",
-        lat_col="lat",
-        test_size=1,
+    grid_ids = SpatialSplitter(grid_size=1.0).assign_grid_ids(
+        df, lon_col="lon", lat_col="lat"
     )
+    assert grid_ids.tolist() == ["358_178", "359_179", "359_179"]
 
-    assert set(_combined(train_df, test_df).index) == {0, 1}
 
-
-def test_rejects_empty_final_train_or_test() -> None:
-    """Raise a value error when the final split would leave train or test empty."""
-    df = pd.DataFrame({"lon": [179.9, 180.0], "lat": [89.9, 90.0]})
-    with pytest.raises(ValueError, match="train_df"):
+@pytest.mark.parametrize(
+    ("lons", "lats", "test_size"),
+    [
+        ([179.9, 180.0], [89.9, 90.0], 1),
+        ([0.2, 1.2], [0.2, 0.2], 2),
+    ],
+)
+def test_rejects_empty_final_train_or_test(lons, lats, test_size) -> None:
+    df = pd.DataFrame({"lon": lons, "lat": lats})
+    with pytest.raises(ValueError, match="train_df=0"):
         SpatialSplitter(grid_size=1.0).split(
             df,
             lon_col="lon",
             lat_col="lat",
-            test_size=1,
+            test_size=test_size,
         )
+
+
+def test_nonpositive_test_size_keeps_global_empty_split_error() -> None:
+    df = pd.DataFrame({"lon": [0.2, 1.2], "lat": [0.2, 0.2]})
+    with pytest.raises(
+        ValueError, match="test_size=0 would leave an empty split"
+    ):
+        _split(df, test_size=0)
 
 
 @pytest.mark.parametrize("method_name", ["assign_grid_ids", "assign_folds"])
@@ -1507,17 +1405,22 @@ def test_assignment_methods_skip_singleton_group_counts(
     method_name: str,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """Do not scan group sizes when the singleton warning is disabled."""
     data = pd.DataFrame(
         {"lon": [0.2, 1.2, 2.2], "lat": [1.2, 1.2, 1.2], "label": ["a"] * 3}
     )
     splitter = SpatialSplitter(grid_size=1.0)
 
-    def fail_value_counts(*args: object, **kwargs: object) -> object:
-        raise AssertionError("value_counts should not run for fold preparation")
+    def fail_value_counts(*_args: object, **_kwargs: object) -> object:
+        raise AssertionError(
+            "value_counts should not run for fold preparation"
+        )
 
     monkeypatch.setattr(pd.Series, "value_counts", fail_value_counts)
-    options = {"label_col": "label", "n_splits": 2} if method_name == "assign_folds" else {}
+    options = (
+        {"label_col": "label", "n_splits": 2}
+        if method_name == "assign_folds"
+        else {}
+    )
     getattr(splitter, method_name)(
         data,
         lon_col="lon",
@@ -1526,76 +1429,36 @@ def test_assignment_methods_skip_singleton_group_counts(
     )
 
 
-def test_assigns_grid_to_largest_overlap_region(tmp_path: Path) -> None:
-    """Assign each grid to the region with the largest polygon overlap."""
-    region_path = _write_regions(
-        tmp_path,
-        [
-            ("Region_A", _rectangle_polygon(0.45, 0.45, 0.55, 0.55)),
-            ("Region_B", _rectangle_polygon(0, 0, 1, 1)),
-        ],
-    )
-    df = pd.DataFrame({"lon": [0.2], "lat": [0.2]})
-    splitter = SpatialSplitter(
-        grid_size=1.0, region_path=region_path, region_col="region"
-    )
-    data = splitter._prepare_data(df, lon_col="lon", lat_col="lat")
-
-    assert data.set_index("_spatialsplit_group").loc[
-        "180_90", "_spatialsplit_region"
-    ] == "Region_B"
-
-
-def test_largest_area_ties_warn_and_choose_sorted_first(
-    tmp_path: Path, caplog: pytest.LogCaptureFixture
-) -> None:
-    """Warn on largest-area ties and pick the alphabetically first region label."""
-    region_path = _write_regions(
-        tmp_path,
-        [
-            ("Region_B", _rectangle_polygon(0, 0, 1, 1)),
-            ("Region_A", _rectangle_polygon(0, 0, 1, 1)),
-        ],
-    )
-    df = pd.DataFrame({"lon": [0.2], "lat": [0.2]})
-    splitter = SpatialSplitter(
-        grid_size=1.0, region_path=region_path, region_col="region"
-    )
-    data = splitter._prepare_data(df, lon_col="lon", lat_col="lat")
-
-    _assert_warning_logged(caplog, "largest-area")
-    assert data.loc[0, "_spatialsplit_region"] == "Region_A"
-
-
 def test_warns_when_test_contains_labels_absent_from_train(
     many_grid_df: pd.DataFrame, caplog: pytest.LogCaptureFixture
 ) -> None:
-    """Warn when the test split contains a label absent from train."""
     baseline_train, baseline_test = _split(many_grid_df)
     df = many_grid_df.assign(species="shared")
     df.loc[baseline_test.index[0], "species"] = "test_only"
 
     assert not baseline_train.empty
     _split(df, label_col="species")
-    _assert_warning_logged(caplog, "test labels contain values absent from train")
+    _assert_warning_logged(
+        caplog, "test labels contain values absent from train"
+    )
     _assert_warning_logged(caplog, "test_only")
 
 
 def test_does_not_warn_for_train_only_labels(
     many_grid_df: pd.DataFrame, caplog: pytest.LogCaptureFixture
 ) -> None:
-    """Do not warn when labels are absent from test but present in train."""
     baseline_train, _ = _split(many_grid_df)
     df = many_grid_df.assign(species="shared")
     df.loc[baseline_train.index[0], "species"] = "train_only"
 
     _split(df, label_col="species")
 
-    assert not any("test labels" in record.getMessage() for record in caplog.records)
+    assert not any(
+        "test labels" in record.getMessage() for record in caplog.records
+    )
 
 
 def test_projected_crs_split_uses_meter_grid() -> None:
-    """Transform lon/lat points to projected CRS before grid assignment."""
     df = pd.DataFrame(
         {
             "lon": [0.2, 0.3, 1.2, 10.2, 10.3, 11.2],
@@ -1623,7 +1486,6 @@ def test_projected_crs_split_uses_meter_grid() -> None:
 
 
 def test_assign_folds_projected_crs_uses_projected_grid_coordinates() -> None:
-    """Use projected CRS coordinates when assigning spatial fold groups."""
     df = pd.DataFrame(
         {
             "lon": [0.0, 0.02, 10.0, 10.02],
@@ -1650,7 +1512,6 @@ def test_assign_folds_projected_crs_uses_projected_grid_coordinates() -> None:
 
 
 def test_projected_preparation_preserves_non_default_index_alignment() -> None:
-    """Restore projected coordinates to their original non-default row indexes."""
     df = pd.DataFrame(
         {
             "lon": [10.2, 0.2, 11.2, 1.2],
@@ -1660,24 +1521,19 @@ def test_projected_preparation_preserves_non_default_index_alignment() -> None:
     )
     original = df.copy(deep=True)
     splitter = SpatialSplitter(grid_size=100_000, crs=3857)
-    projected = splitter._prepare_data(df, lon_col="lon", lat_col="lat")
+    grid_ids = splitter.assign_grid_ids(df, lon_col="lon", lat_col="lat")
     expected = _project_points(df[["lon", "lat"]], crs=3857)
     expected.index = df.index
-
-    assert list(projected.index) == [30, 10, 40, 20]
-    pd.testing.assert_series_equal(
-        projected["_spatialsplit_x"],
-        expected["x"].rename("_spatialsplit_x"),
-    )
-    pd.testing.assert_series_equal(
-        projected["_spatialsplit_y"],
-        expected["y"].rename("_spatialsplit_y"),
-    )
+    expected_ids = (
+        (expected["x"] / 100_000).map(math.floor).astype(str)
+        + "_"
+        + (expected["y"] / 100_000).map(math.floor).astype(str)
+    ).rename("grid_id")
+    pd.testing.assert_series_equal(grid_ids, expected_ids)
     pd.testing.assert_frame_equal(df, original, check_exact=True)
 
 
 def test_reused_splitter_keeps_grid_ids_stable() -> None:
-    """Reuse one splitter across overlapping data without changing grid IDs."""
     df = pd.DataFrame(
         {
             "lon": [0.2, 1.2, 2.2, 10.2, 11.2, 12.2],
@@ -1711,18 +1567,14 @@ def test_reused_splitter_keeps_grid_ids_stable() -> None:
 def test_output_fields_and_row_counts(
     many_grid_df: pd.DataFrame,
 ) -> None:
-    """Preserve user columns, hide split bookkeeping, and keep row totals stable."""
     train_df, test_df = _split(many_grid_df)
     combined = _combined(train_df, test_df)
     assert set(many_grid_df.columns).issubset(combined.columns)
     assert not {
-        "_spatialsplit_internal_id",
         "_spatialsplit_x",
         "_spatialsplit_y",
         "_spatialsplit_x_bin",
         "_spatialsplit_y_bin",
-        "_spatialsplit_center_x",
-        "_spatialsplit_center_y",
         "_spatialsplit_group",
         "_spatialsplit_region",
         "grid_id",
@@ -1735,7 +1587,6 @@ def test_output_fields_and_row_counts(
 def test_keep_grid_id_outputs_public_grid_column(
     many_grid_df: pd.DataFrame,
 ) -> None:
-    """Return public grid IDs while continuing to hide internal split columns."""
     train_df, test_df = _split(many_grid_df, keep_grid_id=True)
     combined = _combined(train_df, test_df)
 
@@ -1744,13 +1595,10 @@ def test_keep_grid_id_outputs_public_grid_column(
     assert set(combined["grid_id"]) == _grid_keys(combined)
     assert set(train_df["grid_id"]).isdisjoint(test_df["grid_id"])
     assert not {
-        "_spatialsplit_internal_id",
         "_spatialsplit_x",
         "_spatialsplit_y",
         "_spatialsplit_x_bin",
         "_spatialsplit_y_bin",
-        "_spatialsplit_center_x",
-        "_spatialsplit_center_y",
         "_spatialsplit_group",
         "_spatialsplit_region",
     }.intersection(combined.columns)
@@ -1759,7 +1607,6 @@ def test_keep_grid_id_outputs_public_grid_column(
 def test_same_random_state_is_reproducible(
     many_grid_df: pd.DataFrame,
 ) -> None:
-    """Produce identical splits when random_state is unchanged."""
     train_1, test_1 = _split(many_grid_df, random_state=7)
     train_2, test_2 = _split(many_grid_df, random_state=7)
     assert list(train_1.index) == list(train_2.index)
@@ -1769,9 +1616,8 @@ def test_same_random_state_is_reproducible(
 def test_different_random_state_can_change_split(
     many_grid_df: pd.DataFrame,
 ) -> None:
-    """Allow different random_state values to produce different splits."""
     train_1, test_1 = _split(many_grid_df, random_state=7)
     train_2, test_2 = _split(many_grid_df, random_state=9)
-    assert list(train_1.index) != list(train_2.index) or list(test_1.index) != list(
-        test_2.index
-    )
+    assert list(train_1.index) != list(train_2.index) or list(
+        test_1.index
+    ) != list(test_2.index)

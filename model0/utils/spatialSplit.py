@@ -12,7 +12,6 @@ import math
 import os
 from pathlib import Path
 import platform
-import sys
 import tempfile
 from typing import Any
 
@@ -31,38 +30,33 @@ logger = logging.getLogger(__name__)
 _CACHE_ERRORS = (OSError, ValueError, TypeError, AttributeError, ArrowError)
 _READ_CACHE_ERRORS = (*_CACHE_ERRORS, shapely.errors.GEOSException)
 
-_ENTRY_FILE = getattr(sys.modules["__main__"], "__file__", None)
+# 项目缓存根目录；未设置或为空时使用模块自身的默认缓存目录。
+_CACHE_ROOT = os.getenv("MAPPING_CACHE_ROOT")
 REGION_CACHE_DIR = (
-    Path(_ENTRY_FILE).resolve().parent if _ENTRY_FILE else Path.cwd()
-) / ".cache/spatial_split"
-# Use half the CPUs available under affinity and container limits.
-INTERSECTION_WORKERS = max(1, cpu_count() // 2)
+    Path(_CACHE_ROOT).expanduser().resolve() / "spatial-split"
+    if _CACHE_ROOT
+    else Path(__file__).resolve().parent / ".cache-spatial-split"
+)
+
+# -1 使用全部可用逻辑 CPU；正整数指定并行度。
+_NUM_CPUS = int(os.getenv("MAPPING_NUM_CPUS") or "-1")
+INTERSECTION_WORKERS = cpu_count() if _NUM_CPUS == -1 else _NUM_CPUS
 
 _LON_ORIGIN = -180.0
 _LAT_ORIGIN = -90.0
-_INTERNAL_ID_COL = _ROW = "_spatialsplit_internal_id"
-_X_COORD_COL = _X = "_spatialsplit_x"
-_Y_COORD_COL = _Y = "_spatialsplit_y"
-_X_BIN_COL = _XB = "_spatialsplit_x_bin"
-_Y_BIN_COL = _YB = "_spatialsplit_y_bin"
+_X = "_spatialsplit_x"
+_Y = "_spatialsplit_y"
+_XB = "_spatialsplit_x_bin"
+_YB = "_spatialsplit_y_bin"
 _GROUP_COL = _GROUP = "_spatialsplit_group"
-_PUBLIC_GRID_ID_COL = _GRID_ID = "grid_id"
+_GRID_ID = "grid_id"
 _ASSIGNED_REGION_COL = _REGION = "_spatialsplit_region"
-_CENTER_X_COL = _CX = "_spatialsplit_center_x"
-_CENTER_Y_COL = _CY = "_spatialsplit_center_y"
-_GRID_MIN_X_COL = _XMIN = "_spatialsplit_grid_min_x"
-_GRID_MIN_Y_COL = _YMIN = "_spatialsplit_grid_min_y"
-_GRID_MAX_X_COL = _XMAX = "_spatialsplit_grid_max_x"
-_GRID_MAX_Y_COL = _YMAX = "_spatialsplit_grid_max_y"
-_PROJECTED_ORDER_COL = _ORDER = "_spatialsplit_projection_order"
-# Reserve internal and former output columns for input compatibility.
-_INTERNAL_RESERVED_COLUMNS = _RESERVED = frozenset(
-    f"_spatialsplit_{name}"
-    for name in (
-        "internal_id x y x_bin y_bin group region projection_order "
-        "center_x center_y grid_min_x grid_min_y grid_max_x grid_max_y"
-    ).split()
-)
+_XMIN = "_spatialsplit_grid_min_x"
+_YMIN = "_spatialsplit_grid_min_y"
+_XMAX = "_spatialsplit_grid_max_x"
+_YMAX = "_spatialsplit_grid_max_y"
+# Reserve internal columns added to the sample data.
+_RESERVED = frozenset((_X, _Y, _XB, _YB, _GROUP, _REGION))
 
 
 class SpatialSplitter:
@@ -108,15 +102,18 @@ class SpatialSplitter:
             drop_na_coords=drop_na_coords,
             warn_singleton_groups=True,
         )
-        parts = _split_pool(
-            data,
-            test_size if isinstance(test_size, int) else float(test_size),
-            random_state,
-            self.region_path is not None,
+        test_mask = data[_GROUP].isin(
+            _split_pool(
+                data,
+                test_size if isinstance(test_size, int) else float(test_size),
+                random_state,
+                self.region_path is not None,
+            )
         )
         if buffer_distance is not None:
             buffer_distance = float(buffer_distance)
-        train, test = (data.loc[data[_ROW].isin(ids)].copy() for ids in parts)
+        train = data.loc[~test_mask].copy()
+        test = data.loc[test_mask].copy()
         test = _filter_edges(test, self, buffer_distance)
         if train.empty or test.empty:
             raise ValueError(
@@ -174,13 +171,13 @@ class SpatialSplitter:
         metadata = _build_fold_grid_metadata(
             data, label_col, n_splits, has_regions
         )
-        grid_folds = _assign_spatial_fold_groups(
+        grid_folds = _fold_groups(
             metadata, n_splits, random_state, has_regions
         )
-        _warn_about_fold_class_coverage(metadata, grid_folds, n_splits)
+        _warn_folds(metadata, grid_folds, n_splits)
         folds = pd.Series(
             data[_GROUP].map(grid_folds).to_numpy(dtype=np.int64),
-            index=data[_ROW],
+            index=data.index,
             name=None,
         )
         folds.index.name = data.index.name
@@ -199,7 +196,7 @@ class SpatialSplitter:
                 )
         if self.region_path is not None:
             table = _build_grid_polygon_table(data, self)
-            grid_region = _assign_region_by_grid_area(table, self)
+            grid_region = self.assign_regions(table)
             data = data.join(grid_region.set_index(_GROUP), on=_GROUP)
             unmatched = data[_REGION].isna()
             if unmatched.any():
@@ -292,7 +289,7 @@ class SpatialSplitter:
 
     def assign_regions(self, table: Any) -> Any:
         """Assign each new grid to its largest overlapping region."""
-        fingerprint, geometry, names, tree, feature_ids = _region_context(self)
+        fingerprint, geometry, names, tree, feature_ids = self.region_context()
         context = (fingerprint, self.crs, self.grid_size)
         context += (self.x_origin, self.y_origin, self.region_col)
         if self._grid_context != context:
@@ -322,14 +319,6 @@ class SpatialSplitter:
                 sample_groups,
             )
         return result[[_GROUP, _REGION]].reset_index(drop=True)
-
-
-def _region_context(splitter: SpatialSplitter) -> Any:
-    return splitter.region_context()
-
-
-def _assign_region_by_grid_area(table: Any, splitter: SpatialSplitter) -> Any:
-    return splitter.assign_regions(table)
 
 
 def _validate(
@@ -381,7 +370,6 @@ def _filter_rows(
     if n_coords:
         data = data.loc[~bad_coords.loc[data.index]]
     data = data.copy()
-    data[_ROW] = data.index.to_numpy()
     for col, axis, limit in zip(xy, ("longitude", "latitude"), (180, 90)):
         values = pd.to_numeric(data[col], errors="coerce")
         if (values.isna() & data[col].notna()).any():
@@ -601,47 +589,38 @@ def _updates(
     return updates
 
 
-def _split_pool(
-    data: Any, size: float, seed: int, regional: bool
-) -> tuple[list[Any], list[Any]]:
+def _split_pool(data: Any, size: float, seed: int, regional: bool) -> set[str]:
     rng = np.random.default_rng(seed)
-    train_ids: list[Any] = []
-    test_ids: list[Any] = []
+    test_groups: set[str] = set()
     for region, pool in (
         data.groupby(_REGION, sort=True) if regional else [(None, data)]
     ):
         groups = int(pool[_GROUP].nunique())
-        test_groups = (
+        n_test_groups = (
             size if isinstance(size, int) else math.ceil(groups * size)
         )
         if groups == 1:
             reason = "a single spatial grid; "
-        elif test_groups >= groups or test_groups <= 0:
-            if not regional:
-                outcome = (
-                    "an empty split"
-                    if test_groups <= 0
-                    else "no training groups"
-                )
-                raise ValueError(
-                    f"Group {region!r} has {groups} "
-                    "spatial groups; "
-                    f"test_size={size} would leave {outcome}."
-                )
+        elif n_test_groups <= 0 and not regional:
+            raise ValueError(
+                f"Group {region!r} has {groups} "
+                "spatial groups; "
+                f"test_size={size} would leave an empty split."
+            )
+        elif n_test_groups >= groups or (regional and n_test_groups <= 0):
             reason = (
                 f"{groups} spatial grids; "
                 f"test_size={size} would leave an empty split, so "
             )
         else:
-            train_pos, test_pos = next(
+            _, test_pos = next(
                 GroupShuffleSplit(
                     n_splits=1,
                     test_size=size,
                     random_state=int(rng.integers(0, 2**32 - 1)),
                 ).split(pool, groups=pool[_GROUP])
             )
-            train_ids.extend(pool.iloc[train_pos][_ROW].tolist())
-            test_ids.extend(pool.iloc[test_pos][_ROW].tolist())
+            test_groups.update(pool.iloc[test_pos][_GROUP].unique())
             continue
         logger.warning(
             "%s has %s%s were assigned to test.",
@@ -649,8 +628,8 @@ def _split_pool(
             reason,
             "all rows for that region" if regional else "all rows",
         )
-        test_ids.extend(pool[_ROW].tolist())
-    return train_ids, test_ids
+        test_groups.update(pool[_GROUP].unique())
+    return test_groups
 
 
 def _build_fold_grid_metadata(
@@ -759,18 +738,6 @@ def _warn_folds(metadata: Any, folds: dict[str, int], n: int) -> None:
         logger.warning(
             "Some spatial folds do not contain every class: %s.", missing
         )
-
-
-def _assign_spatial_fold_groups(
-    data: Any, n_splits: int, random_state: int, has_regions: bool
-) -> dict[str, int]:
-    return _fold_groups(data, n_splits, random_state, has_regions)
-
-
-def _warn_about_fold_class_coverage(
-    metadata: Any, grid_folds: dict[str, int], n_splits: int
-) -> None:
-    _warn_folds(metadata, grid_folds, n_splits)
 
 
 def _filter_edges(

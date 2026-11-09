@@ -1,5 +1,7 @@
 # Self-defined files
 /.tmp/
+/model0/utils/.cache-spatial-split/
+/.worktree/
 .worktrees
 .worktree
 .DS_Store
