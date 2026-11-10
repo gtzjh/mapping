@@ -1,13 +1,15 @@
 from __future__ import annotations
 
 import inspect
-import json
 import math
 from pathlib import Path
 
 import duckdb
+import geopandas as gpd
 import pandas as pd
+import pyarrow as pa
 import pytest
+from shapely.geometry import shape
 
 import model0.utils.spatialSplit
 from model0.utils.spatialSplit import _build_fold_grid_metadata
@@ -49,23 +51,15 @@ def _write_regions(
     *,
     crs: str | None = "EPSG:4326",
     region_col: str = "region",
-    filename: str = "regions.geojson",
+    filename: str = "regions.parquet",
 ) -> Path:
-    region_geojson: dict[str, object] = {
-        "type": "FeatureCollection",
-        "features": [
-            {
-                "type": "Feature",
-                "properties": {region_col: name},
-                "geometry": geometry,
-            }
-            for name, geometry in regions
-        ],
-    }
-    if crs is not None:
-        region_geojson["crs"] = {"type": "name", "properties": {"name": crs}}
+    values = pa.array([name for name, _ in regions])
     path = tmp_path / filename
-    path.write_text(json.dumps(region_geojson), encoding="utf-8")
+    gpd.GeoDataFrame(
+        {region_col: pd.Series(values, dtype=pd.ArrowDtype(values.type))},
+        geometry=[shape(geometry) for _, geometry in regions],
+        crs=crs,
+    ).to_parquet(path, index=False)
     return path
 
 
@@ -1085,89 +1079,6 @@ def test_assign_folds_region_aware_drops_unmatched_grids_with_warning(
 
     assert assignment.index.tolist() == ["matched_a", "matched_b"]
     assert set(assignment) == {0, 1}
-
-
-def test_assign_folds_rejects_geojson_with_only_feature_property_crs(
-    tmp_path: Path,
-) -> None:
-    region_geojson = {
-        "type": "FeatureCollection",
-        "features": [
-            {
-                "type": "Feature",
-                "properties": {"region": "Region_A", "crs": "EPSG:4326"},
-                "geometry": _rectangle_polygon(0, 0, 10, 10),
-            },
-            {
-                "type": "Feature",
-                "properties": {"region": "Region_B", "crs": "EPSG:4326"},
-                "geometry": _rectangle_polygon(10, 0, 20, 10),
-            },
-        ],
-    }
-    region_path = tmp_path / "regions.geojson"
-    region_path.write_text(json.dumps(region_geojson), encoding="utf-8")
-    df = pd.DataFrame(
-        {
-            "lon": [0.2, 1.2, 10.2, 11.2],
-            "lat": [1.2, 1.2, 1.2, 1.2],
-            "label": ["a", "b", "a", "b"],
-        }
-    )
-
-    with pytest.raises(ValueError, match="explicit CRS"):
-        _assign_folds(
-            df,
-            n_splits=2,
-            region_path=region_path,
-            region_col="region",
-        )
-
-
-@pytest.mark.parametrize(
-    "crs",
-    [
-        None,
-        {"type": "name", "properties": {"name": "   "}},
-    ],
-)
-def test_assign_folds_rejects_malformed_top_level_geojson_crs(
-    tmp_path: Path,
-    crs: object,
-) -> None:
-    region_geojson = {
-        "type": "FeatureCollection",
-        "crs": crs,
-        "features": [
-            {
-                "type": "Feature",
-                "properties": {"region": "Region_A"},
-                "geometry": _rectangle_polygon(0, 0, 10, 10),
-            },
-            {
-                "type": "Feature",
-                "properties": {"region": "Region_B"},
-                "geometry": _rectangle_polygon(10, 0, 20, 10),
-            },
-        ],
-    }
-    region_path = tmp_path / "regions.geojson"
-    region_path.write_text(json.dumps(region_geojson), encoding="utf-8")
-    df = pd.DataFrame(
-        {
-            "lon": [0.2, 1.2, 10.2, 11.2],
-            "lat": [1.2, 1.2, 1.2, 1.2],
-            "label": ["a", "b", "a", "b"],
-        }
-    )
-
-    with pytest.raises(ValueError, match="explicit CRS"):
-        _assign_folds(
-            df,
-            n_splits=2,
-            region_path=region_path,
-            region_col="region",
-        )
 
 
 @pytest.mark.parametrize(

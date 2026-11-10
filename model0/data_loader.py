@@ -35,7 +35,7 @@ FEATURE_COLUMNS = tuple(f"A{i:02d}" for i in range(64))
 BACKGROUND_LABEL = "background"  # 指定目标时，合并非目标类别。
 
 # 空间划分默认配置
-REGION_PATH = "sync/GISData/Ecoregions2017.shp"  # 生态区边界文件路径
+REGION_PATH = "sync/GISData/Ecoregions2017_3035.parquet"  # 规范化生态区边界
 REGION_COLUMN = "ECO_NAME"  # 边界文件中的生态区名称列
 DEFAULT_SPATIAL_GRID_SIZE = 10_000  # 投影坐标网格边长，单位：米
 DEFAULT_SPATIAL_CRS = 3035  # 空间划分使用的投影 CRS

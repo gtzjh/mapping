@@ -2,7 +2,6 @@
 
 from concurrent.futures import ThreadPoolExecutor
 import importlib.util
-import json
 import os
 from pathlib import Path
 import sys
@@ -17,8 +16,6 @@ import shapely
 
 import model0.utils.spatialSplit
 from model0.utils.spatialSplit import _build_grid_polygon_table
-from model0.utils.spatialSplit import _geojson_has_top_level_crs
-from model0.utils.spatialSplit import _source_manifest
 
 spatial = model0.utils.spatialSplit
 GROUP_COL = "_spatialsplit_group"
@@ -38,15 +35,22 @@ def cache_dir(tmp_path, monkeypatch):
     return path
 
 
-def source(tmp_path, geometry=None, names=None, suffix=".geojson"):
+def source(tmp_path, geometry=None, names=None):
     if geometry is None:
         geometry = [shapely.box(0, 0, 3, 1)]
     if names is None:
         names = ["A"] * len(geometry)
-    path = tmp_path / ("regions" + suffix)
-    gpd.GeoDataFrame({"region": names}, geometry=geometry, crs=4326).to_file(
-        path
-    )
+    path = tmp_path / "regions.parquet"
+    values = pa.array(names)
+    # The extra field exercises selected-column cache publication.
+    gpd.GeoDataFrame(
+        {
+            "region": pd.Series(values, dtype=pd.ArrowDtype(values.type)),
+            "unused": ["source attribute"] * len(geometry),
+        },
+        geometry=geometry,
+        crs=4326,
+    ).to_parquet(path, index=False)
     return path
 
 
@@ -173,7 +177,7 @@ def test_disk_and_instance_hits(tmp_path, cache_dir, monkeypatch):
     def fail(*_args, **_kwargs):
         raise AssertionError("Source read or intersection repeated")
 
-    monkeypatch.setattr(gpd, "read_file", fail)
+    monkeypatch.setattr(spatial, "_read_source", fail)
     second = spatial.SpatialSplitter(1, region_path=path, region_col="region")
     pd.testing.assert_frame_equal(assign(second), expected)
     monkeypatch.setattr(shapely, "intersection", fail)
@@ -208,8 +212,15 @@ def test_source_change_invalidates_cache(tmp_path, cache_dir, same_instance):
     )
     assign(splitter)
     old = path.stat()
-    text = path.read_text().replace('"A"', '"B"')
-    path.write_text(text)
+    table = pq.read_table(path)
+    column = table.schema.get_field_index("region")
+    table = table.set_column(
+        column,
+        table.schema.field(column),
+        pa.array(["B"], type=table.schema.field(column).type),
+    )
+    pq.write_table(table, path)
+    assert path.stat().st_size == old.st_size
     if not same_instance:
         os.utime(path, ns=(old.st_atime_ns, old.st_mtime_ns))
         splitter = spatial.SpatialSplitter(
@@ -263,7 +274,7 @@ def test_cache_failure_returns_source_result(
     if failure == "corrupt":
         next(cache_dir.glob("*.parquet")).write_bytes(b"broken")
     else:
-        monkeypatch.setattr(gpd, "read_parquet", fail)
+        monkeypatch.setattr(spatial, "_load_cache", fail)
     actual = assign(
         spatial.SpatialSplitter(1, region_path=path, region_col="region")
     )
@@ -289,34 +300,20 @@ def test_source_change_during_build_is_visible(
     tmp_path, monkeypatch, cache_dir
 ):
     path = source(tmp_path)
-    original = gpd.read_file
+    original = gpd.read_parquet
 
     def change(*args, **kwargs):
         result = original(*args, **kwargs)
-        path.write_text(path.read_text() + " ")
+        stat = path.stat()
+        os.utime(path, ns=(stat.st_atime_ns, stat.st_mtime_ns + 1_000_000))
         return result
 
-    monkeypatch.setattr(gpd, "read_file", change)
+    monkeypatch.setattr(gpd, "read_parquet", change)
     with pytest.raises(RuntimeError, match="changed"):
         assign(
             spatial.SpatialSplitter(1, region_path=path, region_col="region")
         )
     assert not list(cache_dir.glob("*.parquet"))
-
-
-def test_sidecar_content_is_part_of_fingerprint(tmp_path):
-    path = source(tmp_path, suffix=".shp")
-    before = spatial.SpatialSplitter(
-        1, region_path=path, region_col="region"
-    ).region_context()[0]
-    sidecar = path.with_suffix(".dbf")
-    # Append permitted bytes without changing the source geometry.
-    with sidecar.open("ab") as stream:
-        stream.write(b" ")
-    after = spatial.SpatialSplitter(
-        1, region_path=path, region_col="region"
-    ).region_context()[0]
-    assert before != after
 
 
 @pytest.mark.parametrize(
@@ -386,54 +383,6 @@ def test_no_duckdb_in_production():
     )
 
 
-def test_manifest_keeps_actual_component_names(tmp_path):
-    names = ["regions.SHP", "regions.ShX", "regions.DBF", "regions.PRJ"]
-    for name in names:
-        (tmp_path / name).write_bytes(b"source")
-    manifest = _source_manifest(tmp_path / names[0])
-    actual = [
-        Path(path).name for path, size, _ in manifest if size is not None
-    ]
-    assert actual == names
-    assert manifest[-1] == (str(tmp_path / "regions.cpg"), None, None)
-    (tmp_path / "regions.CPG").write_bytes(b"UTF-8")
-    assert (
-        Path(_source_manifest(tmp_path / names[0])[-1][0]).name
-        == "regions.CPG"
-    )
-
-
-@pytest.mark.parametrize(
-    ("component", "new_instance"),
-    [
-        (".SHP", False),
-        (".DBF", False),
-        (".PRJ", False),
-        (".SHX", False),
-        (".CPG", False),
-        (".SHP", True),
-    ],
-)
-def test_uppercase_component_change_invalidates(
-    tmp_path, component, new_instance
-):
-    path = source(tmp_path, suffix=".shp")
-    for item in tuple(tmp_path.glob("regions.*")):
-        item.rename(item.with_suffix(item.suffix.upper()))
-    path = path.with_suffix(".SHP")
-    splitter = spatial.SpatialSplitter(
-        1, region_path=path, region_col="region"
-    )
-    before = splitter.region_context()[0]
-    with path.with_suffix(component).open("ab") as stream:
-        stream.write(b" ")
-    if new_instance:
-        splitter = spatial.SpatialSplitter(
-            1, region_path=path, region_col="region"
-        )
-    assert splitter.region_context()[0] != before
-
-
 def test_nonfinite_projection_does_not_publish(
     tmp_path, cache_dir, monkeypatch
 ):
@@ -471,7 +420,9 @@ def test_invalid_cache_geometry_rebuilds(tmp_path, cache_dir, caplog):
     assert "Cannot read region cache" in caplog.text
 
 
-@pytest.mark.parametrize("operation", ["read_file", "to_crs", "intersection"])
+@pytest.mark.parametrize(
+    "operation", ["read_parquet", "to_crs", "intersection"]
+)
 def test_source_geometry_errors_propagate(
     tmp_path, monkeypatch, caplog, operation
 ):
@@ -481,7 +432,7 @@ def test_source_geometry_errors_propagate(
         raise shapely.errors.GEOSException("source geometry error")
 
     owner = {
-        "read_file": gpd,
+        "read_parquet": gpd,
         "to_crs": gpd.GeoDataFrame,
         "intersection": shapely,
     }[operation]
@@ -539,32 +490,16 @@ def test_nullable_large_integer_regions_preserve_values_and_pools(
     )
     outputs = []
     for name, ids in (("small", [1, 2]), ("large", large)):
-        path = tmp_path / f"{name}.geojson"
-        path.write_text(
-            json.dumps(
-                {
-                    "type": "FeatureCollection",
-                    "crs": {
-                        "type": "name",
-                        "properties": {"name": "EPSG:4326"},
-                    },
-                    "features": [
-                        {
-                            "type": "Feature",
-                            "properties": {"region": value},
-                            "geometry": shapely.geometry.mapping(
-                                shapely.box(left, 0, right, 1)
-                            ),
-                        }
-                        for left, right, value in (
-                            (0, 4, ids[0]),
-                            (4, 8, ids[1]),
-                            (0, 4, ids[1]),
-                            (0, 8, None),
-                        )
-                    ],
-                }
-            )
+        (tmp_path / name).mkdir()
+        path = source(
+            tmp_path / name,
+            [
+                shapely.box(0, 0, 4, 1),
+                shapely.box(4, 0, 8, 1),
+                shapely.box(0, 0, 4, 1),
+                shapely.box(0, 0, 8, 1),
+            ],
+            [ids[0], ids[1], ids[1], None],
         )
         first = spatial.SpatialSplitter(
             1, region_path=path, region_col="region"
@@ -706,37 +641,6 @@ def test_projected_public_methods_preserve_input_types_and_nanoseconds():
     pd.testing.assert_frame_equal(data, original, check_exact=True)
 
 
-@pytest.mark.parametrize(
-    "metadata",
-    [
-        None,
-        {},
-        {"crs": {"type": "name"}},
-        {"crs": {"type": "name", "properties": {"name": "  "}}},
-        {"crs": {"type": "link", "properties": {"name": "EPSG:4326"}}},
-    ],
-)
-def test_geojson_malformed_crs_metadata_is_false(tmp_path, metadata):
-    path = tmp_path / "metadata.geojson"
-    path.write_text(json.dumps(metadata))
-    assert _geojson_has_top_level_crs(path) is False
-
-
-def test_geojson_crs_parse_errors_and_file_errors_stay_distinct(tmp_path):
-    path = tmp_path / "metadata.geojson"
-    path.write_text("{broken JSON")
-    assert _geojson_has_top_level_crs(path) is False
-    path.write_text(
-        json.dumps(
-            {"crs": {"type": "name", "properties": {"name": " EPSG:4326 "}}}
-        )
-    )
-    assert _geojson_has_top_level_crs(path) is True
-    path.unlink()
-    with pytest.raises(FileNotFoundError):
-        _geojson_has_top_level_crs(path)
-
-
 def load_spatial_module(tmp_path):
     module_path = tmp_path / "module" / "spatial_defaults_test.py"
     module_path.parent.mkdir()
@@ -834,7 +738,7 @@ def test_environment_config_controls_cache_and_workers(
     def fail_source_read(*_args, **_kwargs):
         pytest.fail("Configured disk cache was not reused")
 
-    monkeypatch.setattr(gpd, "read_file", fail_source_read)
+    monkeypatch.setattr(module, "_read_source", fail_source_read)
     actual = assign(
         module.SpatialSplitter(1, region_path=path, region_col="region")
     )

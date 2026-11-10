@@ -21,7 +21,7 @@ import numpy as np
 import pandas as pd
 import pyarrow as pa
 from pyarrow import ArrowException
-import pyogrio
+import pyarrow.parquet as pq
 import pyproj
 import shapely
 from sklearn.model_selection import GroupShuffleSplit
@@ -272,12 +272,15 @@ class SpatialSplitter:
         if regions is None:
             regions = _read_source(path, target, self.region_col)
             _check_source(path, manifest)
-            try:
-                _write_cache(regions, cache, path, manifest)
-            except _CACHE_ERRORS as exc:
-                logger.warning(
-                    "Cannot write region cache %s: %s; use memory.", cache, exc
-                )
+            if not _parquet_matches_target(path, target, self.region_col):
+                try:
+                    _write_cache(regions, cache, path, manifest)
+                except _CACHE_ERRORS as exc:
+                    logger.warning(
+                        "Cannot write region cache %s: %s; use memory.",
+                        cache,
+                        exc,
+                    )
         _check_source(path, manifest)
         geometry = regions.geometry.to_numpy()
         parts, feature_ids = shapely.get_parts(geometry, return_index=True)
@@ -437,17 +440,6 @@ def _warn_unseen(train: Any, test: Any, label: str) -> None:
         )
 
 
-def _geojson_has_top_level_crs(path: Path) -> bool:
-    try:
-        parsed = json.loads(path.read_text(encoding="utf-8"))
-    except json.JSONDecodeError:
-        return False
-    match parsed:
-        case {"crs": {"type": "name", "properties": {"name": str(name)}}}:
-            return bool(name.strip())
-    return False
-
-
 def _build_grid_polygon_table(data: Any, splitter: SpatialSplitter) -> Any:
     table = data[[_GROUP_COL, _XB, _YB]].drop_duplicates()
     for lower, upper, bin_column, origin, limit in (
@@ -462,43 +454,23 @@ def _build_grid_polygon_table(data: Any, splitter: SpatialSplitter) -> Any:
 
 
 def _source_manifest(path: Path):
-    paths = [path]
-    if path.suffix.lower() == ".shp":
-        entries = sorted(path.parent.iterdir())
-        for suffix in (".shx", ".dbf", ".prj", ".cpg"):
-            expected = path.with_suffix(suffix)
-            name = expected.name.casefold()
-            matches = [
-                item for item in entries if item.name.casefold() == name
-            ]
-            paths.extend(matches or [expected])
-    manifest = []
-    for component in paths:
-        try:
-            stat = component.stat()
-            manifest.append((str(component), stat.st_size, stat.st_mtime_ns))
-        except FileNotFoundError:
-            if component == path:
-                raise
-            manifest.append((str(component), None, None))
-    return manifest
+    stat = path.stat()
+    return [(str(path), stat.st_size, stat.st_mtime_ns)]
 
 
 def _fingerprint(identity: Any, manifest: Any) -> str:
     digest = hashlib.sha256()
-    # Version 2 excludes IDs rounded by the former NumPy reader.
-    versions = (2, platform.python_version())
-    versions += (gpd.__version__, pyogrio.__version__)
+    # GeoParquet-only sources use a dedicated cache format.
+    versions = (4, platform.python_version(), gpd.__version__)
     versions += (pyproj.__version__, pyproj.proj_version_str)
     versions += (shapely.__version__, shapely.geos_version_string)
     versions += (pa.__version__,)
     digest.update(json.dumps((identity[:3], versions)).encode())
-    for component, size, _ in manifest:
-        digest.update(json.dumps((component, size is not None)).encode())
-        if size is not None:
-            with open(component, "rb") as stream:
-                for chunk in iter(lambda: stream.read(1024 * 1024), b""):
-                    digest.update(chunk)
+    for component, _size, _modified in manifest:
+        digest.update(json.dumps(component).encode())
+        with open(component, "rb") as stream:
+            for chunk in iter(lambda: stream.read(1024 * 1024), b""):
+                digest.update(chunk)
     return digest.hexdigest()
 
 
@@ -511,21 +483,30 @@ def _load_cache(cache: Path, target: str, column: str | None) -> Any:
     return regions
 
 
-def _read_source(path: Path, target: str, column: str | None) -> Any:
-    regions = gpd.read_file(
-        path,
-        engine="pyogrio",
-        use_arrow=True,
-        arrow_to_pandas_kwargs={"types_mapper": pd.ArrowDtype},
+def _parquet_has_explicit_crs(path: Path) -> bool:
+    metadata = json.loads(pq.read_schema(path).metadata[b"geo"])
+    return (
+        metadata["columns"][metadata["primary_column"]].get("crs") is not None
     )
+
+
+def _parquet_matches_target(
+    path: Path, target: str, column: str | None
+) -> bool:
+    schema = pq.read_schema(path)
+    metadata = json.loads(schema.metadata[b"geo"])
+    geometry = metadata["primary_column"]
+    return set(schema.names) == {column, geometry} and pyproj.CRS(
+        metadata["columns"][geometry]["crs"]
+    ) == pyproj.CRS(target)
+
+
+def _read_source(path: Path, target: str, column: str | None) -> Any:
+    """Read GeoParquet boundaries with an explicit source CRS."""
+    regions = gpd.read_parquet(path)
     if column not in regions.columns:
         raise ValueError(f"region_col {column!r} not found in region file.")
-    if not isinstance(regions, gpd.GeoDataFrame):
-        raise ValueError("Region file must contain a geometry column.")
-    if regions.crs is None or (
-        path.suffix.lower() in (".geojson", ".json")
-        and not _geojson_has_top_level_crs(path)
-    ):
+    if regions.crs is None or not _parquet_has_explicit_crs(path):
         raise ValueError("Region file must define an explicit CRS.")
     regions = regions.loc[
         regions[column].notna(), [column, regions.geometry.name]
