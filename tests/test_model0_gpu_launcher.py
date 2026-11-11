@@ -1,9 +1,9 @@
 from __future__ import annotations
 
 import os
+from pathlib import Path
 import shutil
 import subprocess
-from pathlib import Path
 
 import pytest
 
@@ -32,7 +32,7 @@ TASK_ARGUMENTS = [
     "--spatial-buffer-distance",
     "100",
     "--train-fold-count",
-    "8",
+    "6",
     "--num-cpus",
     "15",
     "--num-gpus",
@@ -46,7 +46,10 @@ TASK_ARGUMENTS = [
     "--model-root",
     "sync/predictors",
 ]
-EXCLUDE_TAXA = {"genus": ["Excluded genus", "NA", "Excluded genus"], "species": []}
+EXCLUDE_TAXA = {
+    "genus": ["Excluded genus", "NA", "Excluded genus"],
+    "species": [],
+}
 TARGET_TAXA = {
     "genus": ["Beech", "Grass genus", "Beech"],
     "species": ["Fagus sylvatica", "Quercus robur", "Fagus sylvatica"],
@@ -99,7 +102,7 @@ def _task_arguments(
 
 
 def _bash_executable() -> str:
-    """Use Git Bash on Windows; the system bash command can be a WSL stub."""
+    """Find a working Bash, preferring Git Bash on Windows."""
     if os.name == "nt":
         git_bash = Path("C:/Program Files/Git/bin/bash.exe")
         if git_bash.is_file():
@@ -125,8 +128,7 @@ def _launch_fake_python(
     source_failure: bool = False,
     target_level: str = "genus",
 ):
-    """Use Bash config files and capture training calls without Python execution."""
-    bash = _bash_executable()
+    """Capture launcher calls without executing the training script."""
     repo = tmp_path / "project with spaces"
     repo.mkdir()
     launcher = repo / LAUNCHER_PATH.name
@@ -167,7 +169,7 @@ def _launch_fake_python(
         return 91
     fi
 }
-# Capture the preload passed to Python without loading the remote Linux library.
+# Capture preload without loading the remote Linux library.
 exec() {
     printf 'LD_PRELOAD=%s\\n' "${LD_PRELOAD:-}" > "$CAPTURE_ENV"
     unset LD_PRELOAD
@@ -180,7 +182,7 @@ exec() {
         """#!/usr/bin/env bash
 set -euo pipefail
 [[ "${FAKE_ACTIVATED:-}" == 1 ]]
-[[ "$1" == model0/multiclass_train.py ]]
+[[ "$1" == model0/train.py ]]
 printf '%s\\0' "$@" > "$CAPTURE_ARGS"
 pwd > "$CAPTURE_CWD"
 env >> "$CAPTURE_ENV"
@@ -202,7 +204,9 @@ exit "$FAKE_PYTHON_EXIT_CODE"
         )
     }
     environ = {
-        key: value for key, value in os.environ.items() if not key.startswith("MODEL0_")
+        key: value
+        for key, value in os.environ.items()
+        if not key.startswith("MODEL0_")
     }
     environ.update({name: path.as_posix() for name, path in paths.items()})
     environ.update(
@@ -216,7 +220,7 @@ exit "$FAKE_PYTHON_EXIT_CODE"
     )
 
     result = subprocess.run(
-        [bash, launcher.as_posix(), *extra_arguments],
+        [_bash_executable(), launcher.as_posix(), *extra_arguments],
         cwd=repo,
         env=environ,
         text=True,
@@ -228,7 +232,9 @@ exit "$FAKE_PYTHON_EXIT_CODE"
         assert result.returncode != 0, f"{result.stdout}{result.stderr}"
         assert not paths["CAPTURE_ARGS"].exists()
     else:
-        assert result.returncode == python_exit_code, f"{result.stdout}{result.stderr}"
+        assert result.returncode == python_exit_code, (
+            f"{result.stdout}{result.stderr}"
+        )
     return paths
 
 
@@ -238,11 +244,12 @@ def test_launcher_activates_then_passes_cli_config_and_executes_python(
 ) -> None:
     paths = _launch_fake_python(tmp_path, python_exit_code, [])
     conda_env = (
-        "/cpfs01/projects-HDD/cfff-ef56444dc2d8_HDD/zjh_25110740047/.conda/envs/ag161"
+        "/cpfs01/projects-HDD/cfff-ef56444dc2d8_HDD/"
+        "zjh_25110740047/.conda/envs/ag161"
     )
     assert paths["CAPTURE_ACTIVATION"].read_text().strip() == conda_env
     assert paths["CAPTURE_ARGS"].read_bytes().decode().split("\0")[:-1] == [
-        "model0/multiclass_train.py",
+        "model0/train.py",
         *_task_arguments(),
     ]
     cwd = paths["CAPTURE_CWD"].read_text().strip()
@@ -254,7 +261,8 @@ def test_launcher_activates_then_passes_cli_config_and_executes_python(
         if "=" in line
     )
     cache_root = (
-        "/cpfs01/projects-HDD/cfff-ef56444dc2d8_HDD/zjh_25110740047/.cache/huggingface"
+        "/cpfs01/projects-HDD/cfff-ef56444dc2d8_HDD/"
+        "zjh_25110740047/.cache/huggingface"
     )
     expected_preload = f"{conda_env}/lib/libstdc++.so.6"
     if previous_preload := os.environ.get("LD_PRELOAD"):
@@ -277,17 +285,25 @@ def test_launcher_activates_then_passes_cli_config_and_executes_python(
     }
     for key, value in expected.items():
         assert exported.get(key) == value, key
-    for key in ("HF_HUB_OFFLINE", "TRANSFORMERS_OFFLINE", "HF_DATASETS_OFFLINE"):
+    for key in (
+        "HF_HUB_OFFLINE",
+        "TRANSFORMERS_OFFLINE",
+        "HF_DATASETS_OFFLINE",
+    ):
         assert key not in exported, key
     assert {
-        key: value for key, value in exported.items() if key.startswith("MODEL0_")
+        key: value
+        for key, value in exported.items()
+        if key.startswith("MODEL0_")
     } == {
         "MODEL0_NUM_CPUS": "999",
         "MODEL0_TRAIN_FOLD_COUNT": "999",
     }
 
 
-def test_launcher_passes_quoted_overrides_after_defaults(tmp_path: Path) -> None:
+def test_launcher_passes_quoted_overrides_after_defaults(
+    tmp_path: Path,
+) -> None:
     overrides = [
         "--year",
         "[[2024]]",
@@ -299,7 +315,7 @@ def test_launcher_passes_quoted_overrides_after_defaults(tmp_path: Path) -> None
     paths = _launch_fake_python(tmp_path, 0, overrides)
     arguments = paths["CAPTURE_ARGS"].read_bytes().decode().split("\0")[:-1]
     assert arguments == [
-        "model0/multiclass_train.py",
+        "model0/train.py",
         *_task_arguments(extra_arguments=overrides),
     ]
     assert not paths["CAPTURE_UNEXPECTED_FINALIZE"].exists()
@@ -320,7 +336,7 @@ def test_launcher_uses_configured_arrays_and_passes_overrides_last(
     paths = _launch_fake_python(tmp_path, 0, overrides, target_level=level)
     arguments = paths["CAPTURE_ARGS"].read_bytes().decode().split("\0")[:-1]
     assert arguments == [
-        "model0/multiclass_train.py",
+        "model0/train.py",
         *_task_arguments(level, extra_arguments=overrides),
     ]
 
@@ -336,7 +352,7 @@ def test_launcher_keeps_empty_bash_arrays_empty(tmp_path):
         },
     )
     arguments = paths["CAPTURE_ARGS"].read_bytes().decode().split("\0")[:-1]
-    assert arguments == ["model0/multiclass_train.py", *_task_arguments(empty=True)]
+    assert arguments == ["model0/train.py", *_task_arguments(empty=True)]
 
 
 @pytest.mark.parametrize(
@@ -345,11 +361,16 @@ def test_launcher_keeps_empty_bash_arrays_empty(tmp_path):
 def test_launcher_passes_duplicate_and_empty_taxon_overrides_at_end(
     tmp_path, replacement
 ):
-    overrides = ["--exclude-taxon", *replacement, "--target-taxon", *replacement]
+    overrides = [
+        "--exclude-taxon",
+        *replacement,
+        "--target-taxon",
+        *replacement,
+    ]
     paths = _launch_fake_python(tmp_path, 0, overrides)
     arguments = paths["CAPTURE_ARGS"].read_bytes().decode().split("\0")[:-1]
     assert arguments == [
-        "model0/multiclass_train.py",
+        "model0/train.py",
         *_task_arguments(extra_arguments=overrides),
     ]
 

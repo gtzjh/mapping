@@ -3,39 +3,40 @@ from __future__ import annotations
 import logging
 from pathlib import Path
 from typing import Any
+from unittest.mock import Mock
 
 import numpy as np
 import pandas as pd
 import pytest
 
-from model0.multiclass_evaluator import MulticlassEvaluator
+from model0 import evaluator as evaluator_module
+from model0.evaluator import MulticlassEvaluator
 
 
 class FakePredictor:
     def __init__(
-        self, probability_data: pd.DataFrame, class_labels: list[str] | None = None
+        self,
+        probability_data: pd.DataFrame,
+        class_labels: list[str] | None = None,
     ) -> None:
+        """Store fixed probabilities without fitting a model."""
         self.probability_data = probability_data
         self.class_labels = class_labels or probability_data.columns.tolist()
         self.calls: list[tuple[pd.DataFrame, bool]] = []
 
-    def predict_proba(self, data: pd.DataFrame, *, as_multiclass: bool) -> pd.DataFrame:
+    def predict_proba(
+        self, data: pd.DataFrame, *, as_multiclass: bool
+    ) -> pd.DataFrame:
         self.calls.append((data, as_multiclass))
         return self.probability_data
 
 
-def _data(labels: list[str], *, index: list[int] | None = None) -> pd.DataFrame:
-    return pd.DataFrame({"feature": range(len(labels)), "label": labels}, index=index)
-
-
-def _paths(tmp_path: Path) -> dict[str, Path]:
-    return {
-        "metrics_csv_path": tmp_path / "nested" / "metrics.csv",
-        "prediction_csv_path": tmp_path / "nested" / "predictions.csv",
-        "per_class_csv_path": tmp_path / "per_class.csv",
-        "confusion_matrix_csv_path": tmp_path / "confusion.csv",
-        "top_confusion_pairs_csv_path": tmp_path / "confusion_pairs.csv",
-    }
+def _data(
+    labels: list[str], *, index: list[int] | None = None
+) -> pd.DataFrame:
+    return pd.DataFrame(
+        {"feature": range(len(labels)), "label": labels}, index=index
+    )
 
 
 def _evaluate(
@@ -50,10 +51,12 @@ def _evaluate(
         "y_name": "label",
         "year_values": pd.Series(2020, index=data.index),
         "evaluation_years": (2020,),
-        **_paths(tmp_path),
         **overrides,
     }
-    return MulticlassEvaluator(predictor=predictor).evaluate(**kwargs)
+    values = kwargs.pop("data")
+    return MulticlassEvaluator(predictor=predictor).evaluate(
+        data=values, context=kwargs, output_dir=tmp_path / "nested"
+    )
 
 
 @pytest.mark.parametrize("class_labels", [["a"], ["a", "a"]])
@@ -113,6 +116,8 @@ def test_evaluate_saves_compact_predictions_and_all_artifacts(
         "macro_precision",
         "macro_recall",
         "macro_ap",
+        "prediction_seconds",
+        "rows_per_second",
         "metrics_csv_path",
         "prediction_csv_path",
         "per_class_csv_path",
@@ -154,8 +159,14 @@ def test_evaluate_saves_compact_predictions_and_all_artifacts(
     ]
     assert per_class_data["support"].tolist() == [1, 0, 2, 1, 0, 2]
 
-    confusion_data = pd.read_csv(result["confusion_matrix_csv_path"], index_col=0)
-    assert confusion_data.to_numpy().tolist() == [[1, 0, 0], [0, 0, 0], [1, 1, 0]]
+    confusion_data = pd.read_csv(
+        result["confusion_matrix_csv_path"], index_col=0
+    )
+    assert confusion_data.to_numpy().tolist() == [
+        [1, 0, 0],
+        [0, 0, 0],
+        [1, 1, 0],
+    ]
     confusion_pairs = pd.read_csv(result["top_confusion_pairs_csv_path"])
     assert confusion_pairs.to_dict("records") == [
         {"true_label": "c", "predicted_label": "a", "count": 1},
@@ -168,27 +179,18 @@ def test_argmax_tie_uses_predictor_class_order(tmp_path: Path) -> None:
 
     _evaluate(FakePredictor(probabilities), _data(["b"]), tmp_path)
 
-    prediction_data = pd.read_csv(tmp_path / "nested" / "predictions.csv")
+    prediction_data = pd.read_csv(tmp_path / "nested" / "test_predictions.csv")
     assert prediction_data.loc[0, "predicted_label"] == "b"
-
-
-def test_evaluate_rejects_unknown_and_missing_true_labels(tmp_path: Path) -> None:
-    probabilities = pd.DataFrame([[0.5, 0.5]], columns=["a", "b"])
-
-    with pytest.raises(ValueError, match="known predictor classes"):
-        _evaluate(FakePredictor(probabilities), _data(["c"]), tmp_path)
-
-    missing_data = _data(["a"])
-    missing_data.loc[0, "label"] = np.nan
-    with pytest.raises(ValueError, match="known predictor classes"):
-        _evaluate(FakePredictor(probabilities), missing_data, tmp_path)
 
 
 @pytest.mark.parametrize(
     ("probabilities", "message"),
     [
         (pd.DataFrame([[0.5, np.nan]], columns=["a", "b"]), "must be finite"),
-        (pd.DataFrame([[1.1, -0.1]], columns=["a", "b"]), "between 0.0 and 1.0"),
+        (
+            pd.DataFrame([[1.1, -0.1]], columns=["a", "b"]),
+            "between 0.0 and 1.0",
+        ),
     ],
 )
 def test_evaluate_rejects_invalid_probability_values(
@@ -215,14 +217,18 @@ def test_evaluate_warns_and_continues_for_unnormalized_probabilities(
     probabilities = pd.DataFrame([[0.4, 0.4]], columns=["a", "b"])
 
     with caplog.at_level(logging.WARNING):
-        result = _evaluate(FakePredictor(probabilities), _data(["a"]), tmp_path)
+        result = _evaluate(
+            FakePredictor(probabilities), _data(["a"]), tmp_path
+        )
 
     assert result["accuracy"] == 1.0
     assert "Probability rows do not sum to 1.0" in caplog.text
     assert "Continuing evaluation" in caplog.text
 
 
-def test_evaluate_requires_probability_columns_in_class_order(tmp_path: Path) -> None:
+def test_evaluate_requires_probability_columns_in_class_order(
+    tmp_path: Path,
+) -> None:
     probabilities = pd.DataFrame([[0.5, 0.5]], columns=["b", "a"])
     predictor = FakePredictor(probabilities, class_labels=["a", "b"])
 
@@ -236,7 +242,9 @@ def test_evaluate_requires_probability_index_alignment(tmp_path: Path) -> None:
     )
     data = _data(["a", "b"], index=[10, 11])
 
-    with pytest.raises(ValueError, match="index and columns must exactly match"):
+    with pytest.raises(
+        ValueError, match="index and columns must exactly match"
+    ):
         _evaluate(FakePredictor(probabilities), data, tmp_path)
 
 
@@ -301,11 +309,27 @@ def test_yearly_reports_use_probability_ap_and_all_model_classes(
     assert summary.loc[
         1, ["OA", "AP", "recall", "precision", "F1"]
     ].tolist() == pytest.approx([0.5, 0.5, 0.25, 0.125, 1 / 6])
-    assert summary.loc[2, ["OA", "AP", "recall", "precision", "F1"]].isna().all()
+    assert (
+        summary.loc[2, ["OA", "AP", "recall", "precision", "F1"]].isna().all()
+    )
     assert summary.loc[
         3, ["OA", "AP", "recall", "precision", "F1"]
     ].tolist() == pytest.approx([0.5, 0.5, 0.25, 0.25, 0.25])
 
+    assert_yearly_class_reports(result, classes)
+    predictions = pd.read_csv(result["prediction_csv_path"])
+    assert predictions["id"].tolist() == index
+    assert predictions["year"].tolist() == years.tolist()
+    assert predictions["true_label"].tolist() == data["label"].tolist()
+    assert "2021" in caplog.text
+    assert any(record.levelno == logging.WARNING for record in caplog.records)
+    for value in ("0.500000", "0.583333", "0.375000", "0.125000", "0.166667"):
+        assert value in caplog.text
+    for metric in ("OA", "AP", "recall", "precision", "F1"):
+        assert metric in caplog.text
+
+
+def assert_yearly_class_reports(result, classes):
     per_class = pd.read_csv(result["per_class_csv_path"])
     assert per_class["class_label"].tolist() == classes * 4
     overall = per_class.loc[per_class["scope"] == "overall"]
@@ -320,16 +344,6 @@ def test_yearly_reports_use_probability_ap_and_all_model_classes(
     assert empty_year[["AP", "recall", "precision", "F1"]].isna().all().all()
     for year in (2020, 2022):
         assert per_class.loc[per_class["year"] == year, "support"].sum() == 2
-    predictions = pd.read_csv(result["prediction_csv_path"])
-    assert predictions["id"].tolist() == index
-    assert predictions["year"].tolist() == years.tolist()
-    assert predictions["true_label"].tolist() == data["label"].tolist()
-    assert "2021" in caplog.text
-    assert any(record.levelno == logging.WARNING for record in caplog.records)
-    for value in ("0.500000", "0.583333", "0.375000", "0.125000", "0.166667"):
-        assert value in caplog.text
-    for metric in ("OA", "AP", "recall", "precision", "F1"):
-        assert metric in caplog.text
 
 
 def test_single_year_report_matches_overall_with_unobserved_classes(
@@ -367,67 +381,52 @@ def test_all_wrong_predictions_zero_hard_metrics_but_nonzero_probability_ap(
     assert per_class["AP"].tolist() == [0.5] * 4
 
 
-@pytest.mark.parametrize(
-    "bad_years",
-    [
-        pd.Series([2020, None]),
-        pd.Series([2020, 2020.5]),
-        pd.Series([2020, 0]),
-        pd.Series([2020, -1]),
-        pd.Series([2020, True], dtype=object),
-        pd.Series(["2020", "2020"]),
-    ],
-)
-def test_evaluate_rejects_invalid_observed_years(
-    tmp_path: Path, bad_years: pd.Series
-) -> None:
-    data = _data(["a", "b"])
-    predictor = FakePredictor(
-        pd.DataFrame([[0.6, 0.4], [0.4, 0.6]], columns=["a", "b"])
-    )
-    with pytest.raises((TypeError, ValueError), match="year"):
-        _evaluate(predictor, data, tmp_path, year_values=bad_years)
-    assert predictor.calls == []
-
-
-@pytest.mark.parametrize(
-    "configured", [None, (), "2020", [True], [0], [-1], [2020.0], ["2020"], [2021]]
-)
-def test_evaluate_rejects_invalid_configured_years(
-    tmp_path: Path, configured: object
-) -> None:
+def test_generated_report_paths_are_distinct(tmp_path):
     predictor = FakePredictor(pd.DataFrame([[0.6, 0.4]], columns=["a", "b"]))
-    with pytest.raises((TypeError, ValueError), match="year"):
-        _evaluate(predictor, _data(["a"]), tmp_path, evaluation_years=configured)
-    assert predictor.calls == []
+    result = _evaluate(predictor, _data(["a"]), tmp_path)
+    paths = [
+        value for key, value in result.items() if key.endswith("_csv_path")
+    ]
+    assert len(paths) == len(set(paths)) == 5
+    assert all(Path(path).name.startswith("test_") for path in paths)
 
 
-@pytest.mark.parametrize(
-    "years", [[2020, 2020], pd.Series([2020, 2020], index=[11, 10])]
-)
-def test_evaluate_requires_year_series_exactly_aligned(
-    tmp_path: Path, years: object
-) -> None:
-    data = _data(["a", "b"], index=[10, 11])
-    predictor = FakePredictor(
-        pd.DataFrame([[0.6, 0.4], [0.4, 0.6]], columns=["a", "b"], index=data.index)
-    )
-    with pytest.raises((TypeError, ValueError), match="year"):
-        _evaluate(predictor, data, tmp_path, year_values=years)
-    assert predictor.calls == []
+def test_prediction_timing_excludes_metric_and_file_work(
+    monkeypatch, tmp_path
+):
+    events = []
+    clock = iter([10.0, 12.0])
+
+    def tick():
+        events.append("clock")
+        return next(clock)
+
+    def synchronize():
+        events.append("sync")
+
+    probabilities = pd.DataFrame([[0.6, 0.4], [0.2, 0.8]], columns=["a", "b"])
+    predictor = FakePredictor(probabilities)
+
+    def predict(data, *, as_multiclass):
+        assert len(data) == 2 and as_multiclass
+        events.append("predict")
+        return probabilities
+
+    predictor.predict_proba = predict
+    monkeypatch.setattr(evaluator_module, "perf_counter", tick)
+    monkeypatch.setattr(evaluator_module, "synchronize_cuda", synchronize)
+    result = _evaluate(predictor, _data(["a", "b"]), tmp_path)
+    assert events == ["sync", "clock", "predict", "sync", "clock"]
+    assert result["prediction_seconds"] == 2.0
+    assert result["rows_per_second"] == 1.0
 
 
-def test_evaluate_rejects_empty_dataset_and_colliding_metrics_path(
-    tmp_path: Path,
-) -> None:
-    predictor = FakePredictor(pd.DataFrame(columns=["a", "b"]))
-    with pytest.raises(ValueError, match="nonempty"):
-        _evaluate(predictor, _data([]), tmp_path)
-    predictor = FakePredictor(pd.DataFrame([[0.6, 0.4]], columns=["a", "b"]))
-    with pytest.raises(ValueError, match="distinct"):
-        _evaluate(
-            predictor,
-            _data(["a"]),
-            tmp_path,
-            metrics_csv_path=_paths(tmp_path)["per_class_csv_path"],
-        )
+def test_synchronization_is_safe_on_cpu(monkeypatch):
+    cuda = Mock()
+    cuda.is_available.return_value = False
+    monkeypatch.setattr(evaluator_module, "torch", Mock(cuda=cuda))
+    evaluator_module.synchronize_cuda()
+    cuda.synchronize.assert_not_called()
+    cuda.is_available.return_value = True
+    evaluator_module.synchronize_cuda()
+    cuda.synchronize.assert_called_once_with()

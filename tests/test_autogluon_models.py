@@ -1,14 +1,14 @@
-"""Check the current four-family, nine-candidate strategy with model substitutes."""
+"""Check the four-family, nine-candidate teacher strategy."""
 
 from __future__ import annotations
 
+from copy import deepcopy
 import importlib
 import logging
+from pathlib import Path
 import sys
 import types
-from copy import deepcopy
-from pathlib import Path
-from typing import ClassVar
+from unittest.mock import Mock
 
 import pandas as pd
 import pytest
@@ -70,13 +70,17 @@ def _official_candidate(index=0, **parameters):
 
 
 def _official_portfolios():
-    """Provide two source portfolios, including excluded-family sentinels."""
-    excluded = {name: [{"excluded_sentinel": name}] for name in EXCLUDED_FAMILIES}
+    """Provide source portfolios and excluded-family sentinels."""
+    excluded = {
+        name: [{"excluded_sentinel": name}] for name in EXCLUDED_FAMILIES
+    }
     return {
         PORTFOLIO_NAMES[0]: {
             **deepcopy(excluded),
             "TABPFN-3": [_official_candidate(n_estimators=8)],
-            "TABICL": [_official_candidate(n_estimators=8, norm_methods="none")],
+            "TABICL": [
+                _official_candidate(n_estimators=8, norm_methods="none")
+            ],
             "TABDPT-TURBO": [_official_candidate(n_ensembles=8, clip_sigma=8)],
         },
         PORTFOLIO_NAMES[1]: {
@@ -86,51 +90,51 @@ def _official_portfolios():
     }
 
 
-class FakeTabularPredictor:
-    init_kwargs: ClassVar[list[dict[str, object]]] = []
-    fit_kwargs: ClassVar[list[dict[str, object]]] = []
-    events: ClassVar[list[str]] = []
-    last_instance: ClassVar[FakeTabularPredictor | None] = None
+PREDICTOR_STATE = types.SimpleNamespace(
+    init_kwargs=[], fit_kwargs=[], events=[], last_instance=None
+)
 
-    def __init__(self, **kwargs: object) -> None:
-        self.init_kwargs.append(kwargs)
-        FakeTabularPredictor.last_instance = self
-        self.model_best = "BaseModel"
 
-    def fit(self, **kwargs: object) -> FakeTabularPredictor:
-        self.fit_kwargs.append(kwargs)
-        self.events.append("fit")
-        return self
+def fake_predictor(**kwargs):
+    PREDICTOR_STATE.init_kwargs.append(kwargs)
+    instance = types.SimpleNamespace(
+        model_best="BaseModel",
+        leaderboard=Mock(
+            return_value=pd.DataFrame(
+                {"model": ["BaseModel"], "score_val": [1.0]}
+            )
+        ),
+        model_failures=Mock(
+            return_value=pd.DataFrame(
+                {"model": ["SkippedCandidate"], "exc_type": ["RecordedError"]}
+            )
+        ),
+    )
 
-    def fit_extra(self, **kwargs: object) -> None:
-        pytest.fail("The fixed portfolio must use one fit call")
+    def fit(**options):
+        PREDICTOR_STATE.fit_kwargs.append(options)
+        PREDICTOR_STATE.events.append("fit")
+        return instance
 
-    def refit_full(self, **kwargs: object) -> None:
-        pytest.fail("The selected fitted model must not be refitted")
-
-    def model_failures(self) -> pd.DataFrame:
-        return pd.DataFrame(
-            {"model": ["SkippedCandidate"], "exc_type": ["RecordedError"]}
-        )
-
-    def leaderboard(self) -> pd.DataFrame:
-        return pd.DataFrame({"model": ["BaseModel"], "score_val": [1.0]})
+    instance.fit = fit
+    PREDICTOR_STATE.last_instance = instance
+    return instance
 
 
 def _load_models_module(monkeypatch: pytest.MonkeyPatch):
     for calls in (
-        FakeTabularPredictor.init_kwargs,
-        FakeTabularPredictor.fit_kwargs,
-        FakeTabularPredictor.events,
+        PREDICTOR_STATE.init_kwargs,
+        PREDICTOR_STATE.fit_kwargs,
+        PREDICTOR_STATE.events,
     ):
         calls.clear()
-    FakeTabularPredictor.last_instance = None
+    PREDICTOR_STATE.last_instance = None
     upstream = _official_portfolios()
     requested_configs = []
 
     def get_config(name):
         requested_configs.append(name)
-        # Return shared objects to expose any mutation of official parameters.
+        # Expose accidental mutations of shared official parameters.
         return upstream[name]
 
     modules = {
@@ -142,18 +146,22 @@ def _load_models_module(monkeypatch: pytest.MonkeyPatch):
             "autogluon.tabular.configs.hyperparameter_configs",
         )
     }
-    modules["autogluon.tabular"].TabularPredictor = FakeTabularPredictor
+    modules["autogluon.tabular"].TabularPredictor = fake_predictor
     modules[
         "autogluon.tabular.configs.hyperparameter_configs"
     ].get_hyperparameter_config = get_config
     for name, module in modules.items():
         monkeypatch.setitem(sys.modules, name, module)
     monkeypatch.delitem(sys.modules, "model0.models", raising=False)
-    return importlib.import_module("model0.models"), upstream, requested_configs
+    return (
+        importlib.import_module("model0.models"),
+        upstream,
+        requested_configs,
+    )
 
 
 def _expected_candidates(upstream):
-    """Expect the three foundation families and default plus tuned TabM candidates."""
+    """Expect the foundation families and six TabM candidates."""
     foundation = upstream[PORTFOLIO_NAMES[0]]
     result = {}
     for family in ("TABPFN-3", "TABICL", "TABDPT-TURBO"):
@@ -165,7 +173,7 @@ def _expected_candidates(upstream):
 @pytest.mark.parametrize("num_gpus", [0, 0.5, 1, 4])
 def test_fixed_portfolio_preserves_official_parameters(monkeypatch, num_gpus):
     models, upstream, requested_configs = _load_models_module(monkeypatch)
-    portfolio = models._build_hyperparameters(num_gpus)
+    portfolio = models.build_hyperparameters(num_gpus)
     assert requested_configs == list(PORTFOLIO_NAMES)
     assert {
         family: len(candidates) for family, candidates in portfolio.items()
@@ -179,37 +187,49 @@ def test_fixed_portfolio_preserves_official_parameters(monkeypatch, num_gpus):
         for index, (candidate, baseline) in enumerate(
             zip(candidates, expected[family], strict=True), 1
         ):
-            baseline.pop("ag.min_rows", None)
-            if family == "TABICL":
-                baseline["ag.max_rows"] = 500_000
-            actual = deepcopy(candidate)
-            ag_args = actual.pop("ag_args")
-            original_args = baseline.pop("ag_args", {})
-            suffix = ag_args.pop("name_suffix")
-            names.append(suffix)
-            assert suffix == f"{original_args.pop('name_suffix', '')}_c{index:02d}"
-            priorities.append(ag_args.pop("priority"))
-            original_args.pop("priority", None)
-            assert ag_args == original_args
-            baseline.setdefault("ag_args_fit", {})["num_gpus"] = min(
-                num_gpus, models.MODEL_NUM_GPUS
+            identity = assert_candidate(
+                candidate,
+                baseline,
+                {"family": family, "index": index, "num_gpus": num_gpus},
             )
-            assert actual == baseline
+            priorities.append(identity[0])
+            names.append(identity[1])
         assert len(set(names)) == len(names)
     assert len(set(priorities)) == EXPECTED_TOTAL_CANDIDATES
     assert priorities == sorted(priorities, reverse=True)
     assert upstream == _official_portfolios()
 
 
+def assert_candidate(candidate, baseline, settings):
+    baseline.pop("ag.min_rows", None)
+    if settings["family"] == "TABICL":
+        baseline["ag.max_rows"] = 500_000
+    actual = deepcopy(candidate)
+    ag_args = actual.pop("ag_args")
+    original_args = baseline.pop("ag_args", {})
+    suffix = ag_args.pop("name_suffix")
+    assert suffix == (
+        f"{original_args.pop('name_suffix', '')}_c{settings['index']:02d}"
+    )
+    priority = ag_args.pop("priority")
+    original_args.pop("priority", None)
+    assert ag_args == original_args
+    baseline.setdefault("ag_args_fit", {})["num_gpus"] = min(
+        settings["num_gpus"], 1
+    )
+    assert actual == baseline
+    return priority, suffix
+
+
 def test_portfolio_candidates_calls_and_constants_are_isolated(monkeypatch):
-    """Check separate calls and TabM default/tuned candidates do not share state."""
+    """Check separate calls and candidates do not share state."""
     models, upstream, requested_configs = _load_models_module(monkeypatch)
     constants = {
         name: deepcopy(getattr(models, name))
         for name in ("FOUNDATION_MODELS", "FIT_OPTIONS")
     }
-    first = models._build_hyperparameters(1)
-    second = models._build_hyperparameters(1)
+    first = models.build_hyperparameters(1)
+    second = models.build_hyperparameters(1)
     assert first == second
     first["TABPFN-3"][0]["nested_settings"]["values"].append("changed")
     first["TABPFN-3"][0]["ag_args_fit"]["max_memory_usage_ratio"] = -1
@@ -217,20 +237,26 @@ def test_portfolio_candidates_calls_and_constants_are_isolated(monkeypatch):
     first["TABM"][0]["ag_args_fit"]["num_gpus"] = -1
     assert first["TABM"][1]["ag_args_fit"]["num_gpus"] == 1
     assert first["TABM"][2]["nested_settings"]["values"] == [1]
-    assert second == models._build_hyperparameters(1)
+    assert second == models.build_hyperparameters(1)
     assert upstream == _official_portfolios()
-    assert all(getattr(models, name) == value for name, value in constants.items())
+    assert all(
+        getattr(models, name) == value for name, value in constants.items()
+    )
     assert requested_configs == list(PORTFOLIO_NAMES) * 3
 
 
 @pytest.mark.parametrize(
-    "folds,time_limit,seed,memory_limit", [(8, None, 42, None), (3, 3600, 37, 64)]
+    "settings",
+    [(8, None, 42, None), (3, 3600, 37, 64)],
 )
 def test_fixed_strategy_preserves_caller_inputs_and_selected_model(
-    monkeypatch, folds, time_limit, seed, memory_limit
+    monkeypatch, settings
 ):
+    folds, time_limit, seed, memory_limit = settings
     models, _, _ = _load_models_module(monkeypatch)
-    data = pd.DataFrame({"feature": [1, 2], "label": [0, 1], "spatial_group": [10, 20]})
+    data = pd.DataFrame(
+        {"feature": [1, 2], "label": [0, 1], "spatial_group": [10, 20]}
+    )
     predictor_kwargs = {
         "label": "label",
         "groups": "spatial_group",
@@ -253,9 +279,9 @@ def test_fixed_strategy_preserves_caller_inputs_and_selected_model(
     predictor = models.run_autogluon(
         data, predictor_kwargs, fit_kwargs, random_state=seed
     )
-    assert FakeTabularPredictor.events == ["fit"]
-    assert len(FakeTabularPredictor.fit_kwargs) == 1
-    actual = FakeTabularPredictor.fit_kwargs[0]
+    assert PREDICTOR_STATE.events == ["fit"]
+    assert len(PREDICTOR_STATE.fit_kwargs) == 1
+    actual = PREDICTOR_STATE.fit_kwargs[0]
     for key, value in EXPECTED_FIT_OPTIONS.items():
         assert actual[key] == value, key
     for key, value in {
@@ -274,7 +300,7 @@ def test_fixed_strategy_preserves_caller_inputs_and_selected_model(
         "model_random_seed": seed,
         "vary_seed_across_folds": True,
     }
-    assert FakeTabularPredictor.init_kwargs == [
+    assert PREDICTOR_STATE.init_kwargs == [
         {
             "label": "label",
             "groups": "spatial_group",
@@ -293,7 +319,7 @@ def test_fixed_strategy_preserves_caller_inputs_and_selected_model(
         for candidates in actual["hyperparameters"].values()
         for candidate in candidates
     )
-    assert predictor is FakeTabularPredictor.last_instance
+    assert predictor is PREDICTOR_STATE.last_instance
     assert predictor.model_best == "BaseModel"
     assert actual["train_data"] is data
     assert "train_data" not in predictor_kwargs
@@ -308,7 +334,7 @@ def test_fit_defaults_and_mutable_options_are_isolated(monkeypatch):
         {"num_bag_folds": 3, "num_cpus": 12, "num_gpus": 1},
         random_state=42,
     )
-    first = FakeTabularPredictor.fit_kwargs[0]
+    first = PREDICTOR_STATE.fit_kwargs[0]
     assert first["time_limit"] is None
     first["callbacks"].append("changed")
     assert models.FIT_OPTIONS == EXPECTED_FIT_OPTIONS
@@ -318,7 +344,7 @@ def test_fit_defaults_and_mutable_options_are_isolated(monkeypatch):
         {"num_bag_folds": 3, "num_cpus": 12, "num_gpus": 1},
         random_state=37,
     )
-    assert FakeTabularPredictor.fit_kwargs[1]["callbacks"] == []
+    assert PREDICTOR_STATE.fit_kwargs[1]["callbacks"] == []
 
 
 def test_logs_counts_configuration_and_outcomes_without_training_data(
@@ -332,7 +358,12 @@ def test_logs_counts_configuration_and_outcomes_without_training_data(
         models.run_autogluon(
             data,
             {},
-            {"num_bag_folds": 8, "time_limit": None, "num_cpus": 12, "num_gpus": 1},
+            {
+                "num_bag_folds": 8,
+                "time_limit": None,
+                "num_cpus": 12,
+                "num_gpus": 1,
+            },
             random_state=42,
         )
     assert "DATA_VALUE_NOT_FOR_LOG" not in caplog.text
@@ -357,10 +388,16 @@ def test_logs_counts_configuration_and_outcomes_without_training_data(
         "learner_kwargs",
     ):
         assert expected in caplog.text
-    records = [record for record in caplog.records if record.name == "model0.models"]
+    records = [
+        record for record in caplog.records if record.name == "model0.models"
+    ]
     assert records
-    assert all(isinstance(record.msg, str) and record.args for record in records)
-    messages = [line for record in records for line in record.getMessage().splitlines()]
+    assert all(
+        isinstance(record.msg, str) and record.args for record in records
+    )
+    messages = [
+        line for record in records for line in record.getMessage().splitlines()
+    ]
     assert "Fit time: 1.23 seconds" in messages
     assert "Refit time:" not in caplog.text
     assert "BaseModel_FULL" not in caplog.text

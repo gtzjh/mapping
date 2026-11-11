@@ -1,4 +1,4 @@
-"""Evaluate multiclass predictions overall and by year.
+"""Evaluate model probabilities overall and by year.
 
 1. 对传入的训练集或测试集预测一次，取最大概率类别，
    分别统计总体及各年份结果。
@@ -20,8 +20,8 @@ from __future__ import annotations
 
 from collections.abc import Sequence
 import logging
-from numbers import Integral
 from pathlib import Path
+from time import perf_counter
 from typing import Any
 
 import numpy as np
@@ -30,11 +30,18 @@ from sklearn.metrics import accuracy_score
 from sklearn.metrics import average_precision_score
 from sklearn.metrics import confusion_matrix
 from sklearn.metrics import precision_recall_fscore_support
+import torch
 
 logger = logging.getLogger(__name__)
 
 PROBABILITY_SUM_RTOL = 1e-5  # Allow ordinary float32 softmax rounding.
 PROBABILITY_SUM_ATOL = 1e-8
+
+
+def synchronize_cuda() -> None:
+    """Synchronize available CUDA work around measured predictions."""
+    if torch.cuda.is_available():
+        torch.cuda.synchronize()
 
 
 class MulticlassEvaluator:
@@ -63,94 +70,50 @@ class MulticlassEvaluator:
         self.predictor = predictor
         self.class_labels = class_labels
 
-    def _validate(
+    def evaluate(
         self,
         *,
         data: pd.DataFrame,
-        y_name: str,
-        year_values: pd.Series,
-        evaluation_years: Sequence[int],
-        output_paths: Sequence[Path],
-    ) -> tuple[int, ...]:
-        """Validate metadata and return sorted unique years."""
-        if (
-            data.empty
-            or not data.index.is_unique
-            or len(set(output_paths)) != len(output_paths)
-        ):
-            raise ValueError(
-                "data must be nonempty with a unique index, and output paths "
-                "must be distinct."
-            )
-        if not data[y_name].isin(self.class_labels).all():
-            raise ValueError(
-                "true labels must be known predictor classes and not missing."
-            )
-        configured = set(evaluation_years or ())
-        invalid_configured_years = not configured or any(
-            isinstance(year, (bool, np.bool_))
-            or not isinstance(year, Integral)
-            or year <= 0
-            for year in configured
-        )
-        if (
-            invalid_configured_years
-            or not isinstance(year_values, pd.Series)
-            or not year_values.index.equals(data.index)
-            or not pd.api.types.is_integer_dtype(year_values)
-            or not set(year_values).issubset(configured)
-        ):
-            raise ValueError(
-                "year_values must be integer years aligned with data and "
-                "covered by positive integer evaluation_years."
-            )
-        return tuple(sorted(int(year) for year in configured))
-
-    def evaluate(  # pylint: disable=too-many-arguments
-        self,
-        *,
-        split_name: str,
-        data: pd.DataFrame,
-        y_name: str,
-        year_values: pd.Series,
-        evaluation_years: Sequence[int],
-        metrics_csv_path: Path,
-        prediction_csv_path: Path,
-        per_class_csv_path: Path,
-        confusion_matrix_csv_path: Path,
-        top_confusion_pairs_csv_path: Path,
+        context: dict[str, Any],
+        output_dir: Path,
     ) -> dict[str, Any]:
         """Evaluate overall and annual groups with one prediction.
 
-        Year metadata must align exactly with data and stays outside
-        features.
+        Context supplies split_name, y_name, year_values and
+        evaluation_years. Year metadata stays outside features.
         Configured years include empty years; CSV macro metrics use all
         classes.
 
         Returns:
-            Summary metrics and the five CSV output paths.
+            Metrics, prediction timing and five CSV output paths.
         """
-        output_paths = (
-            metrics_csv_path,
-            prediction_csv_path,
-            per_class_csv_path,
-            confusion_matrix_csv_path,
-            top_confusion_pairs_csv_path,
+        output_paths = tuple(
+            output_dir / f"{context['split_name']}_{name}.csv"
+            for name in (
+                "metrics",
+                "predictions",
+                "per_class_metrics",
+                "confusion_matrix",
+                "top_confusion_pairs",
+            )
         )
-        normalized_years = self._validate(
-            data=data,
-            y_name=y_name,
-            year_values=year_values,
-            evaluation_years=evaluation_years,
-            output_paths=output_paths,
+        normalized_years = tuple(
+            sorted({int(year) for year in context["evaluation_years"]})
         )
         tables = self._evaluation_tables(
-            data, y_name, year_values, normalized_years
+            data, context["y_name"], context["year_values"], normalized_years
         )
         self._write_reports(tables, output_paths)
-        return self._evaluation_result(
-            split_name, len(data), tables, output_paths
+        result = self._evaluation_result(
+            context["split_name"], len(data), tables, output_paths
         )
+        result["prediction_seconds"] = self.prediction_seconds
+        result["rows_per_second"] = (
+            len(data) / self.prediction_seconds
+            if self.prediction_seconds
+            else None
+        )
+        return result
 
     def _evaluation_tables(
         self,
@@ -365,9 +328,13 @@ class MulticlassEvaluator:
         )
 
     def _predict_probabilities(self, data: pd.DataFrame) -> np.ndarray:
+        synchronize_cuda()
+        started = perf_counter()
         probability_data = self.predictor.predict_proba(
             data, as_multiclass=True
         )
+        synchronize_cuda()
+        self.prediction_seconds = perf_counter() - started
         if not probability_data.index.equals(data.index) or (
             probability_data.columns.tolist() != list(self.class_labels)
         ):

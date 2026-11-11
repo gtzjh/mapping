@@ -39,7 +39,8 @@ training_args=(
     --spatial-grid-size 10000
     --spatial-crs 3035
     --spatial-buffer-distance 100
-    --train-fold-count 8
+    # 总空间折数：固定留出最后一折作学生验证，其余五折训练教师。
+    --train-fold-count 6
     # 训练资源：内存单位为 GB，时限单位为秒；null 表示不限时。
     --num-cpus 15
     --num-gpus 1
@@ -50,4 +51,4 @@ training_args=(
 )
 
 # 附加参数放在最后，覆盖前面的任务默认值。
-exec python model0/multiclass_train.py "${training_args[@]}" "$@"
+exec python model0/train.py "${training_args[@]}" "$@"
