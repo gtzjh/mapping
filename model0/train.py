@@ -2,8 +2,8 @@
 
 1. 启动与配置：train.sh 加载 Bash 分类单元配置，按有效分类级别选择数组，
    设置全部命令行参数和本地模型缓存；附加参数可覆盖默认值。
-2. 核心流程：空间划分六折，固定留出最后一折作学生验证，
-   其余五折训练教师；独立测试集不进入训练、refit 或蒸馏选型。
+2. 核心流程：空间折数由 train.sh 配置，固定留出最后一折作学生验证，
+   其余折训练教师；独立测试集不进入训练、refit 或蒸馏选型。
 3. 模型与集成：模型及参数由 models.py 配置，
    保留 L2 加权集成，教师先 refit，再蒸馏三个不重训的学生。
    L1 获胜时保留最佳 L1；L2 获胜时额外保留最佳 L1 对照。
@@ -14,7 +14,8 @@
    非空时，目标各自成类，其余为 background。年份不作特征。
 6. 输出文件：log、autogluon/、split_manifest.csv、model_comparison.csv、
    deployment_manifest.json，以及每个模型的 results/ 和 deploy/。
-   每个部署副本重载后核对概率，再评估同一个测试集。
+   每个部署副本重载后，在相同且隔离的 Torch 随机状态下核对概率，
+   再评估同一个测试集；核对结束或失败时恢复外部 CPU/CUDA 随机状态。
    supported_years.json 仅发布到成功部署包；源目录保留训练缓存。
 7. 失败与日志处理：模块导入时统一设置日志，
    由 root 处理普通日志和 AutoGluon 输出；
@@ -40,6 +41,7 @@ from models import export_model
 from models import train_candidates
 import numpy as np
 import pandas as pd
+import torch
 
 Y_NAME = "label"
 SUPPORTED_YEARS_FILENAME = "supported_years.json"  # 随模型保存的预测年份列表。
@@ -182,6 +184,7 @@ def run_task(
         "years": years,
         "cleaned": cleaned,
         "datasets": datasets,
+        "random_state": config["RANDOM_STATE"],
     }
     outcomes = [
         _evaluate_candidate(workflow, record, context)
@@ -283,6 +286,7 @@ def _evaluate_export(
         package["predictor"],
         record["model"],
         context["datasets"]["validation"],
+        random_state=context["random_state"],
     )
     test_data = context["datasets"]["test"]
     result = evaluate(
@@ -307,9 +311,14 @@ def _evaluate_export(
 
 
 def _verify_deployment(
-    source: Any, deployment: Any, model_name: str, validation: pd.DataFrame
+    source: Any,
+    deployment: Any,
+    model_name: str,
+    validation: pd.DataFrame,
+    *,
+    random_state: int,
 ) -> None:
-    """Check model identity and held-out prediction probabilities."""
+    """Check probabilities with isolated CPU/CUDA random states."""
     if deployment.model_best != model_name:
         raise RuntimeError(
             "Deployment default model differs from the selected model."
@@ -319,11 +328,17 @@ def _verify_deployment(
             "Deployment class order differs from the source model."
         )
     check_data = validation.drop(columns=[Y_NAME]).head(DEPLOYMENT_CHECK_ROWS)
-    expected = source.predict_proba(check_data, as_multiclass=True)
-    actual = deployment.predict_proba(check_data, as_multiclass=True)
+    probabilities = []
+    devices = list(range(torch.cuda.device_count()))
+    for predictor in (source, deployment):
+        with torch.random.fork_rng(devices=devices):
+            torch.manual_seed(random_state)
+            probabilities.append(
+                predictor.predict_proba(check_data, as_multiclass=True)
+            )
     pd.testing.assert_frame_equal(
-        expected,
-        actual,
+        probabilities[0],
+        probabilities[1],
         check_dtype=False,
         check_exact=False,
         rtol=PROBABILITY_RTOL,

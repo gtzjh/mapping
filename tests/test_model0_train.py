@@ -15,6 +15,7 @@ from unittest.mock import Mock
 import numpy as np
 import pandas as pd
 import pytest
+import torch
 
 MAIN_PATH = Path(__file__).resolve().parents[1] / "model0" / "train.py"
 CSV_NAMES = (
@@ -101,14 +102,15 @@ def train_module(monkeypatch):
     return module
 
 
-def spatial_frames(group_column):
+def spatial_frames(group_column, fold_count=6):
+    row_count = fold_count * 2
     train = pd.DataFrame(
         {
-            "A00": np.arange(12, dtype=float),
-            "label": ["a", "b"] * 6,
-            group_column: np.repeat(np.arange(6), 2),
+            "A00": np.arange(row_count, dtype=float),
+            "label": ["a", "b"] * fold_count,
+            group_column: np.repeat(np.arange(fold_count), 2),
         },
-        index=np.arange(101, 113),
+        index=np.arange(101, 101 + row_count),
     )
     test = pd.DataFrame(
         {"A00": [20.0, 21.0], "label": ["a", "b"]}, index=[201, 202]
@@ -206,23 +208,31 @@ def test_main_preserves_task_order_and_duplicates(train_module, monkeypatch):
     assert [call.args for call in calls.call_args_list] == expected
 
 
-def test_split_reserves_one_of_six_folds_without_touching_test(train_module):
-    frames = spatial_frames(train_module.TRAIN_GROUP_COL)
+@pytest.mark.parametrize("fold_count", [6, 11])
+def test_split_reserves_one_fold_without_touching_test(
+    train_module, fold_count
+):
+    frames = spatial_frames(train_module.TRAIN_GROUP_COL, fold_count)
     original = {name: frame.copy(deep=True) for name, frame in frames.items()}
     split = train_module.split_teacher_data(
         frames, train_module.TRAIN_GROUP_COL
     )
-    assert split["validation_fold"] == 5
-    assert split["train"][train_module.TRAIN_GROUP_COL].nunique() == 5
-    assert split["validation"].index.tolist() == [111, 112]
+    validation_ids = [99 + fold_count * 2, 100 + fold_count * 2]
+    assert split["validation_fold"] == fold_count - 1
+    assert split["train"][train_module.TRAIN_GROUP_COL].nunique() == (
+        fold_count - 1
+    )
+    assert split["validation"].index.tolist() == validation_ids
     assert train_module.TRAIN_GROUP_COL not in split["validation"]
     pd.testing.assert_frame_equal(split["test"], frames["test"])
     assert not set(split["train"].index) & set(split["validation"].index)
     manifest = split["manifest"].set_index("id")
-    assert manifest.index.is_unique and len(manifest) == 14
-    assert set(manifest.loc[[111, 112], "split"]) == {"student_validation"}
+    assert manifest.index.is_unique and len(manifest) == fold_count * 2 + 2
+    assert set(manifest.loc[validation_ids, "split"]) == {"student_validation"}
     assert set(manifest.loc[[201, 202], "split"]) == {"test"}
-    assert set(manifest.loc[101:110, "split"]) == {"teacher_train"}
+    assert set(manifest.loc[101 : validation_ids[0] - 1, "split"]) == {
+        "teacher_train"
+    }
     for name, frame in original.items():
         pd.testing.assert_frame_equal(frames[name], frame)
 
@@ -263,6 +273,59 @@ def fake_probabilities(data, *, as_multiclass=True):
     return pd.DataFrame(
         [[0.6, 0.4]] * len(data), columns=["a", "b"], index=data.index
     )
+
+
+@pytest.mark.parametrize("device", ["cpu", "cuda"])
+@pytest.mark.parametrize("outcome", ["success", "mismatch", "exception"])
+def test_deployment_check_isolates_random_state(
+    train_module, tmp_path, device, outcome
+):
+    if device == "cuda" and not torch.cuda.is_available():
+        pytest.skip("CUDA is not available")
+    calls = []
+
+    def predict(data, *, as_multiclass):
+        assert as_multiclass and "label" not in data
+        values = torch.rand((len(data), 2), device=device).cpu().numpy()
+        calls.append(values.copy())
+        if len(calls) == 2:
+            if outcome == "exception":
+                raise RuntimeError("prediction failed")
+            if outcome == "mismatch":
+                values += 0.01
+        return pd.DataFrame(values, index=data.index, columns=["a", "b"])
+
+    _, _, predictor, _ = setup_run(train_module)
+    predictor.predict_proba = predict
+    original_export = train_module.export_model.side_effect
+
+    def export(source, name, path):
+        result = original_export(source, name, path)
+        result["predictor"].predict_proba = predict
+        return result
+
+    train_module.export_model.side_effect = export
+    cuda_before = torch.cuda.get_rng_state_all()
+    cpu_before = torch.get_rng_state().clone()
+    train_module.run_task(
+        train_module.parse_args(arguments()), [2020, 2021], "tree", tmp_path
+    )
+    report = pd.read_csv(
+        tmp_path / "model_comparison.csv", keep_default_na=False
+    ).set_index("role")
+    assert report.loc["teacher_l1", "status"] == (
+        "success" if outcome == "success" else "failed"
+    )
+    if outcome == "mismatch":
+        assert "AssertionError" in report.loc["teacher_l1", "error"]
+    if outcome == "exception":
+        assert "prediction failed" in report.loc["teacher_l1", "error"]
+    np.testing.assert_array_equal(calls[0], calls[1])
+    assert torch.equal(cpu_before, torch.get_rng_state())
+    for before, after in zip(
+        cuda_before, torch.cuda.get_rng_state_all(), strict=True
+    ):
+        assert torch.equal(before, after)
 
 
 def candidate_records(winner, *, failed_cat=False):
