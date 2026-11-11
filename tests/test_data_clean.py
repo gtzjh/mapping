@@ -1,8 +1,11 @@
 from __future__ import annotations
 
+from copy import deepcopy
+import importlib
 import inspect
-import sys
 from pathlib import Path
+import sys
+from unittest.mock import Mock
 
 import pandas as pd
 import pytest
@@ -12,7 +15,7 @@ MODEL0_DIR = PROJECT_ROOT / "model0"
 if str(MODEL0_DIR) not in sys.path:
     sys.path.insert(0, str(MODEL0_DIR))
 
-import data_clean as data_clean2
+data_clean2 = importlib.import_module("data_clean")
 
 EXPECTED_OUTPUT_COLUMNS = (
     "year",
@@ -59,69 +62,69 @@ def isolate_default_input_dirs(
     patch_input_dirs(monkeypatch, tmp_path / "isolated_default")
 
 
-def step4_row(
-    row_id: str,
-    *,
-    year: int = 2024,
-    lat: float = 45.0,
-    lon: float = 10.0,
-    uncertainty: object = 5.0,
-    family: str = "Family",
-    genus: str = "Genus",
-    species: str = "Species",
-    lifeform: str = "tree",
-) -> dict[str, object]:
+def step4_row(row_id: str, **values: object) -> dict[str, object]:
+    defaults = {
+        "year": 2024,
+        "lat": 45.0,
+        "lon": 10.0,
+        "uncertainty": 5.0,
+        "family": "Family",
+        "genus": "Genus",
+        "species": "Species",
+        "lifeform": "tree",
+    } | values
     return {
         data_clean2.INDEX_COLUMN: row_id,
-        data_clean2.YEAR_COLUMN: year,
-        data_clean2.LATITUDE_COLUMN: lat,
-        data_clean2.LONGITUDE_COLUMN: lon,
-        data_clean2.COORDINATE_UNCERTAINTY_COLUMN: uncertainty,
-        data_clean2.FAMILY_COLUMN: family,
-        data_clean2.GENUS_COLUMN: genus,
-        data_clean2.SPECIES_COLUMN: species,
-        data_clean2.LIFEFORM_COLUMN: lifeform,
+        data_clean2.YEAR_COLUMN: defaults["year"],
+        data_clean2.LATITUDE_COLUMN: defaults["lat"],
+        data_clean2.LONGITUDE_COLUMN: defaults["lon"],
+        data_clean2.COORDINATE_UNCERTAINTY_COLUMN: defaults["uncertainty"],
+        data_clean2.FAMILY_COLUMN: defaults["family"],
+        data_clean2.GENUS_COLUMN: defaults["genus"],
+        data_clean2.SPECIES_COLUMN: defaults["species"],
+        data_clean2.LIFEFORM_COLUMN: defaults["lifeform"],
         "countryCode": "FR",
         "datasetKey": "dataset",
-        "scientificName": species,
+        "scientificName": defaults["species"],
     }
 
 
-def step9_row(
-    row_id: str,
-    *,
-    lat: float = 45.0,
-    lon: float = 10.0,
-    eco: str = "eco",
-    biome: str = "biome",
-    realm: str = "realm",
-) -> dict[str, object]:
+def step9_row(row_id: str, **values: object) -> dict[str, object]:
+    defaults = {
+        "lat": 45.0,
+        "lon": 10.0,
+        "eco": "eco",
+        "biome": "biome",
+        "realm": "realm",
+    } | values
     return {
         data_clean2.INDEX_COLUMN: row_id,
-        data_clean2.LATITUDE_COLUMN: lat,
-        data_clean2.LONGITUDE_COLUMN: lon,
-        data_clean2.ECO_NAME_COLUMN: eco,
-        data_clean2.BIOME_NAME_COLUMN: biome,
-        data_clean2.REALM_COLUMN: realm,
+        data_clean2.LATITUDE_COLUMN: defaults["lat"],
+        data_clean2.LONGITUDE_COLUMN: defaults["lon"],
+        data_clean2.ECO_NAME_COLUMN: defaults["eco"],
+        data_clean2.BIOME_NAME_COLUMN: defaults["biome"],
+        data_clean2.REALM_COLUMN: defaults["realm"],
     }
 
 
-def step12_row(
-    row_id: str,
-    *,
-    year: int = 2024,
-    lat: float = 45.0,
-    lon: float = 10.0,
-    lulc: int = 2,
-    feature_value: float = 1.0,
-) -> dict[str, object]:
+def step12_row(row_id: str, **values: object) -> dict[str, object]:
+    defaults = {
+        "year": 2024,
+        "lat": 45.0,
+        "lon": 10.0,
+        "lulc": 2,
+        "feature_value": 1.0,
+    } | values
     return {
         data_clean2.INDEX_COLUMN: row_id,
-        data_clean2.YEAR_COLUMN: year,
-        data_clean2.LATITUDE_COLUMN: lat,
-        data_clean2.LONGITUDE_COLUMN: lon,
-        **{column: feature_value for column in data_clean2.FEATURE_COLUMNS},
-        data_clean2.LULC_COLUMN: lulc,
+        data_clean2.YEAR_COLUMN: defaults["year"],
+        data_clean2.LATITUDE_COLUMN: defaults["lat"],
+        data_clean2.LONGITUDE_COLUMN: defaults["lon"],
+        **{
+            column: defaults["feature_value"]
+            for column in data_clean2.FEATURE_COLUMNS
+        },
+        data_clean2.LULC_COLUMN: defaults["lulc"],
     }
 
 
@@ -138,15 +141,15 @@ def write_complete_sources(
     write_parquet(paths["step12"] / f"global_{year}.parquet", step12_rows)
 
 
-def test_public_api_exposes_cleaner_without_top_level_data_clean() -> None:
-    assert hasattr(data_clean2, "Cleaner")
+def test_public_api_exposes_function_without_custom_classes() -> None:
+    assert inspect.isfunction(data_clean2.clean_data)
+    assert not hasattr(data_clean2, "Cleaner")
     assert not hasattr(data_clean2, "data_clean")
-    assert not hasattr(data_clean2.Cleaner, "sparse")
     assert [
         value
         for value in vars(data_clean2).values()
         if inspect.isclass(value) and value.__module__ == data_clean2.__name__
-    ] == [data_clean2.Cleaner]
+    ] == []
 
 
 def test_path_constants_use_pipeline_directories() -> None:
@@ -157,42 +160,39 @@ def test_path_constants_use_pipeline_directories() -> None:
 
 
 @pytest.mark.parametrize("target_level", ["species", "genus", "family"])
-def test_cleaner_accepts_supported_target_levels(
+def test_clean_accepts_supported_target_levels(
     target_level: data_clean2.TargetLevel,
 ) -> None:
-    cleaner = data_clean2.Cleaner(target_level=target_level)
-
-    assert cleaner.target_level == target_level
+    cleaned = data_clean2.clean_data(target_level=target_level)
+    pd.testing.assert_frame_equal(cleaned, data_clean2.empty_output_frame())
 
 
 def test_clean_public_signature_matches_scaffold_spec() -> None:
-    signature = inspect.signature(data_clean2.Cleaner.clean)
+    signature = inspect.signature(data_clean2.clean_data)
 
     assert list(signature.parameters) == [
-        "self",
+        "target_level",
         "year",
         "bounding_box",
         "lifeform",
         "exclude_taxa",
-        "max_coordinate_uncertainty_in_meters",
-        "minimum_records",
-        "strict_lifeform_filter",
+        "rules",
     ]
+    assert (
+        signature.parameters["target_level"].default is inspect.Parameter.empty
+    )
     assert signature.parameters["year"].default is None
     assert signature.parameters["bounding_box"].default is None
     assert signature.parameters["lifeform"].default is None
     assert signature.parameters["exclude_taxa"].default is None
-    assert signature.parameters["max_coordinate_uncertainty_in_meters"].default == 10
-    assert signature.parameters["minimum_records"].default == 3
-    assert signature.parameters["strict_lifeform_filter"].default is False
+    assert signature.parameters["rules"].default is None
     assert all(
         parameter.kind is inspect.Parameter.KEYWORD_ONLY
-        for name, parameter in signature.parameters.items()
-        if name != "self"
+        for parameter in signature.parameters.values()
     )
 
 
-def test_clean_normalizes_public_config_and_caches_same_parameters(
+def test_clean_normalizes_public_config_and_keeps_calls_independent(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
@@ -203,28 +203,33 @@ def test_clean_normalizes_public_config_and_caches_same_parameters(
         step9_rows=[step9_row("target")],
         step12_rows=[step12_row("target")],
     )
-    cleaner = data_clean2.Cleaner(target_level="species")
-    first = cleaner.clean(
+
+    first = data_clean2.clean_data(
+        target_level="species",
         year=[2024],
         bounding_box={"lon_max": 30, "lat_min": -10, "lat_max": None},
         lifeform=["tree", "tree"],
         exclude_taxa=[" Absent species ", "Absent species"],
-        max_coordinate_uncertainty_in_meters=5,
-        minimum_records=1,
-        strict_lifeform_filter=True,
+        rules={
+            "max_coordinate_uncertainty_in_meters": 5,
+            "minimum_records": 1,
+            "strict_lifeform_filter": True,
+        },
     )
     assert first.index.tolist() == ["target"]
     expected = first.copy()
     first.loc["target", data_clean2.SPECIES_COLUMN] = "Mutated species"
-    patch_input_dirs(monkeypatch, tmp_path / "missing_sources")
-    second = cleaner.clean(
+    second = data_clean2.clean_data(
+        target_level="species",
         year=(2024,),
         bounding_box={"lat_min": -10.0, "lon_max": 30.0},
         lifeform=("tree",),
         exclude_taxa=("Absent species",),
-        max_coordinate_uncertainty_in_meters=5.0,
-        minimum_records=1,
-        strict_lifeform_filter=True,
+        rules={
+            "max_coordinate_uncertainty_in_meters": 5.0,
+            "minimum_records": 1,
+            "strict_lifeform_filter": True,
+        },
     )
     pd.testing.assert_frame_equal(second, expected)
 
@@ -251,12 +256,15 @@ def test_clean_retries_after_initial_read_failure(
         return original_dataset(*args, **kwargs)
 
     monkeypatch.setattr(data_clean2.ds, "dataset", fail_once)
-    cleaner = data_clean2.Cleaner(target_level="species")
 
     with pytest.raises(OSError, match="transient read failure"):
-        cleaner.clean(year=(2024,), minimum_records=1)
+        data_clean2.clean_data(
+            target_level="species", year=(2024,), rules={"minimum_records": 1}
+        )
 
-    cleaned = cleaner.clean(year=(2024,), minimum_records=1)
+    cleaned = data_clean2.clean_data(
+        target_level="species", year=(2024,), rules={"minimum_records": 1}
+    )
 
     assert cleaned.index.tolist() == ["target"]
 
@@ -282,9 +290,15 @@ def test_clean_reads_three_sources_and_uses_step4_coordinates(
     write_complete_sources(
         paths,
         step4_rows=[
-            step4_row("shared-a", lat=45.0, lon=10.0, species="Target species"),
-            step4_row("shared-b", lat=46.0, lon=11.0, species="Target species"),
-            step4_row("step4-only", lat=47.0, lon=12.0, species="Target species"),
+            step4_row(
+                "shared-a", lat=45.0, lon=10.0, species="Target species"
+            ),
+            step4_row(
+                "shared-b", lat=46.0, lon=11.0, species="Target species"
+            ),
+            step4_row(
+                "step4-only", lat=47.0, lon=12.0, species="Target species"
+            ),
         ],
         step9_rows=[
             step9_row(
@@ -312,7 +326,8 @@ def test_clean_reads_three_sources_and_uses_step4_coordinates(
         ],
     )
 
-    cleaned = data_clean2.Cleaner(target_level="species").clean(
+    cleaned = data_clean2.clean_data(
+        target_level="species",
         year=(2024,),
         bounding_box={
             "lat_min": 40.0,
@@ -320,7 +335,7 @@ def test_clean_reads_three_sources_and_uses_step4_coordinates(
             "lon_min": 0.0,
             "lon_max": 20.0,
         },
-        minimum_records=1,
+        rules={"minimum_records": 1},
     )
 
     assert cleaned.index.name == data_clean2.INDEX_COLUMN
@@ -329,7 +344,10 @@ def test_clean_reads_three_sources_and_uses_step4_coordinates(
     assert cleaned[data_clean2.LATITUDE_COLUMN].tolist() == [45.0, 46.0]
     assert cleaned[data_clean2.LONGITUDE_COLUMN].tolist() == [10.0, 11.0]
     assert cleaned[data_clean2.ECO_NAME_COLUMN].tolist() == ["eco-a", "eco-b"]
-    assert cleaned[data_clean2.BIOME_NAME_COLUMN].tolist() == ["biome-a", "biome-b"]
+    assert cleaned[data_clean2.BIOME_NAME_COLUMN].tolist() == [
+        "biome-a",
+        "biome-b",
+    ]
     assert cleaned[data_clean2.REALM_COLUMN].tolist() == ["realm-a", "realm-b"]
     assert cleaned[data_clean2.FEATURE_COLUMNS[0]].tolist() == [0.1, 0.2]
     assert data_clean2.LULC_COLUMN not in cleaned.columns
@@ -346,39 +364,55 @@ def test_clean_filters_by_global_year_filename_rows_and_bounding_box(
         step4_rows=[
             step4_row("kept", species="Kept species"),
             step4_row(
-                "step4-row-year-filtered", year=2023, species="Old step4 species"
+                "step4-row-year-filtered",
+                year=2023,
+                species="Old step4 species",
             ),
             step4_row("step9-outside-bbox", species="Outside step9 species"),
-            step4_row("step12-row-year-filtered", species="Old step12 species"),
-            step4_row("step9-wrong-filename", species="Wrong filename species"),
+            step4_row(
+                "step12-row-year-filtered", species="Old step12 species"
+            ),
+            step4_row(
+                "step9-wrong-filename", species="Wrong filename species"
+            ),
         ],
         step9_rows=[
             step9_row("kept", eco="kept-eco"),
             step9_row("step4-row-year-filtered", eco="step4-old-eco"),
-            step9_row("step9-outside-bbox", lat=55.0, lon=10.0, eco="outside-eco"),
+            step9_row(
+                "step9-outside-bbox", lat=55.0, lon=10.0, eco="outside-eco"
+            ),
             step9_row("step12-row-year-filtered", eco="step12-old-eco"),
         ],
         step12_rows=[
             step12_row("kept", feature_value=24.0),
             step12_row("step4-row-year-filtered", feature_value=23.0),
             step12_row("step9-outside-bbox", feature_value=55.0),
-            step12_row("step12-row-year-filtered", year=2023, feature_value=12.0),
+            step12_row(
+                "step12-row-year-filtered", year=2023, feature_value=12.0
+            ),
             step12_row("step9-wrong-filename", feature_value=9.0),
         ],
     )
-    nonmatching_rows = [step4_row("ignored-nonmatching", species="Ignored species")]
+    nonmatching_rows = [
+        step4_row("ignored-nonmatching", species="Ignored species")
+    ]
     write_parquet(paths["step4"] / "other_2024.parquet", nonmatching_rows)
     write_parquet(
-        paths["step9"] / "other_2024.parquet", [step9_row("ignored-nonmatching")]
+        paths["step9"] / "other_2024.parquet",
+        [step9_row("ignored-nonmatching")],
     )
     write_parquet(
-        paths["step12"] / "other_2024.parquet", [step12_row("ignored-nonmatching")]
+        paths["step12"] / "other_2024.parquet",
+        [step12_row("ignored-nonmatching")],
     )
     write_parquet(
-        paths["step9"] / "global_2023.parquet", [step9_row("step9-wrong-filename")]
+        paths["step9"] / "global_2023.parquet",
+        [step9_row("step9-wrong-filename")],
     )
 
-    cleaned = data_clean2.Cleaner(target_level="species").clean(
+    cleaned = data_clean2.clean_data(
+        target_level="species",
         year=(2024,),
         bounding_box={
             "lat_min": 40.0,
@@ -386,7 +420,7 @@ def test_clean_filters_by_global_year_filename_rows_and_bounding_box(
             "lon_min": 0.0,
             "lon_max": 20.0,
         },
-        minimum_records=1,
+        rules={"minimum_records": 1},
     )
 
     assert cleaned.index.tolist() == ["kept"]
@@ -408,16 +442,19 @@ def test_clean_returns_empty_when_source_missing_requested_year_file(
         step12_rows=[step12_row("kept-2024", year=2024)],
         year=2024,
     )
-    write_parquet(paths["step9"] / "global_2023.parquet", [step9_row("kept-2023")])
+    write_parquet(
+        paths["step9"] / "global_2023.parquet", [step9_row("kept-2023")]
+    )
     write_parquet(
         paths["step12"] / "global_2023.parquet",
         [step12_row("kept-2023", year=2023)],
     )
 
     with caplog.at_level("WARNING", logger=data_clean2.__name__):
-        cleaned = data_clean2.Cleaner(target_level="species").clean(
+        cleaned = data_clean2.clean_data(
+            target_level="species",
             year=(2023, 2024),
-            minimum_records=1,
+            rules={"minimum_records": 1},
         )
 
     assert cleaned.empty
@@ -436,12 +473,13 @@ def test_clean_missing_requested_source_file_returns_empty_and_warns(
         paths["step4"] / "global_2024.parquet",
         [step4_row("kept-2024", species="Kept species")],
     )
-    write_parquet(paths["step9"] / "global_2024.parquet", [step9_row("kept-2024")])
+    write_parquet(
+        paths["step9"] / "global_2024.parquet", [step9_row("kept-2024")]
+    )
 
     with caplog.at_level("WARNING", logger=data_clean2.__name__):
-        cleaned = data_clean2.Cleaner(target_level="species").clean(
-            year=(2024,),
-            minimum_records=1,
+        cleaned = data_clean2.clean_data(
+            target_level="species", year=(2024,), rules={"minimum_records": 1}
         )
 
     assert cleaned.empty
@@ -457,12 +495,19 @@ def test_clean_missing_requested_source_file_returns_empty_and_warns(
         (20.0, 2, {}),
         (5.0, 2, {"exclude_taxa": ["Species"]}),
         (5.0, 99, {}),
-        (5.0, 11, {"strict_lifeform_filter": True}),
-        (5.0, 2, {"minimum_records": 2}),
+        (5.0, 11, {"rules": {"strict_lifeform_filter": True}}),
+        (5.0, 2, {"rules": {"minimum_records": 2}}),
     ],
-    ids=["uncertainty", "exclusions", "lulc", "strict-lifeform", "minimum-records"],
+    ids=[
+        "uncertainty",
+        "exclusions",
+        "lulc",
+        "strict-lifeform",
+        "minimum-records",
+    ],
 )
 def test_clean_preserves_empty_output_schema_after_filters(
+    *,
     uncertainty: float,
     lulc: int,
     options: dict[str, object],
@@ -476,15 +521,22 @@ def test_clean_preserves_empty_output_schema_after_filters(
         step9_rows=[step9_row("filtered")],
         step12_rows=[step12_row("filtered", lulc=lulc)],
     )
-    cleaner = data_clean2.Cleaner(target_level="species")
-    clean_options = {"minimum_records": 1, **options}
-    cleaned = cleaner.clean(year=(2024,), **clean_options)
+
+    clean_options = options | {
+        "rules": {"minimum_records": 1} | options.get("rules", {})
+    }
+    cleaned = data_clean2.clean_data(
+        target_level="species", year=(2024,), **clean_options
+    )
     expected = data_clean2.empty_output_frame()
 
     pd.testing.assert_frame_equal(cleaned, expected)
     cleaned.loc["synthetic", data_clean2.YEAR_COLUMN] = 2024
     pd.testing.assert_frame_equal(
-        cleaner.clean(year=(2024,), **clean_options), expected
+        data_clean2.clean_data(
+            target_level="species", year=(2024,), **clean_options
+        ),
+        expected,
     )
 
 
@@ -536,7 +588,10 @@ def test_clean_applies_uncertainty_lulc_and_minimum_records(
             uncertainty="5",
         ),
         step4_row(
-            "tree-lulc-11", species="Kept tree", lifeform="tree", uncertainty="5"
+            "tree-lulc-11",
+            species="Kept tree",
+            lifeform="tree",
+            uncertainty="5",
         ),
         step4_row(
             "tree-nonretained-lulc",
@@ -545,10 +600,14 @@ def test_clean_applies_uncertainty_lulc_and_minimum_records(
             uncertainty="5",
         ),
         step4_row(
-            "tree-missing-uncertainty", species="Missing uncertainty", uncertainty=None
+            "tree-missing-uncertainty",
+            species="Missing uncertainty",
+            uncertainty=None,
         ),
         step4_row(
-            "tree-text-uncertainty", species="Text uncertainty", uncertainty="unknown"
+            "tree-text-uncertainty",
+            species="Text uncertainty",
+            uncertainty="unknown",
         ),
     ]
     row_ids = [row[data_clean2.INDEX_COLUMN] for row in step4_rows]
@@ -589,10 +648,13 @@ def test_clean_applies_uncertainty_lulc_and_minimum_records(
     )
 
     with caplog.at_level("INFO", logger=data_clean2.__name__):
-        cleaned = data_clean2.Cleaner(target_level="species").clean(
+        cleaned = data_clean2.clean_data(
+            target_level="species",
             year=(2024,),
-            max_coordinate_uncertainty_in_meters=10,
-            minimum_records=2,
+            rules={
+                "max_coordinate_uncertainty_in_meters": 10,
+                "minimum_records": 2,
+            },
         )
 
     assert cleaned.index.tolist() == [
@@ -616,12 +678,21 @@ def test_clean_applies_uncertainty_lulc_and_minimum_records(
         "tree",
         "tree",
     ]
-    assert cleaned[data_clean2.FEATURE_COLUMNS[0]].tolist() == [3.0, 4.0, 1.0, 2.0, 6.0]
+    assert cleaned[data_clean2.FEATURE_COLUMNS[0]].tolist() == [
+        3.0,
+        4.0,
+        1.0,
+        2.0,
+        6.0,
+    ]
     assert data_clean2.LULC_COLUMN not in cleaned.columns
     assert data_clean2.COORDINATE_UNCERTAINTY_COLUMN not in cleaned.columns
     assert "coordinate uncertainty dropped 2 records" in caplog.text
     assert "LULC classes dropped 1 records" in caplog.text
-    assert "minimum records for species dropped 1 taxa and 1 records" in caplog.text
+    assert (
+        "minimum records for species dropped 1 taxa and 1 records"
+        in caplog.text
+    )
 
 
 def test_clean_strict_lifeform_filter_requires_matching_lulc(
@@ -650,13 +721,15 @@ def test_clean_strict_lifeform_filter_requires_matching_lulc(
         paths,
         step4_rows=step4_rows,
         step9_rows=[step9_row(row_id) for row_id in row_ids],
-        step12_rows=[step12_row(row_id, lulc=lulc_by_id[row_id]) for row_id in row_ids],
+        step12_rows=[
+            step12_row(row_id, lulc=lulc_by_id[row_id]) for row_id in row_ids
+        ],
     )
 
-    cleaned = data_clean2.Cleaner(target_level="species").clean(
+    cleaned = data_clean2.clean_data(
+        target_level="species",
         year=(2024,),
-        minimum_records=1,
-        strict_lifeform_filter=True,
+        rules={"minimum_records": 1, "strict_lifeform_filter": True},
     )
 
     assert cleaned.index.tolist() == ["herb-11", "shrub-11", "tree-2"]
@@ -671,6 +744,7 @@ def test_clean_strict_lifeform_filter_requires_matching_lulc(
     ],
 )
 def test_clean_minimum_records_uses_target_level(
+    *,
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
     caplog: pytest.LogCaptureFixture,
@@ -694,9 +768,10 @@ def test_clean_minimum_records_uses_target_level(
     )
 
     with caplog.at_level("INFO", logger=data_clean2.__name__):
-        cleaned = data_clean2.Cleaner(target_level=target_level).clean(
+        cleaned = data_clean2.clean_data(
+            target_level=target_level,
             year=(2024,),
-            minimum_records=2,
+            rules={"minimum_records": 2},
         )
 
     assert cleaned.index.tolist() == expected_ids
@@ -704,7 +779,7 @@ def test_clean_minimum_records_uses_target_level(
 
 
 @pytest.mark.parametrize(
-    ("target_level", "expected_ids", "target_column", "expected_drop_counts"),
+    "case",
     [
         ("species", ["genus-match", "kept"], "species", (2, 0)),
         ("genus", ["kept", "species-match-only"], "genus", (0, 2)),
@@ -718,15 +793,14 @@ def test_clean_minimum_records_uses_target_level(
     ],
 )
 def test_clean_excludes_taxa_at_target_level_and_logs_record_counts(
-    target_level: data_clean2.TargetLevel,
-    expected_ids: list[str],
-    target_column: str,
-    expected_drop_counts: tuple[int, int],
+    *,
+    case: tuple,
     exclude_taxa: list[str] | tuple[str, ...],
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
     caplog: pytest.LogCaptureFixture,
 ) -> None:
+    target_level, expected_ids, target_column, expected_drop_counts = case
     paths = patch_input_dirs(monkeypatch, tmp_path)
     step4_rows = [
         step4_row(
@@ -753,43 +827,56 @@ def test_clean_excludes_taxa_at_target_level_and_logs_record_counts(
     write_complete_sources(
         paths,
         step4_rows=step4_rows,
-        step9_rows=[step9_row(row[data_clean2.INDEX_COLUMN]) for row in step4_rows],
-        step12_rows=[step12_row(row[data_clean2.INDEX_COLUMN]) for row in step4_rows],
+        step9_rows=[
+            step9_row(row[data_clean2.INDEX_COLUMN]) for row in step4_rows
+        ],
+        step12_rows=[
+            step12_row(row[data_clean2.INDEX_COLUMN]) for row in step4_rows
+        ],
     )
 
-    cleaner = data_clean2.Cleaner(target_level=target_level)
     with caplog.at_level("INFO", logger=data_clean2.__name__):
-        cleaned = cleaner.clean(
+        cleaned = data_clean2.clean_data(
+            target_level=target_level,
             year=(2024,),
             exclude_taxa=exclude_taxa,
-            minimum_records=1,
+            rules={"minimum_records": 1},
         )
 
     pd.testing.assert_frame_equal(
-        cleaner.clean(
+        data_clean2.clean_data(
+            target_level=target_level,
             year=(2024,),
             exclude_taxa=("Excluded species", "Excluded genus"),
-            minimum_records=1,
+            rules={"minimum_records": 1},
         ),
         cleaned,
     )
     assert cleaned.index.tolist() == expected_ids
     for taxon, dropped_records in zip(
-        ("Excluded species", "Excluded genus"), expected_drop_counts, strict=True
+        ("Excluded species", "Excluded genus"),
+        expected_drop_counts,
+        strict=True,
     ):
         assert (
-            f"exclude_taxa {target_column}={taxon!r} dropped {dropped_records} "
+            f"exclude_taxa {target_column}={taxon!r} "
+            f"dropped {dropped_records} "
             f"records ({dropped_records / 4 * 100:.2f}% of 4 total records)."
             in caplog.text
         )
-        assert caplog.text.count(f"exclude_taxa {target_column}={taxon!r} dropped") == 1
+        assert (
+            caplog.text.count(
+                f"exclude_taxa {target_column}={taxon!r} dropped"
+            )
+            == 1
+        )
     assert (
         "exclude_taxa total dropped 2 records (50.00% of 4 total records)."
         in caplog.text
     )
 
 
-def test_clean_reuses_cache_for_same_parameters_and_returns_copy(
+def test_clean_reads_sources_again_for_same_parameters(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
@@ -800,20 +887,25 @@ def test_clean_reuses_cache_for_same_parameters_and_returns_copy(
         step9_rows=[step9_row("shared-a")],
         step12_rows=[step12_row("shared-a", lulc=2, feature_value=1.0)],
     )
-    cleaner = data_clean2.Cleaner(target_level="species")
 
-    first = cleaner.clean(year=(2024,), minimum_records=1)
+    first = data_clean2.clean_data(
+        target_level="species", year=(2024,), rules={"minimum_records": 1}
+    )
     first.loc["shared-a", data_clean2.SPECIES_COLUMN] = "Mutated species"
     monkeypatch.setattr(data_clean2, "STEP4_DIR", tmp_path / "missing_step4")
     monkeypatch.setattr(data_clean2, "STEP9_DIR", tmp_path / "missing_step9")
     monkeypatch.setattr(data_clean2, "STEP12_DIR", tmp_path / "missing_step12")
-    second = cleaner.clean(year=(2024,), minimum_records=1)
+    second = data_clean2.clean_data(
+        target_level="species", year=(2024,), rules={"minimum_records": 1}
+    )
 
-    assert second.loc["shared-a", data_clean2.SPECIES_COLUMN] == "Target species"
+    pd.testing.assert_frame_equal(second, data_clean2.empty_output_frame())
 
 
-@pytest.mark.parametrize("has_source_rows", [False, True], ids=["empty", "nonempty"])
-def test_clean_rejects_changed_parameters_after_cache_exists(
+@pytest.mark.parametrize(
+    "has_source_rows", [False, True], ids=["empty", "nonempty"]
+)
+def test_clean_accepts_different_parameters_on_later_calls(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
     has_source_rows: bool,
@@ -826,12 +918,16 @@ def test_clean_rejects_changed_parameters_after_cache_exists(
             step9_rows=[step9_row("shared-a")],
             step12_rows=[step12_row("shared-a", lulc=2)],
         )
-    cleaner = data_clean2.Cleaner(target_level="species")
-    result = cleaner.clean(year=(2024,), minimum_records=1)
+
+    result = data_clean2.clean_data(
+        target_level="species", year=(2024,), rules={"minimum_records": 1}
+    )
     assert result.empty == (not has_source_rows)
 
-    with pytest.raises(RuntimeError, match="different config"):
-        cleaner.clean(year=(2023,), minimum_records=1)
+    second = data_clean2.clean_data(
+        target_level="genus", year=(2023,), rules={"minimum_records": 2}
+    )
+    pd.testing.assert_frame_equal(second, data_clean2.empty_output_frame())
 
 
 def test_clean_lifeform_parameter_prefilters_step4(
@@ -903,10 +999,11 @@ def test_clean_lifeform_parameter_prefilters_step4(
         ],
     )
 
-    cleaned = data_clean2.Cleaner(target_level="species").clean(
+    cleaned = data_clean2.clean_data(
+        target_level="species",
         year=(2024,),
         lifeform="herb",
-        minimum_records=2,
+        rules={"minimum_records": 2},
     )
 
     assert cleaned.index.tolist() == ["herb-a", "herb-b"]
@@ -914,7 +1011,9 @@ def test_clean_lifeform_parameter_prefilters_step4(
     assert cleaned[data_clean2.FEATURE_COLUMNS[0]].tolist() == [1.0, 2.0]
 
 
-@pytest.mark.parametrize("empty_source", [False, True], ids=["all-null", "empty"])
+@pytest.mark.parametrize(
+    "empty_source", [False, True], ids=["all-null", "empty"]
+)
 def test_clean_single_lifeform_filter_handles_all_null_source_values(
     empty_source: bool,
     tmp_path: Path,
@@ -929,10 +1028,15 @@ def test_clean_single_lifeform_filter_handles_all_null_source_values(
     )
     if empty_source:
         step4_file = paths["step4"] / "global_2024.parquet"
-        pd.read_parquet(step4_file).iloc[:0].to_parquet(step4_file, index=False)
+        pd.read_parquet(step4_file).iloc[:0].to_parquet(
+            step4_file, index=False
+        )
 
-    cleaned = data_clean2.Cleaner(target_level="species").clean(
-        year=(2024,), lifeform="tree", minimum_records=1
+    cleaned = data_clean2.clean_data(
+        target_level="species",
+        year=(2024,),
+        lifeform="tree",
+        rules={"minimum_records": 1},
     )
 
     pd.testing.assert_frame_equal(cleaned, data_clean2.empty_output_frame())
@@ -971,15 +1075,20 @@ def test_clean_lifeform_sequence_prefilters_shrub_and_herb_records(
         ],
     )
 
-    cleaner = data_clean2.Cleaner(target_level="species")
-    cleaned = cleaner.clean(
+    cleaned = data_clean2.clean_data(
+        target_level="species",
         year=(2024,),
         lifeform=("shrub", "herb", "shrub"),
-        minimum_records=2,
+        rules={"minimum_records": 2},
     )
 
     pd.testing.assert_frame_equal(
-        cleaner.clean(year=[2024], lifeform=["shrub", "herb"], minimum_records=2),
+        data_clean2.clean_data(
+            target_level="species",
+            year=[2024],
+            lifeform=["shrub", "herb"],
+            rules={"minimum_records": 2},
+        ),
         cleaned,
     )
     assert cleaned.index.tolist() == ["herb-a", "herb-b", "shrub-a", "shrub-b"]
@@ -1006,15 +1115,216 @@ def test_clean_lifeform_list_and_empty_sequences(
     write_complete_sources(
         paths,
         step4_rows=step4_rows,
-        step9_rows=[step9_row(row[data_clean2.INDEX_COLUMN]) for row in step4_rows],
-        step12_rows=[step12_row(row[data_clean2.INDEX_COLUMN]) for row in step4_rows],
+        step9_rows=[
+            step9_row(row[data_clean2.INDEX_COLUMN]) for row in step4_rows
+        ],
+        step12_rows=[
+            step12_row(row[data_clean2.INDEX_COLUMN]) for row in step4_rows
+        ],
     )
 
-    cleaned = data_clean2.Cleaner(target_level="species").clean(
+    cleaned = data_clean2.clean_data(
+        target_level="species",
         year=(2024,),
         lifeform=lifeform,
-        minimum_records=1,
+        rules={"minimum_records": 1},
     )
 
     expected = ["herb", "shrub"] if lifeform else ["herb", "shrub", "tree"]
     assert cleaned[data_clean2.LIFEFORM_COLUMN].tolist() == expected
+
+
+@pytest.mark.parametrize(
+    ("options", "expected_groups"),
+    [
+        ({}, ["base"]),
+        ({"rules": None}, ["base"]),
+        ({"rules": {}}, ["base"]),
+        (
+            {"rules": {"max_coordinate_uncertainty_in_meters": 11}},
+            ["base", "uncertain"],
+        ),
+        ({"rules": {"minimum_records": 2}}, ["base", "sparse"]),
+        ({"rules": {"strict_lifeform_filter": True}}, []),
+    ],
+)
+def test_clean_rule_defaults_and_partial_overrides(
+    options, expected_groups, monkeypatch, tmp_path
+):
+    paths = patch_input_dirs(monkeypatch, tmp_path)
+    rows = [
+        step4_row(f"{group}-{i}", species=group, uncertainty=uncertainty)
+        for group, count, uncertainty in (
+            ("base", 3, 10),
+            ("sparse", 2, 5),
+            ("uncertain", 3, 11),
+        )
+        for i in range(count)
+    ]
+    ids = [row["id"] for row in rows]
+    write_complete_sources(
+        paths,
+        step4_rows=rows,
+        step9_rows=[step9_row(row_id) for row_id in ids],
+        step12_rows=[step12_row(row_id, lulc=11) for row_id in ids],
+    )
+    cleaned = data_clean2.clean_data(target_level="species", **options)
+    assert cleaned.index.tolist() == sorted(
+        row["id"] for row in rows if row["species"] in expected_groups
+    )
+    if not expected_groups:
+        pd.testing.assert_frame_equal(
+            cleaned, data_clean2.empty_output_frame()
+        )
+
+
+def test_clean_does_not_mutate_selection_or_rules(monkeypatch, tmp_path):
+    paths = patch_input_dirs(monkeypatch, tmp_path)
+    write_complete_sources(
+        paths,
+        step4_rows=[step4_row("target")],
+        step9_rows=[step9_row("target")],
+        step12_rows=[step12_row("target")],
+    )
+    options = {
+        "year": [2024],
+        "bounding_box": {"lon_max": "30", "lat_min": "-10", "lat_max": None},
+        "lifeform": ["tree", "tree"],
+        "exclude_taxa": [" Absent ", "Absent"],
+        "rules": {"minimum_records": 1},
+    }
+    before = deepcopy(options)
+    cleaned = data_clean2.clean_data(target_level="species", **options)
+    assert cleaned.index.tolist() == ["target"]
+    assert options == before
+
+
+def test_clean_sees_replaced_source_data(monkeypatch, tmp_path):
+    paths = patch_input_dirs(monkeypatch, tmp_path)
+    write_complete_sources(
+        paths,
+        step4_rows=[step4_row("target", species="Before")],
+        step9_rows=[step9_row("target")],
+        step12_rows=[step12_row("target")],
+    )
+    first = data_clean2.clean_data(
+        target_level="species", rules={"minimum_records": 1}
+    )
+    write_parquet(
+        paths["step4"] / "global_2024.parquet",
+        [step4_row("target", species="After")],
+    )
+    second = data_clean2.clean_data(
+        target_level="species", rules={"minimum_records": 1}
+    )
+    assert first.loc["target", "species"] == "Before"
+    assert second.loc["target", "species"] == "After"
+    assert first is not second
+
+
+def test_clean_checks_all_source_files_before_reading(monkeypatch, tmp_path):
+    paths = patch_input_dirs(monkeypatch, tmp_path)
+    write_parquet(
+        paths["step4"] / "global_2024.parquet", [step4_row("target")]
+    )
+    reader = Mock(side_effect=AssertionError("read before source precheck"))
+    monkeypatch.setattr(data_clean2.ds, "dataset", reader)
+    cleaned = data_clean2.clean_data(target_level="species", year=[2024])
+    pd.testing.assert_frame_equal(cleaned, data_clean2.empty_output_frame())
+    reader.assert_not_called()
+
+
+def test_clean_strict_filter_handles_missing_and_unknown_lifeforms(
+    monkeypatch, tmp_path, caplog
+):
+    paths = patch_input_dirs(monkeypatch, tmp_path)
+    rows = [
+        step4_row("tree", lifeform="tree"),
+        step4_row("shrub", lifeform="shrub"),
+        step4_row("herb", lifeform="herb"),
+        step4_row("unknown", lifeform="vine"),
+        step4_row("missing", lifeform=None),
+        step4_row("missing-lulc", lifeform="tree"),
+    ]
+    lulc = {"tree": 2, "shrub": 11, "herb": 11, "unknown": 2, "missing": 11}
+    write_complete_sources(
+        paths,
+        step4_rows=rows,
+        step9_rows=[step9_row(row["id"]) for row in rows],
+        step12_rows=[
+            step12_row(row["id"], lulc=lulc.get(row["id"])) for row in rows
+        ],
+    )
+    with caplog.at_level("INFO", logger=data_clean2.__name__):
+        cleaned = data_clean2.clean_data(
+            target_level="species",
+            rules={"minimum_records": 1, "strict_lifeform_filter": True},
+        )
+    assert cleaned.index.tolist() == ["herb", "shrub", "tree"]
+    messages = caplog.messages
+    lulc_message = "LULC classes dropped 1 records (16.67% of 6 records)."
+    strict_message = (
+        "strict lifeform/LULC dropped 2 records (40.00% of 5 records)."
+    )
+    assert messages.index(lulc_message) < messages.index(strict_message)
+
+
+@pytest.mark.parametrize("target_level", ["species", "genus", "family"])
+def test_clean_minimum_records_counts_missing_taxon_names(
+    target_level, monkeypatch, tmp_path
+):
+    paths = patch_input_dirs(monkeypatch, tmp_path)
+    rows = [
+        step4_row(str(i)) | {target_level: None if i < 3 else "Sparse"}
+        for i in range(5)
+    ]
+    write_complete_sources(
+        paths,
+        step4_rows=rows,
+        step9_rows=[step9_row(row["id"]) for row in rows],
+        step12_rows=[step12_row(row["id"]) for row in rows],
+    )
+    cleaned = data_clean2.clean_data(target_level=target_level)
+    assert cleaned.index.tolist() == ["0", "1", "2"]
+    assert cleaned[target_level].isna().all()
+
+
+def test_clean_preserves_many_to_many_inner_joins(monkeypatch, tmp_path):
+    paths = patch_input_dirs(monkeypatch, tmp_path)
+    write_complete_sources(
+        paths,
+        step4_rows=[step4_row("same", lat=latitude) for latitude in (45, 46)],
+        step9_rows=[step9_row("same", eco=eco) for eco in ("e1", "e2")],
+        step12_rows=[
+            step12_row("same", feature_value=value) for value in (1, 2)
+        ],
+    )
+    cleaned = data_clean2.clean_data(target_level="species")
+    assert cleaned.index.tolist() == ["same"] * 8
+    assert sorted(
+        cleaned[["decimalLatitude", "ECO_NAME", "A00"]].itertuples(
+            index=False, name=None
+        )
+    ) == [
+        (latitude, eco, value)
+        for latitude in (45, 46)
+        for eco in ("e1", "e2")
+        for value in (1, 2)
+    ]
+
+
+def test_clean_step9_uses_filename_year_without_row_year_filter(
+    monkeypatch, tmp_path
+):
+    paths = patch_input_dirs(monkeypatch, tmp_path)
+    write_complete_sources(
+        paths,
+        step4_rows=[step4_row("target")],
+        step9_rows=[step9_row("target") | {"year": 1990}],
+        step12_rows=[step12_row("target")],
+    )
+    cleaned = data_clean2.clean_data(
+        target_level="species", year=[2024], rules={"minimum_records": 1}
+    )
+    assert cleaned.index.tolist() == ["target"]
+    assert cleaned.loc["target", "year"] == 2024

@@ -10,7 +10,7 @@ import pandas as pd
 import pytest
 
 from model0 import evaluator as evaluator_module
-from model0.evaluator import MulticlassEvaluator
+from model0.evaluator import evaluate
 
 
 class FakePredictor:
@@ -54,21 +54,24 @@ def _evaluate(
         **overrides,
     }
     values = kwargs.pop("data")
-    return MulticlassEvaluator(predictor=predictor).evaluate(
-        data=values, context=kwargs, output_dir=tmp_path / "nested"
+    return evaluate(
+        predictor=predictor,
+        data=values,
+        context=kwargs,
+        output_dir=tmp_path / "nested",
     )
 
 
 @pytest.mark.parametrize("class_labels", [["a"], ["a", "a"]])
-def test_constructor_rejects_too_few_unique_classes(
-    class_labels: list[str],
+def test_evaluate_rejects_too_few_unique_classes(
+    class_labels: list[str], tmp_path: Path
 ) -> None:
     predictor = FakePredictor(
         pd.DataFrame(columns=class_labels), class_labels=class_labels
     )
 
     with pytest.raises(ValueError, match="at least two unique classes"):
-        MulticlassEvaluator(predictor=predictor)
+        _evaluate(predictor, _data(["a"]), tmp_path)
 
 
 def test_evaluate_computes_metrics_with_argmax(tmp_path: Path) -> None:
@@ -430,3 +433,44 @@ def test_synchronization_is_safe_on_cpu(monkeypatch):
     cuda.is_available.return_value = True
     evaluator_module.synchronize_cuda()
     cuda.synchronize.assert_called_once_with()
+
+
+def test_repeated_calls_use_current_predictor_classes_without_shared_state(
+    tmp_path,
+):
+    predictor = FakePredictor(pd.DataFrame([[0.5, 0.5]], columns=["a", "b"]))
+    first = _evaluate(predictor, _data(["a"]), tmp_path / "first")
+    predictor.class_labels = ["b", "a"]
+    predictor.probability_data = pd.DataFrame(
+        [[0.5, 0.5]], columns=predictor.class_labels
+    )
+    second = _evaluate(predictor, _data(["b"]), tmp_path / "second")
+    other = FakePredictor(
+        pd.DataFrame([[0.2, 0.2, 0.6]], columns=["x", "y", "z"])
+    )
+    third = _evaluate(other, _data(["z"]), tmp_path / "third")
+
+    for result, classes, predicted in (
+        (first, ["a", "b"], "a"),
+        (second, ["b", "a"], "b"),
+        (third, ["x", "y", "z"], "z"),
+    ):
+        assert result["class_count"] == len(classes)
+        assert result["accuracy"] == 1.0
+        per_class = pd.read_csv(result["per_class_csv_path"])
+        assert per_class["class_label"].tolist() == classes * 2
+        predictions = pd.read_csv(result["prediction_csv_path"])
+        assert predictions["predicted_label"].tolist() == [predicted]
+    assert len(predictor.calls) == 2
+    assert len(other.calls) == 1
+
+
+def test_zero_prediction_time_has_no_rows_per_second(monkeypatch, tmp_path):
+    monkeypatch.setattr(evaluator_module, "perf_counter", lambda: 10.0)
+    monkeypatch.setattr(evaluator_module, "synchronize_cuda", Mock())
+    predictor = FakePredictor(pd.DataFrame([[0.6, 0.4]], columns=["a", "b"]))
+
+    result = _evaluate(predictor, _data(["a"]), tmp_path)
+
+    assert result["prediction_seconds"] == 0.0
+    assert result["rows_per_second"] is None

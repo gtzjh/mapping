@@ -33,9 +33,9 @@ from numbers import Integral
 from pathlib import Path
 from typing import Any
 
-from data_clean import Cleaner
+from data_clean import clean_data
 from data_loader import load_multiclass_dataset
-from evaluator import MulticlassEvaluator
+from evaluator import evaluate
 from models import export_model
 from models import train_candidates
 import numpy as np
@@ -197,16 +197,19 @@ def _prepare_data(
     config: dict[str, Any], years: Sequence[int], lifeform: str | list[str]
 ) -> tuple[pd.DataFrame, dict[str, Any]]:
     """Clean, split once and reserve student validation."""
-    cleaned = Cleaner(target_level=config["TARGET_LEVEL"]).clean(
+    cleaned = clean_data(
+        target_level=config["TARGET_LEVEL"],
         year=years,
         bounding_box=config["BOUNDING_BOX"],
         lifeform=lifeform,
         exclude_taxa=config["EXCLUDE_TAXON"],
-        max_coordinate_uncertainty_in_meters=config[
-            "MAX_COORDINATE_UNCERTAINTY_IN_METERS"
-        ],
-        minimum_records=config["MINIMUM_CLASS_RECORDS"],
-        strict_lifeform_filter=config["STRICT_LIFEFORM_FILTER"],
+        rules={
+            "max_coordinate_uncertainty_in_meters": config[
+                "MAX_COORDINATE_UNCERTAINTY_IN_METERS"
+            ],
+            "minimum_records": config["MINIMUM_CLASS_RECORDS"],
+            "strict_lifeform_filter": config["STRICT_LIFEFORM_FILTER"],
+        },
     )
     datasets = load_multiclass_dataset(
         dataset=cleaned,
@@ -282,8 +285,8 @@ def _evaluate_export(
         context["datasets"]["validation"],
     )
     test_data = context["datasets"]["test"]
-    evaluator = MulticlassEvaluator(predictor=package["predictor"])
-    result = evaluator.evaluate(
+    result = evaluate(
+        predictor=package["predictor"],
         data=test_data,
         context={
             "split_name": "test",

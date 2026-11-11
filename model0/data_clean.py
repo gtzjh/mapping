@@ -1,4 +1,4 @@
-"""Read, filter, join, and cache model0 data."""
+"""Read, filter, and join model0 data without retaining call state."""
 
 from __future__ import annotations
 
@@ -100,16 +100,19 @@ def _source_files(
 def _dataset_filter(
     *,
     year: tuple[int, ...] | None,
-    bounding_box: tuple[tuple[str, float], ...] | None,
+    bounding_box: BoundingBox | None,
     lifeform: str | tuple[Lifeform, ...] | None = None,
 ) -> ds.Expression:
     expression = ds.scalar(True)
     if year is not None:
         expression &= ds.field(YEAR_COLUMN).isin(year)
-    for key, value in bounding_box or ():
+    for key, value in (bounding_box or {}).items():
+        if value is None:
+            continue
         field = ds.field(
             LATITUDE_COLUMN if key.startswith("lat") else LONGITUDE_COLUMN
         )
+        value = float(value)
         expression &= field >= value if key.endswith("min") else field <= value
     if lifeform is not None:
         field = ds.field(LIFEFORM_COLUMN)
@@ -123,16 +126,23 @@ def _dataset_filter(
     return expression
 
 
-def _log_drop(stage: str, dropped_records: int, total_records: int) -> None:
+def _log_drop(
+    stage: str,
+    dropped_records: int,
+    total_records: int,
+    *,
+    total_label: str = "records",
+) -> None:
     percentage = (
         dropped_records / total_records * 100 if total_records else 0.0
     )
     logger.info(
-        "%s dropped %s records (%.2f%% of %s records).",
+        "%s dropped %s records (%.2f%% of %s %s).",
         stage,
         dropped_records,
         percentage,
         total_records,
+        total_label,
     )
 
 
@@ -148,25 +158,19 @@ def _filter_excluded_taxa(
 
     total_records = len(dataset)
     keep_mask = ~dataset[target_level].isin(exclude_taxa)
-    losses = [
-        (
-            f"{target_level}={taxon!r}",
+    for taxon in exclude_taxa:
+        _log_drop(
+            f"exclude_taxa {target_level}={taxon!r}",
             int(dataset[target_level].eq(taxon).sum()),
-        )
-        for taxon in exclude_taxa
-    ]
-    losses.append(("total", int((~keep_mask).sum())))
-    for label, dropped_records in losses:
-        percentage = (
-            dropped_records / total_records * 100 if total_records else 0.0
-        )
-        logger.info(
-            "exclude_taxa %s dropped %s records (%.2f%% of %s total records).",
-            label,
-            dropped_records,
-            percentage,
             total_records,
+            total_label="total records",
         )
+    _log_drop(
+        "exclude_taxa total",
+        int((~keep_mask).sum()),
+        total_records,
+        total_label="total records",
+    )
     return dataset.loc[keep_mask]
 
 
@@ -274,7 +278,7 @@ def _read_source_frame(
 
 def _load_clean_sources(
     year: tuple[int, ...] | None,
-    bounds: tuple[tuple[str, float], ...] | None,
+    bounds: BoundingBox | None,
     lifeform: str | tuple[Lifeform, ...] | None,
     maximum_uncertainty: float,
 ) -> list[pd.DataFrame] | None:
@@ -312,113 +316,68 @@ def _load_clean_sources(
     ]
 
 
-class Cleaner:
-    """Cache cleaned model0 data for repeated calls."""
+def clean_data(
+    *,
+    target_level: TargetLevel,
+    year: list[int] | tuple[int, ...] | None = None,
+    bounding_box: BoundingBox | None = None,
+    lifeform: LifeformFilter = None,
+    exclude_taxa: ExcludedTaxa = None,
+    rules: dict[str, float | int | bool] | None = None,
+) -> pd.DataFrame:
+    """Read sources afresh and apply cleaning rules.
 
-    def __init__(self, *, target_level: TargetLevel) -> None:
-        """Store the target level and initialize the clean cache."""
-        self.target_level = target_level
-        self._clean_config: tuple | None = None
-        self._cleaned_dataset: pd.DataFrame | None = None
+    ``lifeform=("shrub", "herb")`` selects shrub and herb records.
+    ``exclude_taxa`` removes names from ``target_level`` after joining.
+    ``rules`` accepts ``max_coordinate_uncertainty_in_meters`` (10),
+    ``minimum_records`` (3), and ``strict_lifeform_filter`` (False).
+    Omitted rules use those defaults; input selections remain unchanged.
 
-    def clean(  # pylint: disable=too-many-arguments
-        self,
-        *,
-        year: list[int] | tuple[int, ...] | None = None,
-        bounding_box: BoundingBox | None = None,
-        lifeform: LifeformFilter = None,
-        exclude_taxa: ExcludedTaxa = None,
-        max_coordinate_uncertainty_in_meters: float = 10,
-        minimum_records: int = 3,
-        strict_lifeform_filter: bool = False,
-    ) -> pd.DataFrame:
-        """Apply cleaning rules and return a copy of the cached data.
+    Returns:
+        Cleaned data with the original schema and sorted id index.
+    """
+    year = None if year is None else tuple(year)
+    if not isinstance(lifeform, str):
+        lifeform = tuple(dict.fromkeys(lifeform or ())) or None
+    exclude_taxa = (
+        tuple(dict.fromkeys(taxon.strip() for taxon in exclude_taxa or ()))
+        or None
+    )
+    rules = rules or {}
+    frames = _load_clean_sources(
+        year,
+        bounding_box,
+        lifeform,
+        float(rules.get("max_coordinate_uncertainty_in_meters", 10)),
+    )
+    if frames is None:
+        return empty_output_frame()
 
-        ``lifeform=("shrub", "herb")`` selects shrub and herb records.
-        ``exclude_taxa`` removes names from the ``target_level`` column
-        after joining the source datasets.
+    joined = (
+        frames[0].join(frames[1], how="inner").join(frames[2], how="inner")
+    )
+    _log_drop(
+        "three-source inner join", len(frames[0]) - len(joined), len(frames[0])
+    )
+    joined = _filter_excluded_taxa(
+        joined, target_level=target_level, exclude_taxa=exclude_taxa
+    )
+    if joined.empty:
+        logger.warning(
+            "No records remain after joining source datasets and exclusions."
+        )
+        return empty_output_frame()
 
-        Returns:
-            A copy of cleaned data with the original output schema.
-        """
-        year = None if year is None else tuple(year)
-        bounds = (
-            None
-            if bounding_box is None
-            else tuple(
-                sorted(
-                    (key, float(value))
-                    for key, value in bounding_box.items()
-                    if value is not None
-                )
-            )
-        )
-        if not isinstance(lifeform, str):
-            lifeform = tuple(dict.fromkeys(lifeform or ())) or None
-        exclude_taxa = (
-            tuple(dict.fromkeys(taxon.strip() for taxon in exclude_taxa or ()))
-            or None
-        )
-        max_coordinate_uncertainty_in_meters = float(
-            max_coordinate_uncertainty_in_meters
-        )
-        config = (
-            year,
-            bounds,
-            lifeform,
-            exclude_taxa,
-            max_coordinate_uncertainty_in_meters,
-            minimum_records,
-            strict_lifeform_filter,
-        )
-
-        if self._cleaned_dataset is not None:
-            if self._clean_config != config:
-                msg = "clean() has already been called with a different config"
-                raise RuntimeError(msg)
-            return self._cleaned_dataset.copy()
-
-        self._clean_config = config
-        frames = _load_clean_sources(
-            year, bounds, lifeform, max_coordinate_uncertainty_in_meters
-        )
-        if frames is None:
-            self._cleaned_dataset = empty_output_frame()
-            return self._cleaned_dataset.copy()
-
-        joined = (
-            frames[0].join(frames[1], how="inner").join(frames[2], how="inner")
-        )
-        _log_drop(
-            "three-source inner join",
-            len(frames[0]) - len(joined),
-            len(frames[0]),
-        )
-        joined = _filter_excluded_taxa(
-            joined,
-            target_level=self.target_level,
-            exclude_taxa=exclude_taxa,
-        )
-        if joined.empty:
-            logger.warning(
-                "No records remain after joining source datasets "
-                "and exclusions."
-            )
-        else:
-            joined = _filter_lulc_classes(
-                joined, strict_lifeform_filter=strict_lifeform_filter
-            )
-            joined = _filter_minimum_records(
-                joined,
-                target_level=self.target_level,
-                minimum_records=minimum_records,
-            )
-            if joined.empty:
-                logger.warning("No records remain after applying clean rules.")
-
-        self._cleaned_dataset = (
-            empty_output_frame()
-            if joined.empty
-            else joined.loc[:, OUTPUT_COLUMNS].sort_index()
-        )
-        return self._cleaned_dataset.copy()
+    joined = _filter_lulc_classes(
+        joined,
+        strict_lifeform_filter=rules.get("strict_lifeform_filter", False),
+    )
+    joined = _filter_minimum_records(
+        joined,
+        target_level=target_level,
+        minimum_records=rules.get("minimum_records", 3),
+    )
+    if joined.empty:
+        logger.warning("No records remain after applying clean rules.")
+        return empty_output_frame()
+    return joined.loc[:, OUTPUT_COLUMNS].sort_index()

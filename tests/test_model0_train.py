@@ -82,14 +82,14 @@ def restore_loggers() -> Iterator[None]:
 @pytest.fixture
 def train_module(monkeypatch):
     exports = {
-        "data_clean": {"Cleaner": Mock()},
+        "data_clean": {"clean_data": Mock()},
         "data_loader": {"load_multiclass_dataset": Mock()},
         "models": {
             "run_autogluon": Mock(),
             "train_candidates": Mock(),
             "export_model": Mock(),
         },
-        "evaluator": {"MulticlassEvaluator": Mock()},
+        "evaluator": {"evaluate": Mock()},
     }
     for name, members in exports.items():
         dependency = ModuleType(name)
@@ -294,13 +294,14 @@ def candidate_records(winner, *, failed_cat=False):
     return records
 
 
-def mock_evaluation(*, data, context, output_dir):
+def mock_evaluation(*, predictor, data, context, output_dir):
     output_dir.mkdir(parents=True, exist_ok=True)
     for name in CSV_NAMES:
         (output_dir / f"{context['split_name']}_{name}.csv").write_text(
             "value\n1\n", encoding="utf-8"
         )
     assert context["year_values"].index.equals(data.index)
+    assert predictor.class_labels == ["a", "b"]
     return {
         "sample_count": len(data),
         "accuracy": 0.5,
@@ -317,7 +318,7 @@ def setup_run(module, *, winner="ensemble_FULL", failed_cat=False):
     frames = spatial_frames(module.TRAIN_GROUP_COL)
     all_rows = pd.concat([frames["train"], frames["test"]])
     cleaned = all_rows.assign(year=[2020, 2021] * 7)
-    module.Cleaner.return_value.clean.return_value = cleaned
+    module.clean_data.return_value = cleaned
     module.load_multiclass_dataset.return_value = frames
     predictor = SimpleNamespace(
         model_best=winner,
@@ -332,6 +333,7 @@ def setup_run(module, *, winner="ensemble_FULL", failed_cat=False):
         "records": candidate_records(winner, failed_cat=failed_cat),
         "complete": not failed_cat,
     }
+    deployed_predictors = []
 
     def export(source, name, path):
         assert source is predictor
@@ -342,25 +344,38 @@ def setup_run(module, *, winner="ensemble_FULL", failed_cat=False):
             class_labels=["a", "b"],
             predict_proba=fake_probabilities,
         )
+        deployed_predictors.append(loaded)
         return {"predictor": loaded, "load_seconds": 0.25}
 
     module.export_model.side_effect = export
-    module.MulticlassEvaluator.return_value.evaluate.side_effect = (
-        mock_evaluation
-    )
-    return frames, cleaned, predictor
+    module.evaluate.side_effect = mock_evaluation
+    return frames, cleaned, predictor, deployed_predictors
 
 
 @pytest.mark.parametrize("winner", ["base_FULL", "ensemble_FULL"])
 def test_run_task_exports_and_tests_each_required_candidate(
     train_module, tmp_path, winner
 ):
-    frames, _, predictor = setup_run(train_module, winner=winner)
+    frames, _, predictor, deployed_predictors = setup_run(
+        train_module, winner=winner
+    )
     config = train_module.parse_args(arguments())
     before = deepcopy(config)
     run_dir = tmp_path / "run"
     run_dir.mkdir()
     train_module.run_task(config, [2020, 2021], "tree", run_dir)
+    train_module.clean_data.assert_called_once_with(
+        target_level="genus",
+        year=[2020, 2021],
+        bounding_box={"lon_min": -10, "lon_max": 40},
+        lifeform="tree",
+        exclude_taxa=["Excluded"],
+        rules={
+            "max_coordinate_uncertainty_in_meters": 10,
+            "minimum_records": 3,
+            "strict_lifeform_filter": True,
+        },
+    )
     datasets, predictor_kwargs, fit_kwargs = (
         train_module.train_candidates.call_args.args[:3]
     )
@@ -380,11 +395,11 @@ def test_run_task_exports_and_tests_each_required_candidate(
     assert set(comparisons["sample_count"]) == {2}
     assert set(comparisons["prediction_seconds"]) == {1.0}
     assert_complete_manifest(run_dir, count, winner)
-    for (
-        call
-    ) in train_module.MulticlassEvaluator.return_value.evaluate.call_args_list:
-        assert call.kwargs["context"]["split_name"] == "test"
-        pd.testing.assert_frame_equal(call.kwargs["data"], frames["test"])
+    assert train_module.evaluate.call_count == count
+    assert len(deployed_predictors) == count
+    assert_evaluation_calls(
+        train_module, deployed_predictors, predictor, frames["test"]
+    )
     for row in comparisons.to_dict("records"):
         assert (
             run_dir / "results" / row["role"] / "test_metrics.csv"
@@ -397,6 +412,18 @@ def test_run_task_exports_and_tests_each_required_candidate(
     assert (run_dir / "split_manifest.csv").is_file()
     predictor.set_model_best.assert_called_with(winner, save_trainer=True)
     assert config == before
+
+
+def assert_evaluation_calls(module, deployed_predictors, source, data):
+    for call, deployed in zip(
+        module.evaluate.call_args_list,
+        deployed_predictors,
+        strict=True,
+    ):
+        assert call.kwargs["predictor"] is deployed
+        assert deployed is not source
+        assert call.kwargs["context"]["split_name"] == "test"
+        pd.testing.assert_frame_equal(call.kwargs["data"], data)
 
 
 def assert_complete_manifest(run_dir, count, winner):
