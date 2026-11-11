@@ -1,4 +1,5 @@
 # 多分类目标分类群配置；由 train.sh 加载。
+# R02-02：启用 Alnus、Betula、Fagus、Populus 共 4 个属。
 # 学名使用引号，每行一个；使用 # 禁用条目，空清单使用 ()。
 
 # family:
@@ -13,7 +14,7 @@ TARGET_GENUS=(
     # "Castanea"
     "Fagus"       # 这个直接用原始数据做就很高精度，可分性很强
     # "Fraxinus"
-    # "Populus"
+    "Populus"
     # "Juglans"
     # "Platanus"
     # "Broussonetia"
