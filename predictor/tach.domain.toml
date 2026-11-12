@@ -1,0 +1,103 @@
+# predictor 模块依赖与公开接口；由项目根目录的 Tach 配置统一加载。
+
+[root]
+depends_on = []
+
+[[modules]]
+path = "reader"
+depends_on = ["<domain_root>"]
+
+[[modules]]
+path = "writer"
+depends_on = ["<domain_root>"]
+
+[[modules]]
+path = "processor"
+depends_on = ["<domain_root>"]
+
+[[modules]]
+path = "pipeline"
+depends_on = ["<domain_root>", "reader", "writer", "processor"]
+
+[[interfaces]]
+from = ['<domain_root>']
+expose = [
+    '^configure_logging$',
+    '^close_logging$',
+    '^diagnostic_stage$',
+    '^take$',
+    '^put$',
+    '^window_timing$',
+    '^worker_lifecycle$',
+]
+
+[[interfaces]]
+from = ['reader']
+expose = [
+    '^prepare_inputs$',
+    '^validate_source$',
+    '^read_windows$',
+    '^read_window$',
+    '^validate_lulc$',
+    '^feed_windows$',
+    '^load_supported_years$',
+    '^discover_input_tiles$',
+]
+
+[[interfaces]]
+from = ['writer']
+expose = [
+    '^prepare_output$',
+    '^configure_output$',
+    '^write_window$',
+    '^consume_windows$',
+    '^build_dataset_tags$',
+    '^build_output_profile$',
+]
+
+[[interfaces]]
+from = ['processor']
+expose = [
+    '^load_model$',
+    '^prepare_prediction$',
+    '^run_window$',
+    '^log_cuda_memory$',
+    '^is_unrecoverable_cuda_error$',
+    '^prepare_features$',
+    '^prepare_gpu_features$',
+    '^validate_probabilities$',
+    '^process_window$',
+    '^process_gpu_window$',
+    '^prepare_runtime$',
+    '^predict_batch$',
+]
+
+[[interfaces]]
+from = ['pipeline']
+expose = [
+    '^main$',
+    '^run$',
+    '^process_tile$',
+    '^relative_output_path$',
+    '^run_year$',
+    '^run_years$',
+    '^run_window_pipeline$',
+    '^stage_pipeline_output$',
+    '^source_identity$',
+    '^save_state$',
+    '^cleanup_task_directory$',
+    '^build_model_identity$',
+    '^completion_matches$',
+    '^default_config$',
+    '^build_dataset_tags$',
+    '^build_output_profile$',
+    '^close_logging$',
+    '^diagnostic_stage$',
+    '^log_cuda_memory$',
+    '^prepare_prediction$',
+    '^process_window$',
+    '^read_windows$',
+    '^validate_source$',
+    '^validate_startup$',
+]
+

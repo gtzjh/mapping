@@ -58,7 +58,7 @@ conda run -n ag pylint path/to/file.py
 
 - 新增、修改、删除或重命名 `predictor/` 下的 Python 文件。
 - 新增、修改、删除或重命名 `tests/predictor/` 下的 Python 文件，或 Tach 已登记的其他 Python 模块。
-- 修改 `pyproject.toml` 中的 `[tool.tach]` 及其子表。
+- 修改 `pyproject.toml` 中的 `[tool.tach]` 及其子表，或 `predictor/tach.domain.toml`。
 - 在其他 Python 文件中新增、修改或删除对 `predictor` 的导入，或新增、删除、重命名包含此类导入的文件；包括 `TYPE_CHECKING` 内的导入和动态导入。
 
 ```bash
@@ -67,6 +67,6 @@ conda run -n ag tach check
 
 涉及新建或修改 Python 文件时，先按“Ruff、Pylint 检查与修正”完成静态检查，再运行 Tach；仅删除文件或修改 Tach 配置时，直接运行 Tach。发生上述变动时，在相应动态测试、提交代码或发起 PR 前，Tach 必须以退出码 0 通过。检查通过后再次发生上述变动，须重新执行。
 
-Tach 配置以 `pyproject.toml` 的 `[tool.tach]` 及其子表为准。由于当前 `root_module = "ignore"`，新增的 `predictor` 消费模块须登记到 Tach 模块配置并声明允许的依赖；不得通过排除文件、忽略违规或无依据地放宽依赖来绕过检查。
+Tach 的全局配置及外部消费者登记位于 `pyproject.toml` 的 `[tool.tach]`；`predictor` 内部模块和公开接口由 `predictor/tach.domain.toml` 维护。统一从项目根目录运行检查。由于当前 `root_module = "ignore"`，新增的 `predictor` 消费模块须登记到 Tach 模块配置并声明允许的依赖；不得通过排除文件、忽略违规或无依据地放宽依赖来绕过检查。
 
 Tach 不能完整检查模块属性、动态导入和回调。审查时仍须确认跨模块只调用已登记的公开函数，不访问私有函数或模块变量、常量；Tach 通过不代表这些访问均已自动检查。

@@ -1,15 +1,14 @@
 """配置输出栅格元数据，并在线程中写出处理完成的窗口."""
 
-from collections.abc import Iterator
-from contextlib import contextmanager
-from contextlib import suppress
 import json
 import logging
 from pathlib import Path
-from queue import Empty
-from queue import Full
 import time
 from typing import Any
+
+from predictor import take
+from predictor import window_timing
+from predictor import worker_lifecycle
 
 OUTPUT_DTYPE, OUTPUT_NODATA, OUTPUT_BLOCK_SIZE = "int16", -32768, 1024
 PROBABILITY_SCALE_FACTOR = 10000
@@ -108,38 +107,16 @@ def write_window(dataset: Any, values: Any, window: Any) -> None:
     dataset.write(values, window=window)
 
 
-def _take(queue: Any, stop: Any) -> Any:
-    """等待队列条目或停止信号."""
-    while not stop.is_set():
-        with suppress(Empty):
-            return queue.get(timeout=0.1)
-    return None
-
-
-def _finish_worker(context: dict, slot: Any) -> None:
-    """归还写出线程持有的缓冲并发送完成信号."""
-    if slot is not None:
-        try:
-            context.get("output_pool").put_nowait(slot)
-        except (AttributeError, Full) as error:
-            context.setdefault("write_error", error)
-            context["stop"].set()
-    context["write_done"].set()
-
-
-@contextmanager
-def _worker_lifecycle(context: dict) -> Iterator[dict]:
-    """记录写出异常并归还线程仍持有的缓冲."""
-    owned = {"slot": None}
-    try:
-        yield owned
-    except Exception as error:
-        context["write_error"] = error
-        context["stop"].set()
-        with suppress(Exception):
-            logger.exception("Window worker failed: write_error")
-    finally:
-        _finish_worker(context, owned["slot"])
+def _window_metrics(job: dict, context: dict) -> dict:
+    metrics = job.get("metrics", {})
+    device = metrics.setdefault("device_ms", {})
+    for name, begin, end in job.get("device_events", ()):
+        device[name] = device.get(name, 0.0) + begin.elapsed_time(end)
+    for clock, stages in metrics.items():
+        group = context.setdefault("stage_metrics", {}).setdefault(clock, {})
+        for name, value in stages.items():
+            group[name] = group.get(name, 0.0) + value
+    return metrics
 
 
 def consume_windows(output: Any, context: dict) -> None:
@@ -147,24 +124,46 @@ def consume_windows(output: Any, context: dict) -> None:
     stop, pool = context["stop"], context.get("output_pool")
     trace = {"write_timeline": []} if context.get("record_windows") else {}
     context.update(write_seconds=0.0, write_windows=0, **trace)
-    with _worker_lifecycle(context) as owned:
-        while (job := _take(context["write_queue"], stop)) is not None:
+    with worker_lifecycle(
+        context, "output_pool", "write_error", "write_done"
+    ) as owned:
+        while (job := take(context["write_queue"], stop)) is not None:
             slot = owned["slot"] = job.get("slot")
             if (event := job.get("ready_event")) is not None:
                 event.synchronize()
             t0 = time.monotonic()
+            logger.info(
+                "Stage begin: image_write source_relative=%s "
+                "window_index=%s geometry=%s",
+                context.get("source_relative"),
+                job["index"],
+                tuple(job["window"].flatten()),
+            )
             write_window(output, job["array"], job["window"])
             context["write_seconds"] += (t1 := time.monotonic()) - t0
             context["write_windows"] += 1
+            logger.info(
+                "Stage end: image_write source_relative=%s "
+                "window_index=%s wall_s=%.6f bytes=%s",
+                context.get("source_relative"),
+                job["index"],
+                t1 - t0,
+                job["array"].nbytes,
+            )
+            metrics = _window_metrics(job, context)
+            logger.info(
+                "Window summary: source_relative=%s "
+                "window_index=%s/%s metrics=%s",
+                context.get("source_relative"),
+                job["index"],
+                context.get("expected", "?"),
+                metrics,
+            )
             if context.get("record_windows"):
                 context["write_timeline"].append(
-                    {
-                        "index": job["index"],
-                        "window": list(job["window"].flatten()),
-                        "write_started_monotonic": t0,
-                        "write_finished_monotonic": t1,
-                        "write_seconds": t1 - t0,
-                    }
+                    window_timing(
+                        "write", job["index"], job["window"], t0, finished=t1
+                    )
                 )
             if slot is not None:
                 pool.put_nowait(slot)

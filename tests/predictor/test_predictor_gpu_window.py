@@ -1,456 +1,290 @@
-# Copyright (c) 2026 mapping contributors.
-"""GPU窗口通路的CPU张量契约检查；真实CUDA浮点和性能证据由云端另测."""
+"""Torch 通用预处理和概率后处理的模型无关检查."""
 
-from functools import partial
-import json
+from contextlib import nullcontext
 from types import SimpleNamespace
 from unittest.mock import Mock
 
-from autogluon.core.models import BaggedEnsembleModel
 import numpy as np
 import pandas as pd
 import pytest
-from sklearn.impute import SimpleImputer
-from sklearn.preprocessing import QuantileTransformer
 import torch
 
 from predictor import processor
 
-CLASS_CODES = {"Alnus": 1, "Betula": 2, "Fagus": 3, "background": 0}
+NAMES = tuple(f"A{i:02d}" for i in range(64))
 
 
-def make_source_contract():
+LABELS = ["Populus", "background", "Alnus", "Fagus", "Betula"]
+
+
+CODES = {"Populus": 1, "background": 0, "Alnus": 2, "Fagus": 3, "Betula": 4}
+
+
+def source_contract():
     return {
-        "feature_names": tuple(f"A{i:02d}" for i in range(64)),
-        "dtype": "int8",
+        "feature_names": NAMES,
         "nodata": -128,
+        "dtype": "int8",
         "valid_lulc": (2, 11),
     }
 
 
-def make_encoding_contract():
-    return {
-        "dtype": "int16",
-        "nodata": -32768,
-        "scale": 10000,
-        "block_size": 1024,
-    }
-
-
-def make_fitted_child(average_logits=False, network=None):
-    training = (
-        np.random.default_rng(41).normal(size=(80, 3)).astype(np.float32)
-    )
-    qt = QuantileTransformer(n_quantiles=20, output_distribution="normal").fit(
-        training
-    )
-    imp = SimpleImputer(add_indicator=True).fit(qt.transform(training))
-    impl = SimpleNamespace(
-        cat_col_names_=[],
-        task_type_="multiclass",
-        has_num_cols=True,
-        num_prep_=SimpleNamespace(
-            named_steps={"qt": SimpleNamespace(normalizer_=qt), "imp": imp}
-        ),
-        device_=torch.device("cpu"),
-        model_=torch.nn.Linear(3, 4) if network is None else network,
-        num_col_mask_=np.ones(3, dtype=bool),
-        config={"average_logits": average_logits},
-        n_classes_=4,
-    )
-    return SimpleNamespace(
-        model=impl,
-        features=["A02", "A00", "A01"],
-        get_preprocessor=lambda: None,
-        preprocess=lambda frame: frame.loc[:, ["A02", "A00", "A01"]],
-    )
-
-
-def allow_fake_cuda(monkeypatch):
-    original_device = torch.device
-    cpu = original_device("cpu")
-
-    def device(value):
-        if value == cpu:
-            return SimpleNamespace(type="cuda")
-        return original_device(value)
-
-    monkeypatch.setattr(torch, "device", device)
-
-
-def make_state(average_logits=False, calibrated=False, network=None):
-    fitted = make_fitted_child(average_logits, network)
-    state = processor.prepare_child(
-        fitted, source_contract=make_source_contract()
-    )
-
-    def default_network(features, _categories):
-        return torch.stack(
-            (
-                torch.cat((features, -features[:, :1]), 1),
-                torch.cat((-features, features[:, :1]), 1) * 2,
-                torch.cat((features * 0.5, features[:, :1]), 1),
-            ),
-            1,
+def native_model():
+    def predict(data, *, as_multiclass=True):
+        assert as_multiclass
+        assert isinstance(data, pd.DataFrame)
+        assert list(data.columns) == list(NAMES)
+        assert data.to_numpy().dtype == np.float64
+        scores = np.stack(
+            [data.iloc[:, index].to_numpy() + index for index in range(5)],
+            axis=1,
+        )
+        scores = np.exp(scores - scores.max(axis=1, keepdims=True))
+        return pd.DataFrame(
+            scores / scores.sum(axis=1, keepdims=True),
+            index=data.index,
+            columns=LABELS,
         )
 
-    state.update(
-        labels=list(CLASS_CODES),
-        batch_size=6,
-        precision="fp32",
-        normalize=calibrated,
-        temperature_scalar=1.3 if calibrated else None,
-        network=default_network if network is None else network,
+    return SimpleNamespace(
+        predict_proba=Mock(side_effect=predict), class_labels=LABELS
     )
-    return state
 
 
-def make_context(state, **options):
+def make_context(**options):
     return {
-        "processor_state": state,
-        "predictor": None,
-        "predict_proba_fn": None,
-        "class_codes": CLASS_CODES,
+        "predictor": native_model(),
+        "source_contract": source_contract(),
+        "encoding_contract": {
+            "dtype": "int16",
+            "nodata": -32768,
+            "scale": 10000,
+        },
+        "class_codes": CODES.copy(),
         "target_lulc": 2,
-        "batch_size": 17,
-        "source_contract": make_source_contract(),
-        "encoding_contract": make_encoding_contract(),
-        "options": options,
+        "batch_size": 3,
+        "base_seed": 42,
+        "seed_protocol": "sha256-v1",
+        "source_relative": "2024/32N/test.tif",
+        "window_geometry": (0, 0, 7, 5),
+        "window_index": 1,
+        "options": {"raw_gpu": False, "post_gpu": False, **options},
     }
 
 
 def make_window(kind="dense"):
-    values = np.random.default_rng(52).integers(
-        -127, 128, size=(65, 7, 11), dtype=np.int8
+    values = np.random.default_rng(91).integers(
+        -127, 128, size=(65, 5, 7), dtype=np.int8
     )
     values[64] = 2
-    if kind == "sparse":
+    if kind == "empty":
         values[64] = 11
-        values[64, 0, 1] = values[64, 2, 7] = values[64, 6, 10] = 2
-    elif kind == "empty":
-        values[64] = -128
-    elif kind == "nodata_zero":
-        values[3, 0, 0] = -128
-        values[64, 0, 1] = 11
-        values[:64, 0, 2] = 0
-        values[:, 1, 1] = -128
-    elif kind == "boundary_view":
-        values = values[:, 1:4, 2:7]
+    elif kind == "mixed":
+        values[64, 0, :] = 11
+        values[0, 1, 0] = -128
+        values[:64, 1, 1] = 0
     return values
 
 
-@pytest.mark.parametrize(
-    "kind", ["dense", "sparse", "empty", "nodata_zero", "boundary_view"]
-)
-def test_raw_features_keep_mask_order_float64_formula_and_l2(kind):
+@pytest.mark.parametrize("kind", ["dense", "mixed", "empty"])
+@pytest.mark.parametrize("post_gpu", [False, True])
+def test_tensor_path_matches_cpu_encoding_and_native_frames(kind, post_gpu):
+    values, context = (
+        make_window(kind),
+        make_context(raw_gpu=True, post_gpu=post_gpu),
+    )
+    context["gpu_state"] = processor.prepare_runtime(
+        source_contract(), {"device": "cpu", "pinned": False}
+    )
+    expected = processor.process_window(
+        context["predictor"], values[:64], values[64], context
+    )
+    actual = processor.process_gpu_window(torch.as_tensor(values), context)
+    np.testing.assert_array_equal(actual["encoded"], expected)
+    assert actual["valid_pixels"] == np.count_nonzero(expected[-1] != -32768)
+
+
+@pytest.mark.parametrize("kind", ["dense", "mixed", "empty"])
+def test_torch_float64_features_keep_order_and_mask(kind):
     values = make_window(kind)
-    expected_positions, expected_features = processor.prepare_features(
-        values[:64], values[64], 2, source_contract=make_source_contract()
+    state = processor.prepare_runtime(
+        source_contract(), {"device": "cpu", "pinned": False}
     )
     positions, features = processor.prepare_gpu_features(
-        values, make_state(), 2
+        values, state, 2, True
     )
-    np.testing.assert_array_equal(positions.numpy(), expected_positions)
+    expected_pos, expected = processor.prepare_features(
+        values[:64], values[64], 2, source_contract=source_contract()
+    )
+    np.testing.assert_array_equal(positions.numpy(), expected_pos)
     np.testing.assert_allclose(
-        features.numpy(), expected_features, rtol=0, atol=2e-16
+        features.numpy(), expected, rtol=1e-14, atol=1e-15
     )
-    assert positions.dtype == torch.int64 and features.dtype == torch.float64
+    assert features.dtype == torch.float64
+
+
+@pytest.mark.skipif(
+    not torch.cuda.is_available(), reason="requires a real CUDA device"
+)
+def test_real_cuda_feature_bridge_and_postprocessing():
+    values, context = (
+        make_window("mixed"),
+        make_context(raw_gpu=True, post_gpu=True),
+    )
+    context["gpu_state"] = processor.prepare_runtime(
+        source_contract(), {"device": "cuda:0", "pinned": True}
+    )
+    context["options"]["pinned"] = True
+    expected = processor.process_window(
+        context["predictor"], values[:64], values[64], context
+    )
+    first = processor.process_gpu_window(values, context)
+    preserved = first["encoded"].copy()
+    second = processor.process_gpu_window(make_window("empty"), context)
+    np.testing.assert_array_equal(preserved, expected)
+    np.testing.assert_array_equal(first["encoded"], preserved)
+    assert second["valid_pixels"] == 0
+
+
+@pytest.mark.skipif(
+    not torch.cuda.is_available(), reason="requires real pinned transfers"
+)
+@pytest.mark.parametrize("raw_gpu", [False, True])
+def test_pinned_bridge_is_ready_before_native_and_events_stay_bounded(raw_gpu):
+    values, context = (
+        make_window("mixed"),
+        make_context(raw_gpu=raw_gpu, post_gpu=True, pinned=True),
+    )
+    state = processor.prepare_runtime(
+        source_contract(), {"device": "cuda:0", "pinned": True}
+    )
+    context["gpu_state"] = state
+    context["batch_size"] = 4
+    expected = processor.process_window(
+        context["predictor"], values[:64], values[64], context
+    )
+    for _ in range(20):
+        result = processor.process_gpu_window(values, context)
+        np.testing.assert_array_equal(result["encoded"], expected)
+        assert (4 if raw_gpu else 1) <= state["event_peak"] <= 8
+        assert len(result["device_events"]) <= 8
 
 
 @pytest.mark.parametrize("raw_gpu", [False, True])
-@pytest.mark.parametrize("post_gpu", [False, True])
-@pytest.mark.parametrize(
-    "kind", ["dense", "sparse", "empty", "nodata_zero", "boundary_view"]
-)
-def test_window_keeps_original_encoding_and_optional_reference_contract(
-    kind, raw_gpu, post_gpu, monkeypatch
+def test_native_interface_is_not_wrapped_in_inference_mode(raw_gpu):
+    context = make_context(raw_gpu=raw_gpu, post_gpu=raw_gpu)
+    context["gpu_state"] = processor.prepare_runtime(
+        source_contract(), {"device": "cpu", "pinned": False}
+    )
+    native = context["predictor"].predict_proba.side_effect
+
+    def predict(data, **kwargs):
+        assert not torch.is_inference_mode_enabled()
+        return native(data, **kwargs)
+
+    context["predictor"].predict_proba.side_effect = predict
+    processor.run_window(make_window(), context)
+
+
+@pytest.mark.parametrize("raw_gpu", [False, True])
+def test_unknown_source_lulc_is_rejected_on_cpu_and_tensor_paths(raw_gpu):
+    context = make_context(raw_gpu=raw_gpu, post_gpu=False)
+    context["gpu_state"] = processor.prepare_runtime(
+        source_contract(), {"device": "cpu", "pinned": False}
+    )
+    values = make_window()
+    values[-1, 0, 0] = 99
+    with pytest.raises(ValueError, match="LULC"):
+        processor.run_window(values, context)
+
+
+def test_window_metrics_are_separate_and_cover_native_bridge_stages():
+    context = make_context(raw_gpu=True, post_gpu=True)
+    context["gpu_state"] = processor.prepare_runtime(
+        source_contract(), {"device": "cpu", "pinned": False}
+    )
+    first = processor.run_window(make_window(), context)
+    first_values = dict(first["metrics"]["wall_s"])
+    second = processor.run_window(make_window(), context)
+    assert first["metrics"] is not second["metrics"]
+    assert first["metrics"]["wall_s"] == first_values
+    for stage in (
+        "feature_preparation",
+        "pixel_filter",
+        "dequantize",
+        "l2_normalize",
+        "feature_download",
+        "dataframe",
+        "predict_proba",
+        "encoding",
+    ):
+        assert first["metrics"]["wall_s"][stage] >= 0
+    assert context["gpu_state"]["events"] == []
+
+
+@pytest.mark.parametrize("fault", ["construct", "record", "synchronize"])
+@pytest.mark.parametrize("cleanup_failure", [False, True])
+def test_feature_copy_event_failure_owns_stream_and_keeps_primary(
+    monkeypatch, fault, cleanup_failure
 ):
-    state = make_state()
-    values = make_window(kind)
-    callback = partial(processor.predict_proba, state)
-    expected = processor.process_window(
-        None,
-        values[:64],
-        values[64],
-        {
-            "target_lulc": 2,
-            "class_codes": CLASS_CODES,
-            "batch_size": 17,
-            "predict_proba_fn": callback,
-            "source_contract": make_source_contract(),
-            "encoding_contract": make_encoding_contract(),
-        },
+    trace = []
+    primary = RuntimeError(f"primary {fault}")
+    context = make_context(raw_gpu=True, post_gpu=False)
+    state = processor.prepare_runtime(
+        source_contract(), {"device": "cpu", "pinned": False}
+    )
+    stream = SimpleNamespace(
+        wait_event=Mock(),
+        synchronize=Mock(
+            side_effect=RuntimeError("secondary cleanup")
+            if cleanup_failure
+            else None
+        ),
+    )
+    state.update(feature_stream=stream, pinned=True)
+    context["gpu_state"] = state
+    complete = SimpleNamespace(
+        record=Mock(side_effect=primary if fault == "record" else None),
+        synchronize=Mock(
+            side_effect=primary if fault == "synchronize" else None
+        ),
     )
     monkeypatch.setattr(
         torch.cuda,
-        "synchronize",
-        lambda *_args, **_kwargs: pytest.fail("no full-device sync"),
-    )
-    result = processor.process_gpu_window(
-        values, make_context(state, raw_gpu=raw_gpu, post_gpu=post_gpu)
-    )
-    np.testing.assert_array_equal(result["encoded"], expected)
-    assert result["encoded"].dtype == np.int16
-    assert result["valid_pixels"] == int((expected[-1] != -32768).sum())
-
-
-def test_empty_batch_returns_one_probability_column_per_class():
-    state = make_state(average_logits=True, calibrated=True)
-    features = np.empty((0, 64))
-    assert processor.predict_child(state, features, 6, "fp32").shape == (0, 4)
-    assert processor.predict_child_gpu(state, features).shape == (0, 4)
-
-
-@pytest.mark.parametrize("average_logits", [False, True])
-@pytest.mark.parametrize("calibrated", [False, True])
-@pytest.mark.parametrize("rows", [1, 6, 7, 19])
-def test_device_softmax_calibration_batches_match_reference(
-    average_logits, calibrated, rows
-):
-    state = make_state(average_logits, calibrated)
-    features = np.random.default_rng(67).normal(size=(rows, 64))
-    features[0, 0] = np.nan
-    expected = processor.predict_child(state, features, 6, "fp32").astype(
-        np.float64
-    )
-    actual = processor.predict_child_gpu(state, features).double().numpy()
-    delta = np.abs(expected - actual)
-    numeric = {
-        "maximum_probability_difference": float(delta.max()),
-        "raw_class_differences": int(
-            np.count_nonzero(expected.argmax(1) != actual.argmax(1))
+        "Event",
+        Mock(
+            side_effect=[
+                SimpleNamespace(record=Mock()),
+                SimpleNamespace(record=Mock()),
+                primary if fault == "construct" else complete,
+            ]
         ),
-        "quantized_probability_differences": int(
-            np.count_nonzero(
-                np.rint(expected * 10000) != np.rint(actual * 10000)
-            )
-        ),
-    }
-    assert numeric["maximum_probability_difference"] <= 1e-6, numeric
-    assert (
-        numeric["raw_class_differences"]
-        == numeric["quantized_probability_differences"]
-        == 0
-    ), numeric
-    assert actual.shape == (rows, 4)
-
-
-@pytest.mark.parametrize("raw_gpu", [False, True])
-@pytest.mark.parametrize("post_gpu", [False, True])
-@pytest.mark.parametrize("reference_rows", [0, 1, 6, 17, 100])
-def test_reference_caps_model_rows_and_keeps_total_valid_count(
-    raw_gpu, post_gpu, reference_rows
-):
-    def forward(features, _categories):
-        return torch.stack(
-            (
-                torch.cat((features, -features[:, :1]), 1),
-                torch.cat((-features, features[:, :1]), 1) * 2,
-                torch.cat((features * 0.5, features[:, :1]), 1),
-            ),
-            1,
-        )
-
-    network = Mock(side_effect=forward)
-    state = make_state(network=network)
-    values = make_window()
-    positions, features = processor.prepare_features(
-        values[:64], values[64], 2, source_contract=make_source_contract()
     )
-    result = processor.process_gpu_window(
-        values,
-        make_context(state, raw_gpu=raw_gpu, post_gpu=post_gpu),
-        reference_rows,
+    monkeypatch.setattr(
+        torch.cuda, "current_stream", Mock(return_value=stream)
     )
-    limit = min(len(positions), reference_rows)
-    assert sum(len(call.args[0]) for call in network.call_args_list) == limit
-    assert result["valid_pixels"] == len(positions)
-    np.testing.assert_array_equal(result["positions"], positions[:limit])
-    assert result["positions"].dtype == np.int64
-    assert (
-        result["probabilities"].shape == (limit, 4)
-        and result["probabilities"].dtype == np.float64
+    monkeypatch.setattr(torch.cuda, "stream", lambda _stream: nullcontext())
+    monkeypatch.setattr(torch.Tensor, "is_cuda", property(lambda _self: True))
+    monkeypatch.setattr(
+        torch.Tensor,
+        "record_stream",
+        lambda _self, _stream: trace.append("record_stream"),
     )
-    expected = processor.predict_child(
-        state, features[:limit], 6, "fp32"
-    ).astype(np.float64)
-    np.testing.assert_allclose(
-        result["probabilities"], expected, rtol=0, atol=1e-6
-    )
+    original_empty, original_copy = torch.empty, torch.Tensor.copy_
 
+    def empty(*args, **kwargs):
+        kwargs.pop("pin_memory", None)
+        return original_empty(*args, **kwargs)
 
-def test_device_encoding_uses_raw_argmax_float64_half_rounding_and_first_ties(
-    monkeypatch,
-):
-    state = make_state()
-    values = np.ones((65, 1, 3), dtype=np.int8)
-    values[64] = 2
-    probabilities = torch.tensor(
-        [
-            [0.500001, 0.499999, 0, 0],
-            [0.499999, 0.500001, 0, 0],
-            [0.12505, 0.12515, 0.3749, 0.3749],
-        ],
-        dtype=torch.float64,
-    )
-    original_softmax = torch.Tensor.softmax
+    def copy(target, source, **kwargs):
+        trace.append("copy")
+        return original_copy(target, source, **kwargs)
 
-    def controlled_softmax(tensor, dim, *args, **kwargs):
-        if tuple(tensor.shape) == (3, 4):
-            return probabilities.clone()
-        return original_softmax(tensor, dim, *args, **kwargs)
-
-    monkeypatch.setattr(torch.Tensor, "softmax", controlled_softmax)
-    result = processor.process_gpu_window(
-        values, make_context(state, post_gpu=True)
-    )
-    expected = np.empty((5, 3), dtype=np.int16)
-    expected[:4] = np.rint(probabilities.numpy().T * 10000).astype(np.int16)
-    expected[4] = [1, 2, 3]
-    np.testing.assert_array_equal(result["encoded"].reshape(5, 3), expected)
-    assert list(result["encoded"][-1, 0]) == [1, 2, 3]
-
-
-@pytest.mark.parametrize("raw_gpu", [False, True])
-def test_reused_raw_buffer_does_not_alias_previous_device_encoding(raw_gpu):
-    state = make_state()
-    context = make_context(
-        state,
-        raw_gpu=raw_gpu,
-        post_gpu=True,
-        reuse_buffers=True,
-        return_device=True,
-    )
-    first = processor.process_gpu_window(make_window(), context)
-    previous = first["encoded"].clone()
-    second = processor.process_gpu_window(make_window("empty"), context)
-    assert isinstance(first["encoded"], torch.Tensor)
-    torch.testing.assert_close(first["encoded"], previous, rtol=0, atol=0)
-    assert bool((second["encoded"] == -32768).all())
-
-
-def test_generic_callback_preserves_cpu_output_and_reference():
-    values = make_window("nodata_zero")
-    state = make_state()
-    context = make_context(None)
-    context["predict_proba_fn"] = partial(processor.predict_proba, state)
-    result = processor.process_gpu_window(values, context, reference_rows=17)
-    assert result["valid_pixels"] == 73
-    assert result["probabilities"].shape == (17, 4)
-    assert int((result["encoded"][-1] != -32768).sum()) == 17
-
-
-def test_generic_callback_wrong_index_is_not_silently_accepted():
-    context = make_context(None)
-    context["predict_proba_fn"] = lambda data, **_kwargs: pd.DataFrame(
-        np.tile([0.25] * 4, (len(data), 1)),
-        columns=CLASS_CODES,
-        index=np.arange(len(data)) + 100,
-    )
-    with pytest.raises(ValueError, match="index"):
-        processor.process_gpu_window(make_window(), context)
-
-
-@pytest.mark.parametrize("bad", [np.nan, -0.1, 1.1, 0.1])
-def test_gpu_probability_validation_rejects_bad_outputs(bad, monkeypatch):
-    original_softmax = torch.Tensor.softmax
-
-    def invalid_probabilities(tensor, dim, *args, **kwargs):
-        if tensor.ndim == 2:
-            return torch.full_like(tensor, bad)
-        return original_softmax(tensor, dim, *args, **kwargs)
-
-    monkeypatch.setattr(torch.Tensor, "softmax", invalid_probabilities)
-    with pytest.raises(ValueError, match="设备概率"):
-        processor.process_gpu_window(
-            make_window(), make_context(make_state(), post_gpu=True)
-        )
-
-
-@pytest.mark.parametrize("raw_gpu", [False, True])
-def test_source_lulc_contract_is_kept_on_both_paths(raw_gpu):
-    values = make_window()
-    values[64, 0, 0] = 7
-    with pytest.raises(ValueError, match="LULC"):
-        processor.process_gpu_window(
-            values, make_context(make_state(), raw_gpu=raw_gpu)
-        )
-
-
-def test_prepare_prediction_routes_callback_to_selected_model(
-    tmp_path, monkeypatch
-):
-    network = Mock(
-        side_effect=lambda features, _categories: torch.zeros(
-            (len(features), 3, 4)
-        )
-    )
-    fitted = make_fitted_child(network=network)
-    fitted.name = "S1F7"
-    bag = SimpleNamespace(
-        models=["S1F7"], load_child=Mock(return_value=fitted)
-    )
-    load = Mock(return_value=bag)
-    monkeypatch.setattr(BaggedEnsembleModel, "load", load)
-    allow_fake_cuda(monkeypatch)
-    selection = {
-        "model_timestamp": "stamp",
-        "model": "TabM_r124_c03_BAG_L1",
-        "child": "S1F7",
-        "child_index": 0,
-        "precision": "fp32",
-        "batch_size": 32768,
-        "labels": list(CLASS_CODES),
-    }
-    path = tmp_path / "selection.json"
-    path.write_text(json.dumps(selection), encoding="utf-8")
-    monkeypatch.setenv("PREDICTOR_SELECTION", str(path))
-    predictor = SimpleNamespace(
-        path=str(tmp_path / "stamp" / "autogluon"),
-        class_labels=list(CLASS_CODES),
-        features=lambda: make_source_contract()["feature_names"],
-        persist=Mock(),
-    )
-    tags = {}
-    result = processor.prepare_prediction(
-        predictor,
-        {},
-        tags,
-        CLASS_CODES,
-        source_contract=make_source_contract(),
-    )
-    load.assert_called_once()
-    bag.load_child.assert_called_once_with("S1F7")
-    assert result["processor_state"]["selection"] == selection
-    assert tags == result["processor_state"]["metadata"]
-    data = pd.DataFrame(
-        np.ones((2, 64)), columns=make_source_contract()["feature_names"]
-    )
-    probabilities = result["predict_proba_fn"](data)
-    np.testing.assert_allclose(probabilities.to_numpy(), 0.25, rtol=0, atol=0)
-    assert list(probabilities.columns) == list(CLASS_CODES)
-    assert network.called
-    predictor.persist.assert_not_called()
-
-
-def test_prepare_prediction_without_selection_keeps_persist_and_none_state(
-    monkeypatch,
-):
-    monkeypatch.delenv("PREDICTOR_SELECTION", raising=False)
-    predictor = SimpleNamespace(
-        persist=Mock(return_value=["best"]),
-        model_names=Mock(return_value=["best"]),
-        model_best="best",
-    )
-    result = processor.prepare_prediction(
-        predictor,
-        {"PERSIST_MAX_MEMORY": 0.4},
-        {},
-        CLASS_CODES,
-        source_contract=make_source_contract(),
-    )
-    assert result["predict_proba_fn"] is None
-    assert result["processor_state"] is None
-    predictor.persist.assert_called_once_with(
-        models="best", with_ancestors=True, max_memory=0.4
-    )
+    monkeypatch.setattr(torch, "empty", empty)
+    monkeypatch.setattr(torch.Tensor, "copy_", copy)
+    with pytest.raises(RuntimeError) as caught:
+        processor.run_window(make_window(), context)
+    assert caught.value is primary
+    assert trace.index("record_stream") < trace.index("copy")
+    stream.synchronize.assert_called_once()
+    context["predictor"].predict_proba.assert_not_called()

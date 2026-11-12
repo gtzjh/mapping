@@ -1,19 +1,12 @@
-# Copyright (c) 2026 mapping contributors.
-"""检查 predictor 的启动、影像输入、概率输出、故障处理和 Shell 入口."""
+"""模型无关 CPU 预处理、原生概率和六波段编码合同."""
 
-import builtins
 from contextlib import ExitStack
 from contextlib import nullcontext
-import copy
 import faulthandler
 import json
 import logging
 import os
 from pathlib import Path
-import shutil
-import subprocess
-import sys
-import time
 from types import SimpleNamespace
 from unittest.mock import Mock
 
@@ -26,25 +19,201 @@ from rasterio.transform import from_origin
 import torch
 
 import predictor as shared
+from predictor import pipeline
 from predictor import pipeline as mp
 from predictor import processor
 from predictor import reader
 from predictor import writer
 
+NAMES = tuple(f"A{i:02d}" for i in range(64))
+LABELS = ["Populus", "background", "Alnus", "Fagus", "Betula"]
+CODES = {"Populus": 1, "background": 0, "Alnus": 2, "Fagus": 3, "Betula": 4}
+
+
+@pytest.mark.parametrize("model", ["sync/deploy/student", "models/student nn"])
+def test_main_model_override_preserves_defaults(monkeypatch, model):
+    before = pipeline.default_config()
+    execute = Mock()
+    monkeypatch.setenv("MAPPING_PREDICT_MODEL_PATH", model)
+    monkeypatch.setattr(pipeline, "run", execute)
+    pipeline.main()
+    execute.assert_called_once_with(before | {"MODEL_PATH": Path(model)})
+    assert pipeline.default_config() == before
+
+
+def test_main_requires_model_environment(monkeypatch):
+    execute = Mock()
+    monkeypatch.delenv("MAPPING_PREDICT_MODEL_PATH", raising=False)
+    monkeypatch.setattr(pipeline, "run", execute)
+    with pytest.raises(KeyError, match="MAPPING_PREDICT_MODEL_PATH"):
+        pipeline.main()
+    execute.assert_not_called()
+
+
+def source_contract():
+    return {
+        "feature_names": NAMES,
+        "nodata": -128,
+        "dtype": "int8",
+        "valid_lulc": (2, 11),
+    }
+
+
+def native_model():
+    def predict(data, *, as_multiclass=True):
+        assert as_multiclass
+        assert isinstance(data, pd.DataFrame)
+        assert list(data.columns) == list(NAMES)
+        assert data.to_numpy().dtype == np.float64
+        scores = np.stack(
+            [data.iloc[:, index].to_numpy() + index for index in range(5)],
+            axis=1,
+        )
+        scores = np.exp(scores - scores.max(axis=1, keepdims=True))
+        return pd.DataFrame(
+            scores / scores.sum(axis=1, keepdims=True),
+            index=data.index,
+            columns=LABELS,
+        )
+
+    return SimpleNamespace(
+        predict_proba=Mock(side_effect=predict), class_labels=LABELS
+    )
+
+
+def make_context(**options):
+    return {
+        "predictor": native_model(),
+        "source_contract": source_contract(),
+        "encoding_contract": {
+            "dtype": "int16",
+            "nodata": -32768,
+            "scale": 10000,
+        },
+        "class_codes": CODES.copy(),
+        "target_lulc": 2,
+        "batch_size": 3,
+        "base_seed": 42,
+        "seed_protocol": "sha256-v1",
+        "source_relative": "2024/32N/test.tif",
+        "window_geometry": (0, 0, 7, 5),
+        "window_index": 1,
+        "options": {"raw_gpu": False, "post_gpu": False, **options},
+    }
+
+
+def make_window(kind="dense"):
+    values = np.random.default_rng(91).integers(
+        -127, 128, size=(65, 5, 7), dtype=np.int8
+    )
+    values[64] = 2
+    if kind == "empty":
+        values[64] = 11
+    elif kind == "mixed":
+        values[64, 0, :] = 11
+        values[0, 1, 0] = -128
+        values[:64, 1, 1] = 0
+    return values
+
+
+@pytest.mark.parametrize("kind", ["dense", "empty", "mixed"])
+def test_features_match_independent_float64_formula(kind):
+    values = make_window(kind)
+    positions, features = processor.prepare_features(
+        values[:64], values[64], 2, source_contract=source_contract()
+    )
+    flat = values[:64].reshape(64, -1).T
+    mask = (values[64].reshape(-1) == 2) & (flat != -128).all(axis=1)
+    expected_positions = np.flatnonzero(mask)
+    transformed = (
+        np.sign(flat[mask].astype(np.float64))
+        * (flat[mask].astype(np.float64) / 127.5) ** 2
+    )
+    norms = np.linalg.norm(transformed, axis=1)
+    positive = norms > 0
+    np.testing.assert_array_equal(positions, expected_positions[positive])
+    np.testing.assert_allclose(
+        features, transformed[positive] / norms[positive, None], rtol=0, atol=0
+    )
+    assert features.dtype == np.float64
+
+
+@pytest.mark.parametrize("kind", ["dense", "empty", "mixed"])
+def test_native_window_keeps_model_order_and_empty_semantics(kind):
+    values, context = make_window(kind), make_context()
+    result = processor.run_window(values, context)
+    positions, features = processor.prepare_features(
+        values[:64], values[64], 2, source_contract=source_contract()
+    )
+    expected = np.full((6, 5, 7), -32768, dtype=np.int16)
+    for start in range(0, len(positions), 3):
+        rows = slice(start, start + 3)
+        frame = pd.DataFrame(features[rows], columns=NAMES)
+        probs = context["predictor"].predict_proba(frame).to_numpy()
+        expected.reshape(6, -1)[:-1, positions[rows]] = np.round(
+            probs.T * 10000
+        ).astype(np.int16)
+        expected.reshape(6, -1)[-1, positions[rows]] = np.array(
+            list(CODES.values())
+        )[probs.argmax(axis=1)]
+    np.testing.assert_array_equal(result["encoded"], expected)
+    assert result["valid_pixels"] == len(positions)
+
+
+@pytest.mark.parametrize(
+    "bad", ["columns", "index", "nan", "sum", "negative", "shape", "array"]
+)
+def test_invalid_native_probability_is_rejected(bad):
+    frame = pd.DataFrame(np.full((3, 5), 0.2), columns=LABELS)
+    if bad == "columns":
+        frame = frame.iloc[:, ::-1]
+    elif bad == "index":
+        frame.index = [3, 4, 5]
+    elif bad == "nan":
+        frame.iloc[0, 0] = np.nan
+    elif bad == "sum":
+        frame.iloc[0, 0] = 0.3
+    elif bad == "negative":
+        frame.iloc[0, 0] = -0.1
+    elif bad == "shape":
+        frame = frame.iloc[:2]
+    elif bad == "array":
+        frame = frame.to_numpy()
+    with pytest.raises(ValueError):
+        processor.validate_probabilities(frame, pd.RangeIndex(3), CODES)
+
+
+def test_argmax_uses_unquantized_probabilities_and_first_exact_tie():
+    context, values = make_context(), make_window()
+    context["batch_size"] = 64
+    probabilities = np.tile([0.200001, 0.200002, 0.199997, 0.2, 0.2], (35, 1))
+    probabilities[1] = 0.2
+    context["predictor"].predict_proba.side_effect = lambda data, **_kw: (
+        pd.DataFrame(
+            probabilities[: len(data)], index=data.index, columns=LABELS
+        )
+    )
+    output = processor.run_window(values, context)["encoded"].reshape(6, -1)
+    assert output[-1, 0] == 0
+    assert output[-1, 1] == 1
+    np.testing.assert_array_equal(output[:-1, 0], 2000)
+
+
+def test_metadata_uses_dynamic_class_mapping(tmp_path):
+    tags = writer.build_dataset_tags(CODES, tmp_path, "genus", "tree")
+    profile = writer.build_output_profile(
+        {"crs": None, "transform": None, "width": 7, "height": 5}, 5
+    )
+    assert profile["count"] == 6
+    assert "Populus" in tags["class_mapping"]
+    assert list(reader.read_windows(7, 5, 3)) == list(
+        pipeline.read_windows(7, 5, 3)
+    )
+
 
 def feature_names():
     """构造独立的输入波段预期."""
     return tuple(f"A{i:02d}" for i in range(64))
-
-
-def source_contract():
-    """构造独立的本次输入格式合同."""
-    return {
-        "feature_names": feature_names(),
-        "dtype": "int8",
-        "nodata": -128,
-        "valid_lulc": (2, 11),
-    }
 
 
 def encoding_contract():
@@ -94,53 +263,6 @@ def diagnostics(tmp_path):
 
     yield configure
     shared.close_logging()
-
-
-def existing_tiles(tiles):
-    """创建控制流测试使用的输入文件；真实TIFF契约由其他测试核对."""
-    for tile in tiles:
-        tile.parent.mkdir(parents=True, exist_ok=True)
-        if not tile.exists():
-            tile.write_bytes(b"input fixture; prediction is mocked")
-    return tiles
-
-
-def mock_publication(*args, **kwargs):
-    """模拟正式发布和计数，保留年度身份与完成记录检查."""
-    output = args[1]
-    output.parent.mkdir(parents=True, exist_ok=True)
-    output.write_bytes(
-        b"formal publication fixture; TIFF contract checked separately"
-    )
-    record = kwargs.get("record")
-    if record is not None:
-        record["valid_pixels"] = 1
-        record["published_monotonic"] = time.monotonic()
-    return "written", None
-
-
-def process_sequence(results):
-    sequence = iter(results)
-
-    def process(*args, **kwargs):
-        result = next(sequence)
-        if isinstance(result, BaseException):
-            raise result
-        return (
-            mock_publication(*args, **kwargs)
-            if result[0] == "written"
-            else result
-        )
-
-    return Mock(side_effect=process)
-
-
-def completion_records(config):
-    paths = list(
-        (config["OUTPUT_ROOT"] / config["MODEL_DIR"]).rglob("completion.json")
-    )
-    assert len(paths) == 1
-    return json.loads(paths[0].read_text(encoding="utf-8"))
 
 
 def make_predictor(labels=("oak", "background", "pine"), error=None):
@@ -195,185 +317,6 @@ def source(tmp_path):
         dataset.write(values)
         dataset.descriptions = (*feature_names(), "LULC")
     return path
-
-
-@pytest.fixture
-def startup(monkeypatch, tmp_path):
-    stamp = "20261010_120000_123456"
-    monkeypatch.chdir(tmp_path)
-    model = Path("sync/predictors") / stamp / "autogluon"
-    model.mkdir(parents=True)
-    (model / "supported_years.json").write_text("[2024]", encoding="utf-8")
-    model_file = model / "models" / "best_model" / "model.pkl"
-    model_file.parent.mkdir(parents=True)
-    model_file.write_bytes(b"model identity fixture")
-    root = tmp_path / "input"
-    root.mkdir(exist_ok=True)
-    monkeypatch.delenv("PREDICTOR_SELECTION", raising=False)
-    monkeypatch.setattr(torch.cuda, "is_available", lambda: True)
-    monkeypatch.setattr(
-        torch.cuda, "get_device_name", lambda *_args: "fake GPU"
-    )
-    config = {
-        "MODEL_DIR": stamp,
-        "INPUT_ROOT": root,
-        "OUTPUT_ROOT": tmp_path / "out",
-        "UTM_ZONES": ["29N"],
-        "TARGET_LEVEL": "genus",
-        "MODEL_GROUP": "tree",
-        "READ_WINDOW_SIZE": 2,
-        "PREDICTION_BATCH_SIZE": 3,
-        "PERSIST_MAX_MEMORY": 0.4,
-    }
-    return config
-
-
-@pytest.fixture
-def cli_args():
-    return [
-        "--model-dir",
-        "20261010_120000_123456",
-        "--input-root",
-        "input with spaces",
-        "--output-root",
-        "output with spaces",
-        "--utm-zones",
-        "29N",
-        "30N",
-        "--target-level",
-        "genus",
-        "--model-group",
-        "tree",
-        "--read-window-size",
-        "1024",
-        "--prediction-batch-size",
-        "4096",
-        "--persist-max-memory",
-        "0.4",
-    ]
-
-
-def run_cli(tmp_path, arguments, expected):
-    """通过公开命令行和日志检查既有参数解析合同."""
-    model = tmp_path / "sync/predictors" / expected["MODEL_DIR"] / "autogluon"
-    model.mkdir(parents=True, exist_ok=True)
-    (model / "supported_years.json").write_text("[2024]", encoding="utf-8")
-    (tmp_path / expected["INPUT_ROOT"]).mkdir(parents=True, exist_ok=True)
-    project_root = Path(__file__).resolve().parents[2]
-    result = subprocess.run(
-        [sys.executable, "-B", "-m", "predictor.pipeline", *arguments],
-        cwd=tmp_path,
-        env={**os.environ, "PYTHONPATH": str(project_root)},
-        check=False,
-        capture_output=True,
-        text=True,
-        encoding="utf-8",
-        timeout=60,
-    )
-    assert result.returncode == 0, result.stdout + result.stderr
-    log_path = (
-        tmp_path / expected["OUTPUT_ROOT"] / expected["MODEL_DIR"] / "log"
-    )
-    text = log_path.read_text(encoding="utf-8")
-    assert f"Execution start; config={expected}" in text
-    return text
-
-
-def test_parser_returns_typed_uppercase_config(cli_args, tmp_path):
-    expected = {
-        "MODEL_DIR": "20261010_120000_123456",
-        "INPUT_ROOT": Path("input with spaces"),
-        "OUTPUT_ROOT": Path("output with spaces"),
-        "UTM_ZONES": ["29N", "30N"],
-        "TARGET_LEVEL": "genus",
-        "MODEL_GROUP": "tree",
-        "READ_WINDOW_SIZE": 1024,
-        "PREDICTION_BATCH_SIZE": 4096,
-        "PERSIST_MAX_MEMORY": 0.4,
-    }
-    run_cli(tmp_path, cli_args, expected)
-
-
-def test_parser_later_flags_win_and_empty_utm_clears_filter(
-    cli_args, tmp_path
-):
-    extra = [
-        "--model-dir",
-        "20261014_182102_003018",
-        "--input-root",
-        "new input root",
-        "--output-root",
-        "new output root",
-        "--utm-zones",
-        "35N",
-        "--target-level",
-        "species",
-        "--model-group",
-        "shrub_herb",
-        "--read-window-size",
-        "7",
-        "--prediction-batch-size",
-        "13",
-        "--persist-max-memory",
-        "0.7",
-        "--utm-zones",
-    ]
-    expected = {
-        "MODEL_DIR": "20261014_182102_003018",
-        "INPUT_ROOT": Path("new input root"),
-        "OUTPUT_ROOT": Path("new output root"),
-        "UTM_ZONES": [],
-        "TARGET_LEVEL": "species",
-        "MODEL_GROUP": "shrub_herb",
-        "READ_WINDOW_SIZE": 7,
-        "PREDICTION_BATCH_SIZE": 13,
-        "PERSIST_MAX_MEMORY": 0.7,
-    }
-    run_cli(tmp_path, cli_args + extra, expected)
-
-
-def test_parser_keeps_utm_values_as_strings_without_json(cli_args, tmp_path):
-    expected = {
-        "MODEL_DIR": "20261010_120000_123456",
-        "INPUT_ROOT": Path("input with spaces"),
-        "OUTPUT_ROOT": Path("output with spaces"),
-        "UTM_ZONES": ['["29N"]'],
-        "TARGET_LEVEL": "genus",
-        "MODEL_GROUP": "tree",
-        "READ_WINDOW_SIZE": 1024,
-        "PREDICTION_BATCH_SIZE": 4096,
-        "PERSIST_MAX_MEMORY": 0.4,
-    }
-    run_cli(tmp_path, cli_args + ["--utm-zones", '["29N"]'], expected)
-
-
-@pytest.mark.parametrize("name", ["INPUT_ROOT", "MODEL_DIR"])
-def test_startup_missing_directories_raise_natural_io_errors(startup, name):
-    if name == "INPUT_ROOT":
-        startup[name] = startup[name] / "missing"
-    else:
-        startup[name] = "20261011_120000_123456"
-    with pytest.raises((FileNotFoundError, NotADirectoryError)):
-        mp.validate_startup(startup)
-
-
-def test_output_root_is_passed_to_logging(startup):
-    assert not startup["OUTPUT_ROOT"].exists()
-    mp.validate_startup(startup)
-    assert (startup["OUTPUT_ROOT"] / startup["MODEL_DIR"] / "log").is_file()
-    shared.close_logging()
-
-
-@pytest.mark.usefixtures("source")
-def test_cuda_unavailable_with_candidates_stops_before_model(
-    startup, monkeypatch
-):
-    monkeypatch.setattr(torch.cuda, "is_available", Mock(return_value=False))
-    load = Mock()
-    monkeypatch.setattr(TabularPredictor, "load", load)
-    with pytest.raises(RuntimeError):
-        mp.validate_startup(startup)
-    load.assert_not_called()
 
 
 @pytest.mark.parametrize("content", ["[2020, 2022]", "[2022, 2020, 2022]"])
@@ -508,125 +451,6 @@ def test_discovery_excludes_tiff_directories_and_keeps_files(source, zones):
     ]
 
 
-@pytest.mark.parametrize(
-    "labels,codes",
-    [
-        (["oak", "background", "pine"], [1, 0, 2]),
-        (["background", "oak"], [0, 1]),
-        (["pine", "oak"], [1, 2]),
-    ],
-)
-def test_mapping_and_tags(
-    startup, source, monkeypatch, labels, *, codes, tmp_path
-):
-    predictor = make_predictor(labels)
-    monkeypatch.setattr(TabularPredictor, "load", Mock(return_value=predictor))
-    model_path, tiles, loaded, mapping = mp.validate_startup(startup)
-    assert (
-        model_path
-        == Path("sync/predictors") / startup["MODEL_DIR"] / "autogluon"
-    )
-    assert tiles == [source]
-    assert loaded is predictor
-    assert list(mapping.items()) == list(zip(labels, codes, strict=True))
-    tags = writer.build_dataset_tags(mapping, tmp_path, "genus", "tree")
-    assert json.loads(tags["class_mapping"]) == [
-        {"label": label, "code": code, "probability_band": band}
-        for band, (label, code) in enumerate(mapping.items(), 1)
-    ]
-
-
-@pytest.mark.parametrize(
-    "invalid",
-    [
-        "problem_type",
-        "features",
-        "class_count",
-        "empty_labels",
-        "duplicate_labels",
-        "non_string_labels",
-    ],
-)
-@pytest.mark.usefixtures("source")
-def test_model_contract(startup, monkeypatch, invalid):
-    predictor = make_predictor()
-    if invalid == "problem_type":
-        predictor.problem_type = "binary"
-    elif invalid == "features":
-        predictor.features = lambda: list(reversed(feature_names()))
-    elif invalid == "class_count":
-        predictor.class_labels = [f"c{i}" for i in range(32768)]
-    elif invalid == "empty_labels":
-        predictor.class_labels = []
-    elif invalid == "duplicate_labels":
-        predictor.class_labels = ["oak", "oak"]
-    else:
-        predictor.class_labels = [1, 2]
-    monkeypatch.setattr(TabularPredictor, "load", Mock(return_value=predictor))
-    with pytest.raises(ValueError):
-        mp.validate_startup(startup)
-
-
-def test_features_masks_and_numeric_equivalence():
-    aef = np.ones((64, 1, 6), dtype=np.int8)
-    aef[0, 0, 0] = -2
-    aef[0, 0, 2] = -128
-    aef[:, 0, 3] = 0
-    lulc = np.array([[2, 11, 2, 2, 99, 2]], dtype=np.int8)
-    positions, features = processor.prepare_features(
-        aef, lulc, 2, source_contract=source_contract()
-    )
-    assert positions.tolist() == [0, 5]
-    expected = (
-        np.sign(aef[:, 0, [0, 5]].T) * (aef[:, 0, [0, 5]].T / 127.5) ** 2
-    )
-    expected /= np.linalg.norm(expected, axis=1)[:, None]
-    assert features.dtype == np.float64
-    np.testing.assert_allclose(features, expected)
-
-
-def test_window_batches_raw_argmax_and_tie():
-    predictor = make_predictor(["oak", "pine"])
-    aef = np.ones((64, 1, 6), dtype=np.int8)
-    lulc = np.array([[2, 2, 2, 2, 2, 99]], dtype=np.int8)
-    result = processor.process_window(
-        predictor,
-        aef,
-        lulc,
-        {
-            "target_lulc": 2,
-            "class_codes": {"oak": 1, "pine": 2},
-            "batch_size": 2,
-            "source_contract": source_contract(),
-            "encoding_contract": encoding_contract(),
-        },
-    )
-    assert [len(data) for data in predictor.calls] == [2, 2, 1]
-    assert all(
-        tuple(data.columns) == feature_names() for data in predictor.calls
-    )
-    assert result.dtype == np.int16
-    np.testing.assert_array_equal(result[:2, 0, :5], 5000)
-    np.testing.assert_array_equal(result[-1, 0, :5], 2)
-    np.testing.assert_array_equal(result[:, 0, 5], -32768)
-    predictor.predict_proba = lambda data, **_kwargs: pd.DataFrame(
-        [[0.5, 0.5]] * len(data), index=data.index, columns=["oak", "pine"]
-    )
-    tied = processor.process_window(
-        predictor,
-        aef,
-        lulc,
-        {
-            "target_lulc": 2,
-            "class_codes": {"oak": 1, "pine": 2},
-            "batch_size": 2,
-            "source_contract": source_contract(),
-            "encoding_contract": encoding_contract(),
-        },
-    )
-    np.testing.assert_array_equal(tied[-1, 0, :5], 1)
-
-
 def test_read_windows_uses_explicit_size_and_clips_edges():
     assert [
         tuple(window.flatten()) for window in reader.read_windows(5, 3, 2)
@@ -638,25 +462,6 @@ def test_read_windows_uses_explicit_size_and_clips_edges():
         (2, 2, 2, 1),
         (4, 2, 1, 1),
     ]
-
-
-@pytest.mark.parametrize(
-    "result",
-    [
-        pd.DataFrame([[0.5, 0.5]], columns=["pine", "oak"]),
-        pd.DataFrame([[0.5, 0.5]], columns=["oak", "pine"], index=[1]),
-        pd.DataFrame([[np.nan, 0.5]], columns=["oak", "pine"]),
-        pd.DataFrame([[-0.1, 1.1]], columns=["oak", "pine"]),
-        pd.DataFrame([[0.4, 0.5]], columns=["oak", "pine"]),
-        pd.DataFrame([[0.5, 0.500015]], columns=["oak", "pine"]),
-        pd.DataFrame([], columns=["oak", "pine"]),
-    ],
-)
-def test_bad_probabilities(result):
-    with pytest.raises(ValueError):
-        processor.validate_probabilities(
-            result, pd.RangeIndex(1), {"oak": 1, "pine": 2}
-        )
 
 
 def run_tile(source, output, predictor=None, overwrite=False):
@@ -719,81 +524,6 @@ def test_tiff_contract_paths_and_skip(source, tmp_path):
     assert not predictor.calls
 
 
-def test_selected_callback_preserves_tiff_contract_and_atomic_failure(
-    source, tmp_path
-):
-    output = tmp_path / "selected.tif"
-    mapping = {"oak": 1, "background": 0, "pine": 2}
-    tags = writer.build_dataset_tags(
-        mapping, Path("model/autogluon"), "genus", "tree"
-    )
-    tags.update(inference_model="existing_fold", inference_precision="fp16")
-    predictor = make_predictor(
-        error=AssertionError("default prediction must not run")
-    )
-
-    def selected(data, **_kwargs):
-        return pd.DataFrame(
-            np.tile([0.2, 0.3, 0.5], (len(data), 1)),
-            index=data.index,
-            columns=mapping,
-        )
-
-    options = {
-        "input_root": source.parents[2],
-        "window_size": 2,
-        "batch_size": 3,
-        "source_contract": source_contract(),
-        "encoding_contract": encoding_contract(),
-    }
-    assert mp.process_tile(
-        source,
-        output,
-        {
-            "predictor": predictor,
-            "target_lulc": 2,
-            "class_codes": mapping,
-            "dataset_tags": tags,
-            "overwrite": False,
-            "predict_proba_fn": selected,
-            **options,
-        },
-    ) == ("written", None)
-    with rasterio.open(source) as original, rasterio.open(output) as result:
-        assert result.count == 4
-        assert result.descriptions == (
-            "probability_oak",
-            "probability_background",
-            "probability_pine",
-            "predicted_class",
-        )
-        assert (result.crs, result.transform) == (
-            original.crs,
-            original.transform,
-        )
-        assert result.tags()["inference_model"] == "existing_fold"
-        assert result.tags()["inference_precision"] == "fp16"
-        np.testing.assert_array_equal(result.read(4), 2)
-    old_bytes = output.read_bytes()
-    error = RuntimeError("selected callback failed")
-    with pytest.raises(RuntimeError, match="selected callback failed"):
-        mp.process_tile(
-            source,
-            output,
-            {
-                "predictor": predictor,
-                "target_lulc": 2,
-                "class_codes": mapping,
-                "dataset_tags": tags,
-                "overwrite": True,
-                "predict_proba_fn": Mock(side_effect=error),
-                **options,
-            },
-        )
-    assert output.read_bytes() == old_bytes
-    assert not list(tmp_path.glob("*.tmp.tif"))
-
-
 def test_source_errors_return_failed(source, tmp_path):
     output = tmp_path / "out.tif"
     output.write_bytes(b"old")
@@ -853,376 +583,6 @@ def test_writer_failure_after_creation_cleans_temp(
     assert (status, reason) == ("failed", f"{failure_stage} failed")
     assert output.read_bytes() == b"old"
     assert not list(tmp_path.glob("*.tmp.tif"))
-
-
-def test_no_input_skips_model_and_cuda_and_saves_empty_report(
-    startup, monkeypatch
-):
-    root = startup["INPUT_ROOT"]
-    (root / "root.tif").touch()
-    (root / "2023/29N").mkdir(parents=True)
-    (root / "2023/29N/tile.tif").touch()
-    (root / "2024/29N/cache.tif").mkdir(parents=True)
-    original_import = builtins.__import__
-
-    def guarded_import(name, *args, **kwargs):
-        if name in ("torch", "tabicl", "tabpfn", "tabdpt"):
-            pytest.fail(
-                "No-input startup must not import CUDA or model backends"
-            )
-        return original_import(name, *args, **kwargs)
-
-    monkeypatch.setattr(builtins, "__import__", guarded_import)
-    monkeypatch.setattr(torch.cuda, "is_available", Mock())
-    monkeypatch.setattr(torch.cuda, "is_initialized", Mock())
-    load = Mock()
-    monkeypatch.setattr(TabularPredictor, "load", load)
-    report = mp.run(
-        startup,
-        options=run_options(),
-        diagnostics={"traceback_delay_seconds": 0},
-    )
-    torch.cuda.is_available.assert_not_called()
-    torch.cuda.is_initialized.assert_not_called()
-    load.assert_not_called()
-    log = (startup["OUTPUT_ROOT"] / startup["MODEL_DIR"] / "log").read_text(
-        encoding="utf-8"
-    )
-    assert log.count("Prediction completed successfully; no input tiles") == 1
-    summary = (
-        startup["OUTPUT_ROOT"]
-        / startup["MODEL_DIR"]
-        / ".state/run_summary.json"
-    )
-    assert report == json.loads(summary.read_text(encoding="utf-8"))
-    assert report["status"] == "完成" and report["no_input_tiles"]
-    assert report["years"] == [] and report["errors"] == []
-    assert not Path(report["temporary_directory"]).exists()
-
-
-def test_module_entry_logs_completion_to_predictor_parent(cli_args, tmp_path):
-    config = {
-        "MODEL_DIR": "20261010_120000_123456",
-        "INPUT_ROOT": Path("input with spaces"),
-        "OUTPUT_ROOT": Path("output with spaces"),
-        "UTM_ZONES": ["29N", "30N"],
-        "TARGET_LEVEL": "genus",
-        "MODEL_GROUP": "tree",
-        "READ_WINDOW_SIZE": 1024,
-        "PREDICTION_BATCH_SIZE": 4096,
-        "PERSIST_MAX_MEMORY": 0.4,
-    }
-    log = run_cli(tmp_path, cli_args, config)
-    assert log.count("Prediction completed successfully; no input tiles") == 1
-
-
-@pytest.mark.parametrize("content", [None, "[false]"])
-def test_main_metadata_error_precedes_discovery_cuda_and_model(
-    startup, monkeypatch, content
-):
-    path = (
-        Path("sync/predictors")
-        / startup["MODEL_DIR"]
-        / "autogluon"
-        / "supported_years.json"
-    )
-    if content is None:
-        path.unlink()
-    else:
-        path.write_text(content, encoding="utf-8")
-    cuda, load, discovery = Mock(), Mock(), Mock()
-    original_iterdir = Path.iterdir
-
-    def watch_iterdir(candidate):
-        if candidate.resolve() == startup["INPUT_ROOT"].resolve():
-            discovery(candidate)
-        return original_iterdir(candidate)
-
-    monkeypatch.setattr(Path, "iterdir", watch_iterdir)
-    monkeypatch.setattr(torch.cuda, "is_available", cuda)
-    monkeypatch.setattr(TabularPredictor, "load", load)
-    with pytest.raises(FileNotFoundError if content is None else ValueError):
-        mp.run(startup, options=run_options())
-    cuda.assert_not_called()
-    load.assert_not_called()
-    discovery.assert_not_called()
-    assert not list(startup["OUTPUT_ROOT"].rglob("*.tif"))
-
-
-def test_main_uses_metadata_to_select_inputs_and_model(
-    startup, source, monkeypatch
-):
-    model_path = Path("sync/predictors") / startup["MODEL_DIR"] / "autogluon"
-    metadata = model_path / "supported_years.json"
-    metadata.write_text("[2022, 2020, 2022]", encoding="utf-8")
-    tile = startup["INPUT_ROOT"] / "2022/29N/tile.tif"
-    tile.parent.mkdir(parents=True)
-    tile.write_bytes(source.read_bytes())
-    predictor = make_predictor()
-    load = Mock(return_value=predictor)
-    monkeypatch.setattr(TabularPredictor, "load", load)
-    config_before = copy.deepcopy(startup)
-    mp.run(
-        startup,
-        options=run_options(),
-        diagnostics={"traceback_delay_seconds": 0},
-    )
-    load.assert_called_once_with(str(model_path), verbosity=4)
-    assert startup == config_before
-    output = (
-        startup["OUTPUT_ROOT"] / startup["MODEL_DIR"] / "2022/29N/tile.tif"
-    )
-    assert output.is_file()
-    assert not (
-        startup["OUTPUT_ROOT"] / startup["MODEL_DIR"] / "2024/29N/tile.tif"
-    ).exists()
-    with rasterio.open(output) as dataset:
-        tags = dataset.tags()
-        assert tags["model_dir"] == model_path.as_posix()
-        assert tags["target_level"] == startup["TARGET_LEVEL"]
-        assert tags["model_group"] == startup["MODEL_GROUP"]
-        np.testing.assert_array_equal(dataset.read(4), 2)
-    record = completion_records(startup)[str(tile)]
-    assert record["source"] == str(tile) and record["status"] == "written"
-    predictor.persist.assert_called_once_with(
-        models="best",
-        with_ancestors=True,
-        max_memory=startup["PERSIST_MAX_MEMORY"],
-    )
-
-
-@pytest.mark.parametrize(
-    "error", [OSError("model IO failed"), ValueError("invalid probabilities")]
-)
-def test_main_records_errors_and_empty_results_with_one_model_load(
-    startup, source, monkeypatch, error
-):
-    predictor = make_predictor()
-    load = Mock(return_value=predictor)
-    monkeypatch.setattr(TabularPredictor, "load", load)
-    tiles = [
-        startup["INPUT_ROOT"] / f"2024/29N/{name}.tif"
-        for name in ("0_bad", "1_error", "2_written", "3_empty")
-    ]
-    for tile in tiles:
-        tile.write_bytes(source.read_bytes())
-    source.unlink()
-    with rasterio.open(tiles[0], "r+") as dataset:
-        dataset.descriptions = ("wrong", *feature_names()[1:], "LULC")
-    with rasterio.open(tiles[3], "r+") as dataset:
-        dataset.write(np.full((3, 5), 11, dtype=np.int8), 65)
-    original_predict = predictor.predict_proba
-    failures = [error]
-
-    def predict(data, **kwargs):
-        if failures:
-            raise failures.pop()
-        return original_predict(data, **kwargs)
-
-    predictor.predict_proba = Mock(side_effect=predict)
-    with pytest.raises(RuntimeError):
-        mp.run(startup, options=run_options())
-    assert load.call_count == predictor.persist.call_count == 1
-    records = completion_records(startup)
-    assert [records[str(tile)]["status"] for tile in tiles] == [
-        "failed",
-        "failed",
-        "written",
-        "empty",
-    ]
-    assert "source band" in records[str(tiles[0])]["error"]
-    assert records[str(tiles[1])]["error"] == str(error)
-    assert Path(records[str(tiles[2])]["output"]).is_file()
-    log = (startup["OUTPUT_ROOT"] / startup["MODEL_DIR"] / "log").read_text(
-        encoding="utf-8"
-    )
-    assert "Prediction completed successfully" not in log
-
-
-def test_main_unrecoverable_cuda_error_stops_and_preserves_prior_records(
-    startup, source, monkeypatch
-):
-    predictor = make_predictor()
-    monkeypatch.setattr(TabularPredictor, "load", Mock(return_value=predictor))
-    tiles = [
-        startup["INPUT_ROOT"] / f"2024/29N/{index}.tif" for index in range(3)
-    ]
-    for tile in tiles:
-        tile.write_bytes(source.read_bytes())
-    source.unlink()
-    with rasterio.open(tiles[0], "r+") as dataset:
-        dataset.descriptions = ("wrong", *feature_names()[1:], "LULC")
-    error = RuntimeError(
-        "CUDA error: an illegal memory access was encountered"
-    )
-    predictor.predict_proba = Mock(side_effect=error)
-    with pytest.raises(RuntimeError) as captured:
-        mp.run(startup, options=run_options())
-    assert captured.value is error and predictor.predict_proba.call_count == 1
-    records = completion_records(startup)
-    assert "source band" in records[str(tiles[0])]["error"]
-    assert records[str(tiles[1])]["error"] == str(error)
-    assert str(tiles[2]) not in records
-
-
-def test_invalid_lulc_fails_before_inference_preserves_old_and_continues(
-    startup, source, tmp_path, monkeypatch
-):
-    with rasterio.open(source, "r+") as dataset:
-        lulc = dataset.read(65)
-        lulc[0, 0] = 99
-        dataset.write(lulc, 65)
-    predictor = make_predictor()
-    output = tmp_path / "out.tif"
-    output.write_bytes(b"old")
-    status, reason = run_tile(source, output, predictor, overwrite=True)
-    assert status == "failed" and "LULC" in reason
-    assert not predictor.calls
-    assert output.read_bytes() == b"old"
-    assert not list(tmp_path.glob("*.tmp.tif"))
-    second = source.with_name("valid.tif")
-    second.write_bytes(source.read_bytes())
-    with rasterio.open(second, "r+") as dataset:
-        lulc = np.full((3, 5), 2, dtype=np.int8)
-        lulc[0, :2] = [-128, 11]
-        dataset.write(lulc, 65)
-    monkeypatch.setattr(TabularPredictor, "load", Mock(return_value=predictor))
-    startup["OUTPUT_ROOT"] = tmp_path / "pipeline_out"
-    with pytest.raises(RuntimeError, match="LULC"):
-        mp.run(startup, options=run_options())
-    assert predictor.calls
-    assert (
-        startup["OUTPUT_ROOT"] / startup["MODEL_DIR"] / "2024/29N/valid.tif"
-    ).exists()
-    assert not (
-        startup["OUTPUT_ROOT"] / startup["MODEL_DIR"] / "2024/29N/tile.tif"
-    ).exists()
-
-
-@pytest.mark.parametrize("resident", [[], ["best_model"]])
-@pytest.mark.usefixtures("source")
-def test_persist_empty_warns_and_continues(
-    startup, monkeypatch, resident, project_log_records
-):
-    predictor = make_predictor()
-    predictor.model_names.return_value = resident
-    monkeypatch.setattr(TabularPredictor, "load", Mock(return_value=predictor))
-    mp.run(startup, options=run_options())
-    predictor.model_names.assert_called_once_with(persisted=True)
-    assert predictor.persist.call_count == 1 and predictor.calls
-    assert (
-        startup["OUTPUT_ROOT"] / startup["MODEL_DIR"] / "2024/29N/tile.tif"
-    ).is_file()
-    log = (startup["OUTPUT_ROOT"] / startup["MODEL_DIR"] / "log").read_text(
-        encoding="utf-8"
-    )
-    assert ("No models are resident in memory after persist" in log) is (
-        not resident
-    )
-    warnings = [
-        record
-        for record in project_log_records.records
-        if record.levelno == logging.WARNING
-        and "No models are resident in memory after persist"
-        in record.getMessage()
-    ]
-    assert bool(warnings) is (not resident)
-
-
-def test_main_logs_and_propagates_startup_error(
-    startup, monkeypatch, project_log_records
-):
-    error = OSError("fatal")
-    metadata = (
-        Path("sync/predictors")
-        / startup["MODEL_DIR"]
-        / "autogluon/supported_years.json"
-    )
-    original = Path.read_text
-
-    def read_text(path, *args, **kwargs):
-        if path == metadata:
-            raise error
-        return original(path, *args, **kwargs)
-
-    monkeypatch.setattr(Path, "read_text", read_text)
-    with pytest.raises(OSError) as caught:
-        mp.run(startup, options=run_options())
-    assert caught.value is error
-    log = (startup["OUTPUT_ROOT"] / startup["MODEL_DIR"] / "log").read_text(
-        encoding="utf-8"
-    )
-    assert "Prediction failed" in log and "OSError: fatal" in log
-    assert "Traceback (most recent call last)" in log
-    assert "Prediction completed successfully" not in log
-    assert any(
-        record.levelno == logging.ERROR
-        and record.getMessage() == "Prediction failed"
-        and record.exc_info
-        and record.exc_info[1] is error
-        for record in project_log_records.records
-    )
-
-
-def test_main_uses_alternate_config_and_honors_gdal_cache(
-    startup, source, monkeypatch
-):
-    startup.update(
-        {
-            "UTM_ZONES": [],
-            "TARGET_LEVEL": "species",
-            "MODEL_GROUP": "shrub_herb",
-            "READ_WINDOW_SIZE": 7,
-            "PREDICTION_BATCH_SIZE": 11,
-            "PERSIST_MAX_MEMORY": 1.0,
-        }
-    )
-    values = np.ones((65, 3, 12), dtype=np.int8)
-    values[64] = 11
-    with rasterio.open(
-        source,
-        "w",
-        driver="GTiff",
-        width=12,
-        height=3,
-        count=65,
-        dtype="int8",
-        nodata=-128,
-        crs="EPSG:32629",
-        transform=from_origin(100, 200, 10, 10),
-    ) as dataset:
-        dataset.write(values)
-        dataset.descriptions = (*feature_names(), "LULC")
-    predictor = make_predictor()
-    load = Mock(return_value=predictor)
-    monkeypatch.setattr(TabularPredictor, "load", load)
-    monkeypatch.setenv("GDAL_CACHEMAX", "67108864")
-    before = copy.deepcopy(startup)
-    original_predict = predictor.predict_proba
-
-    def predict(data, **kwargs):
-        assert rasterio.env.get_gdal_config("GDAL_CACHEMAX") == 67108864
-        assert os.environ["GDAL_CACHEMAX"] == "67108864"
-        return original_predict(data, **kwargs)
-
-    predictor.predict_proba = predict
-    with rasterio.Env(GDAL_CACHEMAX=67108864):
-        mp.run(startup, options=run_options())
-        assert rasterio.env.get_gdal_config("GDAL_CACHEMAX") == 67108864
-    assert startup == before
-    load.assert_called_once()
-    assert [len(batch) for batch in predictor.calls] == [11, 10, 11, 4]
-    output = (
-        startup["OUTPUT_ROOT"] / startup["MODEL_DIR"] / "2024/29N/tile.tif"
-    )
-    with rasterio.open(output) as dataset:
-        assert dataset.tags()["target_level"] == "species"
-        assert dataset.tags()["model_group"] == "shrub_herb"
-        np.testing.assert_array_equal(dataset.read(4), 2)
-    assert completion_records(startup)[str(source)]["source"] == str(source)
-    predictor.persist.assert_called_once_with(
-        models="best", with_ancestors=True, max_memory=1.0
-    )
 
 
 @pytest.mark.parametrize("failure", [False, True])
@@ -1458,133 +818,27 @@ def test_cuda_sync_failure_is_fatal_and_never_reports_success(
     assert "Stage end: predict_proba" not in caplog.text
 
 
-@pytest.mark.parametrize(
-    "error", [OSError("load failed"), RuntimeError("persist failed")]
-)
-@pytest.mark.usefixtures("source")
-def test_fatal_startup_or_persist_always_closes_diagnostics(
-    startup, monkeypatch, error
+@pytest.mark.parametrize("invalid", ["none", "features", "problem", "labels"])
+def test_load_model_uses_native_contract_and_class_label_order(
+    monkeypatch, tmp_path, invalid
 ):
-    predictor = make_predictor()
-    load = Mock(return_value=predictor)
-    if isinstance(error, OSError):
-        load.side_effect = error
-    else:
-        predictor.persist.side_effect = error
+    context = make_context()
+    model = context["predictor"]
+    model.problem_type = "regression" if invalid == "problem" else "multiclass"
+    model.features = lambda: (
+        ["wrong"] if invalid == "features" else list(NAMES)
+    )
+    if invalid == "labels":
+        model.class_labels = ["Alnus", "Alnus"]
+    monkeypatch.setattr(torch.cuda, "is_available", lambda: True)
+    monkeypatch.setattr(torch.cuda, "get_device_name", lambda: "fake GPU")
+    load = Mock(return_value=model)
     monkeypatch.setattr(TabularPredictor, "load", load)
-    with pytest.raises(type(error)) as caught:
-        mp.run(startup, options=run_options())
-    assert caught.value is error
-    assert not any(
-        isinstance(handler, logging.FileHandler)
-        for handler in logging.getLogger("predictor").handlers
-    )
-
-
-@pytest.fixture
-def bash():
-    candidates = [Path(r"C:\Program Files\Git\bin\bash.exe")]
-    if found := shutil.which("bash"):
-        candidates.append(Path(found))
-    for candidate in candidates:
-        if not candidate.is_file():
-            continue
-        try:
-            result = subprocess.run(
-                [str(candidate), "-c", "exit 0"],
-                check=False,
-                capture_output=True,
-                timeout=10,
-            )
-        except (OSError, subprocess.TimeoutExpired):
-            continue
-        if result.returncode == 0:
-            return str(candidate)
-    pytest.skip("A working Bash executable is not available")
-
-
-@pytest.fixture
-def shell_root(tmp_path):
-    script = Path(__file__).resolve().parents[2] / "predict.sh"
-    root = tmp_path / "shell root"
-    root.mkdir()
-    (root / "predict.sh").write_text(
-        script.read_text(encoding="utf-8"), encoding="utf-8", newline="\n"
-    )
-    binary = root / "bin"
-    binary.mkdir()
-    fake_python = binary / "python"
-    fake_python.write_text(
-        "#!/usr/bin/env bash\nset -euo pipefail\n"
-        'printf "%s\\0" "$@" > args.bin\n'
-        'printf "%s\\n" "$GDAL_CACHEMAX" "$INIT_DONE" > env.txt\n',
-        encoding="utf-8",
-        newline="\n",
-    )
-    fake_python.chmod(0o755)
-    (root / "init.sh").write_text(
-        "#!/usr/bin/env bash\nexport GDAL_CACHEMAX=17\n"
-        'export INIT_DONE=yes\nexport PATH="$PWD/bin:$PATH"\n',
-        encoding="utf-8",
-        newline="\n",
-    )
-    return root
-
-
-def test_predict_shell_defaults_init_order_and_cache_bytes(bash, shell_root):
-    result = subprocess.run(
-        [bash, "predict.sh"],
-        check=False,
-        cwd=shell_root,
-        capture_output=True,
-        text=True,
-    )
-    assert result.returncode == 0, result.stderr
-    args = (shell_root / "args.bin").read_bytes().decode().split("\0")[:-1]
-    assert args[:2] == ["-m", "predictor.pipeline"]
-    assert args[2:] == [
-        "--model-dir",
-        "20261016_210437_322492",
-        "--input-root",
-        "LargeImages/masked",
-        "--output-root",
-        "LargeImages/predictions",
-        "--utm-zones",
-        "--target-level",
-        "genus",
-        "--model-group",
-        "tree",
-        "--read-window-size",
-        "1024",
-        "--prediction-batch-size",
-        "262144",
-        "--persist-max-memory",
-        "0.4",
-    ]
-    assert (shell_root / "env.txt").read_text().splitlines() == [
-        "1073741824",
-        "yes",
-    ]
-
-
-def test_predict_shell_passes_empty_utm_and_paths_with_spaces(
-    bash, shell_root
-):
-    extra = [
-        "--input-root",
-        "input root with spaces",
-        "--output-root",
-        "output root with spaces",
-        "--utm-zones",
-    ]
-    result = subprocess.run(
-        [bash, "predict.sh", *extra],
-        check=False,
-        cwd=shell_root,
-        capture_output=True,
-        text=True,
-    )
-    assert result.returncode == 0, result.stderr
-    args = (shell_root / "args.bin").read_bytes().decode().split("\0")[:-1]
-    assert args[-len(extra) :] == extra
-    assert args[-3:-1] == ["--output-root", "output root with spaces"]
+    if invalid == "none":
+        loaded, codes = processor.load_model(tmp_path, source_contract())
+        assert loaded is model and codes == CODES
+        assert list(codes) == LABELS
+    else:
+        with pytest.raises(ValueError):
+            processor.load_model(tmp_path, source_contract())
+    load.assert_called_once()

@@ -1,18 +1,18 @@
 """读取合法年度和栅格窗口，并管理流水线输入队列."""
 
 from collections.abc import Iterable, Iterator
-from contextlib import contextmanager
-from contextlib import suppress
 import json
 import logging
 from pathlib import Path
-from queue import Empty
-from queue import Full
 import time
 from typing import Any
 
 import numpy as np
 from rasterio.windows import Window
+
+from predictor import put
+from predictor import take
+from predictor import worker_lifecycle
 
 AEF_BAND_COUNT, SOURCE_NODATA = 64, -128
 AEF_BAND_NAMES = tuple(f"A{i:02d}" for i in range(AEF_BAND_COUNT))
@@ -96,42 +96,6 @@ def validate_lulc(lulc: np.ndarray) -> None:
         )
 
 
-def finish_worker(
-    context: dict, pool: Any, slot: Any, error_key: str, *, done_key: str
-) -> None:
-    """归还缓冲区并发送完成信号."""
-    if slot is not None:
-        try:
-            pool.put_nowait(slot)
-        except (AttributeError, Full) as error:
-            context.setdefault(error_key, error)
-            context["stop"].set()
-    context[done_key].set()
-
-
-@contextmanager
-def worker_lifecycle(
-    context: dict, pool_key: str, error_key: str, done_key: str
-) -> Iterator[dict]:
-    """记录工作线程错误，并仅归还仍由该线程持有的缓冲区."""
-    owned = {"slot": None}
-    try:
-        yield owned
-    except Exception as error:
-        context[error_key] = error
-        context["stop"].set()
-        with suppress(Exception):
-            logger.exception("Window worker failed: %s", error_key)
-    finally:
-        finish_worker(
-            context,
-            context.get(pool_key),
-            owned["slot"],
-            error_key,
-            done_key=done_key,
-        )
-
-
 def prepare_inputs(
     model_path: Path,
     input_root: Path,
@@ -161,23 +125,6 @@ def read_window(dataset: Any, window: Any, *, out: Any = None) -> np.ndarray:
     return out
 
 
-def _take(queue: Any, stop: Any) -> Any:
-    """等待队列条目或停止信号."""
-    while not stop.is_set():
-        with suppress(Empty):
-            return queue.get(timeout=0.1)
-    return None
-
-
-def _put(queue: Any, item: Any, stop: Any) -> bool:
-    """等待队列空位或停止信号."""
-    while not stop.is_set():
-        with suppress(Full):
-            queue.put(item, timeout=0.1)
-            return True
-    return False
-
-
 def feed_windows(source: Any, context: dict) -> None:
     """在线程中按窗口读取输入."""
     c = context
@@ -192,11 +139,18 @@ def feed_windows(source: Any, context: dict) -> None:
             read_windows(source.width, source.height, c["window_size"]), 1
         ):
             slot = owned["slot"] = (
-                _take(pool, stop) if pool is not None else None
+                take(pool, stop) if pool is not None else None
             )
             if stop.is_set() or pool is not None and slot is None:
                 break
             t0 = time.monotonic()
+            logger.info(
+                "Stage begin: image_read source_relative=%s "
+                "window_index=%s geometry=%s",
+                c.get("source_relative"),
+                i,
+                tuple(w.flatten()),
+            )
             if slot is None:
                 values = np.ascontiguousarray(read_window(source, w), np.int8)
             else:
@@ -206,6 +160,14 @@ def feed_windows(source: Any, context: dict) -> None:
             validate_lulc(values[AEF_BAND_COUNT])
             c["read_seconds"] += (t1 := time.monotonic()) - t0
             c["read_windows"] = i
+            logger.info(
+                "Stage end: image_read source_relative=%s "
+                "window_index=%s wall_s=%.6f bytes=%s",
+                c.get("source_relative"),
+                i,
+                t1 - t0,
+                values.nbytes,
+            )
             if c.get("record_windows"):
                 c["read_timeline"].append(
                     {
@@ -224,6 +186,6 @@ def feed_windows(source: Any, context: dict) -> None:
                 read_started_monotonic=t0,
                 read_seconds=t1 - t0,
             )
-            if not _put(c["read_queue"], item, stop):
+            if not put(c["read_queue"], item, stop):
                 break
             owned["slot"] = None

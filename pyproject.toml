@@ -170,7 +170,7 @@ score = false
 
 [tool.tach]
 # 仅登记 predictor、现有测试消费者及兼容入口。
-# pipeline 编排各模块；其他生产模块之间不允许依赖。
+# pipeline 编排业务模块；业务模块只依赖 predictor 的公共基础工具。
 # Tach 不检查模块属性、动态查找及回调实际访问的对象。
 source_roots = ["."]
 root_module = "ignore"
@@ -179,32 +179,8 @@ ignore_type_checking_imports = false
 exact = false
 
 [[tool.tach.modules]]
-path = "predictor"
+path = "tests.predictor.test_predictor_contract"
 depends_on = []
-
-[[tool.tach.modules]]
-path = "predictor.reader"
-depends_on = []
-
-[[tool.tach.modules]]
-path = "predictor.writer"
-depends_on = []
-
-[[tool.tach.modules]]
-path = "predictor.processor"
-depends_on = []
-
-[[tool.tach.modules]]
-path = "predictor.auditor"
-depends_on = []
-
-[[tool.tach.modules]]
-path = "predictor.pipeline"
-depends_on = ["predictor", "predictor.reader", "predictor.writer", "predictor.processor", "predictor.auditor"]
-
-[[tool.tach.modules]]
-path = "tests.predictor.test_predictor_audit_backend"
-depends_on = ["predictor.auditor", "predictor.pipeline", "predictor.processor", "predictor.writer"]
 
 [[tool.tach.modules]]
 path = "tests.predictor.test_predictor_core"
@@ -215,8 +191,12 @@ path = "tests.predictor.test_predictor_gpu_window"
 depends_on = ["predictor.processor"]
 
 [[tool.tach.modules]]
-path = "tests.predictor.test_predictor_selected"
-depends_on = ["predictor.pipeline", "predictor.processor", "predictor.reader"]
+path = "tests.predictor.test_predictor_native"
+depends_on = ["predictor", "predictor.pipeline", "predictor.processor"]
+
+[[tool.tach.modules]]
+path = "tests.predictor.test_predictor_deployment"
+depends_on = ["predictor.pipeline", "predictor.processor", "predictor.reader", "predictor.writer"]
 
 [[tool.tach.modules]]
 path = "tests.predictor.test_predictor_window_io"
@@ -228,105 +208,4 @@ depends_on = ["predictor.pipeline", "predictor.processor", "predictor.reader", "
 
 [[tool.tach.modules]]
 path = "tests.predictor.test_predictor_year_pipeline"
-depends_on = ["predictor", "predictor.auditor", "predictor.pipeline", "predictor.processor", "predictor.reader", "predictor.writer"]
-
-# 每个提供模块仅公开计划中的函数名；变量和私有名称不列入接口。
-
-[[tool.tach.interfaces]]
-from = ['^predictor$']
-expose = [
-    '^configure_logging$',
-    '^close_logging$',
-    '^diagnostic_stage$',
-    '^take$',
-    '^put$',
-    '^window_timing$',
-]
-
-[[tool.tach.interfaces]]
-from = ['^predictor\.reader$']
-expose = [
-    '^prepare_inputs$',
-    '^validate_source$',
-    '^read_windows$',
-    '^read_window$',
-    '^validate_lulc$',
-    '^feed_windows$',
-    '^load_supported_years$',
-    '^discover_input_tiles$',
-]
-
-[[tool.tach.interfaces]]
-from = ['^predictor\.writer$']
-expose = [
-    '^prepare_output$',
-    '^configure_output$',
-    '^write_window$',
-    '^consume_windows$',
-    '^build_dataset_tags$',
-    '^build_output_profile$',
-]
-
-[[tool.tach.interfaces]]
-from = ['^predictor\.processor$']
-expose = [
-    '^load_model$',
-    '^prepare_prediction$',
-    '^run_window$',
-    '^predict_reference$',
-    '^log_cuda_memory$',
-    '^is_unrecoverable_cuda_error$',
-    '^prepare_features$',
-    '^prepare_gpu_features$',
-    '^validate_probabilities$',
-    '^process_window$',
-    '^process_gpu_window$',
-    '^load_selected$',
-    '^predict_proba$',
-    '^prepare_child$',
-    '^interpolate$',
-    '^transform_features$',
-    '^predict_child$',
-    '^predict_child_gpu$',
-]
-
-[[tool.tach.interfaces]]
-from = ['^predictor\.auditor$']
-expose = [
-    '^build_model_identity$',
-    '^completion_matches$',
-    '^prepare_year_audit$',
-    '^begin_audit$',
-    '^check_window$',
-    '^check_reference$',
-    '^finish_audit$',
-    '^select_year_samples$',
-]
-
-[[tool.tach.interfaces]]
-from = ['^predictor\.pipeline$']
-expose = [
-    '^main$',
-    '^run$',
-    '^process_tile$',
-    '^relative_output_path$',
-    '^run_year$',
-    '^run_years$',
-    '^run_window_pipeline$',
-    '^stage_pipeline_output$',
-    '^source_identity$',
-    '^save_state$',
-    '^cleanup_task_directory$',
-    '^audit_tile$',
-    '^audit_year$',
-    '^build_dataset_tags$',
-    '^build_output_profile$',
-    '^close_logging$',
-    '^diagnostic_stage$',
-    '^log_cuda_memory$',
-    '^prepare_prediction$',
-    '^process_window$',
-    '^read_windows$',
-    '^validate_source$',
-    '^validate_startup$',
-]
+depends_on = ["predictor", "predictor.pipeline", "predictor.processor", "predictor.reader", "predictor.writer"]

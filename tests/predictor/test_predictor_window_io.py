@@ -2,6 +2,7 @@
 """有界窗口读写的 CPU 检查，不加载模型或使用 CUDA."""
 
 import json
+import logging
 from queue import Empty
 from queue import Full
 from queue import Queue
@@ -683,3 +684,27 @@ def test_write_window_changes_only_the_requested_pixels(tmp_path):
     expected[:, 1:3, 2:4] = values
     with rasterio.open(output_path) as dataset:
         np.testing.assert_array_equal(dataset.read(), expected)
+
+
+def test_writer_summary_reports_completed_and_total_windows(
+    caplog, monkeypatch
+):
+    caplog.set_level(logging.INFO, logger="predictor")
+    monkeypatch.setattr(logging.getLogger("predictor"), "propagate", True)
+    state = write_context(capacity=3)
+    state.update(expected=2, source_relative="2024/32N/log.tif")
+    for index in (1, 2):
+        state["write_queue"].put(
+            dict(
+                index=index,
+                window=Window(0, 0, 2, 2),
+                array=np.ones((6, 2, 2), dtype=np.int16),
+            )
+        )
+    state["write_queue"].put(None)
+    output = SimpleNamespace(write=lambda *_args, **_kwargs: None)
+    writer.consume_windows(output, state)
+    assert state["write_windows"] == 2
+    for index in (1, 2):
+        assert f"window_index={index}/2" in caplog.text
+    assert "source_relative=2024/32N/log.tif" in caplog.text
