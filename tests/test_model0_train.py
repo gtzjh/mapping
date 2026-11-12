@@ -3,10 +3,12 @@
 from collections.abc import Iterator
 from copy import deepcopy
 from datetime import datetime
+import hashlib
 import importlib.util
 import json
 import logging
 from pathlib import Path
+import shutil
 import sys
 from types import ModuleType
 from types import SimpleNamespace
@@ -86,10 +88,11 @@ def train_module(monkeypatch):
         "data_clean": {"clean_data": Mock()},
         "data_loader": {"load_multiclass_dataset": Mock()},
         "models": {
-            "run_autogluon": Mock(),
-            "train_candidates": Mock(),
+            "train_teachers": Mock(),
             "export_model": Mock(),
         },
+        "distill": {"distill_students": Mock()},
+        "autogluon.tabular": {"TabularPredictor": Mock()},
         "evaluator": {"evaluate": Mock()},
     }
     for name, members in exports.items():
@@ -268,8 +271,9 @@ def test_split_rejects_overlap_and_missing_training_classes(train_module):
         train_module.split_teacher_data(frames, train_module.TRAIN_GROUP_COL)
 
 
-def fake_probabilities(data, *, as_multiclass=True):
+def fake_probabilities(data, *, as_multiclass=True, model=None):
     assert as_multiclass
+    assert model is None or isinstance(model, str)
     return pd.DataFrame(
         [[0.6, 0.4]] * len(data), columns=["a", "b"], index=data.index
     )
@@ -284,8 +288,9 @@ def test_deployment_check_isolates_random_state(
         pytest.skip("CUDA is not available")
     calls = []
 
-    def predict(data, *, as_multiclass):
+    def predict(data, *, as_multiclass, model=None):
         assert as_multiclass and "label" not in data
+        assert model is None or isinstance(model, str)
         values = torch.rand((len(data), 2), device=device).cpu().numpy()
         calls.append(values.copy())
         if len(calls) == 2:
@@ -358,6 +363,8 @@ def candidate_records(winner, *, failed_cat=False):
 
 
 def mock_evaluation(*, predictor, data, context, output_dir):
+    deployment_path = output_dir.parent.parent / "deploy" / output_dir.name
+    assert not (deployment_path / "supported_years.json").exists()
     output_dir.mkdir(parents=True, exist_ok=True)
     for name in CSV_NAMES:
         (output_dir / f"{context['split_name']}_{name}.csv").write_text(
@@ -386,22 +393,33 @@ def setup_run(module, *, winner="ensemble_FULL", failed_cat=False):
     predictor = SimpleNamespace(
         model_best=winner,
         class_labels=["a", "b"],
-        predict_proba=fake_probabilities,
+        predict_proba=Mock(side_effect=fake_probabilities),
+        set_model_best=Mock(),
+        clone=Mock(),
+        events=[],
+    )
+    predictor.student_source = SimpleNamespace(
+        model_best=winner,
+        class_labels=["a", "b"],
+        predict_proba=Mock(side_effect=fake_probabilities),
         set_model_best=Mock(),
     )
-    module.train_candidates.return_value = {
-        "predictor": predictor,
-        "teacher_model": winner,
-        "winner_original": "ensemble" if winner == "ensemble_FULL" else "base",
-        "records": candidate_records(winner, failed_cat=failed_cat),
-        "complete": not failed_cat,
-    }
+    configure_training(module, predictor)
+    configure_distillation(module, predictor, failed_cat)
     deployed_predictors = []
 
     def export(source, name, path):
-        assert source is predictor
-        path.mkdir(parents=True, exist_ok=True)
+        assert source is (
+            predictor.student_source
+            if not name.endswith("FULL")
+            else predictor
+        )
+        path.mkdir(parents=True, exist_ok=False)
         (path / "model.bin").write_bytes(b"model")
+        shutil.copyfile(
+            Path(source.path) / "supported_years.json",
+            path / "supported_years.json",
+        )
         loaded = SimpleNamespace(
             model_best=name,
             class_labels=["a", "b"],
@@ -413,6 +431,83 @@ def setup_run(module, *, winner="ensemble_FULL", failed_cat=False):
     module.export_model.side_effect = export
     module.evaluate.side_effect = mock_evaluation
     return frames, cleaned, predictor, deployed_predictors
+
+
+def file_state(directory):
+    return {
+        path.relative_to(directory).as_posix(): (
+            hashlib.sha256(path.read_bytes()).hexdigest(),
+            path.stat().st_mtime_ns,
+        )
+        for path in directory.rglob("*")
+        if path.is_file()
+    }
+
+
+def configure_training(module, predictor):
+    def train(train_data, predictor_kwargs, fit_kwargs, random_state):
+        assert "label" in train_data and fit_kwargs["num_bag_folds"] == 5
+        assert random_state == 42
+        source = Path(predictor_kwargs["path"]).resolve()
+        source.mkdir(parents=True)
+        (source / "teacher.bin").write_bytes(b"frozen teacher")
+        predictor.path = str(source)
+        predictor.events.append("train")
+        return {
+            "predictor": predictor,
+            "teacher_model": predictor.model_best,
+            "winner_original": "ensemble"
+            if predictor.model_best == "ensemble_FULL"
+            else "base",
+            "refit_map": {"base": "base_FULL"},
+            "records": [
+                row
+                for row in candidate_records(predictor.model_best)
+                if row["role"].startswith("teacher_")
+            ],
+        }
+
+    def clone(*, path):
+        source = Path(predictor.path)
+        assert json.loads((source / "supported_years.json").read_text()) == [
+            2020,
+            2021,
+        ]
+        predictor.events.append("clone")
+        predictor.frozen_state = file_state(source)
+        return str(shutil.copytree(source, path))
+
+    module.train_teachers.side_effect = train
+    predictor.clone.side_effect = clone
+
+
+def configure_distillation(module, predictor, failed_cat):
+    def distill(teacher_dir, train_data, validation_data):
+        directory = Path(teacher_dir).resolve()
+        assert (directory / "teacher.bin").is_file()
+        assert "_spatial_fold_xyzxyzxyz" not in train_data
+        assert set(train_data.index) == set(range(101, 111))
+        assert set(validation_data.index) == {111, 112}
+        predictor.events.append("distill")
+        predictor.student_source.path = str(directory)
+        (directory / "students.bin").write_bytes(b"students in clone only")
+        return [
+            {**row, "source_dir": str(directory)}
+            for row in candidate_records(
+                predictor.model_best, failed_cat=failed_cat
+            )
+            if row["role"].startswith("student_")
+        ]
+
+    def load(path):
+        return (
+            predictor
+            if Path(path).name == "autogluon"
+            else predictor.student_source
+        )
+
+    module.distill_students.side_effect = distill
+    module.TabularPredictor.load.side_effect = load
 
 
 @pytest.mark.parametrize("winner", ["base_FULL", "ensemble_FULL"])
@@ -439,10 +534,10 @@ def test_run_task_exports_and_tests_each_required_candidate(
             "strict_lifeform_filter": True,
         },
     )
-    datasets, predictor_kwargs, fit_kwargs = (
-        train_module.train_candidates.call_args.args[:3]
+    train_data, predictor_kwargs, fit_kwargs = (
+        train_module.train_teachers.call_args.args[:3]
     )
-    assert set(datasets["train"].index) == set(range(101, 111))
+    assert set(train_data.index) == set(range(101, 111))
     assert "sample_weight" not in predictor_kwargs
     assert fit_kwargs["num_bag_folds"] == 5
     assert (
@@ -473,8 +568,32 @@ def test_run_task_exports_and_tests_each_required_candidate(
             ).read_text()
         ) == [2020, 2021]
     assert (run_dir / "split_manifest.csv").is_file()
-    predictor.set_model_best.assert_called_with(winner, save_trainer=True)
+    assert_source_isolation(train_module, predictor, run_dir, comparisons)
     assert config == before
+
+
+def assert_source_isolation(module, predictor, run_dir, comparisons):
+    predictor.set_model_best.assert_not_called()
+    predictor.student_source.set_model_best.assert_not_called()
+    assert predictor.events == ["train", "clone", "distill"]
+    assert file_state(run_dir / "autogluon") == predictor.frozen_state
+    assert module.TabularPredictor.load.call_count == 2
+    assert {
+        str(Path(call.args[0]).resolve())
+        for call in module.TabularPredictor.load.call_args_list
+    } == {
+        str((run_dir / "autogluon").resolve()),
+        str((run_dir / "distillation").resolve()),
+    }
+    assert all(
+        Path(row["source_dir"]).name
+        == (
+            "autogluon"
+            if row["role"].startswith("teacher_")
+            else "distillation"
+        )
+        for row in comparisons.to_dict("records")
+    )
 
 
 def assert_evaluation_calls(module, deployed_predictors, source, data):
@@ -557,6 +676,8 @@ def test_export_failure_does_not_hide_other_results(train_module, tmp_path):
 
     def export(source, name, path):
         if name == "nn_torch":
+            path.mkdir(parents=True)
+            (path / "supported_years.json").write_text("[1999]")
             raise OSError("deployment write failed")
         return original_export(source, name, path)
 
@@ -577,6 +698,78 @@ def test_export_failure_does_not_hide_other_results(train_module, tmp_path):
         report.loc[report["role"] == "student_cat", "status"].item()
         == "success"
     )
+    assert not (
+        run_dir / "deploy" / "student_nn_torch" / "supported_years.json"
+    ).exists()
+
+
+def test_existing_deployment_directory_is_not_cleaned(train_module, tmp_path):
+    setup_run(train_module)
+    existing = tmp_path / "deploy" / "teacher_l1"
+    existing.mkdir(parents=True)
+    (existing / "supported_years.json").write_text("[1998]")
+    before = file_state(existing)
+    train_module.run_task(
+        train_module.parse_args(arguments()), [2020, 2021], "tree", tmp_path
+    )
+    assert file_state(existing) == before
+    report = pd.read_csv(tmp_path / "model_comparison.csv").set_index("role")
+    assert report.loc["teacher_l1", "status"] == "failed"
+    assert report.loc["student_cat", "status"] == "success"
+
+
+@pytest.mark.parametrize(
+    "failure_stage", ["years", "clone", "load", "distill"]
+)
+def test_stage_exception_marks_run_failed_without_deploying(
+    train_module, monkeypatch, tmp_path, failure_stage
+):
+    _, _, predictor, _ = setup_run(train_module)
+    failure = RuntimeError(f"planned {failure_stage} failure")
+    if failure_stage == "years":
+        monkeypatch.setattr(
+            train_module, "write_supported_years", Mock(side_effect=failure)
+        )
+    elif failure_stage == "clone":
+        predictor.clone.side_effect = failure
+    elif failure_stage == "load":
+        train_module.TabularPredictor.load.side_effect = failure
+    else:
+        train_module.distill_students.side_effect = failure
+    config = train_module.parse_args(arguments(MODEL_ROOT=str(tmp_path)))
+    train_module.run_logged_task(config, [2020, 2021], "tree")
+    directories = list(tmp_path.iterdir())
+    assert len(directories) == 1
+    run_dir = directories[0]
+    manifest = json.loads((run_dir / "deployment_manifest.json").read_text())
+    assert manifest["status"] == "failed"
+    assert failure_stage in manifest["error"]
+    assert failure_stage in (run_dir / "log").read_text()
+    assert not (run_dir / "deploy").exists()
+    assert not (run_dir / "model_comparison.csv").exists()
+    train_module.export_model.assert_not_called()
+    if failure_stage != "years":
+        assert (run_dir / "autogluon" / "supported_years.json").is_file()
+
+
+def test_clone_refuses_existing_directory_without_overwriting(
+    train_module, tmp_path
+):
+    setup_run(train_module)
+    clone_dir = tmp_path / "distillation"
+    clone_dir.mkdir()
+    (clone_dir / "existing.bin").write_bytes(b"preserve")
+    before = file_state(clone_dir)
+    with pytest.raises(FileExistsError):
+        train_module.run_task(
+            train_module.parse_args(arguments()),
+            [2020, 2021],
+            "tree",
+            tmp_path,
+        )
+    assert file_state(clone_dir) == before
+    train_module.distill_students.assert_not_called()
+    train_module.export_model.assert_not_called()
 
 
 def test_logged_failure_keeps_log_closes_handler_and_runs_next(

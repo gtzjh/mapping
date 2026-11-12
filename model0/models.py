@@ -1,11 +1,11 @@
-"""Train, refit and distill AutoGluon teachers with native APIs.
+"""Train and refit AutoGluon teachers, and export deployment copies.
 
-输入训练表、独立学生验证表及资源配置，输出预测器和各候选状态。
+输入教师训练表及资源配置，输出预测器和教师候选状态。
 保留 TabPFN-3、TabICLv2、TabDPT-Turbo，以及 TabM 默认和官方调优配置。
 沿用调用方空间折、指标和预算；顺序单轮 bagging、无 stacking/HPO。
 教师先拟合，再按获胜层级显式 refit；L2 获胜时另保留最佳 L1。
-三个学生分别为 NN_TORCH、GBM、CAT，均学习同一 refit 后教师。
-学生不重训；保留源预测器缓存，部署副本通过原生克隆接口清理。
+蒸馏由独立模块承担；本模块保留源预测器缓存。
+部署副本通过原生克隆接口清理，不修改源预测器的默认模型。
 内部 refit_folds 沿用官方默认；样本、类别和内存限制可能跳过候选。
 下列常量配置官方参数来源、基础模型清单、GPU 预算和 TabICL 行数上限。
 """
@@ -49,16 +49,6 @@ FIT_OPTIONS = {
     "callbacks": [],
 }
 FOLD_FITTING_STRATEGY = "sequential_local"
-
-# 每类学生先使用一个默认配置；不启用自动 HPO。
-STUDENT_HYPERPARAMETERS = {"NN_TORCH": {}, "GBM": {}, "CAT": {}}
-STUDENT_TYPES = {
-    "NN_TORCH": "TabularNeuralNetTorchModel",
-    "GBM": "LGBModel",
-    "CAT": "CatBoostModel",
-}
-# 学生总预算（秒）；None 沿用当前不限时策略及模型自身早停。
-DISTILL_TIME_LIMIT = None
 
 
 def build_hyperparameters(num_gpus: int) -> dict[str, list[dict[str, Any]]]:
@@ -237,125 +227,33 @@ def _refit_record(
     return record
 
 
-def distill_students(
-    predictor: Any,
-    datasets: dict[str, Any],
-    resources: dict[str, Any],
-    random_state: int,
-) -> list[dict[str, Any]]:
-    """Distill three families and record each outcome."""
-    teacher = predictor.model_best
-    failure = ""
-    names = []
-    try:
-        names = predictor.distill(
-            train_data=datasets["train"],
-            tuning_data=datasets["validation"],
-            hyperparameters=_student_parameters(resources, random_state),
-            teacher_preds="soft",
-            augment_method=None,
-            time_limit=DISTILL_TIME_LIMIT,
-        )
-    except Exception as error:
-        logger.exception("Native student distillation failed")
-        failure = f"{type(error).__name__}: {error}"
-    finally:
-        predictor.set_model_best(teacher, save_trainer=True)
-    information = {name: predictor.model_info(name) for name in names}
-    failures = predictor.model_failures().to_string(index=False)
-    return [
-        _student_record(family, information, teacher, failure or failures)
-        for family in STUDENT_HYPERPARAMETERS
-    ]
-
-
-def _student_parameters(
-    resources: dict[str, Any], random_state: int
-) -> dict[str, dict[str, Any]]:
-    """Apply CPU/GPU budgets and seeds to independent defaults."""
-    parameters = deepcopy(STUDENT_HYPERPARAMETERS)
-    seed_parameters = {
-        "NN_TORCH": "seed_value",
-        "GBM": "seed",
-        "CAT": "random_seed",
-    }
-    for family, options in parameters.items():
-        options[seed_parameters[family]] = random_state
-        options["ag_args_fit"] = {
-            "num_cpus": resources["num_cpus"],
-            "num_gpus": (
-                min(resources["num_gpus"], MODEL_NUM_GPUS)
-                if family == "NN_TORCH"
-                else 0
-            ),
-        }
-    return parameters
-
-
-def _student_record(
-    family: str,
-    information: dict[str, dict[str, Any]],
-    teacher: str,
-    failure: str,
-) -> dict[str, Any]:
-    """Select a requested student, excluding auxiliary ensembles."""
-    names = [
-        name
-        for name, info in information.items()
-        if info.get("model_type") == STUDENT_TYPES[family]
-    ]
-    model_name = names[0] if names else None
-    return {
-        "role": f"student_{family.lower()}",
-        "family": family,
-        "original_model": model_name,
-        "model": model_name,
-        "teacher_model": teacher,
-        "status": "ready" if model_name else "failed",
-        "error": ""
-        if model_name
-        else f"No fitted {family} student. {failure}",
-        "refit_action": "not_requested",
-    }
-
-
-def train_candidates(
-    datasets: dict[str, Any],
+def train_teachers(
+    train_data: Any,
     predictor_kwargs: dict[str, Any],
     fit_kwargs: dict[str, Any],
     random_state: int,
 ) -> dict[str, Any]:
-    """Fit, refit and distill without using the independent test set."""
+    """Fit and refit teachers, and persist the selected default."""
     predictor = run_autogluon(
-        datasets["train"], predictor_kwargs, fit_kwargs, random_state
+        train_data, predictor_kwargs, fit_kwargs, random_state
     )
     selection = select_teachers(predictor)
     refitted = refit_teachers(predictor, selection, fit_kwargs)
     teacher = refitted["teacher_model"]
-    predictor.set_model_best(teacher, save_trainer=True)
-    student_data = {
-        "train": datasets["train"].drop(columns=[predictor_kwargs["groups"]]),
-        "validation": datasets["validation"],
-    }
-    records = refitted["records"] + distill_students(
-        predictor, student_data, fit_kwargs, random_state
-    )
     predictor.set_model_best(teacher, save_trainer=True)
     return {
         "predictor": predictor,
         "teacher_model": teacher,
         "winner_original": selection["winner"],
         "refit_map": refitted["refit_map"],
-        "records": records,
-        "complete": all(item["status"] == "ready" for item in records),
+        "records": refitted["records"],
     }
 
 
 def export_model(
     predictor: Any, model_name: str, output_path: Path
 ) -> dict[str, Any]:
-    """Clone a default model and reload its deployment predictor."""
-    predictor.set_model_best(model_name, save_trainer=True)
+    """Export and reload a model without changing the source default."""
     clone_path = predictor.clone_for_deployment(
         path=str(output_path), model=model_name
     )

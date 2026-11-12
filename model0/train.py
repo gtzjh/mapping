@@ -4,23 +4,30 @@
    设置全部命令行参数和本地模型缓存；附加参数可覆盖默认值。
 2. 核心流程：空间折数由 train.sh 配置，固定留出最后一折作学生验证，
    其余折训练教师；独立测试集不进入训练、refit 或蒸馏选型。
-3. 模型与集成：模型及参数由 models.py 配置，
-   保留 L2 加权集成，教师先 refit，再蒸馏三个不重训的学生。
+3. 模型与集成：教师模型及参数由 models.py 配置，
+   保留 L2 加权集成，教师先 refit，再普通克隆到 distillation/。
+   distill.py 自行加载副本，以独立资源和种子蒸馏三个不重训的学生；
+   两个阶段仅通过模型目录、训练表和验证表交接。
    L1 获胜时保留最佳 L1；L2 获胜时额外保留最佳 L1 对照。
 4. 年份任务：使用整数列表组成的 JSON 列表，按输入顺序执行，不去重。
 5. 生活型与标签：生活型组不使用组名，每组为字符串或字符串列表；
    所有组共用命令行传入的排除和目标分类单元列表，不在本模块加载分类单元配置；
    目标列表为空时，清洗和排除后各分类单元各自成类；
    非空时，目标各自成类，其余为 background。年份不作特征。
-6. 输出文件：log、autogluon/、split_manifest.csv、model_comparison.csv、
+6. 输出文件：log、autogluon/、distillation/、split_manifest.csv、
+   model_comparison.csv、
    deployment_manifest.json，以及每个模型的 results/ 和 deploy/。
    每个部署副本重载后，在相同且隔离的 Torch 随机状态下核对概率，
    再评估同一个测试集；核对结束或失败时恢复外部 CPU/CUDA 随机状态。
-   supported_years.json 仅发布到成功部署包；源目录保留训练缓存。
+   教师训练成功后写入 supported_years.json，此后教师源目录保持只读。
+   部署副本先清除继承的年份文件，通过验证和评估后再发布该文件。
+   候选记录中的 source_dir 区分教师源目录与蒸馏副本。
 7. 失败与日志处理：模块导入时统一设置日志，
    由 root 处理普通日志和 AutoGluon 输出；
    控制台和文件共用时间、级别、消息格式，日志时间使用系统本地时区；
-   失败时保留日志并继续下一轮，每轮结束后移除并关闭文件日志处理器。
+   训练、克隆、源目录加载或蒸馏整体异常时停止本轮，保留失败现场；
+   学生缺失及单候选部署失败记录为 partial，继续处理其他候选。
+   每轮结束后关闭文件日志处理器，并继续下一轮。
 """
 
 from __future__ import annotations
@@ -34,11 +41,13 @@ from numbers import Integral
 from pathlib import Path
 from typing import Any
 
+from autogluon.tabular import TabularPredictor
 from data_clean import clean_data
 from data_loader import load_multiclass_dataset
+from distill import distill_students
 from evaluator import evaluate
 from models import export_model
-from models import train_candidates
+from models import train_teachers
 import numpy as np
 import pandas as pd
 import torch
@@ -176,9 +185,6 @@ def run_task(
     predictor_kwargs, fit_kwargs = _model_configuration(
         config, run_dir, datasets["train"][TRAIN_GROUP_COL].nunique()
     )
-    workflow = train_candidates(
-        datasets, predictor_kwargs, fit_kwargs, config["RANDOM_STATE"]
-    )
     context = {
         "run_dir": run_dir,
         "years": years,
@@ -186,14 +192,51 @@ def run_task(
         "datasets": datasets,
         "random_state": config["RANDOM_STATE"],
     }
-    outcomes = [
-        _evaluate_candidate(workflow, record, context)
+    workflow = _train_stages(datasets, predictor_kwargs, fit_kwargs, context)
+    outcomes = _evaluate_sources(workflow["records"], context)
+    _publish_results(workflow, outcomes, context)
+
+
+def _train_stages(
+    datasets: dict[str, Any],
+    predictor_kwargs: dict[str, Any],
+    fit_kwargs: dict[str, Any],
+    context: dict[str, Any],
+) -> dict[str, Any]:
+    """Freeze teachers and clone a separate distillation directory."""
+    workflow = train_teachers(
+        datasets["train"],
+        predictor_kwargs,
+        fit_kwargs,
+        context["random_state"],
+    )
+    teacher_dir = Path(predictor_kwargs["path"]).resolve()
+    write_supported_years(teacher_dir, _training_years(context))
+    distillation_dir = (context["run_dir"] / "distillation").resolve()
+    predictor = workflow.pop("predictor")
+    logger.info(
+        "Cloning frozen teacher predictor from %s to %s",
+        teacher_dir,
+        distillation_dir,
+    )
+    predictor.clone(path=str(distillation_dir))
+    del predictor
+    workflow["records"] = [
+        {
+            **record,
+            "teacher_model": workflow["teacher_model"],
+            "source_dir": str(teacher_dir),
+        }
         for record in workflow["records"]
     ]
-    workflow["predictor"].set_model_best(
-        workflow["teacher_model"], save_trainer=True
+    workflow["records"].extend(
+        distill_students(
+            distillation_dir,
+            datasets["train"].drop(columns=[TRAIN_GROUP_COL]),
+            datasets["validation"],
+        )
     )
-    _publish_results(workflow, outcomes, context)
+    return workflow
 
 
 def _prepare_data(
@@ -258,15 +301,39 @@ def _model_configuration(
     return predictor_kwargs, fit_kwargs
 
 
+def _evaluate_sources(
+    records: list[dict[str, Any]], context: dict[str, Any]
+) -> list[dict[str, Any]]:
+    """Load each usable source once for candidate evaluation."""
+    outcomes = []
+    for source_dir in dict.fromkeys(
+        record["source_dir"] for record in records
+    ):
+        source_records = [
+            record for record in records if record["source_dir"] == source_dir
+        ]
+        if all(record["status"] == "failed" for record in source_records):
+            outcomes.extend(source_records)
+            continue
+        logger.info("Loading candidate source predictor: %s", source_dir)
+        predictor = TabularPredictor.load(source_dir)
+        outcomes.extend(
+            _evaluate_candidate(predictor, record, context)
+            for record in source_records
+        )
+        del predictor
+    return outcomes
+
+
 def _evaluate_candidate(
-    workflow: dict[str, Any], record: dict[str, Any], context: dict[str, Any]
+    predictor: Any, record: dict[str, Any], context: dict[str, Any]
 ) -> dict[str, Any]:
     """Record each failure while allowing other candidates to finish."""
-    result = {**record, "teacher_model": workflow["teacher_model"]}
+    result = dict(record)
     if result["status"] == "failed":
         return result
     try:
-        result.update(_evaluate_export(workflow["predictor"], result, context))
+        result.update(_evaluate_export(predictor, result, context))
     except Exception as error:
         logger.exception("Deployment/test failed for %s", result["role"])
         result.update(
@@ -280,7 +347,7 @@ def _evaluate_export(
 ) -> dict[str, Any]:
     """Verify a deployment and report its test predictions."""
     deployment_path = context["run_dir"] / "deploy" / record["role"]
-    package = export_model(predictor, record["model"], deployment_path)
+    package = _export_deployment(predictor, record["model"], deployment_path)
     _verify_deployment(
         predictor,
         package["predictor"],
@@ -310,6 +377,19 @@ def _evaluate_export(
     }
 
 
+def _export_deployment(
+    predictor: Any, model_name: str, output_path: Path
+) -> dict[str, Any]:
+    """Export a copy without inherited supported-year metadata."""
+    new_directory = not output_path.exists()
+    try:
+        package = export_model(predictor, model_name, output_path)
+    finally:
+        if new_directory:
+            (output_path / SUPPORTED_YEARS_FILENAME).unlink(missing_ok=True)
+    return package
+
+
 def _verify_deployment(
     source: Any,
     deployment: Any,
@@ -330,11 +410,16 @@ def _verify_deployment(
     check_data = validation.drop(columns=[Y_NAME]).head(DEPLOYMENT_CHECK_ROWS)
     probabilities = []
     devices = list(range(torch.cuda.device_count()))
-    for predictor in (source, deployment):
+    for predictor, options in (
+        (source, {"model": model_name}),
+        (deployment, {}),
+    ):
         with torch.random.fork_rng(devices=devices):
             torch.manual_seed(random_state)
             probabilities.append(
-                predictor.predict_proba(check_data, as_multiclass=True)
+                predictor.predict_proba(
+                    check_data, as_multiclass=True, **options
+                )
             )
     pd.testing.assert_frame_equal(
         probabilities[0],
@@ -360,7 +445,7 @@ def _publish_results(
     outcomes: list[dict[str, Any]],
     context: dict[str, Any],
 ) -> None:
-    """Publish results while preserving training caches."""
+    """Publish results without changing the frozen teacher directory."""
     complete = all(item["status"] == "success" for item in outcomes)
     report = pd.DataFrame(outcomes)
     for column in (
@@ -385,10 +470,6 @@ def _publish_results(
         "timing_protocol": "first_full_test_after_validation_check",
         "models": outcomes,
     }
-    if complete:
-        model_dir = context["run_dir"] / "autogluon"
-        model_dir.mkdir(parents=True, exist_ok=True)
-        write_supported_years(model_dir, _training_years(context))
     _write_manifest(context["run_dir"] / "deployment_manifest.json", manifest)
     if complete:
         logger.info("Run completed: output=%s", context["run_dir"])

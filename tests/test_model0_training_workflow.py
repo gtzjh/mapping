@@ -1,4 +1,4 @@
-"""Freeze teacher/student contracts before implementation."""
+"""Check teacher selection, refit and read-only deployment export."""
 
 from copy import deepcopy
 import importlib.util
@@ -143,109 +143,19 @@ def test_refit_marks_a_failed_comparison_without_losing_teacher(
     assert result["records"][0]["error"]
 
 
-def student_predictor(*, missing_cat=False, failure=None):
-    kinds = {
-        "nn_student": "TabularNeuralNetTorchModel",
-        "gbm_student": "LGBModel",
-        "cat_student": "CatBoostModel",
-        "student_ensemble": "WeightedEnsembleModel",
-    }
-    names = [
-        name for name in kinds if not (missing_cat and name == "cat_student")
-    ]
-    return SimpleNamespace(
-        model_best="teacher_FULL",
-        distill=Mock(return_value=names, side_effect=failure),
-        model_info=Mock(side_effect=lambda name: {"model_type": kinds[name]}),
-        model_failures=Mock(
-            return_value=pd.DataFrame(
-                [{"model": "CatBoost_DSTL", "exc_str": "numpy ABI mismatch"}]
-            )
-        ),
-        set_model_best=Mock(),
-        refit_full=Mock(side_effect=AssertionError("Never refit a student")),
-    )
-
-
-def student_data():
-    return {
-        "train": pd.DataFrame({"A00": [0.1, 0.2], "label": ["a", "b"]}),
-        "validation": pd.DataFrame({"A00": [0.3], "label": ["a"]}),
-    }
-
-
-@pytest.mark.parametrize("missing_cat", [False, True])
-def test_distillation_uses_three_families_and_explicit_spatial_validation(
-    workflow_models, missing_cat
-):
-    module, _ = workflow_models
-    predictor = student_predictor(missing_cat=missing_cat)
-    datasets = student_data()
-    originals = {key: value.copy(deep=True) for key, value in datasets.items()}
-    records = module.distill_students(
-        predictor,
-        datasets,
-        {"num_cpus": 15, "num_gpus": 1, "time_limit": None},
-        42,
-    )
-    options = predictor.distill.call_args.kwargs
-    assert options["train_data"] is datasets["train"]
-    assert options["tuning_data"] is datasets["validation"]
-    assert options["teacher_preds"] == "soft"
-    assert options["augment_method"] is None
-    parameters = options["hyperparameters"]
-    assert set(parameters) == {"NN_TORCH", "GBM", "CAT"}
-    for family in parameters:
-        assert parameters[family]["ag_args_fit"]["num_cpus"] == 15
-        assert parameters[family]["ag_args_fit"]["num_gpus"] == (
-            1 if family == "NN_TORCH" else 0
-        )
-    assert [row["role"] for row in records] == [
-        "student_nn_torch",
-        "student_gbm",
-        "student_cat",
-    ]
-    assert records[-1]["status"] == ("failed" if missing_cat else "ready")
-    assert all(row["model"] != "student_ensemble" for row in records)
-    if missing_cat:
-        assert "numpy ABI mismatch" in records[-1]["error"]
-    predictor.refit_full.assert_not_called()
-    predictor.set_model_best.assert_called_with(
-        "teacher_FULL", save_trainer=True
-    )
-    for key, value in originals.items():
-        pd.testing.assert_frame_equal(datasets[key], value)
-
-
-def test_distillation_exception_returns_all_failed_records(workflow_models):
-    module, _ = workflow_models
-    predictor = student_predictor(
-        failure=RuntimeError("native distill failed")
-    )
-    records = module.distill_students(
-        predictor, student_data(), {"num_cpus": 2, "num_gpus": 0}, 7
-    )
-    assert len(records) == 3
-    assert all(row["status"] == "failed" for row in records)
-    assert all("native distill failed" in row["error"] for row in records)
-    predictor.set_model_best.assert_called_with(
-        "teacher_FULL", save_trainer=True
-    )
-
-
-def test_workflow_orders_fit_refit_and_distill_without_test_data(
+def test_teacher_entry_fits_refits_and_persists_selected_teacher(
     workflow_models, monkeypatch
 ):
     module, _ = workflow_models
     predictor = teacher_predictor("ensemble")
     events = []
-    datasets = student_data()
-    datasets["train"]["group"] = [0, 1]
-    datasets["test"] = pd.DataFrame({"label": ["secret_test"]})
+    train_data = pd.DataFrame(
+        {"A00": [0.1, 0.2], "label": ["a", "b"], "group": [0, 1]}
+    )
 
     def fit(data, predictor_kwargs, fit_kwargs, random_state):
         events.append("fit")
-        assert data is datasets["train"]
+        assert data is train_data
         assert predictor_kwargs["groups"] == "group"
         assert fit_kwargs["num_bag_folds"] == 2 and random_state == 42
         return predictor
@@ -262,50 +172,40 @@ def test_workflow_orders_fit_refit_and_distill_without_test_data(
             "records": [{"role": "teacher_l2", "status": "ready"}],
         }
 
-    def distill(actual_predictor, student_datasets, resources, random_state):
-        events.append("distill")
-        assert actual_predictor is predictor
-        assert set(student_datasets) == {"train", "validation"}
-        assert "group" not in student_datasets["train"]
-        assert student_datasets["validation"] is datasets["validation"]
-        assert resources["num_gpus"] == 1 and random_state == 42
-        return [{"role": "student_cat", "status": "failed", "error": "ABI"}]
-
     monkeypatch.setattr(module, "run_autogluon", fit)
     monkeypatch.setattr(module, "refit_teachers", refit)
-    monkeypatch.setattr(module, "distill_students", distill)
-    result = module.train_candidates(
-        datasets,
+    result = module.train_teachers(
+        train_data,
         {"groups": "group"},
         {"num_bag_folds": 2, "num_cpus": 2, "num_gpus": 1},
         42,
     )
-    assert events == ["fit", "refit", "distill"]
+    assert events == ["fit", "refit"]
     assert result["predictor"] is predictor
     assert result["teacher_model"] == "ensemble_FULL"
-    assert len(result["records"]) == 2 and result["complete"] is False
+    assert result["records"] == [{"role": "teacher_l2", "status": "ready"}]
+    assert result["refit_map"] == {"ensemble": "ensemble_FULL"}
+    assert "complete" not in result
+    predictor.set_model_best.assert_called_once_with(
+        "ensemble_FULL", save_trainer=True
+    )
 
 
-def test_export_pins_target_before_clone_and_reloads(
+def test_export_keeps_source_default_and_reloads_deployment(
     workflow_models, monkeypatch, tmp_path
 ):
     module, constructor = workflow_models
-    predictor = SimpleNamespace()
+    predictor = SimpleNamespace(model_best="original", set_model_best=Mock())
     events = []
     target = tmp_path / "deployment"
     loaded = SimpleNamespace(model_best="base_FULL")
 
-    def set_best(name, *, save_trainer):
-        events.append("set")
-        assert name == "base_FULL" and save_trainer
-
     def clone(*, path, model):
-        assert events == ["set"]
+        assert not events
         events.append("clone")
         assert Path(path) == target and model == "base_FULL"
         return str(target)
 
-    predictor.set_model_best = set_best
     predictor.clone_for_deployment = clone
     constructor.load.return_value = loaded
     clock = iter([10.0, 12.0])
@@ -313,5 +213,7 @@ def test_export_pins_target_before_clone_and_reloads(
     result = module.export_model(predictor, "base_FULL", target)
     assert result["predictor"] is loaded
     assert result["load_seconds"] == 2.0
-    assert events == ["set", "clone"]
+    assert events == ["clone"]
+    assert predictor.model_best == "original"
+    predictor.set_model_best.assert_not_called()
     constructor.load.assert_called_once_with(str(target))
