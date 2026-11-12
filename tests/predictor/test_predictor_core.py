@@ -33,8 +33,9 @@ CODES = {"Populus": 1, "background": 0, "Alnus": 2, "Fagus": 3, "Betula": 4}
 @pytest.mark.parametrize("model", ["sync/deploy/student", "models/student nn"])
 def test_main_model_override_preserves_defaults(monkeypatch, model):
     before = pipeline.default_config()
+    assert "MODEL_PATH" not in before
     execute = Mock()
-    monkeypatch.setenv("MAPPING_PREDICT_MODEL_PATH", model)
+    monkeypatch.setenv("MODEL_PATH", model)
     monkeypatch.setattr(pipeline, "run", execute)
     pipeline.main()
     execute.assert_called_once_with(before | {"MODEL_PATH": Path(model)})
@@ -43,9 +44,9 @@ def test_main_model_override_preserves_defaults(monkeypatch, model):
 
 def test_main_requires_model_environment(monkeypatch):
     execute = Mock()
-    monkeypatch.delenv("MAPPING_PREDICT_MODEL_PATH", raising=False)
+    monkeypatch.delenv("MODEL_PATH", raising=False)
     monkeypatch.setattr(pipeline, "run", execute)
-    with pytest.raises(KeyError, match="MAPPING_PREDICT_MODEL_PATH"):
+    with pytest.raises(KeyError, match="MODEL_PATH"):
         pipeline.main()
     execute.assert_not_called()
 

@@ -179,15 +179,17 @@ def test_stage_timing_does_not_synchronize_cuda(monkeypatch):
 
 def test_main_uses_environment_model_without_cli(monkeypatch):
     run = Mock()
-    monkeypatch.setenv("MAPPING_PREDICT_MODEL_PATH", "actual/deploy")
+    monkeypatch.setenv("MODEL_PATH", "actual/deploy")
     monkeypatch.setattr(pipeline, "run", run)
     monkeypatch.setattr(
         pipeline,
         "default_config",
-        Mock(return_value={"MODEL_PATH": "unused/default"}),
+        Mock(return_value={"TASK_ID": "test"}),
     )
     pipeline.main()
-    run.assert_called_once_with({"MODEL_PATH": Path("actual/deploy")})
+    run.assert_called_once_with(
+        {"TASK_ID": "test", "MODEL_PATH": Path("actual/deploy")}
+    )
 
 
 @pytest.mark.skipif(

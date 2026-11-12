@@ -3,6 +3,7 @@
 import json
 from pathlib import Path
 import shutil
+import time
 from types import SimpleNamespace
 from unittest.mock import Mock
 
@@ -261,12 +262,21 @@ def test_no_input_skips_loading_and_keeps_unrelated_temporary_files(
     )
     load = Mock(side_effect=AssertionError("no model load"))
     monkeypatch.setattr(processor, "load_model", load)
+    monkeypatch.setenv(
+        "PREDICTOR_PROCESS_STARTED_MONOTONIC", "invalid-old-clock"
+    )
+    started = time.monotonic()
     report = pipeline.run(
         config,
         options={"raw_gpu": False, "post_gpu": False},
         diagnostics={"traceback_delay_seconds": 0},
     )
     assert report["no_input_tiles"] and report["status"] == "完成"
+    assert started <= report["process_started_monotonic"] <= time.monotonic()
+    assert report["cold_clock_origin"] == report["total_process_clock_origin"]
+    assert report["cold_clock_origin"] == (
+        "pipeline_run_entry_excludes_python_imports"
+    )
     load.assert_not_called()
     assert unrelated.is_dir()
 

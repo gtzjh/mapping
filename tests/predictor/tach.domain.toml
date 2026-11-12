@@ -1,0 +1,33 @@
+# predictor 测试模块与生产公开接口的依赖。
+
+[[modules]]
+path = "test_predictor_contract"
+depends_on = []
+
+[[modules]]
+path = "test_predictor_core"
+depends_on = ["//predictor", "//predictor.pipeline", "//predictor.processor", "//predictor.reader", "//predictor.writer"]
+
+[[modules]]
+path = "test_predictor_gpu_window"
+depends_on = ["//predictor.processor"]
+
+[[modules]]
+path = "test_predictor_native"
+depends_on = ["//predictor", "//predictor.pipeline", "//predictor.processor"]
+
+[[modules]]
+path = "test_predictor_deployment"
+depends_on = ["//predictor.pipeline", "//predictor.processor", "//predictor.reader", "//predictor.writer"]
+
+[[modules]]
+path = "test_predictor_window_io"
+depends_on = ["//predictor.reader", "//predictor.writer"]
+
+[[modules]]
+path = "test_predictor_window_pipeline"
+depends_on = ["//predictor.pipeline", "//predictor.processor", "//predictor.reader", "//predictor.writer"]
+
+[[modules]]
+path = "test_predictor_year_pipeline"
+depends_on = ["//predictor", "//predictor.pipeline", "//predictor.processor", "//predictor.reader", "//predictor.writer"]

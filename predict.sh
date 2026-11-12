@@ -9,11 +9,10 @@
 # 输出位于 OUTPUT_ROOT/TASK_ID/package_id/inference_id/年份/UTM/原文件名。
 # 生产流程不再做年度抽样或参考重推。GPU 模型运行由部署包原生接口管理。
 set -euo pipefail
-export MAPPING_PREDICT_MODEL_PATH="${1:?用法: bash predict.sh 模型部署目录}"
+export MODEL_PATH="${1:?用法: bash predict.sh 模型部署目录}"
 source ./init.sh
 
 # GDAL 块缓存上限，单位 MB。
 GDAL_CACHEMAX_MB=1024
 export GDAL_CACHEMAX=$((10#$GDAL_CACHEMAX_MB * 1024 * 1024))
-export PREDICTOR_PROCESS_STARTED_MONOTONIC="$(python -c 'import time; print(time.monotonic())')"
 exec python -m predictor.pipeline

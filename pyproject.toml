@@ -169,43 +169,9 @@ reports = false
 score = false
 
 [tool.tach]
-# 仅登记 predictor、现有测试消费者及兼容入口。
-# pipeline 编排业务模块；业务模块只依赖 predictor 的公共基础工具。
-# Tach 不检查模块属性、动态查找及回调实际访问的对象。
+# 全局检查入口；生产模块和测试模块分别由各自的 tach.domain.toml 管理。
 source_roots = ["."]
 root_module = "ignore"
 forbid_circular_dependencies = true
 ignore_type_checking_imports = false
 exact = false
-
-[[tool.tach.modules]]
-path = "tests.predictor.test_predictor_contract"
-depends_on = []
-
-[[tool.tach.modules]]
-path = "tests.predictor.test_predictor_core"
-depends_on = ["predictor", "predictor.pipeline", "predictor.processor", "predictor.reader", "predictor.writer"]
-
-[[tool.tach.modules]]
-path = "tests.predictor.test_predictor_gpu_window"
-depends_on = ["predictor.processor"]
-
-[[tool.tach.modules]]
-path = "tests.predictor.test_predictor_native"
-depends_on = ["predictor", "predictor.pipeline", "predictor.processor"]
-
-[[tool.tach.modules]]
-path = "tests.predictor.test_predictor_deployment"
-depends_on = ["predictor.pipeline", "predictor.processor", "predictor.reader", "predictor.writer"]
-
-[[tool.tach.modules]]
-path = "tests.predictor.test_predictor_window_io"
-depends_on = ["predictor.reader", "predictor.writer"]
-
-[[tool.tach.modules]]
-path = "tests.predictor.test_predictor_window_pipeline"
-depends_on = ["predictor.pipeline", "predictor.processor", "predictor.reader", "predictor.writer"]
-
-[[tool.tach.modules]]
-path = "tests.predictor.test_predictor_year_pipeline"
-depends_on = ["predictor", "predictor.pipeline", "predictor.processor", "predictor.reader", "predictor.writer"]

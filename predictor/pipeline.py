@@ -47,7 +47,6 @@ REUSE_BUFFERS, TORCH_THREADS, QUEUE_CAPACITY = False, 4, 2
 DECODE_THREADS, WRITE_THREADS, ZSTD_LEVEL = 2, 1, 1
 FIRST_PUBLISHED = "first_published_monotonic"
 
-MODEL_PATH = Path("sync/predictors/20261111_123931_937665/deploy/teacher_l1")
 INPUT_ROOT, OUTPUT_ROOT = (
     Path("LargeImages/masked"),
     Path("LargeImages/predictions"),
@@ -67,9 +66,9 @@ READ_WINDOW_SIZE, PREDICTION_BATCH_SIZE, PERSIST_MAX_MEMORY, BASE_SEED = (
 
 
 def default_config() -> dict:
-    """返回模块级配置；更换兼容模型只需修改实际部署路径."""
+    """返回不包含模型路径的模块级推理配置."""
     names = (
-        "MODEL_PATH INPUT_ROOT OUTPUT_ROOT TASK_ID TARGET_LEVEL "
+        "INPUT_ROOT OUTPUT_ROOT TASK_ID TARGET_LEVEL "
         "MODEL_GROUP UTM_ZONES READ_WINDOW_SIZE PREDICTION_BATCH_SIZE "
         "PERSIST_MAX_MEMORY BASE_SEED"
     ).split()
@@ -955,14 +954,11 @@ def run(
     options: dict | None = None,
     diagnostics: dict | None = None,
 ) -> dict:
-    """执行一次推理并返回落盘的运行报告."""
+    """从本函数入口计时并执行推理；不包含 Python 导入耗时."""
     started, c = time.monotonic(), dict(config)
-    origin = os.environ.get("PREDICTOR_PROCESS_STARTED_MONOTONIC")
     report = dict(
-        cold_clock_origin="external_process_start"
-        if origin
-        else "main_entry_excludes_python_imports",
-        process_started_monotonic=float(origin or started),
+        cold_clock_origin="pipeline_run_entry_excludes_python_imports",
+        process_started_monotonic=started,
         status="初始化",
         years=[],
         errors=[],
@@ -1001,7 +997,9 @@ def _finish_run(
         torch = sys.modules.get("torch")
         if torch and torch.cuda.is_initialized():
             torch.cuda.empty_cache()
-    report["total_process_clock_origin"] = "main_entry_excludes_python_imports"
+    report["total_process_clock_origin"] = (
+        "pipeline_run_entry_excludes_python_imports"
+    )
     report["total_process_seconds"] = time.monotonic() - started
     namespace = c.get("RUN_NAMESPACE", c["TASK_ID"])
     state = c["OUTPUT_ROOT"] / namespace / ".state/run_summary.json"
@@ -1024,7 +1022,7 @@ def _finish_run(
 
 def main() -> None:
     """使用脚本指定的部署目录和模块配置执行推理."""
-    model = Path(os.environ["MAPPING_PREDICT_MODEL_PATH"])
+    model = Path(os.environ["MODEL_PATH"])
     run(default_config() | {"MODEL_PATH": model})
 
 
