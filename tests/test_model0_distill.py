@@ -42,6 +42,17 @@ def distill_module(monkeypatch):
     return module, constructor
 
 
+@pytest.fixture
+def all_student_module(distill_module, monkeypatch):
+    module, _ = distill_module
+    monkeypatch.setattr(
+        module,
+        "STUDENT_HYPERPARAMETERS",
+        {"NN_TORCH": {}, "GBM": {}, "CAT": {}},
+    )
+    return distill_module
+
+
 def student_predictor(*, missing_cat=False, failure=None):
     kinds = {
         "nn_student": "TabularNeuralNetTorchModel",
@@ -75,9 +86,9 @@ def student_data():
 
 @pytest.mark.parametrize("missing_cat", [False, True])
 def test_distillation_loads_directory_and_preserves_student_protocol(
-    distill_module, tmp_path, missing_cat
+    all_student_module, tmp_path, missing_cat
 ):
-    module, constructor = distill_module
+    module, constructor = all_student_module
     predictor = student_predictor(missing_cat=missing_cat)
     constructor.load.return_value = predictor
     train, validation = student_data()
@@ -110,6 +121,17 @@ def test_distillation_loads_directory_and_preserves_student_protocol(
     )
     for actual, original in zip((train, validation), originals, strict=True):
         pd.testing.assert_frame_equal(actual, original)
+
+
+def test_default_student_family_is_only_nn_torch(distill_module, tmp_path):
+    module, constructor = distill_module
+    constructor.load.return_value = student_predictor()
+    assert module.STUDENT_HYPERPARAMETERS == {"NN_TORCH": {}}
+    records = module.distill_students(tmp_path, *student_data())
+    options = constructor.load.return_value.distill.call_args.kwargs
+    assert set(options["hyperparameters"]) == {"NN_TORCH"}
+    assert [row["role"] for row in records] == ["student_nn_torch"]
+    assert records[0]["status"] == "ready"
 
 
 def test_student_configuration_is_independent_and_not_mutated(

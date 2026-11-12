@@ -3,7 +3,7 @@
 输入为保留训练缓存的 AutoGluon 目录、学生训练表和验证表。
 目录中已保存的默认模型就是教师；学生写入同一副本目录。
 本模块自行加载预测器，不依赖项目内其他模块，不接收测试集。
-独立配置资源、随机种子和三个学生；软标签、无增强、无 HPO，
+独立配置资源、随机种子和 NN_TORCH 学生；软标签、无增强、无 HPO，
 学生不 refit。蒸馏整体异常向上传播，缺失学生单独记录为失败。
 结束或异常时恢复副本默认教师；源教师目录由调用方隔离保存。
 """
@@ -25,8 +25,8 @@ RANDOM_STATE = 42
 STUDENT_NUM_GPUS = 1  # NN 最多使用一张 GPU；GBM、CAT 使用 CPU。
 DISTILL_TIME_LIMIT = None  # 总时限，单位秒；None 表示不限时。
 
-# 每类学生使用一个默认配置，不启用自动 HPO。
-STUDENT_HYPERPARAMETERS = {"NN_TORCH": {}, "GBM": {}, "CAT": {}}
+# 当前仅蒸馏 NN_TORCH，使用默认配置，不启用自动 HPO。
+STUDENT_HYPERPARAMETERS = {"NN_TORCH": {}}
 STUDENT_TYPES = {
     "NN_TORCH": "TabularNeuralNetTorchModel",
     "GBM": "LGBModel",

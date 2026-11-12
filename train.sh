@@ -29,7 +29,7 @@ training_args=(
     --target-level "$TARGET_LEVEL"
     --exclude-taxon "${EXCLUDE_TAXON[@]}"
     --target-taxon "${TARGET_TAXON[@]}"
-    --year '[[2017,2018,2019,2020,2021,2022,2023,2024]]'
+    --year '[[2020,2021,2022,2023,2024]]'
     --model-groups '["tree"]'
     --bounding-box '{"lon_min":-10.0,"lon_max":40.0,"lat_min":35.0,"lat_max":70.0}'
     --max-coordinate-uncertainty-in-meters 10

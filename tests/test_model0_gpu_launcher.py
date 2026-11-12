@@ -14,7 +14,7 @@ TASK_ARGUMENTS = [
     "--target-level",
     "genus",
     "--year",
-    "[[2017,2018,2019,2020,2021,2022,2023,2024]]",
+    "[[2020,2021,2022,2023,2024]]",
     "--model-groups",
     '["tree"]',
     "--bounding-box",
