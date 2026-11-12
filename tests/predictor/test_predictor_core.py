@@ -7,6 +7,9 @@ import json
 import logging
 import os
 from pathlib import Path
+import shutil
+import subprocess
+import sys
 from types import SimpleNamespace
 from unittest.mock import Mock
 
@@ -34,20 +37,126 @@ CODES = {"Populus": 1, "background": 0, "Alnus": 2, "Fagus": 3, "Betula": 4}
 def test_main_model_override_preserves_defaults(monkeypatch, model):
     before = pipeline.default_config()
     assert "MODEL_PATH" not in before
+    assert "TASK_ID" not in before
     execute = Mock()
-    monkeypatch.setenv("MODEL_PATH", model)
+    monkeypatch.setenv("MODEL_PATH", "wrong/old/environment")
     monkeypatch.setattr(pipeline, "run", execute)
+    monkeypatch.setattr(sys, "argv", ["predictor", "--model-dir", model])
     pipeline.main()
-    execute.assert_called_once_with(before | {"MODEL_PATH": Path(model)})
+    execute.assert_called_once_with(
+        before | {"MODEL_PATH": Path(model), "YEARS": None, "OUTPUT_DIR": None}
+    )
     assert pipeline.default_config() == before
 
 
-def test_main_requires_model_environment(monkeypatch):
+def test_main_requires_model_option_even_with_old_environment(monkeypatch):
+    execute = Mock()
+    monkeypatch.setenv("MODEL_PATH", "ignored/old/environment")
+    monkeypatch.setattr(sys, "argv", ["predictor"])
+    monkeypatch.setattr(pipeline, "run", execute)
+    with pytest.raises(SystemExit) as error:
+        pipeline.main()
+    assert error.value.code == 2
+    execute.assert_not_called()
+
+
+def test_main_years_and_output_directory_last_options_win(monkeypatch):
     execute = Mock()
     monkeypatch.delenv("MODEL_PATH", raising=False)
     monkeypatch.setattr(pipeline, "run", execute)
-    with pytest.raises(KeyError, match="MODEL_PATH"):
+    monkeypatch.setattr(
+        sys,
+        "argv",
+        [
+            "predictor",
+            "--model-dir",
+            "models/student nn",
+            "--year",
+            "[[2024]]",
+            "--year",
+            "[[2023],[2024,2023]]",
+            "--output-dir",
+            "old",
+            "--output-dir",
+            "new output",
+        ],
+    )
+    pipeline.main()
+    execute.assert_called_once_with(
+        pipeline.default_config()
+        | {
+            "MODEL_PATH": Path("models/student nn"),
+            "YEARS": {2023, 2024},
+            "OUTPUT_DIR": Path("new output"),
+        }
+    )
+
+
+@pytest.mark.parametrize(
+    "extra",
+    [[], ["--year", "[[2023],[2024]]", "--output-dir", "my output $;[]"]],
+)
+def test_shell_prediction_defaults_and_overrides(tmp_path, extra):
+    bash = Path("C:/Program Files/Git/bin/bash.exe")
+    command = str(bash) if bash.exists() else shutil.which("bash")
+    if command is None:
+        pytest.skip("Bash unavailable")
+    script = Path(__file__).resolve().parents[2] / "predict.sh"
+    shutil.copyfile(script, tmp_path / "predict.sh")
+    (tmp_path / "init.sh").write_text("", encoding="utf-8")
+    binary = tmp_path / "bin/python"
+    binary.parent.mkdir()
+    binary.write_text(
+        '#!/usr/bin/env bash\nprintf "%s\\n" "$@" > captured\n',
+        encoding="utf-8",
+    )
+    binary.chmod(0o755)
+    result = subprocess.run(
+        [
+            command,
+            "-c",
+            'export PATH="$PWD/bin:$PATH"; exec bash ./predict.sh "$@"',
+            "test",
+            "--model-dir",
+            "model path $;[]",
+            *extra,
+        ],
+        cwd=tmp_path,
+        check=False,
+        capture_output=True,
+        text=True,
+    )
+    assert result.returncode == 0, result.stderr
+    assert (tmp_path / "captured").read_text(
+        encoding="utf-8"
+    ).splitlines() == [
+        "-m",
+        "predictor.pipeline",
+        "--year",
+        "[[2017,2018,2019,2020,2021,2022,2023,2024]]",
+        "--model-dir",
+        "model path $;[]",
+        *extra,
+    ]
+
+
+@pytest.mark.parametrize(
+    "arguments",
+    [
+        ["old/positional/model"],
+        ["--model-dir", "model", "old/positional/model"],
+        ["--model-dir", "model", "--years", "2024"],
+        ["--model-dir", "model", "--year", "not-json"],
+    ],
+)
+def test_main_rejects_removed_or_malformed_cli(monkeypatch, arguments):
+    execute = Mock()
+    monkeypatch.setenv("MODEL_PATH", "ignored/old/environment")
+    monkeypatch.setattr(sys, "argv", ["predictor", *arguments])
+    monkeypatch.setattr(pipeline, "run", execute)
+    with pytest.raises(SystemExit) as error:
         pipeline.main()
+    assert error.value.code == 2
     execute.assert_not_called()
 
 

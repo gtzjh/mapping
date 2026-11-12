@@ -177,18 +177,26 @@ def test_stage_timing_does_not_synchronize_cuda(monkeypatch):
     close_logging()
 
 
-def test_main_uses_environment_model_without_cli(monkeypatch):
+def test_main_uses_model_directory_option_with_optional_cli(monkeypatch):
     run = Mock()
-    monkeypatch.setenv("MODEL_PATH", "actual/deploy")
+    monkeypatch.delenv("MODEL_PATH", raising=False)
+    monkeypatch.setattr(
+        "sys.argv", ["predictor", "--model-dir", "actual/deploy"]
+    )
     monkeypatch.setattr(pipeline, "run", run)
     monkeypatch.setattr(
         pipeline,
         "default_config",
-        Mock(return_value={"TASK_ID": "test"}),
+        Mock(return_value={"TARGET_LEVEL": "genus"}),
     )
     pipeline.main()
     run.assert_called_once_with(
-        {"TASK_ID": "test", "MODEL_PATH": Path("actual/deploy")}
+        {
+            "TARGET_LEVEL": "genus",
+            "MODEL_PATH": Path("actual/deploy"),
+            "YEARS": None,
+            "OUTPUT_DIR": None,
+        }
     )
 
 

@@ -10,7 +10,6 @@ from importlib import import_module
 from importlib.metadata import version
 import json
 import logging
-import os
 from pathlib import Path
 from platform import python_version
 from queue import Queue
@@ -51,12 +50,7 @@ INPUT_ROOT, OUTPUT_ROOT = (
     Path("LargeImages/masked"),
     Path("LargeImages/predictions"),
 )
-TASK_ID, TARGET_LEVEL, MODEL_GROUP, UTM_ZONES = (
-    "single-model",
-    "genus",
-    "tree",
-    (),
-)
+TARGET_LEVEL, MODEL_GROUP, UTM_ZONES = "genus", "tree", ()
 READ_WINDOW_SIZE, PREDICTION_BATCH_SIZE, PERSIST_MAX_MEMORY, BASE_SEED = (
     1024,
     262144,
@@ -68,7 +62,7 @@ READ_WINDOW_SIZE, PREDICTION_BATCH_SIZE, PERSIST_MAX_MEMORY, BASE_SEED = (
 def default_config() -> dict:
     """返回不包含模型路径的模块级推理配置."""
     names = (
-        "INPUT_ROOT OUTPUT_ROOT TASK_ID TARGET_LEVEL "
+        "INPUT_ROOT OUTPUT_ROOT TARGET_LEVEL "
         "MODEL_GROUP UTM_ZONES READ_WINDOW_SIZE PREDICTION_BATCH_SIZE "
         "PERSIST_MAX_MEMORY BASE_SEED"
     ).split()
@@ -367,6 +361,19 @@ def _parse_args(argv: list[str] | None = None):
             nargs="*" if name == "UTM_ZONES" else None,
         )
     return vars(p.parse_args(argv))
+
+
+def _runtime_args() -> dict:
+    """解析必填部署目录、JSON 年份组和可选最终任务目录."""
+    parser = argparse.ArgumentParser(allow_abbrev=False)
+    parser.add_argument(
+        "--model-dir", dest="MODEL_PATH", type=Path, required=True
+    )
+    parser.add_argument("--year", dest="YEAR", type=json.loads)
+    parser.add_argument("--output-dir", dest="OUTPUT_DIR", type=Path)
+    args = vars(parser.parse_args())
+    years = args.pop("YEAR")
+    return args | {"YEARS": set().union(*years) if years is not None else None}
 
 
 def relative_output_path(
@@ -804,21 +811,9 @@ def _task_directory() -> Path:
     return task
 
 
-def _switch_logging(
-    config: dict, namespace: str, diagnostics: dict | None
-) -> None:
-    original = config["OUTPUT_ROOT"] / config["RUN_NAMESPACE"] / "log"
-    final = config["OUTPUT_ROOT"] / namespace / "log"
-    close_logging()
-    final.parent.mkdir(parents=True, exist_ok=True)
-    shutil.copyfile(original, final)
-    configure_logging(final, options=diagnostics)
-
-
 def _start_run(c: dict, ctx: dict, r: dict, started: float):
     """准备本次运行，并协调输入、模型和年度任务."""
     task = _task_directory()
-    c["_RUN_ID"] = task.name
     ctx["task_dir"], r["temporary_directory"] = task, str(task)
     path, inputs, ctx["predictor"], codes = _prepare_startup(
         c, ctx.get("diagnostics")
@@ -833,11 +828,6 @@ def _start_run(c: dict, ctx: dict, r: dict, started: float):
     ctx["stage"], tick = "model_identity", time.monotonic()
     identity = build_model_identity(path, ctx)
     r["model_identity"] = ctx["model_identity"] = identity
-    namespace = (
-        f"{c['TASK_ID']}/{identity['package_id']}/{identity['inference_id']}"
-    )
-    _switch_logging(c, namespace, ctx.get("diagnostics"))
-    c["RUN_NAMESPACE"] = ctx["run_timestamp"] = namespace
     ctx["dataset_tags"].update(
         package_id=identity["package_id"],
         inference_id=identity["inference_id"],
@@ -849,7 +839,7 @@ def _start_run(c: dict, ctx: dict, r: dict, started: float):
     )
     ctx["stage"] = "year_loop"
     with rasterio.Env():
-        run_years(tiles, ctx, c["OUTPUT_ROOT"] / c["RUN_NAMESPACE"] / ".state")
+        run_years(tiles, ctx, c["OUTPUT_ROOT"] / ".state")
     ctx["stage"] = "complete"
     if r["errors"]:
         raise RuntimeError(f"年度处理存在错误：{r['errors']}")
@@ -883,7 +873,7 @@ def _setup_model(c: dict, ctx: dict, path: Path, inputs: dict, *, codes: dict):
         batch_size=c["PREDICTION_BATCH_SIZE"],
         base_seed=c.get("BASE_SEED", 42),
         seed_protocol="sha256-v1",
-        run_timestamp=c["TASK_ID"],
+        run_timestamp="",
         queue_capacity=opts["queue_capacity"],
     )
     ctx["gpu_state"] = processor.prepare_runtime(source, opts)
@@ -908,13 +898,8 @@ def _run_options(options: dict | None) -> dict:
 
 def _prepare_startup(config: dict, diagnostics: dict | None) -> tuple:
     path = Path(config["MODEL_PATH"])
-    package, _files = _package_digest(path)
-    config["RUN_NAMESPACE"] = (
-        f"{config['TASK_ID']}/{package}/startup/"
-        f"{config.get('_RUN_ID', 'direct')}"
-    )
     configure_logging(
-        config["OUTPUT_ROOT"] / config["RUN_NAMESPACE"] / "log",
+        config["OUTPUT_ROOT"] / "log",
         options=diagnostics,
     )
     logger.info("Execution start; config=%s", config)
@@ -926,9 +911,17 @@ def _prepare_startup(config: dict, diagnostics: dict | None) -> tuple:
     inputs = reader.prepare_inputs(
         path, config["INPUT_ROOT"], config["UTM_ZONES"], config["MODEL_GROUP"]
     )
+    if config.get("YEARS") is not None:
+        inputs["tiles"] = [
+            tile
+            for tile in inputs["tiles"]
+            if int(tile.relative_to(config["INPUT_ROOT"]).parts[0])
+            in config["YEARS"]
+        ]
     logger.info(
-        "Range: supported years=%s UTM=%s group=%s",
+        "Range: supported years=%s requested years=%s UTM=%s group=%s",
         inputs["supported_years"],
+        config.get("YEARS"),
         config["UTM_ZONES"],
         config["MODEL_GROUP"],
     )
@@ -956,7 +949,16 @@ def run(
 ) -> dict:
     """从本函数入口计时并执行推理；不包含 Python 导入耗时."""
     started, c = time.monotonic(), dict(config)
+    c["TASK_ID"] = dt.datetime.now(
+        dt.timezone(dt.timedelta(hours=8))
+    ).strftime("%Y%m%d-%H%M%S-%f")
+    c["OUTPUT_ROOT"] = Path(
+        c.get("OUTPUT_DIR") or Path(c["OUTPUT_ROOT"]) / c["TASK_ID"]
+    )
+    c["OUTPUT_ROOT"].mkdir(parents=True, exist_ok=False)
     report = dict(
+        task_id=c["TASK_ID"],
+        output_directory=str(c["OUTPUT_ROOT"]),
         cold_clock_origin="pipeline_run_entry_excludes_python_imports",
         process_started_monotonic=started,
         status="初始化",
@@ -1001,8 +1003,7 @@ def _finish_run(
         "pipeline_run_entry_excludes_python_imports"
     )
     report["total_process_seconds"] = time.monotonic() - started
-    namespace = c.get("RUN_NAMESPACE", c["TASK_ID"])
-    state = c["OUTPUT_ROOT"] / namespace / ".state/run_summary.json"
+    state = c["OUTPUT_ROOT"] / ".state/run_summary.json"
     actions = (
         [
             (save_state, (state, report, task)),
@@ -1022,8 +1023,7 @@ def _finish_run(
 
 def main() -> None:
     """使用脚本指定的部署目录和模块配置执行推理."""
-    model = Path(os.environ["MODEL_PATH"])
-    run(default_config() | {"MODEL_PATH": model})
+    run(default_config() | _runtime_args())
 
 
 if __name__ == "__main__":
