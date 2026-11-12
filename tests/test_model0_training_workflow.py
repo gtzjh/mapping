@@ -6,6 +6,7 @@ from pathlib import Path
 import sys
 from types import ModuleType
 from types import SimpleNamespace
+from unittest.mock import call
 from unittest.mock import Mock
 
 import pandas as pd
@@ -191,29 +192,33 @@ def test_teacher_entry_fits_refits_and_persists_selected_teacher(
     )
 
 
+@pytest.mark.parametrize(
+    ("requested", "selected"),
+    [("base_FULL", "base_FULL"), ("best", "original")],
+)
 def test_export_keeps_source_default_and_reloads_deployment(
-    workflow_models, monkeypatch, tmp_path
+    workflow_models, monkeypatch, tmp_path, *, requested, selected
 ):
     module, constructor = workflow_models
     predictor = SimpleNamespace(model_best="original", set_model_best=Mock())
-    events = []
     target = tmp_path / "deployment"
-    loaded = SimpleNamespace(model_best="base_FULL")
-
-    def clone(*, path, model):
-        assert not events
-        events.append("clone")
-        assert Path(path) == target and model == "base_FULL"
-        return str(target)
-
-    predictor.clone_for_deployment = clone
+    copied = Mock(path=str(target), model_best="original")
+    predictor.clone = Mock(return_value=copied)
+    loaded = SimpleNamespace(model_best=selected)
     constructor.load.return_value = loaded
     clock = iter([10.0, 12.0])
     monkeypatch.setattr(module, "perf_counter", lambda: next(clock))
-    result = module.export_model(predictor, "base_FULL", target)
+    result = module.export_model(predictor, requested, target)
     assert result["predictor"] is loaded
     assert result["load_seconds"] == 2.0
-    assert events == ["clone"]
+    predictor.clone.assert_called_once_with(
+        path=str(target), return_clone=True
+    )
+    assert copied.method_calls == [
+        call.set_model_best(selected, save_trainer=True),
+        call.delete_models(models_to_keep=selected, dry_run=False),
+        call.save_space(),
+    ]
     assert predictor.model_best == "original"
     predictor.set_model_best.assert_not_called()
     constructor.load.assert_called_once_with(str(target))

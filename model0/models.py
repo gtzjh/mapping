@@ -5,7 +5,8 @@
 沿用调用方空间折、指标和预算；顺序单轮 bagging、无 stacking/HPO。
 教师先拟合，再按获胜层级显式 refit；L2 获胜时另保留最佳 L1。
 蒸馏由独立模块承担；本模块保留源预测器缓存。
-部署副本通过原生克隆接口清理，不修改源预测器的默认模型。
+部署先普通克隆，在副本中选定默认模型后裁剪，避免触发 refit 重选错误。
+清理与重载均只操作副本，不修改源预测器的默认模型。
 内部 refit_folds 沿用官方默认；样本、类别和内存限制可能跳过候选。
 下列常量配置官方参数来源、基础模型清单、GPU 预算和 TabICL 行数上限。
 """
@@ -254,9 +255,15 @@ def export_model(
     predictor: Any, model_name: str, output_path: Path
 ) -> dict[str, Any]:
     """Export and reload a model without changing the source default."""
-    clone_path = predictor.clone_for_deployment(
-        path=str(output_path), model=model_name
+    deployment = predictor.clone(path=str(output_path), return_clone=True)
+    selected_model = (
+        deployment.model_best if model_name == "best" else model_name
     )
+    # Select before pruning: refit models may have no validation timing.
+    deployment.set_model_best(selected_model, save_trainer=True)
+    deployment.delete_models(models_to_keep=selected_model, dry_run=False)
+    deployment.save_space()
+    clone_path = deployment.path
     started = perf_counter()
     deployment = TabularPredictor.load(str(clone_path))
     return {

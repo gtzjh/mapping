@@ -155,3 +155,65 @@ def test_native_cpu_clone_distill_reload_and_export_leave_teacher_unchanged(
         case["api"].TabularPredictor.load(str(case["teacher_dir"])).model_best
         == case["teacher_name"]
     )
+
+
+def refitted_pair_case(tmp_path):
+    tabular = importlib.import_module("autogluon.tabular")
+    train, _, test = native_data()
+    directory = tmp_path / "refitted-teachers"
+    predictor = tabular.TabularPredictor(
+        label="label",
+        problem_type="multiclass",
+        path=str(directory),
+        verbosity=0,
+    ).fit(
+        train_data=train,
+        hyperparameters={
+            "GBM": [GBM_PARAMETERS.copy(), {**GBM_PARAMETERS, "num_leaves": 9}]
+        },
+        num_cpus=2,
+        num_gpus=0,
+        fit_weighted_ensemble=False,
+        calibrate_decision_threshold=False,
+    )
+    mapping = predictor.refit_full(model="all", num_cpus=2, num_gpus=0)
+    names = list(mapping.values())
+    assert len(names) == 2
+    predictor.set_model_best(names[0], save_trainer=True)
+    return {
+        "source": predictor,
+        "source_dir": directory,
+        "target": names[1],
+        "data": test.drop(columns="label"),
+    }
+
+
+def test_export_nondefault_refit_without_validation_prediction_time(tmp_path):
+    case = refitted_pair_case(tmp_path)
+    models = importlib.import_module("model0.models")
+    before = snapshot(case["source_dir"])
+    assert case["source"].model_best != case["target"]
+    leaderboard = case["source"].leaderboard().set_index("model")
+    assert pd.isna(leaderboard.loc[case["target"], "score_val"])
+    assert pd.isna(leaderboard.loc[case["target"], "pred_time_val"])
+    output = tmp_path / "nondefault-deployment"
+    package = models.export_model(case["source"], case["target"], output)
+    assert package["predictor"].model_best == case["target"]
+    expected = case["source"].predict_proba(case["data"], model=case["target"])
+    pd.testing.assert_frame_equal(
+        expected,
+        package["predictor"].predict_proba(case["data"]),
+        check_exact=False,
+        rtol=1e-6,
+        atol=1e-7,
+    )
+    reloaded = type(case["source"]).load(str(output))
+    pd.testing.assert_frame_equal(
+        expected,
+        reloaded.predict_proba(case["data"]),
+        check_exact=False,
+        rtol=1e-6,
+        atol=1e-7,
+    )
+    assert snapshot(case["source_dir"]) == before
+    assert case["source"].model_best != case["target"]
