@@ -42,15 +42,16 @@ from pathlib import Path
 from typing import Any
 
 from autogluon.tabular import TabularPredictor
-from data_clean import clean_data
-from data_loader import load_multiclass_dataset
-from distill import distill_students
-from evaluator import evaluate
-from models import export_model
-from models import train_teachers
 import numpy as np
 import pandas as pd
 import torch
+
+from model0.data_clean import clean_data
+from model0.data_loader import load_multiclass_dataset
+from model0.distill import distill_students
+from model0.evaluator import evaluate
+from model0.models import export_model
+from model0.models import train_teachers
 
 Y_NAME = "label"
 SUPPORTED_YEARS_FILENAME = "supported_years.json"  # 随模型保存的预测年份列表。

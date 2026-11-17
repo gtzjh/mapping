@@ -15,7 +15,8 @@ import logging
 from typing import Literal
 
 import pandas as pd
-from utils.spatialSplit import SpatialSplitter
+
+from model0.utils.spatialSplit import SpatialSplitter
 
 logger = logging.getLogger(__name__)
 

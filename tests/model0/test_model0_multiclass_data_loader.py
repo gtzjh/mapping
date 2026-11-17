@@ -18,7 +18,7 @@ spec = importlib.util.spec_from_file_location(
 data_loader = importlib.util.module_from_spec(spec)
 with patch.dict(
     sys.modules,
-    {"utils.spatialSplit": SimpleNamespace(SpatialSplitter=Mock())},
+    {"model0.utils.spatialSplit": SimpleNamespace(SpatialSplitter=Mock())},
 ):
     spec.loader.exec_module(data_loader)
 FEATURE_COLUMNS = data_loader.FEATURE_COLUMNS

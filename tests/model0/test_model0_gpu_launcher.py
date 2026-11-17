@@ -182,7 +182,7 @@ exec() {
         """#!/usr/bin/env bash
 set -euo pipefail
 [[ "${FAKE_ACTIVATED:-}" == 1 ]]
-[[ "$1" == model0/train.py ]]
+[[ "$1" == -m && "$2" == model0.train ]]
 printf '%s\\0' "$@" > "$CAPTURE_ARGS"
 pwd > "$CAPTURE_CWD"
 env >> "$CAPTURE_ENV"
@@ -249,7 +249,8 @@ def test_launcher_activates_then_passes_cli_config_and_executes_python(
     )
     assert paths["CAPTURE_ACTIVATION"].read_text().strip() == conda_env
     assert paths["CAPTURE_ARGS"].read_bytes().decode().split("\0")[:-1] == [
-        "model0/train.py",
+        "-m",
+        "model0.train",
         *_task_arguments(),
     ]
     cwd = paths["CAPTURE_CWD"].read_text().strip()
@@ -315,7 +316,8 @@ def test_launcher_passes_quoted_overrides_after_defaults(
     paths = _launch_fake_python(tmp_path, 0, overrides)
     arguments = paths["CAPTURE_ARGS"].read_bytes().decode().split("\0")[:-1]
     assert arguments == [
-        "model0/train.py",
+        "-m",
+        "model0.train",
         *_task_arguments(extra_arguments=overrides),
     ]
     assert not paths["CAPTURE_UNEXPECTED_FINALIZE"].exists()
@@ -336,7 +338,8 @@ def test_launcher_uses_configured_arrays_and_passes_overrides_last(
     paths = _launch_fake_python(tmp_path, 0, overrides, target_level=level)
     arguments = paths["CAPTURE_ARGS"].read_bytes().decode().split("\0")[:-1]
     assert arguments == [
-        "model0/train.py",
+        "-m",
+        "model0.train",
         *_task_arguments(level, extra_arguments=overrides),
     ]
 
@@ -352,7 +355,7 @@ def test_launcher_keeps_empty_bash_arrays_empty(tmp_path):
         },
     )
     arguments = paths["CAPTURE_ARGS"].read_bytes().decode().split("\0")[:-1]
-    assert arguments == ["model0/train.py", *_task_arguments(empty=True)]
+    assert arguments == ["-m", "model0.train", *_task_arguments(empty=True)]
 
 
 @pytest.mark.parametrize(
@@ -370,7 +373,8 @@ def test_launcher_passes_duplicate_and_empty_taxon_overrides_at_end(
     paths = _launch_fake_python(tmp_path, 0, overrides)
     arguments = paths["CAPTURE_ARGS"].read_bytes().decode().split("\0")[:-1]
     assert arguments == [
-        "model0/train.py",
+        "-m",
+        "model0.train",
         *_task_arguments(extra_arguments=overrides),
     ]
 

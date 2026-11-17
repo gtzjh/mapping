@@ -85,15 +85,15 @@ def restore_loggers() -> Iterator[None]:
 @pytest.fixture
 def train_module(monkeypatch):
     exports = {
-        "data_clean": {"clean_data": Mock()},
-        "data_loader": {"load_multiclass_dataset": Mock()},
-        "models": {
+        "model0.data_clean": {"clean_data": Mock()},
+        "model0.data_loader": {"load_multiclass_dataset": Mock()},
+        "model0.models": {
             "train_teachers": Mock(),
             "export_model": Mock(),
         },
-        "distill": {"distill_students": Mock()},
+        "model0.distill": {"distill_students": Mock()},
         "autogluon.tabular": {"TabularPredictor": Mock()},
-        "evaluator": {"evaluate": Mock()},
+        "model0.evaluator": {"evaluate": Mock()},
     }
     for name, members in exports.items():
         dependency = ModuleType(name)

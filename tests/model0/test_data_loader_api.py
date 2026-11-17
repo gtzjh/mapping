@@ -21,10 +21,13 @@ def _load_module(name):
     )
     module = importlib.util.module_from_spec(spec)
     with (
-        patch.object(sys, "path", [str(MODEL0_DIR), *sys.path]),
         patch.dict(
             sys.modules,
-            {"utils.spatialSplit": SimpleNamespace(SpatialSplitter=Mock())},
+            {
+                "model0.utils.spatialSplit": SimpleNamespace(
+                    SpatialSplitter=Mock()
+                )
+            },
         ),
     ):
         spec.loader.exec_module(module)
@@ -36,7 +39,8 @@ data_loader = _load_module("data_loader")
 
 
 def test_data_clean_and_data_loader_only_import_utils_from_project_modules():
-    project_modules = {path.stem for path in MODEL0_DIR.glob("*.py")}
+    project_modules = {"model0"}
+    project_modules.update(path.stem for path in MODEL0_DIR.glob("*.py"))
     project_modules.update(
         path.name
         for path in MODEL0_DIR.iterdir()
@@ -46,13 +50,16 @@ def test_data_clean_and_data_loader_only_import_utils_from_project_modules():
         tree = ast.parse(
             (MODEL0_DIR / f"{name}.py").read_text(encoding="utf-8")
         )
-        roots = set()
+        imports = set()
         for node in ast.walk(tree):
             if isinstance(node, ast.Import):
-                roots.update(alias.name.split(".")[0] for alias in node.names)
+                imports.update(alias.name for alias in node.names)
             elif isinstance(node, ast.ImportFrom) and node.module:
-                roots.add(node.module.split(".")[0])
-        assert roots.intersection(project_modules) <= {"utils"}
+                imports.add(node.module)
+        project_imports = {
+            name for name in imports if name.split(".")[0] in project_modules
+        }
+        assert project_imports <= {"model0.utils.spatialSplit"}
 
 
 def test_data_clean_and_data_loader_share_common_dataframe_contract_values():
@@ -76,7 +83,7 @@ def test_loader_imports_splitter_directly_and_defines_no_classes():
     )
     assert any(
         isinstance(node, ast.ImportFrom)
-        and node.module == "utils.spatialSplit"
+        and node.module == "model0.utils.spatialSplit"
         and any(alias.name == "SpatialSplitter" for alias in node.names)
         for node in tree.body
     )

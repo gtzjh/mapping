@@ -1,0 +1,54 @@
+# model0 测试消费者依赖；按被测模块登记，空间切分测试仍仅在服务器运行。
+# spec_from_file_location 等动态加载的文件归属需同时人工核对。
+
+[[modules]]
+path = "test_data_clean"
+depends_on = ["//model0.data_clean"]
+
+[[modules]]
+path = "test_data_loader_api"
+depends_on = ["//model0.data_clean", "//model0.data_loader"]
+
+[[modules]]
+path = "test_model0_multiclass_data_loader"
+depends_on = ["//model0.data_loader"]
+
+[[modules]]
+path = "test_autogluon_models"
+depends_on = ["//model0.models"]
+
+[[modules]]
+path = "test_model0_distill"
+depends_on = ["//model0.distill"]
+
+[[modules]]
+path = "test_model0_distill_native"
+depends_on = ["//model0.distill", "//model0.models"]
+
+[[modules]]
+path = "test_model0_evaluator"
+depends_on = ["//model0.evaluator"]
+
+[[modules]]
+path = "test_model0_train"
+depends_on = ["//model0.train"]
+
+[[modules]]
+path = "test_model0_training_workflow"
+depends_on = ["//model0.models"]
+
+[[modules]]
+path = "test_model0_gpu_launcher"
+depends_on = []
+
+[[modules]]
+path = "utils.test_spatialSplit"
+depends_on = ["//model0.utils.spatialSplit"]
+
+[[modules]]
+path = "utils.test_spatialSplit_cache"
+depends_on = ["//model0.utils.spatialSplit"]
+
+[[modules]]
+path = "utils.test_spatialSplit_region_parquet"
+depends_on = ["//model0.utils.spatialSplit"]

@@ -65,10 +65,10 @@ conda run -n ag pylint path/to/file.py
 
 以下任一变动完成后，必须在项目根目录执行 Tach：
 
-- 新增、修改、删除或重命名 `predictor/` 下的 Python 文件。
-- 新增、修改、删除或重命名 `tests/predictor/` 下的 Python 文件，或 Tach 已登记的其他 Python 模块。
-- 修改 `pyproject.toml` 中的 `[tool.tach]` 及其子表、`predictor/tach.domain.toml` 或 `tests/predictor/tach.domain.toml`。
-- 在其他 Python 文件中新增、修改或删除对 `predictor` 的导入，或新增、删除、重命名包含此类导入的文件；包括 `TYPE_CHECKING` 内的导入和动态导入。
+- 新增、修改、删除或重命名 `predictor/` 或 `model0/` 下的 Python 文件。
+- 新增、修改、删除或重命名 `tests/predictor/` 或 `tests/model0/` 下的 Python 文件，或 Tach 已登记的其他 Python 模块。
+- 修改 `pyproject.toml` 中的 `[tool.tach]` 及其子表，或 `predictor/`、`model0/`、`tests/predictor/`、`tests/model0/` 下的 `tach.domain.toml`。
+- 在其他 Python 文件中新增、修改或删除对 `predictor` 或 `model0` 的导入，或新增、删除、重命名包含此类导入的文件；包括 `TYPE_CHECKING` 内的导入和动态导入。
 
 ```bash
 conda run -n ag tach check
@@ -76,6 +76,8 @@ conda run -n ag tach check
 
 涉及新建或修改 Python 文件时，先按“Ruff、Pylint 检查与修正”完成静态检查，再运行 Tach；仅删除文件或修改 Tach 配置时，直接运行 Tach。发生上述变动时，在相应动态测试、提交代码或发起 PR 前，Tach 必须以退出码 0 通过。检查通过后再次发生上述变动，须重新执行。
 
-Tach 全局配置位于 `pyproject.toml` 的 `[tool.tach]`；`predictor` 内部模块和公开接口由 `predictor/tach.domain.toml` 维护，测试消费者依赖由 `tests/predictor/tach.domain.toml` 维护。`pyproject.toml` 同时保留 Ruff 和 Pylint 配置。统一从项目根目录运行检查。由于当前 `root_module = "ignore"`，新增的 `predictor` 消费模块须登记到 Tach 模块配置并声明允许的依赖；不得通过排除文件、忽略违规或无依据地放宽依赖来绕过检查。
+Tach 全局配置位于 `pyproject.toml` 的 `[tool.tach]`；`predictor` 和 `model0` 的内部模块与公开接口分别由各自目录下的 `tach.domain.toml` 维护，测试消费者依赖由 `tests/predictor/tach.domain.toml` 和 `tests/model0/tach.domain.toml` 维护。`pyproject.toml` 同时保留 Ruff 和 Pylint 配置。统一从项目根目录运行检查。由于当前 `root_module = "ignore"`，新增的 `predictor` 或 `model0` 消费模块须登记到 Tach 模块配置并声明允许的依赖；不得通过排除文件、忽略违规或无依据地放宽依赖来绕过检查。
 
-Tach 不能完整检查模块属性、动态导入和回调。审查时仍须确认跨模块只调用已登记的公开函数，不访问私有函数或模块变量、常量；Tach 通过不代表这些访问均已自动检查。
+`model0` 内部统一使用 `model0.*` 包导入，从项目根目录通过 `bash train.sh` 启动，脚本使用 `python -m model0.train`。训练入口只依赖数据清洗、数据加载、教师训练、蒸馏和评估模块；数据加载只依赖空间切分工具，其余阶段互不依赖。空间切分工具对生产模块仅公开既有 `SpatialSplitter` 类；两个既有私有辅助函数仅向对应白盒测试开放，不得用于生产模块。不得添加重叠的 `model0` 源码根目录来兼容短导入，避免 domain 配置被重复加载。
+
+Tach 不能完整检查模块属性、动态导入和回调。审查时仍须确认生产模块之间只调用已登记的公开函数或既有公开类，不访问私有函数或模块变量、常量；Tach 通过不代表这些访问均已自动检查。

@@ -51,4 +51,4 @@ training_args=(
 )
 
 # 附加参数放在最后，覆盖前面的任务默认值。
-exec python model0/train.py "${training_args[@]}" "$@"
+exec python -m model0.train "${training_args[@]}" "$@"

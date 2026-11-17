@@ -1,21 +1,14 @@
 from __future__ import annotations
 
 from copy import deepcopy
-import importlib
 import inspect
 from pathlib import Path
-import sys
 from unittest.mock import Mock
 
 import pandas as pd
 import pytest
 
-PROJECT_ROOT = Path(__file__).resolve().parents[2]
-MODEL0_DIR = PROJECT_ROOT / "model0"
-if str(MODEL0_DIR) not in sys.path:
-    sys.path.insert(0, str(MODEL0_DIR))
-
-data_clean2 = importlib.import_module("data_clean")
+from model0 import data_clean as data_clean2
 
 EXPECTED_OUTPUT_COLUMNS = (
     "year",
