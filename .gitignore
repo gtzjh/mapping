@@ -1,5 +1,6 @@
 # Self-defined files
 /.tmp/
+/.archive/
 /model0/utils/.cache-spatial-split/
 /.worktree/
 .worktrees
