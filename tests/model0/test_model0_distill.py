@@ -12,7 +12,7 @@ from unittest.mock import Mock
 import pandas as pd
 import pytest
 
-MODEL_ROOT = Path(__file__).resolve().parents[1] / "model0"
+MODEL_ROOT = Path(__file__).resolve().parents[2] / "model0"
 
 
 def assert_student_parameters(parameters, cpus, seed, nn_gpu):

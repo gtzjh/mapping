@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 from copy import deepcopy
-import importlib
+import importlib.util
 import logging
 from pathlib import Path
 import sys
@@ -13,7 +13,7 @@ from unittest.mock import Mock
 import pandas as pd
 import pytest
 
-PROJECT_ROOT = Path(__file__).resolve().parents[1]
+PROJECT_ROOT = Path(__file__).resolve().parents[2]
 if str(PROJECT_ROOT) not in sys.path:
     sys.path.insert(0, str(PROJECT_ROOT))
 
@@ -152,12 +152,12 @@ def _load_models_module(monkeypatch: pytest.MonkeyPatch):
     ].get_hyperparameter_config = get_config
     for name, module in modules.items():
         monkeypatch.setitem(sys.modules, name, module)
-    monkeypatch.delitem(sys.modules, "model0.models", raising=False)
-    return (
-        importlib.import_module("model0.models"),
-        upstream,
-        requested_configs,
+    spec = importlib.util.spec_from_file_location(
+        "model0.models", PROJECT_ROOT / "model0" / "models.py"
     )
+    models_module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(models_module)
+    return models_module, upstream, requested_configs
 
 
 def _expected_candidates(upstream):

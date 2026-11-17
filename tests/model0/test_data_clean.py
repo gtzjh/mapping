@@ -10,7 +10,7 @@ from unittest.mock import Mock
 import pandas as pd
 import pytest
 
-PROJECT_ROOT = Path(__file__).resolve().parents[1]
+PROJECT_ROOT = Path(__file__).resolve().parents[2]
 MODEL0_DIR = PROJECT_ROOT / "model0"
 if str(MODEL0_DIR) not in sys.path:
     sys.path.insert(0, str(MODEL0_DIR))
@@ -842,6 +842,7 @@ def test_clean_excludes_taxa_at_target_level_and_logs_record_counts(
             exclude_taxa=exclude_taxa,
             rules={"minimum_records": 1},
         )
+    first_run_log = caplog.text
 
     pd.testing.assert_frame_equal(
         data_clean2.clean_data(
@@ -862,17 +863,17 @@ def test_clean_excludes_taxa_at_target_level_and_logs_record_counts(
             f"exclude_taxa {target_column}={taxon!r} "
             f"dropped {dropped_records} "
             f"records ({dropped_records / 4 * 100:.2f}% of 4 total records)."
-            in caplog.text
+            in first_run_log
         )
         assert (
-            caplog.text.count(
+            first_run_log.count(
                 f"exclude_taxa {target_column}={taxon!r} dropped"
             )
             == 1
         )
     assert (
         "exclude_taxa total dropped 2 records (50.00% of 4 total records)."
-        in caplog.text
+        in first_run_log
     )
 
 

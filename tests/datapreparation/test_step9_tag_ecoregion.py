@@ -64,7 +64,10 @@ def _write_ecoregions_geojson(
 
 
 def test_safe_ecoregion_filename_sanitizes_common_punctuation(step9) -> None:
-    assert step9.safe_ecoregion_filename("A/B (test), zone") == "A_B_test_zone.parquet"
+    assert (
+        step9.safe_ecoregion_filename("A/B (test), zone")
+        == "A_B_test_zone.parquet"
+    )
     assert (
         step9.safe_ecoregion_filename("Eastern Arc Forests")
         == "Eastern_Arc_Forests.parquet"
@@ -95,17 +98,23 @@ def test_build_input_files_uses_configured_years_and_global_filenames(
     }
 
 
-def test_build_input_files_requires_year_placeholder(tmp_path: Path, step9) -> None:
+def test_build_input_files_requires_year_placeholder(
+    tmp_path: Path, step9
+) -> None:
     with pytest.raises(ValueError, match="year"):
         step9.build_input_files(tmp_path, (2020,), "global.parquet")
 
 
-def test_build_year_output_dir_rejects_path_like_year(tmp_path: Path, step9) -> None:
+def test_build_year_output_dir_rejects_path_like_year(
+    tmp_path: Path, step9
+) -> None:
     with pytest.raises(ValueError, match="year"):
         step9.build_year_output_dir(tmp_path, "../2024")
 
 
-def test_build_year_temp_output_dir_uses_dot_tmp_year(tmp_path: Path, step9) -> None:
+def test_build_year_temp_output_dir_uses_dot_tmp_year(
+    tmp_path: Path, step9
+) -> None:
     assert step9.build_year_temp_output_dir(tmp_path, 2024) == (
         tmp_path / ".tmp" / "2024"
     )
@@ -162,7 +171,9 @@ def test_read_candidate_points_projects_three_columns_and_applies_bbox(
 
     monkeypatch.setattr(step9.pq, "read_table", fake_read_table)
 
-    candidates = step9.read_candidate_points(input_file, bounds=(0.0, 0.0, 1.0, 1.0))
+    candidates = step9.read_candidate_points(
+        input_file, bounds=(0.0, 0.0, 1.0, 1.0)
+    )
 
     assert captured_call == {
         "path": input_file,
@@ -232,7 +243,9 @@ def test_load_grouped_ecoregions_fallback_rejects_malformed_geojson(
                         "properties": {"ECO_NAME": "eco-a"},
                         "geometry": {
                             "type": "Polygon",
-                            "coordinates": [[[[0, 0], [1, 0], [1, 1], [0, 1], [0, 0]]]],
+                            "coordinates": [
+                                [[[0, 0], [1, 0], [1, 1], [0, 1], [0, 0]]]
+                            ],
                         },
                     }
                 ],
@@ -241,7 +254,7 @@ def test_load_grouped_ecoregions_fallback_rejects_malformed_geojson(
         encoding="utf-8",
     )
 
-    def fail_read_file(path):
+    def fail_read_file(_path):
         raise ImportError("force fallback")
 
     monkeypatch.setattr(step9.gpd, "read_file", fail_read_file)
@@ -259,7 +272,9 @@ def test_filter_points_within_ecoregion_excludes_boundary_and_bad_coordinates(
         ecoregion_file,
         [("eco-a", [[0, 0], [1, 0], [1, 1], [0, 1], [0, 0]])],
     )
-    geometry = step9.load_grouped_ecoregions(ecoregion_file)["geometry"].iloc[0]
+    geometry = step9.load_grouped_ecoregions(ecoregion_file)["geometry"].iloc[
+        0
+    ]
     candidates = pd.DataFrame(
         {
             "id": ["inside", "boundary", "null-lon", "bad-lon", "bad-lat"],
@@ -268,7 +283,9 @@ def test_filter_points_within_ecoregion_excludes_boundary_and_bad_coordinates(
         }
     )
 
-    tagged = step9.filter_points_within_ecoregion(candidates, "eco-a", geometry)
+    tagged = step9.filter_points_within_ecoregion(
+        candidates, "eco-a", geometry
+    )
 
     assert tuple(tagged.columns) == step9.OUTPUT_COLUMNS
     assert tagged[["id", "ECO_NAME"]].to_records(index=False).tolist() == [
@@ -287,7 +304,11 @@ def test_process_ecoregion_writes_four_columns_and_removes_zero_match_output(
         input_file,
         [
             {"id": "inside", "decimalLongitude": 0.5, "decimalLatitude": 0.5},
-            {"id": "boundary", "decimalLongitude": 0.0, "decimalLatitude": 0.5},
+            {
+                "id": "boundary",
+                "decimalLongitude": 0.0,
+                "decimalLatitude": 0.5,
+            },
             {"id": "outside", "decimalLongitude": 2.0, "decimalLatitude": 2.0},
         ],
     )
@@ -305,7 +326,9 @@ def test_process_ecoregion_writes_four_columns_and_removes_zero_match_output(
     eco_a_output = step9.process_ecoregion(
         input_file,
         "eco-a",
-        grouped.loc[grouped[step9.ECO_NAME_COLUMN] == "eco-a", "geometry"].iloc[0],
+        grouped.loc[
+            grouped[step9.ECO_NAME_COLUMN] == "eco-a", "geometry"
+        ].iloc[0],
         output_dir,
     )
     assert output_dir.is_dir()
@@ -313,7 +336,9 @@ def test_process_ecoregion_writes_four_columns_and_removes_zero_match_output(
     eco_b_output = step9.process_ecoregion(
         input_file,
         "eco-b",
-        grouped.loc[grouped[step9.ECO_NAME_COLUMN] == "eco-b", "geometry"].iloc[0],
+        grouped.loc[
+            grouped[step9.ECO_NAME_COLUMN] == "eco-b", "geometry"
+        ].iloc[0],
         output_dir,
     )
 
@@ -506,9 +531,21 @@ def test_process_year_file_resets_output_dir_and_writes_ecoregion_files(
     _write_points_parquet(
         input_file,
         [
-            {"id": "inside-a", "decimalLongitude": 0.5, "decimalLatitude": 0.5},
-            {"id": "inside-b", "decimalLongitude": 2.5, "decimalLatitude": 0.5},
-            {"id": "outside", "decimalLongitude": 10.0, "decimalLatitude": 10.0},
+            {
+                "id": "inside-a",
+                "decimalLongitude": 0.5,
+                "decimalLatitude": 0.5,
+            },
+            {
+                "id": "inside-b",
+                "decimalLongitude": 2.5,
+                "decimalLatitude": 0.5,
+            },
+            {
+                "id": "outside",
+                "decimalLongitude": 10.0,
+                "decimalLatitude": 10.0,
+            },
         ],
     )
     ecoregion_file = tmp_path / "ecoregions.geojson"
@@ -520,7 +557,9 @@ def test_process_year_file_resets_output_dir_and_writes_ecoregion_files(
         ],
     )
 
-    def fake_write_year_global_table(temp_year_dir, output_file, ecoregion_shapefile):
+    def fake_write_year_global_table(
+        temp_year_dir, output_file, ecoregion_shapefile
+    ):
         assert temp_year_dir == output_dir / ".tmp" / "2024"
         assert ecoregion_shapefile == ecoregion_file
         pq.write_table(
@@ -538,7 +577,9 @@ def test_process_year_file_resets_output_dir_and_writes_ecoregion_files(
         )
         return output_file
 
-    monkeypatch.setattr(step9, "write_year_global_table", fake_write_year_global_table)
+    monkeypatch.setattr(
+        step9, "write_year_global_table", fake_write_year_global_table
+    )
 
     output_files = step9.process_year_file(
         input_file=input_file,
@@ -549,7 +590,9 @@ def test_process_year_file_resets_output_dir_and_writes_ecoregion_files(
 
     assert output_files == (output_dir / "global_2024.parquet",)
     temp_year_dir = output_dir / ".tmp" / "2024"
-    assert tuple(sorted(path.name for path in temp_year_dir.glob("*.parquet"))) == (
+    assert tuple(
+        sorted(path.name for path in temp_year_dir.glob("*.parquet"))
+    ) == (
         "eco_a.parquet",
         "eco_b.parquet",
     )
@@ -584,7 +627,7 @@ def test_main_processes_configured_year_files(
     monkeypatch.setattr(
         step9,
         "write_year_global_table",
-        lambda temp_year_dir, output_file, ecoregion_shapefile: output_file,
+        lambda *, output_file, **_kwargs: output_file,
     )
 
     output_files = step9.main()

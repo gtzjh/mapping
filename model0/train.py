@@ -192,6 +192,7 @@ def run_task(
         "datasets": datasets,
         "random_state": config["RANDOM_STATE"],
     }
+    context["training_years"] = _training_years(context)
     workflow = _train_stages(datasets, predictor_kwargs, fit_kwargs, context)
     outcomes = _evaluate_sources(workflow["records"], context)
     _publish_results(workflow, outcomes, context)
@@ -211,7 +212,7 @@ def _train_stages(
         context["random_state"],
     )
     teacher_dir = Path(predictor_kwargs["path"]).resolve()
-    write_supported_years(teacher_dir, _training_years(context))
+    write_supported_years(teacher_dir, context["training_years"])
     distillation_dir = (context["run_dir"] / "distillation").resolve()
     predictor = workflow.pop("predictor")
     logger.info(
@@ -367,7 +368,7 @@ def _evaluate_export(
         },
         output_dir=context["run_dir"] / "results" / record["role"],
     )
-    write_supported_years(deployment_path, _training_years(context))
+    write_supported_years(deployment_path, context["training_years"])
     return {
         **result,
         "status": "success",

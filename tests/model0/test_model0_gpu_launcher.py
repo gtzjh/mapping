@@ -7,7 +7,7 @@ import subprocess
 
 import pytest
 
-LAUNCHER_PATH = Path(__file__).resolve().parents[1] / "train.sh"
+LAUNCHER_PATH = Path(__file__).resolve().parents[2] / "train.sh"
 TASK_ARGUMENTS = [
     "--random-state",
     "42",

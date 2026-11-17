@@ -269,5 +269,4 @@ def export_model(
     return {
         "predictor": deployment,
         "load_seconds": perf_counter() - started,
-        "deployment_path": str(clone_path),
     }

@@ -3,15 +3,16 @@ from __future__ import annotations
 import ast
 import importlib.util
 import inspect
-import sys
 from pathlib import Path
+import sys
 from types import SimpleNamespace
 from typing import get_args
-from unittest.mock import Mock, patch
+from unittest.mock import Mock
+from unittest.mock import patch
 
 import pytest
 
-MODEL0_DIR = Path(__file__).resolve().parents[1] / "model0"
+MODEL0_DIR = Path(__file__).resolve().parents[2] / "model0"
 
 
 def _load_module(name):
@@ -37,10 +38,14 @@ data_loader = _load_module("data_loader")
 def test_data_clean_and_data_loader_only_import_utils_from_project_modules():
     project_modules = {path.stem for path in MODEL0_DIR.glob("*.py")}
     project_modules.update(
-        path.name for path in MODEL0_DIR.iterdir() if (path / "__init__.py").exists()
+        path.name
+        for path in MODEL0_DIR.iterdir()
+        if (path / "__init__.py").exists()
     )
     for name in ("data_clean", "data_loader"):
-        tree = ast.parse((MODEL0_DIR / f"{name}.py").read_text(encoding="utf-8"))
+        tree = ast.parse(
+            (MODEL0_DIR / f"{name}.py").read_text(encoding="utf-8")
+        )
         roots = set()
         for node in ast.walk(tree):
             if isinstance(node, ast.Import):
@@ -51,7 +56,9 @@ def test_data_clean_and_data_loader_only_import_utils_from_project_modules():
 
 
 def test_data_clean_and_data_loader_share_common_dataframe_contract_values():
-    assert get_args(data_clean.TargetLevel) == get_args(data_loader.TargetLevel)
+    assert get_args(data_clean.TargetLevel) == get_args(
+        data_loader.TargetLevel
+    )
     for name in (
         "SPECIES_COLUMN",
         "GENUS_COLUMN",
@@ -63,8 +70,10 @@ def test_data_clean_and_data_loader_share_common_dataframe_contract_values():
         assert getattr(data_clean, name) == getattr(data_loader, name)
 
 
-def test_data_loader_imports_spatial_splitter_directly_and_defines_no_classes():
-    tree = ast.parse((MODEL0_DIR / "data_loader.py").read_text(encoding="utf-8"))
+def test_loader_imports_splitter_directly_and_defines_no_classes():
+    tree = ast.parse(
+        (MODEL0_DIR / "data_loader.py").read_text(encoding="utf-8")
+    )
     assert any(
         isinstance(node, ast.ImportFrom)
         and node.module == "utils.spatialSplit"
@@ -92,7 +101,9 @@ def test_data_loader_has_no_binary_api(name):
 
 
 def test_load_multiclass_dataset_keeps_public_signature_and_defaults():
-    parameters = inspect.signature(data_loader.load_multiclass_dataset).parameters
+    parameters = inspect.signature(
+        data_loader.load_multiclass_dataset
+    ).parameters
     assert list(parameters) == [
         "dataset",
         "target_level",
@@ -105,7 +116,9 @@ def test_load_multiclass_dataset_keeps_public_signature_and_defaults():
         "random_state",
         "target_taxa",
     ]
-    assert parameters["dataset"].kind == inspect.Parameter.POSITIONAL_OR_KEYWORD
+    assert (
+        parameters["dataset"].kind == inspect.Parameter.POSITIONAL_OR_KEYWORD
+    )
     assert parameters["target_level"].default is inspect.Parameter.empty
     assert all(
         parameter.kind == inspect.Parameter.KEYWORD_ONLY

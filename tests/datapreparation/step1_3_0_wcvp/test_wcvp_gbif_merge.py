@@ -1,23 +1,18 @@
-from pathlib import Path
 import hashlib
-import sys
-import types
+from pathlib import Path
 
 import pandas as pd
 import pytest
 
-PROJECT_ROOT = Path(__file__).resolve().parents[1]
-if str(PROJECT_ROOT) not in sys.path:
-    sys.path.insert(0, str(PROJECT_ROOT))
+from datapreparation.step1_3_0_wcvp import step3_fetch_from_GBIF as gbif_step
 
-pygbif_module = types.ModuleType("pygbif")
-pygbif_module.species = types.SimpleNamespace()
-sys.modules.setdefault("pygbif", pygbif_module)
-
-from datapreparation.step1_3_0_wcvp import step3_fetch_from_GBIF as gbif_step  # noqa: E402
-
-
-BUSINESS_COLUMNS = ["family", "genus", "taxon_name", "WCVP_TRAIT", "GIFT_TRAIT"]
+BUSINESS_COLUMNS = [
+    "family",
+    "genus",
+    "taxon_name",
+    "WCVP_TRAIT",
+    "GIFT_TRAIT",
+]
 
 
 def _write_csv(path: Path, rows: list[dict[str, object]]) -> None:
@@ -185,7 +180,9 @@ def test_main_resumes_from_final_output_without_writing_combined_cache(
     monkeypatch.setattr(gbif_step, "GIFT_CLASSIFIED_INPUT_PATH", gift_path)
     monkeypatch.setattr(gbif_step, "OUTPUT_PATH", output_path)
     monkeypatch.setattr(gbif_step, "MAX_WORKERS", 2)
-    monkeypatch.setattr(gbif_step, "resolve_accepted_species_in_gbif", fake_resolve)
+    monkeypatch.setattr(
+        gbif_step, "resolve_accepted_species_in_gbif", fake_resolve
+    )
 
     gbif_step.main()
 

@@ -4,22 +4,18 @@ from collections.abc import Iterator
 from contextlib import contextmanager
 import logging
 from pathlib import Path
-import sys
 
+from affine import Affine
 import numpy as np
 import pandas as pd
 import pytest
 import rasterio
-from affine import Affine
-from rasterio.errors import RasterioIOError, TransformError, WarpOperationError
+from rasterio.errors import RasterioIOError
+from rasterio.errors import TransformError
+from rasterio.errors import WarpOperationError
 from rasterio.transform import from_origin
 
-
-PROJECT_ROOT = Path(__file__).resolve().parents[1]
-if str(PROJECT_ROOT) not in sys.path:
-    sys.path.insert(0, str(PROJECT_ROOT))
-
-from datapreparation import step12_extract as step12  # noqa: E402
+from datapreparation import step12_extract as step12
 
 
 @contextmanager
@@ -58,20 +54,23 @@ def build_row(
     year: int = 2024,
     lat: float = 1.0,
     lon: float = 2.0,
+    *,
     band_value: int | float | None = 7,
     lulc_value: int | float | None = 2,
 ) -> dict[str, object]:
     row = build_point_row(row_id, year=year, lat=lat, lon=lon)
-    row.update({band_column: band_value for band_column in step12.BAND_COLUMNS})
+    row.update(
+        {band_column: band_value for band_column in step12.BAND_COLUMNS}
+    )
     row[step12.LULC_COLUMN] = lulc_value
     return row
 
 
 def normalized_dequantized(raw_values: list[int | float]) -> np.ndarray:
     values = np.asarray(raw_values, dtype="float64")
-    dequantized_values = ((values / step12.AEF_DEQUANTIZATION_SCALE) ** 2) * np.sign(
-        values
-    )
+    dequantized_values = (
+        (values / step12.AEF_DEQUANTIZATION_SCALE) ** 2
+    ) * np.sign(values)
     norm = np.linalg.norm(dequantized_values)
     return dequantized_values / norm
 
@@ -122,33 +121,61 @@ def test_constants_and_path_helpers_use_configured_paths(
 ) -> None:
     assert step12.INPUT_DIR == step12.PROJECT_ROOT / "sync" / "step4_clean"
     monkeypatch.setattr(step12, "INPUT_DIR", tmp_path / "sync" / "step4_clean")
-    monkeypatch.setattr(step12, "MASKED_TIF_DIR", tmp_path / "LargeImages" / "masked")
-    monkeypatch.setattr(step12, "OUTPUT_DIR", tmp_path / "sync" / "step12_extract")
+    monkeypatch.setattr(
+        step12, "MASKED_TIF_DIR", tmp_path / "LargeImages" / "masked"
+    )
+    monkeypatch.setattr(
+        step12, "OUTPUT_DIR", tmp_path / "sync" / "step12_extract"
+    )
 
     assert step12.MASKED_TIF_DIR == tmp_path / "LargeImages" / "masked"
     assert step12.year_paths(2024) == {
-        "input_path": tmp_path / "sync" / "step4_clean" / "global_2024.parquet",
-        "output_path": tmp_path / "sync" / "step12_extract" / "global_2024.parquet",
+        "input_path": tmp_path
+        / "sync"
+        / "step4_clean"
+        / "global_2024.parquet",
+        "output_path": tmp_path
+        / "sync"
+        / "step12_extract"
+        / "global_2024.parquet",
         "tmp_dir": tmp_path / "sync" / "step12_extract" / "_tmp_2024",
-        "parts_dir": tmp_path / "sync" / "step12_extract" / "_tmp_2024" / "parts",
+        "parts_dir": tmp_path
+        / "sync"
+        / "step12_extract"
+        / "_tmp_2024"
+        / "parts",
     }
     assert step12.BAND_COLUMNS[0] == "A00"
     assert step12.BAND_COLUMNS[-1] == "A63"
     assert len(step12.BAND_COLUMNS) == 64
     assert step12.LULC_COLUMN == "LULC"
-    assert step12.OUTPUT_COLUMNS == step12.POINT_COLUMNS + step12.BAND_COLUMNS + (
-        step12.LULC_COLUMN,
+    assert (
+        step12.OUTPUT_COLUMNS
+        == step12.POINT_COLUMNS + step12.BAND_COLUMNS + (step12.LULC_COLUMN,)
     )
 
 
-def test_configure_file_logging_adds_single_root_file_handler(tmp_path: Path) -> None:
-    log_file = tmp_path / "logs" / "step12.log"
+@contextmanager
+def isolated_root_handlers() -> Iterator[logging.Logger]:
     root_logger = logging.getLogger()
     old_handlers = list(root_logger.handlers)
     try:
         for handler in old_handlers:
             root_logger.removeHandler(handler)
+        yield root_logger
+    finally:
+        for handler in list(root_logger.handlers):
+            handler.close()
+            root_logger.removeHandler(handler)
+        for handler in old_handlers:
+            root_logger.addHandler(handler)
 
+
+def test_configure_file_logging_adds_single_root_file_handler(
+    tmp_path: Path,
+) -> None:
+    log_file = tmp_path / "logs" / "step12.log"
+    with isolated_root_handlers() as root_logger:
         step12.configure_file_logging(log_file)
         step12.configure_file_logging(log_file)
 
@@ -161,15 +188,11 @@ def test_configure_file_logging_adds_single_root_file_handler(tmp_path: Path) ->
         assert log_file.parent.is_dir()
         assert len(file_handlers) == 1
         assert file_handlers[0].level == logging.INFO
-    finally:
-        for handler in list(root_logger.handlers):
-            handler.close()
-            root_logger.removeHandler(handler)
-        for handler in old_handlers:
-            root_logger.addHandler(handler)
 
 
-def test_read_year_points_reads_only_required_point_columns(tmp_path: Path) -> None:
+def test_read_year_points_reads_only_required_point_columns(
+    tmp_path: Path,
+) -> None:
     input_path = tmp_path / "global_2024.parquet"
     row = {
         **build_point_row("id-1"),
@@ -185,7 +208,9 @@ def test_read_year_points_reads_only_required_point_columns(tmp_path: Path) -> N
     assert "A00" not in result.columns
 
 
-def test_read_year_points_reports_missing_required_columns(tmp_path: Path) -> None:
+def test_read_year_points_reports_missing_required_columns(
+    tmp_path: Path,
+) -> None:
     input_path = tmp_path / "global_2024.parquet"
     pd.DataFrame(
         [
@@ -204,7 +229,7 @@ def test_read_year_points_reports_missing_required_columns(tmp_path: Path) -> No
         step12.read_year_points(input_path, 2024)
 
 
-def test_find_year_masked_tifs_returns_formal_tifs_and_logs_ignored_temporary_tifs(
+def test_find_year_masked_tifs_returns_formal_and_logs_temporary_tifs(
     monkeypatch: pytest.MonkeyPatch,
     tmp_path: Path,
     caplog: pytest.LogCaptureFixture,
@@ -249,7 +274,9 @@ def test_checked_raster_wgs84_bounds_raises_for_invalid_metadata(
     assert error.value.reason == "INVALID_RASTER_METADATA"
 
 
-def test_checked_raster_wgs84_bounds_raises_for_missing_crs(tmp_path: Path) -> None:
+def test_checked_raster_wgs84_bounds_raises_for_missing_crs(
+    tmp_path: Path,
+) -> None:
     raster_path = tmp_path / "missing_crs.tif"
     write_test_raster(raster_path, masked_raster_data(), crs=None)
 
@@ -268,7 +295,7 @@ def test_checked_raster_wgs84_bounds_wraps_rasterio_transform_failure(
     write_test_raster(raster_path, masked_raster_data())
 
     def fail_bounds(
-        *args: object, **kwargs: object
+        *_args: object, **_kwargs: object
     ) -> tuple[float, float, float, float]:
         raise WarpOperationError("simulated bounds failure")
 
@@ -279,7 +306,10 @@ def test_checked_raster_wgs84_bounds_wraps_rasterio_transform_failure(
 
     assert error.value.raster_path == raster_path
     assert error.value.reason == "INVALID_RASTER_METADATA"
-    assert error.value.detail == "bounds transform failed: simulated bounds failure"
+    assert (
+        error.value.detail
+        == "bounds transform failed: simulated bounds failure"
+    )
 
 
 def test_empty_output_frame_includes_lulc_column() -> None:
@@ -290,7 +320,9 @@ def test_empty_output_frame_includes_lulc_column() -> None:
     assert str(result[step12.LULC_COLUMN].dtype) == "Int16"
 
 
-def test_drop_all_empty_band_rows_keeps_partial_missing_rows_and_lulc() -> None:
+def test_drop_all_empty_band_rows_keeps_partial_missing_rows_and_lulc() -> (
+    None
+):
     full_row = build_row("full", lulc_value=2)
     partial_missing_row = build_row("partial", lulc_value=11)
     partial_missing_row["A00"] = None
@@ -333,7 +365,7 @@ def test_prepare_aef_embeddings_normalizes_and_preserves_lulc() -> None:
     )
 
 
-def test_finalize_year_reads_parts_directory_deduplicates_normalizes_and_removes_tmp(
+def test_finalize_year_reads_parts_deduplicates_normalizes_and_cleans_tmp(
     tmp_path: Path,
 ) -> None:
     tmp_dir = tmp_path / "_tmp_2024"
@@ -407,7 +439,11 @@ def test_finalize_year_returns_no_valid_rows_without_writing_empty_output(
 
     result = step12.finalize_year(tmp_dir, parts_dir, 2024, output_path)
 
-    assert result == {"status": "no_valid_rows", "part_rows": 0, "final_rows": 0}
+    assert result == {
+        "status": "no_valid_rows",
+        "part_rows": 0,
+        "final_rows": 0,
+    }
     assert not output_path.exists()
     assert not step12.temporary_output_path(output_path).exists()
     assert not tmp_dir.exists()
@@ -435,7 +471,11 @@ def test_finalize_year_does_not_publish_when_no_embedding_can_be_normalized(
     ):
         result = step12.finalize_year(tmp_dir, parts_dir, 2024, output_path)
 
-    assert result == {"status": "no_valid_rows", "part_rows": 1, "final_rows": 0}
+    assert result == {
+        "status": "no_valid_rows",
+        "part_rows": 1,
+        "final_rows": 0,
+    }
     assert "NO_NORMALIZABLE_ROWS" in caplog.text
     assert not output_path.exists()
     assert not tmp_dir.exists()
@@ -457,7 +497,9 @@ def test_finalize_year_cleanup_failure_prevents_publication(
     monkeypatch.setattr(
         step12.shutil,
         "rmtree",
-        lambda path, *args, **kwargs: (_ for _ in ()).throw(OSError("cleanup denied")),
+        lambda *_args, **_kwargs: (_ for _ in ()).throw(
+            OSError("cleanup denied")
+        ),
     )
 
     with pytest.raises(OSError, match="cleanup denied"):
@@ -480,7 +522,9 @@ def test_finalize_year_removes_partial_temporary_output_on_write_failure(
         columns=step12.OUTPUT_COLUMNS,
     ).to_parquet(parts_dir / "part_000000.parquet")
 
-    def fail_to_parquet(self: pd.DataFrame, path: Path, **kwargs: object) -> None:
+    def fail_to_parquet(
+        _self: pd.DataFrame, path: Path, **_kwargs: object
+    ) -> None:
         Path(path).write_bytes(b"partial yearly parquet")
         raise OSError("disk full")
 
@@ -493,7 +537,7 @@ def test_finalize_year_removes_partial_temporary_output_on_write_failure(
     assert not step12.temporary_output_path(output_path).exists()
 
 
-def test_finalize_year_replace_failure_removes_temporary_and_preserves_public_output(
+def test_finalize_year_replace_failure_cleans_tmp_and_preserves_output(
     monkeypatch: pytest.MonkeyPatch,
     tmp_path: Path,
 ) -> None:
@@ -511,7 +555,9 @@ def test_finalize_year_replace_failure_removes_temporary_and_preserves_public_ou
     monkeypatch.setattr(
         step12.os,
         "replace",
-        lambda source, destination: (_ for _ in ()).throw(OSError("replace denied")),
+        lambda *_args, **_kwargs: (_ for _ in ()).throw(
+            OSError("replace denied")
+        ),
     )
 
     with pytest.raises(OSError, match="replace denied"):
@@ -552,7 +598,8 @@ def test_finalize_year_writes_stable_schema_from_mixed_raw_part_dtypes(
     assert output[step12.LAT_COLUMN].dtype == "float64"
     assert output[step12.LON_COLUMN].dtype == "float64"
     assert all(
-        output[band_column].dtype == "float64" for band_column in step12.BAND_COLUMNS
+        output[band_column].dtype == "float64"
+        for band_column in step12.BAND_COLUMNS
     )
     assert str(output[step12.LULC_COLUMN].dtype) == "Int16"
     assert output[step12.LULC_COLUMN].tolist() == [11]
@@ -628,7 +675,9 @@ def test_extract_raster_points_reads_one_minimum_window_not_sample(
             self._dataset.__enter__()
             return self
 
-        def __exit__(self, exc_type: object, exc: object, traceback: object) -> object:
+        def __exit__(
+            self, exc_type: object, exc: object, traceback: object
+        ) -> object:
             return self._dataset.__exit__(exc_type, exc, traceback)
 
         def __getattr__(self, name: str) -> object:
@@ -643,7 +692,7 @@ def test_extract_raster_points_reads_one_minimum_window_not_sample(
             recorded_windows.append(window)
             return self._dataset.read(*args, **kwargs)
 
-        def sample(self, *args: object, **kwargs: object) -> object:
+        def sample(self, *_args: object, **_kwargs: object) -> object:
             raise AssertionError("sample must not be used")
 
     def recording_open(*args: object, **kwargs: object) -> RecordingDataset:
@@ -751,11 +800,13 @@ def test_extract_raster_points_logs_no_in_bounds_points(
 ) -> None:
     raster_path = tmp_path / "masked.tif"
     write_test_raster(raster_path, masked_raster_data())
-    points = pd.DataFrame([build_point_row("id-1")], columns=step12.POINT_COLUMNS)
+    points = pd.DataFrame(
+        [build_point_row("id-1")], columns=step12.POINT_COLUMNS
+    )
     monkeypatch.setattr(
         step12,
         "transform_coordinates",
-        lambda source_crs, target_crs, xs, ys: ([100.0], [100.0]),
+        lambda *_args, **_kwargs: ([100.0], [100.0]),
     )
 
     with (
@@ -780,11 +831,13 @@ def test_extract_raster_points_logs_no_valid_pixels(
 ) -> None:
     raster_path = tmp_path / "masked.tif"
     write_test_raster(raster_path, masked_raster_data())
-    points = pd.DataFrame([build_point_row("id-1")], columns=step12.POINT_COLUMNS)
+    points = pd.DataFrame(
+        [build_point_row("id-1")], columns=step12.POINT_COLUMNS
+    )
     monkeypatch.setattr(
         step12.rasterio.transform,
         "rowcol",
-        lambda *args, **kwargs: ([99], [99]),
+        lambda *_args, **_kwargs: ([99], [99]),
     )
 
     with (
@@ -805,7 +858,9 @@ def test_extract_raster_points_logs_no_valid_pixels(
 def test_extract_raster_points_raises_for_open_failure(tmp_path: Path) -> None:
     raster_path = tmp_path / "corrupt.tif"
     raster_path.write_bytes(b"not a tif")
-    points = pd.DataFrame([build_point_row("id-1")], columns=step12.POINT_COLUMNS)
+    points = pd.DataFrame(
+        [build_point_row("id-1")], columns=step12.POINT_COLUMNS
+    )
 
     with pytest.raises(step12.RasterProcessingError) as error:
         step12.extract_raster_points(raster_path, points, year=2024)
@@ -824,10 +879,12 @@ def test_extract_raster_points_raises_for_coordinate_transform_failure(
 ) -> None:
     raster_path = tmp_path / "masked.tif"
     write_test_raster(raster_path, masked_raster_data())
-    points = pd.DataFrame([build_point_row("id-1")], columns=step12.POINT_COLUMNS)
+    points = pd.DataFrame(
+        [build_point_row("id-1")], columns=step12.POINT_COLUMNS
+    )
 
     def fail_transform(
-        *args: object, **kwargs: object
+        *_args: object, **_kwargs: object
     ) -> tuple[list[float], list[float]]:
         raise RuntimeError("projection unavailable")
 
@@ -844,10 +901,12 @@ def test_extract_raster_points_wraps_rasterio_coordinate_transform_failure(
 ) -> None:
     raster_path = tmp_path / "masked.tif"
     write_test_raster(raster_path, masked_raster_data())
-    points = pd.DataFrame([build_point_row("id-1")], columns=step12.POINT_COLUMNS)
+    points = pd.DataFrame(
+        [build_point_row("id-1")], columns=step12.POINT_COLUMNS
+    )
 
     def fail_transform(
-        *args: object, **kwargs: object
+        *_args: object, **_kwargs: object
     ) -> tuple[list[float], list[float]]:
         raise TransformError("simulated coordinate failure")
 
@@ -866,9 +925,13 @@ def test_extract_raster_points_wraps_rasterio_pixel_index_failure(
 ) -> None:
     raster_path = tmp_path / "masked.tif"
     write_test_raster(raster_path, masked_raster_data())
-    points = pd.DataFrame([build_point_row("id-1")], columns=step12.POINT_COLUMNS)
+    points = pd.DataFrame(
+        [build_point_row("id-1")], columns=step12.POINT_COLUMNS
+    )
 
-    def fail_rowcol(*args: object, **kwargs: object) -> tuple[list[int], list[int]]:
+    def fail_rowcol(
+        *_args: object, **_kwargs: object
+    ) -> tuple[list[int], list[int]]:
         raise TransformError("simulated pixel index failure")
 
     monkeypatch.setattr(step12.rasterio.transform, "rowcol", fail_rowcol)
@@ -903,13 +966,15 @@ def test_extract_raster_points_raises_for_raster_read_failure(
             self._dataset.__enter__()
             return self
 
-        def __exit__(self, exc_type: object, exc: object, traceback: object) -> object:
+        def __exit__(
+            self, exc_type: object, exc: object, traceback: object
+        ) -> object:
             return self._dataset.__exit__(exc_type, exc, traceback)
 
         def __getattr__(self, name: str) -> object:
             return getattr(self._dataset, name)
 
-        def read(self, *args: object, **kwargs: object) -> np.ndarray:
+        def read(self, *_args: object, **_kwargs: object) -> np.ndarray:
             raise RasterioIOError("simulated read failure")
 
     monkeypatch.setattr(
@@ -944,7 +1009,9 @@ def test_write_part_removes_partial_temporary_file_on_failure(
     part_path = parts_dir / "part_000003.parquet"
     temporary_path = step12.temporary_part_path(part_path)
 
-    def fail_to_parquet(self: pd.DataFrame, path: Path, **kwargs: object) -> None:
+    def fail_to_parquet(
+        _self: pd.DataFrame, path: Path, **_kwargs: object
+    ) -> None:
         Path(path).parent.mkdir(parents=True, exist_ok=True)
         Path(path).write_bytes(b"partial parquet")
         raise OSError("disk full")
@@ -958,7 +1025,7 @@ def test_write_part_removes_partial_temporary_file_on_failure(
     assert not part_path.exists()
 
 
-def test_write_part_replace_failure_removes_temporary_and_preserves_existing_part(
+def test_write_part_replace_failure_cleans_tmp_and_preserves_existing(
     monkeypatch: pytest.MonkeyPatch,
     tmp_path: Path,
 ) -> None:
@@ -972,7 +1039,9 @@ def test_write_part_replace_failure_removes_temporary_and_preserves_existing_par
     monkeypatch.setattr(
         step12.os,
         "replace",
-        lambda source, destination: (_ for _ in ()).throw(OSError("replace denied")),
+        lambda *_args, **_kwargs: (_ for _ in ()).throw(
+            OSError("replace denied")
+        ),
     )
 
     with pytest.raises(OSError, match="replace denied"):
@@ -1009,9 +1078,8 @@ def test_process_year_writes_parts_finalizes_and_removes_tmp(
 
     def fake_extract_raster_points(
         raster_path: Path,
-        points: pd.DataFrame,
-        *,
-        year: int,
+        _points: pd.DataFrame,
+        **_kwargs: object,
     ) -> pd.DataFrame:
         if raster_path == raster_a:
             return pd.DataFrame(
@@ -1026,7 +1094,9 @@ def test_process_year_writes_parts_finalizes_and_removes_tmp(
             columns=step12.OUTPUT_COLUMNS,
         )
 
-    monkeypatch.setattr(step12, "extract_raster_points", fake_extract_raster_points)
+    monkeypatch.setattr(
+        step12, "extract_raster_points", fake_extract_raster_points
+    )
 
     result = step12.process_year(2024)
 
@@ -1069,9 +1139,8 @@ def test_process_year_part_write_failure_blocks_publication_and_cleans_up(
 
     def fake_extract_raster_points(
         raster_path: Path,
-        points: pd.DataFrame,
-        *,
-        year: int,
+        _points: pd.DataFrame,
+        **_kwargs: object,
     ) -> pd.DataFrame:
         processed.append(raster_path)
         row_id = "first" if raster_path == raster_a else "second"
@@ -1090,7 +1159,9 @@ def test_process_year_part_write_failure_blocks_publication_and_cleans_up(
             raise OSError("disk full")
         return real_write_part(part_df, parts_dir, part_index)
 
-    monkeypatch.setattr(step12, "extract_raster_points", fake_extract_raster_points)
+    monkeypatch.setattr(
+        step12, "extract_raster_points", fake_extract_raster_points
+    )
     monkeypatch.setattr(step12, "write_part", fake_write_part)
 
     with (
@@ -1102,7 +1173,9 @@ def test_process_year_part_write_failure_blocks_publication_and_cleans_up(
 
     output_path = output_dir / "global_2024.parquet"
     assert processed == [raster_a, raster_b]
-    assert any("PART_WRITE_FAILED" in failure for failure in error.value.failures)
+    assert any(
+        "PART_WRITE_FAILED" in failure for failure in error.value.failures
+    )
     assert "PART_WRITE_FAILED" in caplog.text
     assert not output_path.exists()
     assert not (output_dir / "_tmp_2024").exists()
@@ -1133,7 +1206,7 @@ def test_process_year_returns_no_valid_rows_without_output(
     monkeypatch.setattr(
         step12,
         "extract_raster_points",
-        lambda raster_path, points, *, year: step12.empty_output_frame(),
+        lambda *_args, **_kwargs: step12.empty_output_frame(),
     )
 
     with (
@@ -1163,9 +1236,9 @@ def test_process_year_deletes_old_output_then_fails_for_missing_input(
     output_dir = tmp_path / "step12"
     output_dir.mkdir()
     output_path = output_dir / "global_2024.parquet"
-    pd.DataFrame([build_row("stale")], columns=step12.OUTPUT_COLUMNS).to_parquet(
-        output_path
-    )
+    pd.DataFrame(
+        [build_row("stale")], columns=step12.OUTPUT_COLUMNS
+    ).to_parquet(output_path)
     stale_tmp_dir = output_dir / "_tmp_2024"
     stale_tmp_dir.mkdir()
     (stale_tmp_dir / "stale.txt").write_text("stale", encoding="utf-8")
@@ -1198,14 +1271,14 @@ def test_process_year_reset_cleanup_failure_stops_before_extraction(
     monkeypatch.setattr(
         step12,
         "reset_year_run",
-        lambda year, tmp_dir, output_path: (_ for _ in ()).throw(
+        lambda *_args, **_kwargs: (_ for _ in ()).throw(
             OSError("reset cleanup denied")
         ),
     )
     monkeypatch.setattr(
         step12,
         "extract_raster_points",
-        lambda *args, **kwargs: pytest.fail("extraction must not start"),
+        lambda *_args, **_kwargs: pytest.fail("extraction must not start"),
     )
 
     with (
@@ -1215,9 +1288,12 @@ def test_process_year_reset_cleanup_failure_stops_before_extraction(
         with pytest.raises(step12.YearProcessingError) as error:
             step12.process_year(2024)
 
-    assert error.value.failures == ("CLEANUP_FAILED stage=reset: reset cleanup denied",)
+    assert error.value.failures == (
+        "CLEANUP_FAILED stage=reset: reset cleanup denied",
+    )
     assert (
-        "CLEANUP_FAILED year=2024 stage=reset error=reset cleanup denied" in caplog.text
+        "CLEANUP_FAILED year=2024 stage=reset error=reset cleanup denied"
+        in caplog.text
     )
 
 
@@ -1227,9 +1303,9 @@ def test_process_year_fails_when_only_temporary_tifs_exist(
 ) -> None:
     input_dir = tmp_path / "sync" / "step4_clean"
     input_dir.mkdir(parents=True)
-    pd.DataFrame([build_point_row("id-1")], columns=step12.POINT_COLUMNS).to_parquet(
-        input_dir / "global_2024.parquet"
-    )
+    pd.DataFrame(
+        [build_point_row("id-1")], columns=step12.POINT_COLUMNS
+    ).to_parquet(input_dir / "global_2024.parquet")
     masked_dir = tmp_path / "masked"
     temporary = masked_dir / "2024" / "tile.tmp.tif"
     temporary.parent.mkdir(parents=True)
@@ -1253,9 +1329,9 @@ def test_process_year_continues_rasters_but_does_not_publish_after_failure(
     masked_dir = tmp_path / "masked"
     output_dir = tmp_path / "output"
     input_dir.mkdir(parents=True)
-    pd.DataFrame([build_point_row("id-1")], columns=step12.POINT_COLUMNS).to_parquet(
-        input_dir / "global_2024.parquet"
-    )
+    pd.DataFrame(
+        [build_point_row("id-1")], columns=step12.POINT_COLUMNS
+    ).to_parquet(input_dir / "global_2024.parquet")
     raster_a = masked_dir / "2024" / "a.tif"
     raster_b = masked_dir / "2024" / "b.tif"
     raster_a.parent.mkdir(parents=True)
@@ -1268,9 +1344,8 @@ def test_process_year_continues_rasters_but_does_not_publish_after_failure(
 
     def fake_extract(
         raster_path: Path,
-        points: pd.DataFrame,
-        *,
-        year: int,
+        _points: pd.DataFrame,
+        **_kwargs: object,
     ) -> pd.DataFrame:
         processed.append(raster_path)
         if raster_path == raster_a:
@@ -1289,13 +1364,17 @@ def test_process_year_continues_rasters_but_does_not_publish_after_failure(
             step12.process_year(2024)
 
     assert processed == [raster_a, raster_b]
-    assert any("RASTER_READ_FAILED" in failure for failure in error.value.failures)
+    assert any(
+        "RASTER_READ_FAILED" in failure for failure in error.value.failures
+    )
     assert "RASTER_READ_FAILED" in caplog.text
     assert not (output_dir / "global_2024.parquet").exists()
     assert not (output_dir / "_tmp_2024").exists()
 
 
-@pytest.mark.parametrize("failure_kind", ["invalid_geometry", "bounds_transform"])
+@pytest.mark.parametrize(
+    "failure_kind", ["invalid_geometry", "bounds_transform"]
+)
 def test_process_year_logs_invalid_raster_metadata_only_as_error(
     monkeypatch: pytest.MonkeyPatch,
     tmp_path: Path,
@@ -1306,9 +1385,9 @@ def test_process_year_logs_invalid_raster_metadata_only_as_error(
     masked_dir = tmp_path / "masked"
     output_dir = tmp_path / "output"
     input_dir.mkdir(parents=True)
-    pd.DataFrame([build_point_row("id-1")], columns=step12.POINT_COLUMNS).to_parquet(
-        input_dir / "global_2024.parquet"
-    )
+    pd.DataFrame(
+        [build_point_row("id-1")], columns=step12.POINT_COLUMNS
+    ).to_parquet(input_dir / "global_2024.parquet")
     raster_path = masked_dir / "2024" / "a.tif"
     write_test_raster(raster_path, masked_raster_data())
     monkeypatch.setattr(step12, "INPUT_DIR", input_dir)
@@ -1338,13 +1417,15 @@ def test_process_year_logs_invalid_raster_metadata_only_as_error(
         monkeypatch.setattr(
             step12.rasterio,
             "open",
-            lambda *args, **kwargs: InvalidGeometryDataset(real_open(*args, **kwargs)),
+            lambda *args, **kwargs: InvalidGeometryDataset(
+                real_open(*args, **kwargs)
+            ),
         )
     else:
         monkeypatch.setattr(
             step12,
             "raster_wgs84_bounds",
-            lambda dataset: (_ for _ in ()).throw(
+            lambda *_args, **_kwargs: (_ for _ in ()).throw(
                 WarpOperationError("simulated bounds failure")
             ),
         )
@@ -1359,7 +1440,10 @@ def test_process_year_logs_invalid_raster_metadata_only_as_error(
         with pytest.raises(step12.YearProcessingError) as error:
             step12.process_year(2024)
 
-    assert any("INVALID_RASTER_METADATA" in failure for failure in error.value.failures)
+    assert any(
+        "INVALID_RASTER_METADATA" in failure
+        for failure in error.value.failures
+    )
     error_messages = [
         record.getMessage()
         for record in caplog.records
@@ -1370,8 +1454,12 @@ def test_process_year_logs_invalid_raster_metadata_only_as_error(
         for record in caplog.records
         if record.levelno == logging.WARNING
     ]
-    assert any("INVALID_RASTER_METADATA" in message for message in error_messages)
-    assert not any(message.startswith("Skipping ") for message in warning_messages)
+    assert any(
+        "INVALID_RASTER_METADATA" in message for message in error_messages
+    )
+    assert not any(
+        message.startswith("Skipping ") for message in warning_messages
+    )
 
 
 def test_process_year_cleanup_failure_is_a_year_failure(
@@ -1383,9 +1471,9 @@ def test_process_year_cleanup_failure_is_a_year_failure(
     masked_dir = tmp_path / "masked"
     output_dir = tmp_path / "output"
     input_dir.mkdir(parents=True)
-    pd.DataFrame([build_point_row("id-1")], columns=step12.POINT_COLUMNS).to_parquet(
-        input_dir / "global_2024.parquet"
-    )
+    pd.DataFrame(
+        [build_point_row("id-1")], columns=step12.POINT_COLUMNS
+    ).to_parquet(input_dir / "global_2024.parquet")
     raster_path = masked_dir / "2024" / "a.tif"
     raster_path.parent.mkdir(parents=True)
     raster_path.touch()
@@ -1395,12 +1483,12 @@ def test_process_year_cleanup_failure_is_a_year_failure(
     monkeypatch.setattr(
         step12,
         "extract_raster_points",
-        lambda raster_path, points, *, year: step12.empty_output_frame(),
+        lambda *_args, **_kwargs: step12.empty_output_frame(),
     )
     monkeypatch.setattr(
         step12,
         "cleanup_year_artifacts",
-        lambda year, tmp_dir, output_path: (_ for _ in ()).throw(
+        lambda *_args, **_kwargs: (_ for _ in ()).throw(
             OSError("cleanup denied")
         ),
     )
@@ -1426,9 +1514,9 @@ def test_process_year_cleanup_failure_removes_published_output(
     masked_dir = tmp_path / "masked"
     output_dir = tmp_path / "output"
     input_dir.mkdir(parents=True)
-    pd.DataFrame([build_point_row("id-1")], columns=step12.POINT_COLUMNS).to_parquet(
-        input_dir / "global_2024.parquet"
-    )
+    pd.DataFrame(
+        [build_point_row("id-1")], columns=step12.POINT_COLUMNS
+    ).to_parquet(input_dir / "global_2024.parquet")
     raster_path = masked_dir / "2024" / "a.tif"
     raster_path.parent.mkdir(parents=True)
     raster_path.touch()
@@ -1438,7 +1526,7 @@ def test_process_year_cleanup_failure_removes_published_output(
     monkeypatch.setattr(
         step12,
         "extract_raster_points",
-        lambda raster_path, points, *, year: pd.DataFrame(
+        lambda *_args, **_kwargs: pd.DataFrame(
             [build_row("id-1")],
             columns=step12.OUTPUT_COLUMNS,
         ),
@@ -1446,7 +1534,7 @@ def test_process_year_cleanup_failure_removes_published_output(
     monkeypatch.setattr(
         step12,
         "cleanup_year_artifacts",
-        lambda year, tmp_dir, output_path: (_ for _ in ()).throw(
+        lambda *_args, **_kwargs: (_ for _ in ()).throw(
             OSError("cleanup denied")
         ),
     )
@@ -1472,9 +1560,9 @@ def test_process_year_preserves_failures_when_cleanup_output_retraction_fails(
     masked_dir = tmp_path / "masked"
     output_dir = tmp_path / "output"
     input_dir.mkdir(parents=True)
-    pd.DataFrame([build_point_row("id-1")], columns=step12.POINT_COLUMNS).to_parquet(
-        input_dir / "global_2024.parquet"
-    )
+    pd.DataFrame(
+        [build_point_row("id-1")], columns=step12.POINT_COLUMNS
+    ).to_parquet(input_dir / "global_2024.parquet")
     raster_path = masked_dir / "2024" / "a.tif"
     raster_path.parent.mkdir(parents=True)
     raster_path.touch()
@@ -1485,20 +1573,24 @@ def test_process_year_preserves_failures_when_cleanup_output_retraction_fails(
     monkeypatch.setattr(
         step12,
         "extract_raster_points",
-        lambda raster_path, points, *, year: (_ for _ in ()).throw(
-            step12.RasterProcessingError(raster_path, "RASTER_READ_FAILED", "broken")
+        lambda raster_path, *_args, **_kwargs: (_ for _ in ()).throw(
+            step12.RasterProcessingError(
+                raster_path, "RASTER_READ_FAILED", "broken"
+            )
         ),
     )
     monkeypatch.setattr(
         step12,
         "cleanup_year_artifacts",
-        lambda year, tmp_dir, output_path: (_ for _ in ()).throw(
+        lambda *_args, **_kwargs: (_ for _ in ()).throw(
             OSError("cleanup denied")
         ),
     )
     real_unlink = Path.unlink
 
-    def fail_output_retraction(path: Path, *args: object, **kwargs: object) -> None:
+    def fail_output_retraction(
+        path: Path, *args: object, **kwargs: object
+    ) -> None:
         if path == output_path:
             raise OSError("retraction denied")
         real_unlink(path, *args, **kwargs)
@@ -1529,7 +1621,9 @@ def test_main_continues_all_years_and_raises_failed_year_summary(
     processed: list[int] = []
     monkeypatch.setattr(step12, "YEARS", (2024, 2023, 2021, 2022))
     monkeypatch.setattr(step12, "LOG_FILE", tmp_path / "step12.log")
-    monkeypatch.setattr(step12, "configure_file_logging", lambda log_file: None)
+    monkeypatch.setattr(
+        step12, "configure_file_logging", lambda *_args, **_kwargs: None
+    )
 
     def fake_process_year(year: int) -> dict[str, int | str]:
         processed.append(year)
@@ -1576,7 +1670,9 @@ def test_main_exits_normally_for_success_and_no_valid_rows(
 ) -> None:
     monkeypatch.setattr(step12, "YEARS", (2023, 2024))
     monkeypatch.setattr(step12, "LOG_FILE", tmp_path / "step12.log")
-    monkeypatch.setattr(step12, "configure_file_logging", lambda log_file: None)
+    monkeypatch.setattr(
+        step12, "configure_file_logging", lambda *_args, **_kwargs: None
+    )
     monkeypatch.setattr(
         step12,
         "process_year",
@@ -1599,5 +1695,6 @@ def test_main_exits_normally_for_success_and_no_valid_rows(
         step12.main()
 
     assert (
-        "STEP12_SUMMARY successful_years=[2023] no_result_years=[2024] failed_years=[]"
+        "STEP12_SUMMARY successful_years=[2023] "
+        "no_result_years=[2024] failed_years=[]"
     ) in caplog.text

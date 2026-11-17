@@ -1,32 +1,38 @@
-"""Offline checks for the merged source pipeline. No real network is allowed."""
+"""Check the merged source pipeline without real network access."""
 
+import ast
 import builtins
+from contextlib import redirect_stdout
 import csv
 import gzip
 import importlib.util
 import io
 import json
 import os
-import socket
-import sys
-from contextlib import redirect_stdout
 from pathlib import Path
+import socket
 from types import SimpleNamespace
 from unittest.mock import Mock
 
+from pygbif import species
 import pytest
 import requests
-from pygbif import species
-
-ROOT = Path(__file__).resolve().parents[1]
-if str(ROOT) not in sys.path:
-    sys.path.insert(0, str(ROOT))
 
 from datapreparation import allergome_sources as crawl
 
+ROOT = Path(__file__).resolve().parents[2]
+
 SOURCE = ROOT / "datapreparation/allergome_sources.py"
 FIXTURES = ROOT / "tests/fixtures/allergome"
-RANKS = ("FAMILY", "SUBFAMILY", "GENUS", "SUBGENUS", "SPECIES", "SUBSPECIES", "VARIETY")
+RANKS = (
+    "FAMILY",
+    "SUBFAMILY",
+    "GENUS",
+    "SUBGENUS",
+    "SPECIES",
+    "SUBSPECIES",
+    "VARIETY",
+)
 
 
 @pytest.fixture
@@ -38,7 +44,7 @@ def case(normalizer, monkeypatch, tmp_path):
     monkeypatch.setattr(module, "GROUPED_PATH", tmp_path / "grouped.jsonl")
     monkeypatch.setattr(module, "CHECKPOINT_PATH", tmp_path / "checkpoint.csv")
     monkeypatch.setattr(
-        module, "parse_source", lambda content, code: json.loads(content)
+        module, "parse_source", lambda content, _code: json.loads(content)
     )
     return module, module.INPUT_PATH, module.OUTPUT_PATH, sleeps
 
@@ -52,7 +58,9 @@ def write_input(path, records):
         for index, row in enumerate(records):
             row.setdefault("code", str(index))
             writer.writerow([row["code"]])
-            (raw / f"{row['code']}.html").write_text(json.dumps(row), encoding="utf-8")
+            (raw / f"{row['code']}.html").write_text(
+                json.dumps(row), encoding="utf-8"
+            )
     return path.read_bytes()
 
 
@@ -65,7 +73,8 @@ def page(code="12", name="Test", extra="", encoding="utf-8"):
 
 
 @pytest.mark.parametrize(
-    "code,count", [("2312", 42), ("2275", 7), ("3754", 1), ("1888", 160), ("1741", 185)]
+    "code,count",
+    [("2312", 42), ("2275", 7), ("3754", 1), ("1888", 160), ("1741", 185)],
 )
 def test_saved_source_pages(code, count):
     parsed = crawl.parse_source(
@@ -74,7 +83,9 @@ def test_saved_source_pages(code, count):
     assert tuple(parsed) == crawl.CSV_COLUMNS
     assert len(parsed["id_bib"]) == len(set(parsed["id_bib"])) == count
     assert "Homo sapiens" in parsed["species_of_interest"]
-    assert all("other Source Terms" not in value for value in parsed["source_terms"])
+    assert all(
+        "other Source Terms" not in value for value in parsed["source_terms"]
+    )
     assert "References" not in parsed["tissues"]
 
 
@@ -111,7 +122,8 @@ def test_missing_fields_nested_tables_and_encoding():
         '<tr><td class="td_grigio">Sources</td><td>Plants, Trees</td></tr>'
         '<tr><td class="td_grigio">Tissues</td><td>'
         '<a href="search_step2.php">Pollen</a></td></tr>'
-        '<tr><td class="td_grigio">Routes of Exposure</td><td>Inhalation</td></tr>'
+        '<tr><td class="td_grigio">Routes of Exposure</td>'
+        "<td>Inhalation</td></tr>"
         '<tr><td class="td_grigio">References</td><td>'
         '<a href="bibliography.php?id_bib=42">ref</a></td></tr>'
         '<a class="animale" href="search_step2.php">Homo sapiens</a>'
@@ -133,7 +145,8 @@ def test_missing_fields_nested_tables_and_encoding():
 
 def test_bibliography_ids_are_scoped_and_deduplicated():
     refs = """<tr><td class="td_grigio">References</td><td>
-    <a href="javascript:centra('https://www.allergome.org/script/bibliography.php?id_bib=42', '750')">one</a>
+    <a href="javascript:centra('https://www.allergome.org/script/\
+bibliography.php?id_bib=42', '750')">one</a>
     <a href="bibliography.php?id_bib=42">duplicate</a>
     <a href="bibliography.php?id_bib=7&amp;lang=en">two</a>
     <a href="/script/bibliography.php?id_bib=8">three</a>
@@ -146,12 +159,16 @@ def test_bibliography_ids_are_scoped_and_deduplicated():
     <a href="notbibliography.php?id_bib=104">wrong filename</a>
     <a href="/elsewhere/bibliography.php?id_bib=105">wrong path</a></td></tr>
     <a href="bibliography.php?id_bib=100">outside references</a>"""
-    assert crawl.parse_source(page(extra=refs), "12")["id_bib"] == ["42", "7", "8"]
+    assert crawl.parse_source(page(extra=refs), "12")["id_bib"] == [
+        "42",
+        "7",
+        "8",
+    ]
 
 
 @pytest.fixture(autouse=True)
 def block_network(monkeypatch):
-    def deny(*args, **kwargs):
+    def deny(*_args, **_kwargs):
         pytest.fail("The acceptance tests must not use live network access")
 
     for name in ("create_connection", "getaddrinfo"):
@@ -221,6 +238,7 @@ def match(
     query=None,
     name="Betula pendula",
     rank="SPECIES",
+    *,
     status="ACCEPTED",
     classification=None,
 ):
@@ -248,7 +266,9 @@ def read_output(path):
     assert not data or data.endswith(b"\n")
     rows = [json.loads(line) for line in data.splitlines()]
     assert data == b"".join(
-        (json.dumps(row, ensure_ascii=False, separators=(",", ":")) + "\n").encode()
+        (
+            json.dumps(row, ensure_ascii=False, separators=(",", ":")) + "\n"
+        ).encode()
         for row in rows
     )
     return rows
@@ -263,7 +283,9 @@ def test_unicode_query_with_gbk_terminal(case, monkeypatch):
     monkeypatch.setattr(species, "name_backbone", api)
 
     with (
-        io.TextIOWrapper(io.BytesIO(), encoding="gbk", errors="strict") as terminal,
+        io.TextIOWrapper(
+            io.BytesIO(), encoding="gbk", errors="strict"
+        ) as terminal,
         redirect_stdout(terminal),
     ):
         module.run()
@@ -275,7 +297,9 @@ def test_unicode_query_with_gbk_terminal(case, monkeypatch):
     ]
 
 
-def test_fetch_returns_raw_reply_and_uses_required_request(normalizer, monkeypatch):
+def test_fetch_returns_raw_reply_and_uses_required_request(
+    normalizer, monkeypatch
+):
     module, sleeps = normalizer
     response = reply()
     response["unmodeled_field"] = ["keep", {"raw": True}]
@@ -313,7 +337,12 @@ def test_all_allowed_final_ranks(case, monkeypatch, rank, status):
         {
             **rows[0],
             "gbif_matches": [
-                match("old name", name="Final accepted name", rank=rank, status=status)
+                match(
+                    "old name",
+                    name="Final accepted name",
+                    rank=rank,
+                    status=status,
+                )
             ],
         }
     ]
@@ -347,8 +376,20 @@ def test_missing_accepted_usage_depends_on_original_status(
         {"diagnostics": {"matchType": "HIGHERRANK"}},
         {"diagnostics": {"matchType": "NONE"}},
         {"diagnostics": {}},
-        {"usage": {"status": "DOUBTFUL", "canonicalName": "A", "rank": "SPECIES"}},
-        {"usage": {"status": "MISAPPLIED", "canonicalName": "A", "rank": "SPECIES"}},
+        {
+            "usage": {
+                "status": "DOUBTFUL",
+                "canonicalName": "A",
+                "rank": "SPECIES",
+            }
+        },
+        {
+            "usage": {
+                "status": "MISAPPLIED",
+                "canonicalName": "A",
+                "rank": "SPECIES",
+            }
+        },
         {"classification": [{"rank": "KINGDOM", "name": "Animalia"}]},
         {"classification": [{"rank": "PHYLUM", "name": "Plantae"}]},
         {"classification": []},
@@ -415,7 +456,9 @@ def test_slashes_punctuation_repeats_and_original_json(case, monkeypatch):
 
     module.run()
 
-    assert [call.kwargs["scientificName"] for call in api.call_args_list] == queries
+    assert [
+        call.kwargs["scientificName"] for call in api.call_args_list
+    ] == queries
     expected = [
         match(terms[0], queries[0]),
         match(terms[0], queries[1]),
@@ -439,10 +482,14 @@ def test_slashes_punctuation_repeats_and_original_json(case, monkeypatch):
     assert sleeps == []
 
 
-def test_retry_recovers_with_exponential_waits(normalizer, monkeypatch, capsys):
+def test_retry_recovers_with_exponential_waits(
+    normalizer, monkeypatch, capsys
+):
     module, sleeps = normalizer
     response = reply()
-    api = Mock(side_effect=[OSError("failure one"), OSError("failure two"), response])
+    api = Mock(
+        side_effect=[OSError("failure one"), OSError("failure two"), response]
+    )
     monkeypatch.setattr(species, "name_backbone", api)
 
     assert module.fetch_name("query") is response
@@ -469,10 +516,14 @@ def test_completed_row_is_flushed_before_next_request(case, monkeypatch):
     with pytest.raises(KeyboardInterrupt):
         module.run()
 
-    assert read_output(output_path) == [{**rows[0], "gbif_matches": [match("first")]}]
+    assert read_output(output_path) == [
+        {**rows[0], "gbif_matches": [match("first")]}
+    ]
 
 
-@pytest.mark.parametrize("tail", [b'{"name":"\xe4\xb8', b'{"gbif_matches":[]}'])
+@pytest.mark.parametrize(
+    "tail", [b'{"name":"\xe4\xb8', b'{"gbif_matches":[]}']
+)
 @pytest.mark.parametrize("has_prefix", [False, True])
 def test_truncate_only_unterminated_tail(case, monkeypatch, tail, has_prefix):
     module, input_path, output_path, _ = case
@@ -480,7 +531,11 @@ def test_truncate_only_unterminated_tail(case, monkeypatch, tail, has_prefix):
     original = write_input(input_path, rows)
     prefix = (
         (
-            json.dumps({**rows[0], "gbif_matches": []}, ensure_ascii=False, indent=None)
+            json.dumps(
+                {**rows[0], "gbif_matches": []},
+                ensure_ascii=False,
+                indent=None,
+            )
             + "\n"
         ).encode()
         if has_prefix
@@ -504,7 +559,8 @@ def test_truncate_only_unterminated_tail(case, monkeypatch, tail, has_prefix):
     appended = output_path.read_bytes()[len(prefix) :]
     expected = rows[1:] if has_prefix else rows
     assert [json.loads(line) for line in appended.splitlines()] == [
-        {**row, "gbif_matches": [match(row["source_terms"][0])]} for row in expected
+        {**row, "gbif_matches": [match(row["source_terms"][0])]}
+        for row in expected
     ]
     assert input_path.read_bytes() == original
 
@@ -515,11 +571,17 @@ def test_complete_checkpoint_makes_no_requests(case, monkeypatch, tail):
     rows = [record(["first"]), record(["second"])]
     original = write_input(input_path, rows)
     prefix = b"".join(
-        (json.dumps({**row, "gbif_matches": []}, ensure_ascii=False) + "\n").encode()
+        (
+            json.dumps({**row, "gbif_matches": []}, ensure_ascii=False) + "\n"
+        ).encode()
         for row in rows
     )
     output_path.write_bytes(prefix + tail)
-    api = Mock(side_effect=AssertionError("A complete checkpoint must make no request"))
+    api = Mock(
+        side_effect=AssertionError(
+            "A complete checkpoint must make no request"
+        )
+    )
     monkeypatch.setattr(species, "name_backbone", api)
 
     assert module.run() is None
@@ -556,13 +618,18 @@ def write_normalized(path, rows):
         row.setdefault("code", str(index))
     path.write_bytes(
         b"".join(
-            (json.dumps(row, ensure_ascii=False, separators=(",", ":")) + "\n").encode()
+            (
+                json.dumps(row, ensure_ascii=False, separators=(",", ":"))
+                + "\n"
+            ).encode()
             for row in rows
         )
     )
 
 
-def test_synonym_keeps_accepted_lineage_and_intermediate_ranks(case, monkeypatch):
+def test_synonym_keeps_accepted_lineage_and_intermediate_ranks(
+    case, monkeypatch
+):
     module, input_path, output_path, _ = case
     row = record(["Bromus arundinaceus"])
     write_input(input_path, [row])
@@ -621,7 +688,9 @@ def test_missing_family_retains_available_classification(case, monkeypatch):
 
     module.run()
 
-    assert read_output(output_path)[0]["gbif_matches"][0]["classification"] == [
+    assert read_output(output_path)[0]["gbif_matches"][0][
+        "classification"
+    ] == [
         *response["classification"],
         {"rank": "SPECIES", "name": "Betula pendula"},
     ]
@@ -647,7 +716,9 @@ def test_accepted_leaf_replaces_stale_leaf_and_descendants(case, monkeypatch):
 
     module.run()
 
-    assert read_output(output_path)[0]["gbif_matches"][0]["classification"] == lineage(
+    assert read_output(output_path)[0]["gbif_matches"][0][
+        "classification"
+    ] == lineage(
         ("FAMILY", "Betulaceae"),
         ("GENUS", "Betula"),
     )
@@ -660,7 +731,7 @@ def test_accepted_leaf_replaces_stale_leaf_and_descendants(case, monkeypatch):
 
 
 @pytest.mark.parametrize(
-    "rank,name,returned,ancestors,target",
+    "scenario",
     [
         (
             "GENUS",
@@ -741,12 +812,9 @@ def test_accepted_leaf_replaces_stale_leaf_and_descendants(case, monkeypatch):
 def test_sparse_classification_stops_before_descendants(
     case,
     monkeypatch,
-    rank,
-    name,
-    returned,
-    ancestors,
-    target,
+    scenario,
 ):
+    rank, name, returned, ancestors, target = scenario
     module, input_path, output_path, _ = case
     write_input(input_path, [record(["query"])])
     response = reply(rank=rank, name=name)
@@ -769,7 +837,9 @@ def test_sparse_classification_stops_before_descendants(
         ("FAMILY", "Betulaceae", ("Betulaceae", "OTHER", "OTHER")),
     ],
 )
-def test_grouping_ignores_descendants_in_saved_matches(case, rank, name, target):
+def test_grouping_ignores_descendants_in_saved_matches(
+    case, rank, name, target
+):
     module, _, output_path, _ = case
     matched = match(
         "query",
@@ -781,7 +851,9 @@ def test_grouping_ignores_descendants_in_saved_matches(case, rank, name, target)
             ("SPECIES", "Betula pendula"),
         ),
     )
-    write_normalized(output_path, [{**record(["query"]), "gbif_matches": [matched]}])
+    write_normalized(
+        output_path, [{**record(["query"]), "gbif_matches": [matched]}]
+    )
 
     module.group_sources()
 
@@ -821,7 +893,12 @@ def test_grouping_ignores_descendants_in_saved_matches(case, rank, name, target)
             [("FAMILY", "F"), ("GENUS", "G")],
             ("F", "G", "OTHER"),
         ),
-        ("VARIETY", "Do not split this", [("FAMILY", "F")], ("F", "OTHER", "OTHER")),
+        (
+            "VARIETY",
+            "Do not split this",
+            [("FAMILY", "F")],
+            ("F", "OTHER", "OTHER"),
+        ),
         ("SUBSPECIES", "Do not split this", [], ("OTHER", "OTHER", "OTHER")),
         ("GENUS", "G", [("FAMILY", "F")], ("F", "G", "OTHER")),
         ("GENUS", "G", [], ("OTHER", "G", "OTHER")),
@@ -843,9 +920,13 @@ def test_grouping_ignores_descendants_in_saved_matches(case, rank, name, target)
         ),
     ],
 )
-def test_grouping_uses_only_resolved_parents(case, rank, name, parents, expected):
+def test_grouping_uses_only_resolved_parents(
+    case, rank, name, parents, *, expected
+):
     module, _, output_path, _ = case
-    matched = match("query", name=name, rank=rank, classification=lineage(*parents))
+    matched = match(
+        "query", name=name, rank=rank, classification=lineage(*parents)
+    )
     row = {**record(["query"]), "gbif_matches": [matched]}
     write_normalized(output_path, [row])
     original = output_path.read_bytes()
@@ -865,7 +946,9 @@ def test_grouping_uses_only_resolved_parents(case, rank, name, parents, expected
     assert output_path.read_bytes() == original
 
 
-def test_species_merge_keeps_aliases_infraspecific_names_and_source_identity(case):
+def test_species_merge_keeps_aliases_infraspecific_names_and_source_identity(
+    case,
+):
     module, _, output_path, _ = case
     parents = lineage(("FAMILY", "Salicaceae"), ("GENUS", "Populus"))
     species_match = match(
@@ -887,10 +970,16 @@ def test_species_merge_keeps_aliases_infraspecific_names_and_source_identity(cas
         "variety",
         name="Populus deltoides variety",
         rank="VARIETY",
-        classification=[*parents, {"rank": "SPECIES", "name": "Populus deltoides"}],
+        classification=[
+            *parents,
+            {"rank": "SPECIES", "name": "Populus deltoides"},
+        ],
     )
     rows = [
-        {**record(["Populus deltoides"], "same name"), "gbif_matches": [species_match]},
+        {
+            **record(["Populus deltoides"], "same name"),
+            "gbif_matches": [species_match],
+        },
         {
             **record(["Populus monilifera", "variety"], "same name"),
             "gbif_matches": [alias_match, alias_match, variety_match],
@@ -926,17 +1015,28 @@ def test_species_merge_keeps_aliases_infraspecific_names_and_source_identity(cas
 def test_source_best_level_keeps_all_species_and_flags_all_genera(case):
     module, _, output_path, _ = case
     matches = [
-        match("family", name="Amaranthaceae", rank="FAMILY", classification=[]),
-        match("unrelated genus", name="Amaryllis", rank="GENUS", classification=[]),
+        match(
+            "family", name="Amaranthaceae", rank="FAMILY", classification=[]
+        ),
+        match(
+            "unrelated genus",
+            name="Amaryllis",
+            rank="GENUS",
+            classification=[],
+        ),
         match(
             "first",
             name="Atriplex littoralis",
-            classification=lineage(("FAMILY", "Amaranthaceae"), ("GENUS", "Atriplex")),
+            classification=lineage(
+                ("FAMILY", "Amaranthaceae"), ("GENUS", "Atriplex")
+            ),
         ),
         match(
             "second",
             name="Atriplex patula",
-            classification=lineage(("FAMILY", "Amaranthaceae"), ("GENUS", "Atriplex")),
+            classification=lineage(
+                ("FAMILY", "Amaranthaceae"), ("GENUS", "Atriplex")
+            ),
         ),
         match(
             "third",
@@ -944,7 +1044,10 @@ def test_source_best_level_keeps_all_species_and_flags_all_genera(case):
             classification=lineage(("FAMILY", "Poaceae"), ("GENUS", "Lolium")),
         ),
     ]
-    row = {**record([m["source_term"] for m in matches]), "gbif_matches": matches}
+    row = {
+        **record([m["source_term"] for m in matches]),
+        "gbif_matches": matches,
+    }
     write_normalized(output_path, [row])
 
     module.group_sources()
@@ -970,7 +1073,12 @@ def test_ignored_genus_match_still_sets_review_flag(case):
     module, _, output_path, _ = case
     matches = [
         match("species", classification=lineage(("GENUS", "Betula"))),
-        match("unrelated genus", name="Amaryllis", rank="GENUS", classification=[]),
+        match(
+            "unrelated genus",
+            name="Amaryllis",
+            rank="GENUS",
+            classification=[],
+        ),
     ]
     write_normalized(output_path, [{**record([]), "gbif_matches": matches}])
 
@@ -993,7 +1101,9 @@ def test_all_targets_at_best_level_are_kept(case, rank):
         match("first alias", name="First", rank=rank, classification=[]),
     ]
     if rank == "GENUS":
-        matches.append(match("family", name="Lower", rank="FAMILY", classification=[]))
+        matches.append(
+            match("family", name="Lower", rank="FAMILY", classification=[])
+        )
     write_normalized(output_path, [{**record([]), "gbif_matches": matches}])
 
     module.group_sources()
@@ -1024,7 +1134,9 @@ def test_other_groups_keep_unknown_sources_separate_from_known_species(case):
     candidates = [
         match(
             "known",
-            classification=lineage(("FAMILY", "Betulaceae"), ("GENUS", "Betula")),
+            classification=lineage(
+                ("FAMILY", "Betulaceae"), ("GENUS", "Betula")
+            ),
         ),
         match(
             "genus",
@@ -1033,13 +1145,18 @@ def test_other_groups_keep_unknown_sources_separate_from_known_species(case):
             classification=lineage(("FAMILY", "Betulaceae")),
         ),
         match("family", name="Betulaceae", rank="FAMILY", classification=[]),
-        match("other family", name="Fagaceae", rank="FAMILY", classification=[]),
+        match(
+            "other family", name="Fagaceae", rank="FAMILY", classification=[]
+        ),
         None,
         None,
     ]
     for i, candidate in enumerate(candidates):
         rows.append(
-            {**record([], str(i)), "gbif_matches": [candidate] if candidate else []}
+            {
+                **record([], str(i)),
+                "gbif_matches": [candidate] if candidate else [],
+            }
         )
     write_normalized(output_path, rows)
 
@@ -1078,7 +1195,10 @@ def test_complete_checkpoint_rebuilds_grouped_output(case, monkeypatch):
     module.run()
 
     expected = module.GROUPED_PATH.read_bytes()
-    assert read_output(module.GROUPED_PATH)[0]["sources"][0]["name"] == row["name"]
+    assert (
+        read_output(module.GROUPED_PATH)[0]["sources"][0]["name"]
+        == row["name"]
+    )
     module.GROUPED_PATH.unlink()
     module.run()
     assert module.GROUPED_PATH.read_bytes() == expected
@@ -1086,7 +1206,9 @@ def test_complete_checkpoint_rebuilds_grouped_output(case, monkeypatch):
     api.assert_not_called()
 
 
-def test_grouping_failure_resumes_from_closed_complete_checkpoint(case, monkeypatch):
+def test_grouping_failure_resumes_from_closed_complete_checkpoint(
+    case, monkeypatch
+):
     module, input_path, output_path, _ = case
     row = record(["birch"])
     write_input(input_path, [row])
@@ -1103,7 +1225,9 @@ def test_grouping_failure_resumes_from_closed_complete_checkpoint(case, monkeypa
 
     def failed_grouping():
         assert handles and all(handle.closed for handle in handles)
-        assert read_output(output_path) == [{**row, "gbif_matches": [match("birch")]}]
+        assert read_output(output_path) == [
+            {**row, "gbif_matches": [match("birch")]}
+        ]
         raise OSError("grouped output unavailable")
 
     with monkeypatch.context() as guard:
@@ -1124,6 +1248,7 @@ def eligible_page(
     terms="Betula pendula",
     tissues="Pollen",
     routes="Inhalation",
+    *,
     human="Homo sapiens",
 ):
     return page(
@@ -1131,7 +1256,8 @@ def eligible_page(
         extra=(
             f'<tr><td class="td_grigio">Sources</td><td>{terms}</td></tr>'
             f'<tr><td class="td_grigio">Tissues</td><td>{tissues}</td></tr>'
-            f'<tr><td class="td_grigio">Routes of Exposure</td><td>{routes}</td></tr>'
+            '<tr><td class="td_grigio">Routes of Exposure</td>'
+            f"<td>{routes}</td></tr>"
             f'<a class="animale">{human}</a>'
         ),
     )
@@ -1139,9 +1265,16 @@ def eligible_page(
 
 @pytest.fixture
 def pipeline(case, monkeypatch):
-    module, input_path, output_path, _ = case
+    module, input_path, *_ = case
     monkeypatch.setattr(module, "parse_source", crawl.parse_source)
-    clock, sleeps, calls, responses, sessions, events = [0.0], [], [], {}, [], []
+    clock, sleeps, calls, responses, sessions, events = (
+        [0.0],
+        [],
+        [],
+        {},
+        [],
+        [],
+    )
     make_session = requests.Session
 
     def sleep(seconds):
@@ -1165,7 +1298,7 @@ def pipeline(case, monkeypatch):
             response = requests.Response()
             response.url = url
             response.status_code = value if isinstance(value, int) else 200
-            response._content = (
+            response.raw = io.BytesIO(
                 value if isinstance(value, bytes) else eligible_page(code)
             )
             return response
@@ -1175,7 +1308,8 @@ def pipeline(case, monkeypatch):
 
     def set_codes(codes):
         input_path.write_text(
-            "Code\n" + "".join(f"{code}\n" for code in codes), encoding="utf-8-sig"
+            "Code\n" + "".join(f"{code}\n" for code in codes),
+            encoding="utf-8-sig",
         )
 
     def api(**kwargs):
@@ -1195,7 +1329,7 @@ def pipeline(case, monkeypatch):
     return SimpleNamespace(
         module=module,
         input=input_path,
-        output=output_path,
+        output=module.OUTPUT_PATH,
         clock=clock,
         sleeps=sleeps,
         calls=calls,
@@ -1214,8 +1348,6 @@ def checkpoints(module):
 
 
 def test_new_defaults_and_five_function_interface(normalizer):
-    import ast
-
     module, _ = normalizer
     assert module.OUTPUT_DIR == Path("sync/allergome_sources")
     assert module.INPUT_PATH == module.OUTPUT_DIR / "allergome_sources_v2.csv"
@@ -1223,7 +1355,10 @@ def test_new_defaults_and_five_function_interface(normalizer):
     assert module.GROUPED_PATH == module.OUTPUT_DIR / "grouped.jsonl"
     assert module.CHECKPOINT_PATH == module.OUTPUT_DIR / "checkpoint.csv"
     assert (module.WAIT_MIN_SECONDS, module.WAIT_MAX_SECONDS) == (8, 14)
-    assert (module.CONNECT_TIMEOUT_SECONDS, module.READ_TIMEOUT_SECONDS) == (15, 45)
+    assert (module.CONNECT_TIMEOUT_SECONDS, module.READ_TIMEOUT_SECONDS) == (
+        15,
+        45,
+    )
     assert (
         module.MAX_ATTEMPTS,
         module.RETRY_WAIT_SECONDS,
@@ -1236,7 +1371,9 @@ def test_new_defaults_and_five_function_interface(normalizer):
     tree = ast.parse(source)
     assert len(source.splitlines()) < 534
     assert not any(isinstance(node, ast.ClassDef) for node in ast.walk(tree))
-    assert [node.name for node in tree.body if isinstance(node, ast.FunctionDef)] == [
+    assert [
+        node.name for node in tree.body if isinstance(node, ast.FunctionDef)
+    ] == [
         "parse_source",
         "fetch",
         "fetch_name",
@@ -1263,7 +1400,9 @@ def test_immediate_gbif_then_next_source_and_allowed_outputs(pipeline):
     ]
     assert p.sessions[0].headers["User-Agent"] == "offline-UA"
     assert p.calls[1][2] == p.module.BASE_URL + "search_step1.php?clear=1"
-    assert p.calls[2][2] == p.module.BASE_URL + "dettaglio.php?id_molecule=0002"
+    assert (
+        p.calls[2][2] == p.module.BASE_URL + "dettaglio.php?id_molecule=0002"
+    )
     assert p.input.read_bytes() == original
     assert {path.name for path in p.output.parent.iterdir()} == {
         "input.csv",
@@ -1290,7 +1429,9 @@ def test_immediate_gbif_then_next_source_and_allowed_outputs(pipeline):
         ("Pollen", "Inhalation", "", False),
     ],
 )
-def test_same_row_filter_before_any_gbif(pipeline, tissues, routes, human, keep):
+def test_same_row_filter_before_any_gbif(
+    pipeline, tissues, routes, human, *, keep
+):
     p = pipeline
     p.set_codes(["12"])
     p.responses["12"] = [
@@ -1301,13 +1442,17 @@ def test_same_row_filter_before_any_gbif(pipeline, tissues, routes, human, keep)
         {"Code": "12", "status": "done" if keep else "filtered"}
     ]
     assert len(read_output(p.output)) == int(keep)
-    assert len([event for event in p.events if event[0] == "gbif"]) == int(keep)
+    assert len([event for event in p.events if event[0] == "gbif"]) == int(
+        keep
+    )
     if not keep:
         assert p.module.GROUPED_PATH.read_bytes() == b""
 
 
 @pytest.mark.parametrize("status", [403, 429, 404, 503, 302])
-def test_http_exhaustion_continues_and_restart_only_retries_missing(pipeline, status):
+def test_http_exhaustion_continues_and_restart_only_retries_missing(
+    pipeline, status
+):
     p = pipeline
     p.set_codes(["2", "1", "3"])
     p.responses["2"] = [status] * 3
@@ -1320,7 +1465,9 @@ def test_http_exhaustion_continues_and_restart_only_retries_missing(pipeline, st
     ]
     assert [r["code"] for r in read_output(p.output)] == ["1"]
     assert [
-        s["code"] for g in read_output(p.module.GROUPED_PATH) for s in g["sources"]
+        s["code"]
+        for g in read_output(p.module.GROUPED_PATH)
+        for s in g["sources"]
     ] == ["1"]
     p.calls.clear()
     p.module.run()
@@ -1388,16 +1535,21 @@ def test_gbif_exhaustion_keeps_html_no_partial_source_and_continues(
     api.return_value = reply()
     p.module.run()
     assert p.calls == []
-    assert [call.kwargs["scientificName"] for call in api.call_args_list] == ["a", "b"]
+    assert [call.kwargs["scientificName"] for call in api.call_args_list] == [
+        "a",
+        "b",
+    ]
     assert [r["code"] for r in read_output(p.output)] == ["2", "1"]
 
 
 @pytest.mark.parametrize("gbif_time,remaining", [(0, 10), (4, 6), (25, 0)])
-def test_gbif_time_counts_towards_cooldown(pipeline, monkeypatch, gbif_time, remaining):
+def test_gbif_time_counts_towards_cooldown(
+    pipeline, monkeypatch, gbif_time, remaining
+):
     p = pipeline
     p.set_codes(["1", "2"])
 
-    def api(**kwargs):
+    def api(**_kwargs):
         p.clock[0] += gbif_time
         return reply()
 
@@ -1426,19 +1578,21 @@ def test_gbif_backoff_counts_towards_cooldown(pipeline, monkeypatch):
 )
 def test_allergome_backoff_and_failed_attempt_completion(pipeline, failure):
     p = pipeline
-    p.set_codes(["1"])
+    p.set_codes(["1", "2"])
     p.responses["1"] = [failure, failure, 200]
     p.module.run()
-    assert p.sleeps == [10, 60, 0, 120, 0]
-    assert [call[1] for call in p.calls] == [0, 11, 72, 193]
-    assert p.sessions[0]._allergome_finished == 194
+    assert p.sleeps == [10, 60, 0, 120, 0, 10]
+    assert [call[1] for call in p.calls] == [0, 11, 72, 193, 204]
+    assert p.calls[-1][1] - (p.calls[-2][1] + 1) == 10
 
 
 @pytest.mark.parametrize("tail", [b"12,don", b"13,filtered", b"\xe4\xb8"])
 def test_csv_tail_and_missing_done_recovery(pipeline, tail):
     p = pipeline
     p.set_codes(["1", "2", "3", "4"])
-    p.module.CHECKPOINT_PATH.write_bytes(b"Code,status\n1,done\n2,filtered\n" + tail)
+    p.module.CHECKPOINT_PATH.write_bytes(
+        b"Code,status\n1,done\n2,filtered\n" + tail
+    )
     row = {"code": "3", **record([]), "gbif_matches": []}
     write_normalized(p.output, [row])
     p.module.run()
@@ -1451,11 +1605,17 @@ def test_csv_tail_and_missing_done_recovery(pipeline, tail):
     ]
 
 
-def test_complete_checkpoint_zero_network_including_warmup(pipeline, monkeypatch):
+def test_complete_checkpoint_zero_network_including_warmup(
+    pipeline, monkeypatch
+):
     p = pipeline
     p.set_codes(["1", "2"])
-    write_normalized(p.output, [{"code": "1", **record([]), "gbif_matches": []}])
-    p.module.CHECKPOINT_PATH.write_text("Code,status\n2,filtered\n", encoding="utf-8")
+    write_normalized(
+        p.output, [{"code": "1", **record([]), "gbif_matches": []}]
+    )
+    p.module.CHECKPOINT_PATH.write_text(
+        "Code,status\n2,filtered\n", encoding="utf-8"
+    )
     monkeypatch.setattr(
         p.module, "UserAgent", Mock(side_effect=AssertionError("No warmup"))
     )
@@ -1479,7 +1639,9 @@ def test_complete_checkpoint_zero_network_including_warmup(pipeline, monkeypatch
         "checkpoint-flush",
     ],
 )
-def test_local_write_faults_propagate_and_recover(pipeline, monkeypatch, location):
+def test_local_write_faults_propagate_and_recover(
+    pipeline, monkeypatch, location
+):
     p = pipeline
     p.set_codes(["1", "2"])
     path_open = Path.open
@@ -1494,12 +1656,14 @@ def test_local_write_faults_propagate_and_recover(pipeline, monkeypatch, locatio
         handle = path_open(path, *args, **kwargs)
         mode = args[0] if args else kwargs.get("mode", "r")
         target = (
-            p.output if location.startswith("normalized") else p.module.CHECKPOINT_PATH
+            p.output
+            if location.startswith("normalized")
+            else p.module.CHECKPOINT_PATH
         )
         if path == target and mode in ("ab", "a"):
             proxy = Mock(wraps=handle)
             proxy.__enter__ = Mock(return_value=proxy)
-            proxy.__exit__ = Mock(side_effect=lambda *args: handle.__exit__(*args))
+            proxy.__exit__ = Mock(side_effect=handle.__exit__)
             method = "flush" if location.endswith("flush") else "write"
             setattr(proxy, method, Mock(side_effect=OSError("disk failure")))
             return proxy
@@ -1528,7 +1692,9 @@ def test_keyboard_interrupt_propagates_and_does_not_commit_current(
 ):
     p = pipeline
     p.set_codes(["1", "2"])
-    monkeypatch.setattr(species, "name_backbone", Mock(side_effect=KeyboardInterrupt))
+    monkeypatch.setattr(
+        species, "name_backbone", Mock(side_effect=KeyboardInterrupt)
+    )
     with pytest.raises(KeyboardInterrupt):
         p.module.run()
     assert checkpoints(p.module) == []
@@ -1540,7 +1706,11 @@ def test_interrupted_group_write_rebuilds_from_checkpoint(case, monkeypatch):
     module, input_path, output_path, _ = case
     names = ["Betula pendula", "Betula pubescens"]
     rows = [
-        {"code": str(index), **record([]), "gbif_matches": [match(name, name=name)]}
+        {
+            "code": str(index),
+            **record([]),
+            "gbif_matches": [match(name, name=name)],
+        }
         for index, name in enumerate(names)
     ]
     write_input(input_path, rows)
@@ -1559,12 +1729,16 @@ def test_interrupted_group_write_rebuilds_from_checkpoint(case, monkeypatch):
         guard.setattr(module.json, "dumps", fail_second_group)
         with pytest.raises(OSError, match="group write interrupted"):
             module.run()
-    assert [group["species"] for group in read_output(module.GROUPED_PATH)] == names[:1]
+    assert [
+        group["species"] for group in read_output(module.GROUPED_PATH)
+    ] == names[:1]
     assert checkpoints(module) == [
         {"Code": row["code"], "status": "done"} for row in rows
     ]
     assert output_path.read_bytes() == normalized
     module.run()
-    assert [group["species"] for group in read_output(module.GROUPED_PATH)] == names
+    assert [
+        group["species"] for group in read_output(module.GROUPED_PATH)
+    ] == names
     assert output_path.read_bytes() == normalized
     api.assert_not_called()

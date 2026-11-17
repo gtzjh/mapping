@@ -1,14 +1,8 @@
 from pathlib import Path
-import sys
 
 import pandas as pd
 
-
-PROJECT_ROOT = Path(__file__).resolve().parents[1]
-if str(PROJECT_ROOT) not in sys.path:
-    sys.path.insert(0, str(PROJECT_ROOT))
-
-from datapreparation import step1_3_combine_species as combine_step  # noqa: E402
+from datapreparation import step1_3_combine_species as combine_step
 
 
 def _write_wcvp_csv(path: Path, rows: list[dict[str, object]]) -> None:
@@ -145,7 +139,9 @@ def test_load_wcvp_data_filters_and_adds_lifeform(tmp_path: Path) -> None:
     assert set(result["lifeform"]) == {"tree", "shrub", "herb"}
 
 
-def test_main_writes_wcvp_only_candidate_parquet(tmp_path: Path, monkeypatch) -> None:
+def test_main_writes_wcvp_only_candidate_parquet(
+    tmp_path: Path, monkeypatch
+) -> None:
     wcvp_path = tmp_path / "selected_species_from_wcvp_and_GIFT.csv"
     poll_path = tmp_path / "missing_expand_species.parquet"
     output_dir = tmp_path / "step1_3_combine_species"

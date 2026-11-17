@@ -19,7 +19,7 @@ import pandas as pd
 import pytest
 import torch
 
-MAIN_PATH = Path(__file__).resolve().parents[1] / "model0" / "train.py"
+MAIN_PATH = Path(__file__).resolve().parents[2] / "model0" / "train.py"
 CSV_NAMES = (
     "metrics",
     "predictions",

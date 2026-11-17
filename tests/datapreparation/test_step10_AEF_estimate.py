@@ -2,16 +2,19 @@ from __future__ import annotations
 
 import logging
 from pathlib import Path
+from unittest.mock import Mock
 
 import geopandas as gpd
 import pytest
-from shapely.geometry import box, mapping
+from shapely.geometry import box
+from shapely.geometry import mapping
 
 from datapreparation import step10_estimate_AEF_LULC as step10
 
 
 class FakeResponse:
     def __init__(self, payload, status_error: Exception | None = None) -> None:
+        """Store the JSON payload and optional HTTP failure."""
         self.payload = payload
         self.status_error = status_error
 
@@ -124,17 +127,24 @@ def test_fetch_lulc_items_follows_next_href_as_is_and_parser_deduplicates(
 
     assert len(features) == 2
     assert len(calls) == 2
-    assert calls[1] == (next_url, None, step10.LULC_STAC_REQUEST_TIMEOUT_SECONDS)
-    assert parsed["s3_uri"].tolist() == ["s3://io-10m-annual-lulc/30T_2024.tif"]
+    assert calls[1] == (
+        next_url,
+        None,
+        step10.LULC_STAC_REQUEST_TIMEOUT_SECONDS,
+    )
+    assert parsed["s3_uri"].tolist() == [
+        "s3://io-10m-annual-lulc/30T_2024.tif"
+    ]
 
 
 def test_fetch_lulc_items_empty_result_raises_with_year_and_bbox(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    def fake_get(url, *, params=None, timeout=None):
-        return FakeResponse({"features": [], "links": []})
-
-    monkeypatch.setattr(step10.requests, "get", fake_get)
+    monkeypatch.setattr(
+        step10.requests,
+        "get",
+        Mock(return_value=FakeResponse({"features": [], "links": []})),
+    )
 
     with pytest.raises(RuntimeError, match=r"2024.*-10\.0,35\.0,40\.0,70\.0"):
         step10.fetch_lulc_stac_items(2024, (-10.0, 35.0, 40.0, 70.0))
@@ -144,10 +154,11 @@ def test_lulc_collection_metadata_failure_logs_warning_and_continues(
     monkeypatch: pytest.MonkeyPatch,
     caplog: pytest.LogCaptureFixture,
 ) -> None:
-    def fake_get(url, *, params=None, timeout=None):
-        raise step10.requests.RequestException("temporary outage")
-
-    monkeypatch.setattr(step10.requests, "get", fake_get)
+    monkeypatch.setattr(
+        step10.requests,
+        "get",
+        Mock(side_effect=step10.requests.RequestException("temporary outage")),
+    )
 
     with caplog.at_level(logging.WARNING, logger=step10.logger.name):
         result = step10.fetch_lulc_collection_metadata()
@@ -197,9 +208,9 @@ def test_main_generates_aef_and_lulc_uri_sets_for_all_configured_years(
 
     def fake_write_download_commands(
         file_uris,
-        out_dir,
+        _out_dir,
         commands_path,
-        destination_path,
+        _destination_path,
     ) -> None:
         captured[commands_path] = list(file_uris)
 
@@ -211,7 +222,7 @@ def test_main_generates_aef_and_lulc_uri_sets_for_all_configured_years(
     monkeypatch.setattr(
         step10,
         "fetch_lulc_stac_items",
-        lambda year, bbox_bounds: [
+        lambda year, _bbox_bounds: [
             lulc_feature(
                 item_id=f"30T-{year}",
                 href=(
@@ -221,7 +232,9 @@ def test_main_generates_aef_and_lulc_uri_sets_for_all_configured_years(
             )
         ],
     )
-    monkeypatch.setattr(step10, "write_download_commands", fake_write_download_commands)
+    monkeypatch.setattr(
+        step10, "write_download_commands", fake_write_download_commands
+    )
     monkeypatch.setattr(
         step10,
         "estimate_size_with_s5cmd",

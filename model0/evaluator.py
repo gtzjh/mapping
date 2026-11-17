@@ -164,8 +164,8 @@ def _write_reports(
     tables: dict[str, pd.DataFrame], output_paths: Sequence[Path]
 ) -> None:
     """Write reports in order with their original CSV indexes."""
+    output_paths[0].parent.mkdir(parents=True, exist_ok=True)
     for output_path, name in zip(output_paths, tables):
-        output_path.parent.mkdir(parents=True, exist_ok=True)
         tables[name].to_csv(output_path, index=name == "confusion")
 
 
@@ -379,12 +379,14 @@ def _prediction_data(
     ranked_indices: np.ndarray,
     class_labels: tuple[Any, ...],
 ) -> pd.DataFrame:
+    true_labels = y_true.to_numpy()
+    row_indices = np.arange(len(y_true))
     prediction_data = pd.DataFrame(
         {
-            "true_label": y_true.to_numpy(),
+            "true_label": true_labels,
             "predicted_label": predicted_labels,
             "predicted_probability": predicted_probabilities,
-            "is_correct": y_true.to_numpy() == predicted_labels,
+            "is_correct": true_labels == predicted_labels,
         }
     )
     label_values = np.asarray(class_labels, dtype=object)
@@ -395,7 +397,7 @@ def _prediction_data(
             rank_indices = ranked_indices[:, rank - 1]
             prediction_data[label_column] = label_values[rank_indices]
             prediction_data[probability_column] = probability_values[
-                np.arange(len(y_true)), rank_indices
+                row_indices, rank_indices
             ]
         else:
             prediction_data[label_column] = pd.NA

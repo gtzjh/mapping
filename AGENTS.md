@@ -16,6 +16,15 @@
 - 处理国家或地区代码列时，必须显式设置缺失值策略。`"NA"` 是 Namibia 合法的 ISO 3166-1 alpha-2 代码，不是缺失值。pandas 使用 `keep_default_na=False`；R 显式设置 `na.strings`，并确保合法的 `"NA"` 不被识别为缺失。
 - 过滤这些列的缺失值前，确认合法的 `"NA"` 已被保留。
 
+## 测试目录组织
+
+- 新增或迁移测试时，`tests/` 下的目录层级必须对应被测源码的目录层级；不得将业务测试文件直接平铺在 `tests/` 根目录，也不按 Python、R 等语言另行分组。
+- `model0/` 的测试放在 `tests/model0/`，其 `utils/` 子模块的测试放在 `tests/model0/utils/`；`datapreparation/` 的测试放在 `tests/datapreparation/`，其 `step4/`、`step1_3_0_wcvp/` 等子目录的测试放在对应的同名测试子目录；`predictor/` 的测试放在 `tests/predictor/`。以后新增源码子目录时沿用此映射，不为没有测试的模块创建空目录。
+- 测试归属按实际被测模块确定，不仅依据测试文件名。跨模块流程测试放在所属业务的入口层目录；例如 `train.sh` 的训练启动测试归入 `tests/model0/`，`step4_clean.R` 的配置、年度流程和整体输出验收归入 `tests/datapreparation/`，直接测试 `datapreparation/step4/` 子模块的文件归入 `tests/datapreparation/step4/`。
+- 静态测试样例集中放在 `tests/fixtures/<业务名>/`，例如 `tests/fixtures/allergome/`；运行生成的临时文件遵循工作区临时文件规则，不混入静态样例目录。
+- 仅调整目录结构时保留已有测试文件名。移动测试后，必须同步核对源码、样例和启动脚本的定位，以及调用脚本和运行说明中的旧路径；不能批量替换所有 `parents[...]`，应区分测试文件自身与被测源码的 `__file__`。
+- 从项目根目录运行测试：Python 使用 `conda run -n ag python -m pytest <测试路径>`，R 使用 `Rscript <测试文件路径>`。目录调整后须核对测试用例无丢失，并联合检查导入、mock 和日志状态的隔离，避免测试依赖收集或执行顺序；仍须遵守静态检查门禁及本地空间切分测试禁令。
+
 ## `datapreparation/` 规则
 
 以下规则仅适用于可直接运行的预处理入口脚本，不适用于 `__init__.py`、`utils/`、内部辅助模块和 `.archive/`。

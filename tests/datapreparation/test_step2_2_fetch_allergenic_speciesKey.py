@@ -1,16 +1,12 @@
-from pathlib import Path
 import logging
-import sys
+from pathlib import Path
 
 import pandas as pd
 import pytest
 
-
-PROJECT_ROOT = Path(__file__).resolve().parents[1]
-if str(PROJECT_ROOT) not in sys.path:
-    sys.path.insert(0, str(PROJECT_ROOT))
-
-from datapreparation import step2_2_fetch_allergenic_speciesKey as allergen_step  # noqa: E402
+from datapreparation import (
+    step2_2_fetch_allergenic_speciesKey as allergen_step,
+)
 
 
 def test_normalize_species_name_resolves_betula_synonym(
@@ -20,7 +16,7 @@ def test_normalize_species_name_resolves_betula_synonym(
     monkeypatch.setattr(
         allergen_step.species,
         "name_backbone",
-        lambda name, kingdom: {
+        lambda *_args, **_kwargs: {
             "usage": {
                 "key": 7783329,
                 "rank": "SPECIES",
@@ -36,7 +32,7 @@ def test_normalize_species_name_resolves_betula_synonym(
     monkeypatch.setattr(
         allergen_step.species,
         "name_usage",
-        lambda key: {
+        lambda **_kwargs: {
             "rank": "SPECIES",
             "taxonomicStatus": "ACCEPTED",
             "canonicalName": "Betula pendula",
@@ -45,7 +41,9 @@ def test_normalize_species_name_resolves_betula_synonym(
     caplog.set_level(logging.INFO, logger=allergen_step.logger.name)
 
     assert (
-        allergen_step.normalize_species_name("Betula verrucosa (Betula pendula)")
+        allergen_step.normalize_species_name(
+            "Betula verrucosa (Betula pendula)"
+        )
         == "Betula pendula"
     )
     assert (
@@ -68,7 +66,7 @@ def test_normalize_species_name_falls_back_to_source_value(
     name_usage_result: object,
     caplog: pytest.LogCaptureFixture,
 ) -> None:
-    def fake_backbone(name: str, kingdom: str) -> object:
+    def fake_backbone(*_args: object, **_kwargs: object) -> object:
         if isinstance(backbone_result, Exception):
             raise backbone_result
         return backbone_result
@@ -77,7 +75,7 @@ def test_normalize_species_name_falls_back_to_source_value(
     monkeypatch.setattr(
         allergen_step.species,
         "name_usage",
-        lambda key: name_usage_result,
+        lambda **_kwargs: name_usage_result,
     )
     caplog.set_level(logging.INFO, logger=allergen_step.logger.name)
 
@@ -85,7 +83,9 @@ def test_normalize_species_name_falls_back_to_source_value(
     assert allergen_step.normalize_species_name(source_name) == source_name
     assert allergen_step.normalize_species_name("") == ""
     assert any(
-        message.startswith("GBIF normalization fallback: 'Unresolved species' kept")
+        message.startswith(
+            "GBIF normalization fallback: 'Unresolved species' kept"
+        )
         for message in caplog.messages
     )
 
@@ -129,13 +129,19 @@ def test_main_matches_catalog_with_normalized_species_name_once_per_raw_value(
         return "Betula pendula"
 
     monkeypatch.setattr(allergen_step, "ALLERGEN_DATA_PATH", input_path)
-    monkeypatch.setattr(allergen_step, "EXPLICIT_OUTPUT_PATH", explicit_output_path)
+    monkeypatch.setattr(
+        allergen_step, "EXPLICIT_OUTPUT_PATH", explicit_output_path
+    )
     monkeypatch.setattr(
         allergen_step, "SPECIES_KEY_OUTPUT_PATH", species_key_output_path
     )
     monkeypatch.setattr(allergen_step, "SPECIES_CATALOG_PATH", catalog_path)
-    monkeypatch.setattr(allergen_step, "normalize_species_name", fake_normalize)
-    monkeypatch.setattr(pd, "read_parquet", lambda path, columns: catalog_df[columns])
+    monkeypatch.setattr(
+        allergen_step, "normalize_species_name", fake_normalize
+    )
+    monkeypatch.setattr(
+        pd, "read_parquet", lambda _path, columns: catalog_df[columns]
+    )
 
     allergen_step.main()
 

@@ -2,16 +2,19 @@ from __future__ import annotations
 
 import importlib.util
 import logging
-import sys
 from pathlib import Path
+import sys
 from types import SimpleNamespace
-from unittest.mock import Mock, patch
+from unittest.mock import Mock
+from unittest.mock import patch
 
 import pandas as pd
 import pytest
 
-MODULE_PATH = Path(__file__).resolve().parents[1] / "model0" / "data_loader.py"
-spec = importlib.util.spec_from_file_location("_data_loader_behavior_test", MODULE_PATH)
+MODULE_PATH = Path(__file__).resolve().parents[2] / "model0" / "data_loader.py"
+spec = importlib.util.spec_from_file_location(
+    "_data_loader_behavior_test", MODULE_PATH
+)
 data_loader = importlib.util.module_from_spec(spec)
 with patch.dict(
     sys.modules,
@@ -43,7 +46,7 @@ def _source(labels):
 def _splitter(monkeypatch, train_ids, test_ids, folds):
     splitter = SimpleNamespace(
         split=Mock(
-            side_effect=lambda frame, **kwargs: (
+            side_effect=lambda frame, **_kwargs: (
                 frame.loc[train_ids].copy(),
                 frame.loc[test_ids].copy(),
             )
@@ -70,7 +73,10 @@ def test_loader_uses_selected_level_and_preserves_input(monkeypatch, level):
         source, target_level=level, train_fold_count=2
     )
     pd.testing.assert_frame_equal(source, original)
-    for name, indices in (("train", [100, 101, 102, 103]), ("test", [104, 105])):
+    for name, indices in (
+        ("train", [100, 101, 102, 103]),
+        ("test", [104, 105]),
+    ):
         expected = source.loc[indices, list(FEATURE_COLUMNS)].assign(
             label=source.loc[indices, level]
         )
@@ -81,7 +87,9 @@ def test_loader_uses_selected_level_and_preserves_input(monkeypatch, level):
 
 @pytest.mark.parametrize("taxa_type", [list, tuple])
 @pytest.mark.parametrize("dtype", ["object", "string", "category"])
-def test_loader_keeps_each_target_and_background(monkeypatch, taxa_type, dtype):
+def test_loader_keeps_each_target_and_background(
+    monkeypatch, taxa_type, dtype
+):
     source = _source(["A", "A", "B", "B", "C", "C", "A", "B", "C"])
     source["species"] = source["species"].astype(dtype)
     original = source.copy(deep=True)
@@ -105,7 +113,11 @@ def test_loader_keeps_each_target_and_background(monkeypatch, taxa_type, dtype):
         "C",
         "C",
     ]
-    assert bundle["test"][LABEL_COLUMN].tolist() == ["A", BACKGROUND_LABEL, "C"]
+    assert bundle["test"][LABEL_COLUMN].tolist() == [
+        "A",
+        BACKGROUND_LABEL,
+        "C",
+    ]
     pd.testing.assert_frame_equal(source, original)
     splitter.assign_folds.assert_called_once()
 
@@ -126,7 +138,9 @@ def test_loader_rejects_invalid_generated_labels_before_spatial_work(
     monkeypatch, labels, targets, match
 ):
     constructor = Mock(
-        side_effect=AssertionError("No spatial work is allowed for invalid labels")
+        side_effect=AssertionError(
+            "No spatial work is allowed for invalid labels"
+        )
     )
     monkeypatch.setattr(data_loader, "SpatialSplitter", constructor)
     with pytest.raises(ValueError, match=match):
@@ -188,16 +202,21 @@ def test_loader_splits_once_aligns_and_filters_with_training_coverage(
         "random_state": 9,
     }
     assert set(bundle) == {"train", "test"}
-    for name, indices in (("train", [103, 100, 102, 101]), ("test", [105, 106])):
+    for name, indices in (
+        ("train", [103, 100, 102, 101]),
+        ("test", [105, 106]),
+    ):
         expected = source.loc[indices, list(FEATURE_COLUMNS)].assign(
             label=source.loc[indices, "species"]
         )
         pd.testing.assert_frame_equal(bundle[name], expected)
-    assert any("C" in message and "D" in message for message in caplog.messages)
+    assert any(
+        "C" in message and "D" in message for message in caplog.messages
+    )
     pd.testing.assert_frame_equal(source, original)
 
 
-def test_loader_adds_aligned_integer_groups_only_to_train_and_allows_missing_test_class(
+def test_loader_aligns_train_groups_and_allows_missing_test_class(
     monkeypatch,
 ):
     source = _source(["A", "A", "B", "B", "A"])
@@ -214,7 +233,11 @@ def test_loader_adds_aligned_integer_groups_only_to_train_and_allows_missing_tes
         train_group_col="fold",
     )
     assert bundle["train"].index.tolist() == [103, 100, 101, 102]
-    assert list(bundle["train"].columns) == [*FEATURE_COLUMNS, LABEL_COLUMN, "fold"]
+    assert list(bundle["train"].columns) == [
+        *FEATURE_COLUMNS,
+        LABEL_COLUMN,
+        "fold",
+    ]
     assert bundle["train"]["fold"].tolist() == [1, 0, 1, 0]
     assert str(bundle["train"]["fold"].dtype) == "int64"
     assert list(bundle["test"].columns) == [*FEATURE_COLUMNS, LABEL_COLUMN]
@@ -231,7 +254,9 @@ def test_loader_uses_ten_folds_by_default(monkeypatch):
         [120],
         pd.Series(list(range(10)) * 2, index=range(100, 120)),
     )
-    bundle = data_loader.load_multiclass_dataset(source, target_level="species")
+    bundle = data_loader.load_multiclass_dataset(
+        source, target_level="species"
+    )
     splitter.assign_folds.assert_called_once()
     assert splitter.assign_folds.call_args.kwargs["n_splits"] == 10
     assert len(bundle["train"]) == 20
@@ -256,7 +281,7 @@ def test_loader_rejects_incomplete_or_outside_fold_rows(monkeypatch, folds):
 
 
 @pytest.mark.parametrize(
-    ("labels", "train_ids", "test_ids", "fold_ids", "fold_count", "match"),
+    "case",
     [
         (
             ["A", "A", "B", "B", "C", "A"],
@@ -291,13 +316,21 @@ def test_loader_rejects_incomplete_or_outside_fold_rows(monkeypatch, folds):
             "training.*empty|at least two classes",
         ),
     ],
-    ids=["fold-count-reduced", "test-emptied", "one-class-left", "no-class-left"],
+    ids=[
+        "fold-count-reduced",
+        "test-emptied",
+        "one-class-left",
+        "no-class-left",
+    ],
 )
-def test_loader_rejects_unusable_final_splits(
-    monkeypatch, labels, train_ids, test_ids, fold_ids, fold_count, match
-):
-    _splitter(monkeypatch, train_ids, test_ids, pd.Series(fold_ids, index=train_ids))
+def test_loader_rejects_unusable_final_splits(monkeypatch, case):
+    labels, train_ids, test_ids, fold_ids, fold_count, match = case
+    _splitter(
+        monkeypatch, train_ids, test_ids, pd.Series(fold_ids, index=train_ids)
+    )
     with pytest.raises(ValueError, match=match):
         data_loader.load_multiclass_dataset(
-            _source(labels), target_level="species", train_fold_count=fold_count
+            _source(labels),
+            target_level="species",
+            train_fold_count=fold_count,
         )

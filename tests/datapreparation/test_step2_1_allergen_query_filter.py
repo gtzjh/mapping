@@ -1,21 +1,13 @@
-"""Tests for local Airway filtering in step2_1_allergen_query."""
-
-from pathlib import Path
-import sys
+"""Check local Airway filtering in step2_1_allergen_query."""
 
 import pandas as pd
 import pytest
 
-
-PROJECT_ROOT = Path(__file__).resolve().parents[1]
-if str(PROJECT_ROOT) not in sys.path:
-    sys.path.insert(0, str(PROJECT_ROOT))
-
-from datapreparation import step2_1_allergen_query as allergen_step  # noqa: E402
+from datapreparation import step2_1_allergen_query as allergen_step
 
 
 def _joint_table_record(allergen_id: str, **overrides: str) -> dict[str, str]:
-    """Create one complete joint-table record with meaningful defaults."""
+    """Create one joint-table record with meaningful defaults."""
     record = {
         "AllergenID": allergen_id,
         "Name": "Parent allergen",
@@ -38,20 +30,30 @@ def _joint_table_record(allergen_id: str, **overrides: str) -> dict[str, str]:
     return record
 
 
-def test_select_airway_records_prefers_isoallergen_and_falls_back_to_exposure() -> None:
+def test_select_airway_rows_prefers_isoallergen_and_falls_back_to_exposure():
     allergen_df = pd.DataFrame(
         [
-            _joint_table_record("parent-airway", Exposure="2", IsoAllergenExposure="1"),
-            _joint_table_record("iso-airway", Exposure="1", IsoAllergenExposure=" 2 "),
+            _joint_table_record(
+                "parent-airway", Exposure="2", IsoAllergenExposure="1"
+            ),
+            _joint_table_record(
+                "iso-airway", Exposure="1", IsoAllergenExposure=" 2 "
+            ),
             _joint_table_record(
                 "whitespace-fallback", Exposure="2", IsoAllergenExposure="  "
             ),
-            _joint_table_record("empty-fallback", Exposure="2", IsoAllergenExposure=""),
+            _joint_table_record(
+                "empty-fallback", Exposure="2", IsoAllergenExposure=""
+            ),
             _joint_table_record(
                 "invalid", Exposure="2", IsoAllergenExposure="not-a-code"
             ),
-            _joint_table_record("other-code", Exposure="2", IsoAllergenExposure="3"),
-            _joint_table_record("missing", Exposure="", IsoAllergenExposure=""),
+            _joint_table_record(
+                "other-code", Exposure="2", IsoAllergenExposure="3"
+            ),
+            _joint_table_record(
+                "missing", Exposure="", IsoAllergenExposure=""
+            ),
         ]
     )
 
@@ -73,7 +75,7 @@ def test_select_airway_records_rejects_missing_required_column() -> None:
         allergen_step.select_airway_records(allergen_df)
 
 
-def test_build_compatible_output_maps_fields_and_standardizes_airway_route() -> None:
+def test_build_compatible_output_maps_fields_and_standardizes_airway_route():
     airway_df = pd.DataFrame(
         [
             _joint_table_record(

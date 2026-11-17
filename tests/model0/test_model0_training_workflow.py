@@ -28,7 +28,7 @@ def workflow_models(monkeypatch):
         "autogluon.tabular.configs.hyperparameter_configs",
         configuration,
     )
-    path = Path(__file__).resolve().parents[1] / "model0" / "models.py"
+    path = Path(__file__).resolve().parents[2] / "model0" / "models.py"
     spec = importlib.util.spec_from_file_location("workflow_models", path)
     module = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(module)

@@ -10,9 +10,6 @@ import pandas as pd
 import pyarrow.dataset as ds
 
 logger = logging.getLogger(__name__)
-logging.basicConfig(
-    level=logging.INFO, format="%(asctime)s %(levelname)s %(message)s"
-)
 
 TargetLevel = Literal["species", "genus", "family"]
 Lifeform = Literal["tree", "shrub", "herb"]

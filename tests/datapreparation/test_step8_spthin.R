@@ -1,4 +1,4 @@
-# Run from the repository root: Rscript --vanilla tests/test_step8_spthin.R
+# Run from the repository root: Rscript --vanilla tests/datapreparation/test_step8_spthin.R
 # Tiny synthetic fixtures only; no annual input data or spatial split tests.
 # Native spThin fixtures use reps = 3; PSOCK cases start at most four local workers.
 
