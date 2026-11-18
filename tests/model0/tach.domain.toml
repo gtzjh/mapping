@@ -42,13 +42,13 @@ path = "test_model0_gpu_launcher"
 depends_on = []
 
 [[modules]]
-path = "utils.test_spatialSplit"
-depends_on = ["//model0.utils.spatialSplit"]
+path = "utils.test_spatialsplit"
+depends_on = ["//model0.utils.spatialsplit"]
 
 [[modules]]
-path = "utils.test_spatialSplit_cache"
-depends_on = ["//model0.utils.spatialSplit"]
+path = "utils.test_spatialsplit_cache"
+depends_on = ["//model0.utils.spatialsplit", "utils.test_spatialsplit"]
 
 [[modules]]
-path = "utils.test_spatialSplit_region_parquet"
-depends_on = ["//model0.utils.spatialSplit"]
+path = "utils.test_spatialsplit_region_parquet"
+depends_on = ["//model0.utils.spatialsplit", "utils.test_spatialsplit"]

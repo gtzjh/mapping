@@ -10,7 +10,7 @@ depends_on = []
 
 [[modules]]
 path = "data_loader"
-depends_on = ["utils.spatialSplit"]
+depends_on = ["utils.spatialsplit"]
 
 [[modules]]
 path = "models"
@@ -33,7 +33,7 @@ path = "utils"
 depends_on = []
 
 [[modules]]
-path = "utils.spatialSplit"
+path = "utils.spatialsplit"
 depends_on = []
 
 [[interfaces]]
@@ -46,6 +46,11 @@ expose = [
 [[interfaces]]
 from = ['data_loader']
 expose = ['^load_multiclass_dataset$']
+
+[[interfaces]]
+from = ['data_loader']
+expose = ['^_filter_fold_classes$']
+visibility = ['//tests.model0.test_model0_multiclass_data_loader']
 
 [[interfaces]]
 from = ['models']
@@ -82,16 +87,16 @@ expose = [
 ]
 
 [[interfaces]]
-from = ['utils.spatialSplit']
-expose = ['^SpatialSplitter$']
+from = ['utils.spatialsplit']
+expose = ['^spatialsplit$']
 
 # 现有白盒测试的最小可见范围；这些辅助函数不对生产模块公开。
 [[interfaces]]
-from = ['utils.spatialSplit']
-expose = ['^_build_fold_grid_metadata$']
-visibility = ['//tests.model0.utils.test_spatialSplit']
+from = ['utils.spatialsplit']
+expose = ['^_build_fold_grid_metadata$', '^_prepare_data$', '^_assign_folds$', '^_assign_regions$', '^_split_prepared$', '^_finish_frames$', '^_region_context$']
+visibility = ['//tests.model0.utils.test_spatialsplit']
 
 [[interfaces]]
-from = ['utils.spatialSplit']
+from = ['utils.spatialsplit']
 expose = ['^_build_grid_polygon_table$']
-visibility = ['//tests.model0.utils.test_spatialSplit_cache']
+visibility = ['//tests.model0.utils.test_spatialsplit_cache']

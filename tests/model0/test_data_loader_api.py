@@ -24,8 +24,8 @@ def _load_module(name):
         patch.dict(
             sys.modules,
             {
-                "model0.utils.spatialSplit": SimpleNamespace(
-                    SpatialSplitter=Mock()
+                "model0.utils.spatialsplit": SimpleNamespace(
+                    spatialsplit=Mock()
                 )
             },
         ),
@@ -59,7 +59,7 @@ def test_data_clean_and_data_loader_only_import_utils_from_project_modules():
         project_imports = {
             name for name in imports if name.split(".")[0] in project_modules
         }
-        assert project_imports <= {"model0.utils.spatialSplit"}
+        assert project_imports <= {"model0.utils.spatialsplit"}
 
 
 def test_data_clean_and_data_loader_share_common_dataframe_contract_values():
@@ -83,13 +83,13 @@ def test_loader_imports_splitter_directly_and_defines_no_classes():
     )
     assert any(
         isinstance(node, ast.ImportFrom)
-        and node.module == "model0.utils.spatialSplit"
-        and any(alias.name == "SpatialSplitter" for alias in node.names)
+        and node.module == "model0.utils.spatialsplit"
+        and any(alias.name == "spatialsplit" for alias in node.names)
         for node in tree.body
     )
     assert not any(isinstance(node, ast.ClassDef) for node in ast.walk(tree))
     assert not any(
-        isinstance(node, ast.FunctionDef) and node.name == "SpatialSplitter"
+        isinstance(node, ast.FunctionDef) and node.name == "spatialsplit"
         for node in tree.body
     )
 
@@ -107,43 +107,15 @@ def test_data_loader_has_no_binary_api(name):
     assert not hasattr(data_loader, name)
 
 
-def test_load_multiclass_dataset_keeps_public_signature_and_defaults():
+def test_load_multiclass_dataset_accepts_existing_keyword_options():
     parameters = inspect.signature(
         data_loader.load_multiclass_dataset
     ).parameters
-    assert list(parameters) == [
-        "dataset",
-        "target_level",
-        "spatial_grid_size",
-        "spatial_crs",
-        "spatial_buffer_distance",
-        "test_size",
-        "train_fold_count",
-        "train_group_col",
-        "random_state",
-        "target_taxa",
-    ]
+    assert list(parameters) == ["dataset", "target_level", "options"]
     assert (
         parameters["dataset"].kind == inspect.Parameter.POSITIONAL_OR_KEYWORD
     )
     assert parameters["target_level"].default is inspect.Parameter.empty
-    assert all(
-        parameter.kind == inspect.Parameter.KEYWORD_ONLY
-        for name, parameter in parameters.items()
-        if name != "dataset"
-    )
-    assert {
-        name: parameter.default
-        for name, parameter in parameters.items()
-        if name not in {"dataset", "target_level"}
-    } == {
-        "spatial_grid_size": 10_000,
-        "spatial_crs": 3035,
-        "spatial_buffer_distance": 500,
-        "test_size": 0.2,
-        "train_fold_count": data_loader.DEFAULT_MULTICLASS_TRAIN_FOLD_COUNT,
-        "train_group_col": None,
-        "random_state": 42,
-        "target_taxa": None,
-    }
+    assert parameters["target_level"].kind == inspect.Parameter.KEYWORD_ONLY
+    assert parameters["options"].kind == inspect.Parameter.VAR_KEYWORD
     assert data_loader.DEFAULT_MULTICLASS_TRAIN_FOLD_COUNT == 10

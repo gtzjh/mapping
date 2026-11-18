@@ -2,7 +2,7 @@
 
 输入为已清理的数据框，使用 species、genus 或 family 生成标签。
 指定目标时，目标各自成类，其余合为 background。
-只切分一次 train/test，再为训练集分配 fold。
+一次调用空间划分函数，取得 train/test 和训练表中的 fold。
 按训练 fold 覆盖数，同步删除两侧覆盖不足两个 fold 的类别，
 不重新分配 fold。
 输出保留 A00–A63 和 label；可选训练分组列为 int64。
@@ -12,11 +12,11 @@
 from __future__ import annotations
 
 import logging
-from typing import Literal
+from typing import Any, Literal
 
 import pandas as pd
 
-from model0.utils.spatialSplit import SpatialSplitter
+from model0.utils.spatialsplit import spatialsplit
 
 logger = logging.getLogger(__name__)
 
@@ -42,18 +42,11 @@ DEFAULT_TEST_SIZE = 0.2  # 初始测试集比例
 DEFAULT_MULTICLASS_TRAIN_FOLD_COUNT = 10  # 训练集空间 fold 数量
 
 
-def load_multiclass_dataset(  # pylint: disable=too-many-arguments
+def load_multiclass_dataset(
     dataset: pd.DataFrame,
     *,
     target_level: TargetLevel,
-    spatial_grid_size: float = DEFAULT_SPATIAL_GRID_SIZE,
-    spatial_crs: int = DEFAULT_SPATIAL_CRS,
-    spatial_buffer_distance: float = DEFAULT_SPATIAL_BUFFER_DISTANCE,
-    test_size: float = DEFAULT_TEST_SIZE,
-    train_fold_count: int = DEFAULT_MULTICLASS_TRAIN_FOLD_COUNT,
-    train_group_col: str | None = None,
-    random_state: int = 42,
-    target_taxa: list[str] | tuple[str, ...] | None = None,
+    **options: Any,
 ) -> dict[str, pd.DataFrame]:
     """Build a spatial train/test split without changing input data.
 
@@ -63,36 +56,45 @@ def load_multiclass_dataset(  # pylint: disable=too-many-arguments
     from both splits. Retain features, labels and source indices in the
     row order returned by fold assignment.
 
+    Args:
+        dataset: Cleaned samples with coordinates and A00-A63 features.
+        target_level: Taxonomic column used to generate labels.
+        **options: Existing keyword settings retain their defaults.
+            spatial_grid_size=10000, spatial_crs=3035,
+            spatial_buffer_distance=500, test_size=0.2,
+            train_fold_count=10, train_group_col=None,
+            random_state=42, target_taxa=None.
+
     Returns:
         Training and test frames; train may include an int64 group.
     """
     dataset, input_classes = _prepare_labels(
-        dataset, target_level, target_taxa
+        dataset, target_level, options.get("target_taxa")
     )
-
-    splitter = SpatialSplitter(
-        grid_size=spatial_grid_size,
-        crs=spatial_crs,
-        region_path=REGION_PATH,
-        region_col=REGION_COLUMN,
+    train_fold_count = options.get(
+        "train_fold_count", DEFAULT_MULTICLASS_TRAIN_FOLD_COUNT
     )
-    train_df, test_df = splitter.split(
+    fold_col = "_spatialsplit_fold"
+    while fold_col in dataset.columns:
+        fold_col = f"_{fold_col}"
+    train_df, test_df = spatialsplit(
         dataset,
         lon_col=LONGITUDE_COLUMN,
         lat_col=LATITUDE_COLUMN,
-        test_size=test_size,
+        grid_size=options.get("spatial_grid_size", DEFAULT_SPATIAL_GRID_SIZE),
+        crs=options.get("spatial_crs", DEFAULT_SPATIAL_CRS),
+        region_path=REGION_PATH,
+        region_col=REGION_COLUMN,
+        test_size=options.get("test_size", DEFAULT_TEST_SIZE),
         label_col=LABEL_COLUMN,
-        random_state=random_state,
-        buffer_distance=spatial_buffer_distance,
-    )
-    folds = splitter.assign_folds(
-        train_df,
-        lon_col=LONGITUDE_COLUMN,
-        lat_col=LATITUDE_COLUMN,
+        random_state=options.get("random_state", 42),
+        buffer_distance=options.get(
+            "spatial_buffer_distance", DEFAULT_SPATIAL_BUFFER_DISTANCE
+        ),
         n_splits=train_fold_count,
-        label_col=LABEL_COLUMN,
-        random_state=random_state,
+        fold_col=fold_col,
     )
+    folds = train_df.pop(fold_col).rename(None)
     train_df, test_df, folds = _filter_fold_classes(
         train_df,
         test_df,
@@ -100,6 +102,7 @@ def load_multiclass_dataset(  # pylint: disable=too-many-arguments
         input_classes,
         train_fold_count=train_fold_count,
     )
+    train_group_col = options.get("train_group_col")
     if train_group_col is not None:
         train_df[train_group_col] = folds.astype("int64")
 

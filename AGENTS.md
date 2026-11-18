@@ -81,4 +81,4 @@ conda run -n ag tach check
 
 Tach 全局配置位于 `pyproject.toml` 的 `[tool.tach]`；`predictor` 和 `model0` 的内部模块与公开接口分别由各自目录下的 `tach.domain.toml` 维护，测试消费者依赖由 `tests/predictor/tach.domain.toml` 和 `tests/model0/tach.domain.toml` 维护。`pyproject.toml` 同时保留 Ruff 和 Pylint 配置。统一从项目根目录运行检查。由于当前 `root_module = "ignore"`，新增的 `predictor` 或 `model0` 消费模块须登记到 Tach 模块配置并声明允许的依赖；不得通过排除文件、忽略违规或无依据地放宽依赖来绕过检查。
 
-`model0` 内部统一使用 `model0.*` 包导入，从项目根目录通过 `bash train.sh` 启动，脚本使用 `python -m model0.train`。训练入口只依赖数据清洗、数据加载、教师训练、蒸馏和评估模块；数据加载只依赖空间切分工具，其余阶段互不依赖。空间切分工具对生产模块仅公开既有 `SpatialSplitter` 类；两个既有私有辅助函数仅向对应白盒测试开放，不得用于生产模块。不得添加重叠的 `model0` 源码根目录来兼容短导入，避免 domain 配置被重复加载。
+`model0` 内部统一使用 `model0.*` 包导入，从项目根目录通过 `bash train.sh` 启动，脚本使用 `python -m model0.train`。训练入口只依赖数据清洗、数据加载、教师训练、蒸馏和评估模块；数据加载只依赖空间切分工具，其余阶段互不依赖。空间切分工具对生产模块仅公开 `model0.utils.spatialsplit.spatialsplit` 函数；私有辅助函数按 Tach 声明仅向对应白盒测试开放，不得用于生产模块。不得添加重叠的 `model0` 源码根目录来兼容短导入，避免 domain 配置被重复加载。

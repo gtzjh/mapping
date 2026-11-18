@@ -11,6 +11,8 @@ from unittest.mock import patch
 import pandas as pd
 import pytest
 
+from model0.data_loader import _filter_fold_classes
+
 MODULE_PATH = Path(__file__).resolve().parents[2] / "model0" / "data_loader.py"
 spec = importlib.util.spec_from_file_location(
     "_data_loader_behavior_test", MODULE_PATH
@@ -18,7 +20,7 @@ spec = importlib.util.spec_from_file_location(
 data_loader = importlib.util.module_from_spec(spec)
 with patch.dict(
     sys.modules,
-    {"model0.utils.spatialSplit": SimpleNamespace(SpatialSplitter=Mock())},
+    {"model0.utils.spatialsplit": SimpleNamespace(spatialsplit=Mock())},
 ):
     spec.loader.exec_module(data_loader)
 FEATURE_COLUMNS = data_loader.FEATURE_COLUMNS
@@ -44,18 +46,15 @@ def _source(labels):
 
 
 def _splitter(monkeypatch, train_ids, test_ids, folds):
-    splitter = SimpleNamespace(
-        split=Mock(
-            side_effect=lambda frame, **_kwargs: (
-                frame.loc[train_ids].copy(),
-                frame.loc[test_ids].copy(),
-            )
-        ),
-        assign_folds=Mock(return_value=folds.rename_axis("id")),
-    )
-    constructor = Mock(return_value=splitter)
-    monkeypatch.setattr(data_loader, "SpatialSplitter", constructor)
-    return constructor, splitter
+    def split(frame, **kwargs):
+        aligned = folds.rename_axis(frame.index.name)
+        train = frame.loc[train_ids].loc[aligned.index].copy()
+        train.insert(len(train.columns), kwargs["fold_col"], aligned)
+        return train, frame.loc[test_ids].copy()
+
+    splitter = Mock(side_effect=split)
+    monkeypatch.setattr(data_loader, "spatialsplit", splitter)
+    return splitter
 
 
 @pytest.mark.parametrize("level", ["species", "genus", "family"])
@@ -63,7 +62,7 @@ def test_loader_uses_selected_level_and_preserves_input(monkeypatch, level):
     source = _source(["A", "A", "B", "B", "A", "B"])
     source[LABEL_COLUMN] = "existing input label"
     original = source.copy(deep=True)
-    _, splitter = _splitter(
+    splitter = _splitter(
         monkeypatch,
         [100, 101, 102, 103],
         [104, 105],
@@ -81,8 +80,7 @@ def test_loader_uses_selected_level_and_preserves_input(monkeypatch, level):
             label=source.loc[indices, level]
         )
         pd.testing.assert_frame_equal(bundle[name], expected)
-    splitter.split.assert_called_once()
-    splitter.assign_folds.assert_called_once()
+    splitter.assert_called_once()
 
 
 @pytest.mark.parametrize("taxa_type", [list, tuple])
@@ -93,7 +91,7 @@ def test_loader_keeps_each_target_and_background(
     source = _source(["A", "A", "B", "B", "C", "C", "A", "B", "C"])
     source["species"] = source["species"].astype(dtype)
     original = source.copy(deep=True)
-    _, splitter = _splitter(
+    splitter = _splitter(
         monkeypatch,
         list(range(100, 106)),
         [106, 107, 108],
@@ -119,7 +117,7 @@ def test_loader_keeps_each_target_and_background(
         "C",
     ]
     pd.testing.assert_frame_equal(source, original)
-    splitter.assign_folds.assert_called_once()
+    splitter.assert_called_once()
 
 
 @pytest.mark.parametrize(
@@ -137,17 +135,17 @@ def test_loader_keeps_each_target_and_background(
 def test_loader_rejects_invalid_generated_labels_before_spatial_work(
     monkeypatch, labels, targets, match
 ):
-    constructor = Mock(
+    splitter = Mock(
         side_effect=AssertionError(
             "No spatial work is allowed for invalid labels"
         )
     )
-    monkeypatch.setattr(data_loader, "SpatialSplitter", constructor)
+    monkeypatch.setattr(data_loader, "spatialsplit", splitter)
     with pytest.raises(ValueError, match=match):
         data_loader.load_multiclass_dataset(
             _source(labels), target_level="species", target_taxa=targets
         )
-    constructor.assert_not_called()
+    splitter.assert_not_called()
 
 
 def test_loader_splits_once_aligns_and_filters_with_training_coverage(
@@ -155,7 +153,7 @@ def test_loader_splits_once_aligns_and_filters_with_training_coverage(
 ):
     source = _source(["A", "A", "B", "B", "C", "A", "B", "C", "D"])
     original = source.copy(deep=True)
-    constructor, splitter = _splitter(
+    splitter = _splitter(
         monkeypatch,
         [100, 101, 102, 103, 104],
         [105, 106, 107, 108],
@@ -172,35 +170,25 @@ def test_loader_splits_once_aligns_and_filters_with_training_coverage(
             train_fold_count=3,
             random_state=9,
         )
-    constructor.assert_called_once_with(
-        grid_size=3000,
-        crs=3857,
-        region_path=data_loader.REGION_PATH,
-        region_col=data_loader.REGION_COLUMN,
-    )
-    splitter.split.assert_called_once()
-    splitter.assign_folds.assert_called_once()
-    assert splitter.split.call_args.kwargs == {
+    splitter.assert_called_once()
+    assert splitter.call_args.kwargs == {
         "lon_col": data_loader.LONGITUDE_COLUMN,
         "lat_col": data_loader.LATITUDE_COLUMN,
         "test_size": 0.3,
         "label_col": LABEL_COLUMN,
         "random_state": 9,
         "buffer_distance": 25,
+        "grid_size": 3000,
+        "crs": 3857,
+        "region_path": data_loader.REGION_PATH,
+        "region_col": data_loader.REGION_COLUMN,
+        "n_splits": 3,
+        "fold_col": "_spatialsplit_fold",
     }
     pd.testing.assert_frame_equal(
-        splitter.assign_folds.call_args.args[0],
-        source.loc[[100, 101, 102, 103, 104]].assign(
-            label=source.loc[[100, 101, 102, 103, 104], "species"]
-        ),
+        splitter.call_args.args[0],
+        source.assign(label=source["species"]),
     )
-    assert splitter.assign_folds.call_args.kwargs == {
-        "lon_col": data_loader.LONGITUDE_COLUMN,
-        "lat_col": data_loader.LATITUDE_COLUMN,
-        "n_splits": 3,
-        "label_col": LABEL_COLUMN,
-        "random_state": 9,
-    }
     assert set(bundle) == {"train", "test"}
     for name, indices in (
         ("train", [103, 100, 102, 101]),
@@ -220,7 +208,7 @@ def test_loader_aligns_train_groups_and_allows_missing_test_class(
     monkeypatch,
 ):
     source = _source(["A", "A", "B", "B", "A"])
-    _, splitter = _splitter(
+    splitter = _splitter(
         monkeypatch,
         [100, 101, 102, 103],
         [104],
@@ -243,12 +231,12 @@ def test_loader_aligns_train_groups_and_allows_missing_test_class(
     assert list(bundle["test"].columns) == [*FEATURE_COLUMNS, LABEL_COLUMN]
     assert set(bundle["train"][LABEL_COLUMN]) == {"A", "B"}
     assert set(bundle["test"][LABEL_COLUMN]) == {"A"}
-    splitter.assign_folds.assert_called_once()
+    splitter.assert_called_once()
 
 
 def test_loader_uses_ten_folds_by_default(monkeypatch):
     source = _source(["A", "B"] * 10 + ["A"])
-    _, splitter = _splitter(
+    splitter = _splitter(
         monkeypatch,
         list(range(100, 120)),
         [120],
@@ -257,9 +245,56 @@ def test_loader_uses_ten_folds_by_default(monkeypatch):
     bundle = data_loader.load_multiclass_dataset(
         source, target_level="species"
     )
-    splitter.assign_folds.assert_called_once()
-    assert splitter.assign_folds.call_args.kwargs["n_splits"] == 10
+    splitter.assert_called_once()
+    assert splitter.call_args.kwargs == {
+        "lon_col": data_loader.LONGITUDE_COLUMN,
+        "lat_col": data_loader.LATITUDE_COLUMN,
+        "grid_size": 10_000,
+        "crs": 3035,
+        "region_path": data_loader.REGION_PATH,
+        "region_col": data_loader.REGION_COLUMN,
+        "buffer_distance": 500,
+        "test_size": 0.2,
+        "n_splits": 10,
+        "label_col": LABEL_COLUMN,
+        "random_state": 42,
+        "fold_col": "_spatialsplit_fold",
+    }
     assert len(bundle["train"]) == 20
+    assert list(bundle["train"].columns) == [*FEATURE_COLUMNS, LABEL_COLUMN]
+
+
+@pytest.mark.parametrize("train_group_col", [None, "fold"])
+def test_loader_preserves_input_columns_matching_fold_names(
+    monkeypatch, train_group_col
+):
+    source = _source(["A", "A", "B", "B", "A"])
+    for name in ("fold", "_spatialsplit_fold", "__spatialsplit_fold"):
+        source[name] = "user-owned"
+    original = source.copy(deep=True)
+    splitter = _splitter(
+        monkeypatch,
+        [100, 101, 102, 103],
+        [104],
+        pd.Series([0, 1, 0, 1], index=[100, 101, 102, 103]),
+    )
+    bundle = data_loader.load_multiclass_dataset(
+        source,
+        target_level="species",
+        train_fold_count=2,
+        train_group_col=train_group_col,
+    )
+    assert splitter.call_args.kwargs["fold_col"] == "___spatialsplit_fold"
+    pd.testing.assert_frame_equal(source, original)
+    expected = source.loc[[100, 101, 102, 103], list(FEATURE_COLUMNS)].assign(
+        label=source.loc[[100, 101, 102, 103], "species"]
+    )
+    if train_group_col is not None:
+        expected[train_group_col] = pd.Series(
+            [0, 1, 0, 1], index=expected.index, dtype="int64"
+        )
+    pd.testing.assert_frame_equal(bundle["train"], expected)
+    assert list(bundle["test"].columns) == [*FEATURE_COLUMNS, LABEL_COLUMN]
 
 
 @pytest.mark.parametrize(
@@ -270,12 +305,15 @@ def test_loader_uses_ten_folds_by_default(monkeypatch):
     ],
     ids=["missing-training-row", "outside-training-row"],
 )
-def test_loader_rejects_incomplete_or_outside_fold_rows(monkeypatch, folds):
-    _splitter(monkeypatch, [100, 101, 102, 103], [104], folds)
+def test_loader_rejects_incomplete_or_outside_fold_rows(folds):
+    source = _source(["A", "A", "B", "B", "A"])
+    source[LABEL_COLUMN] = source["species"]
     with pytest.raises(ValueError, match="index|indices|rows|cover"):
-        data_loader.load_multiclass_dataset(
-            _source(["A", "A", "B", "B", "A"]),
-            target_level="species",
+        _filter_fold_classes(
+            source.loc[[100, 101, 102, 103]],
+            source.loc[[104]],
+            folds,
+            pd.Index(["A", "B"]),
             train_fold_count=2,
         )
 

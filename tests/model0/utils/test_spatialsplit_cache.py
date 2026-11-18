@@ -14,10 +14,15 @@ import pyarrow.parquet as pq
 import pytest
 import shapely
 
-import model0.utils.spatialSplit
-from model0.utils.spatialSplit import _build_grid_polygon_table
+import model0.utils.spatialsplit
+from model0.utils.spatialsplit import _build_grid_polygon_table
+from tests.model0.utils.test_spatialsplit import folds_with
+from tests.model0.utils.test_spatialsplit import grid_ids_with
+from tests.model0.utils.test_spatialsplit import prepare_with
+from tests.model0.utils.test_spatialsplit import settings
+from tests.model0.utils.test_spatialsplit import split_with
 
-spatial = model0.utils.spatialSplit
+spatial = model0.utils.spatialsplit
 GROUP_COL = "_spatialsplit_group"
 REGION_COL = "_spatialsplit_region"
 X_BIN_COL = "_spatialsplit_x_bin"
@@ -60,17 +65,13 @@ def assign(splitter, xs=(0.2,)):
 
 
 def assign_data(splitter, data):
-    grid_ids = splitter.assign_grid_ids(data, "lon", "lat")
-    groups = grid_ids.drop_duplicates()
-    bins = groups.str.split("_", expand=True).astype(int)
-    table = pd.DataFrame(
-        {
-            GROUP_COL: groups.to_numpy(),
-            X_BIN_COL: bins[0].to_numpy(),
-            Y_BIN_COL: bins[1].to_numpy(),
-        }
+    prepared = prepare_with(splitter, data, "lon", "lat")
+    return (
+        prepared[[GROUP_COL, REGION_COL]]
+        .drop_duplicates()
+        .sort_values(GROUP_COL)
+        .reset_index(drop=True)
     )
-    return splitter.assign_regions(_build_grid_polygon_table(table, splitter))
 
 
 @pytest.mark.parametrize(
@@ -136,7 +137,7 @@ def assign_data(splitter, data):
 def test_full_feature_area(tmp_path, monkeypatch, caplog, case):
     geometry, names, expected, tie = case
     monkeypatch.setattr(spatial, "INTERSECTION_WORKERS", 1)
-    splitter = spatial.SpatialSplitter(
+    splitter = settings(
         1, region_path=source(tmp_path, geometry, names), region_col="region"
     )
     result = assign(splitter)
@@ -160,7 +161,7 @@ def test_parallel_intersection_preserves_region_choice(
         shapely.box(0.3, 0, 0.8, 1),
     ]
     monkeypatch.setattr(spatial, "INTERSECTION_WORKERS", workers)
-    splitter = spatial.SpatialSplitter(
+    splitter = settings(
         1,
         region_path=source(tmp_path, geometry, ["A", "B", "C", "D"]),
         region_col="region",
@@ -168,9 +169,9 @@ def test_parallel_intersection_preserves_region_choice(
     assert assign(splitter)[REGION_COL].tolist() == ["D"]
 
 
-def test_disk_and_instance_hits(tmp_path, cache_dir, monkeypatch):
+def test_disk_hits_across_independent_calls(tmp_path, cache_dir, monkeypatch):
     path = source(tmp_path)
-    first = spatial.SpatialSplitter(1, region_path=path, region_col="region")
+    first = settings(1, region_path=path, region_col="region")
     expected = assign(first)
     assert len(list(cache_dir.glob("*.parquet"))) == 1
 
@@ -178,38 +179,15 @@ def test_disk_and_instance_hits(tmp_path, cache_dir, monkeypatch):
         raise AssertionError("Source read or intersection repeated")
 
     monkeypatch.setattr(spatial, "_read_source", fail)
-    second = spatial.SpatialSplitter(1, region_path=path, region_col="region")
+    second = settings(1, region_path=path, region_col="region")
     pd.testing.assert_frame_equal(assign(second), expected)
-    monkeypatch.setattr(shapely, "intersection", fail)
     pd.testing.assert_frame_equal(assign(first), expected)
     pd.testing.assert_frame_equal(assign(second), expected)
 
 
-def test_only_new_grids_are_computed(tmp_path, monkeypatch, caplog):
-    splitter = spatial.SpatialSplitter(
-        1, region_path=source(tmp_path), region_col="region"
-    )
-    assign(splitter, (0.2, 9.2))
-    original = shapely.intersection
-    counts = []
-
-    def record(left, right):
-        counts.append(len(left))
-        return original(left, right)
-
-    monkeypatch.setattr(shapely, "intersection", record)
-    caplog.clear()
-    assign(splitter, (0.2, 1.2, 9.2, 9.3))
-    assert sum(counts) == 1
-    assert "1 grids and 2 rows" in caplog.text
-
-
-@pytest.mark.parametrize("same_instance", [False, True])
-def test_source_change_invalidates_cache(tmp_path, cache_dir, same_instance):
+def test_source_change_invalidates_cache(tmp_path, cache_dir):
     path = source(tmp_path)
-    splitter = spatial.SpatialSplitter(
-        1, region_path=path, region_col="region"
-    )
+    splitter = settings(1, region_path=path, region_col="region")
     assign(splitter)
     old = path.stat()
     table = pq.read_table(path)
@@ -221,42 +199,8 @@ def test_source_change_invalidates_cache(tmp_path, cache_dir, same_instance):
     )
     pq.write_table(table, path)
     assert path.stat().st_size == old.st_size
-    if not same_instance:
-        os.utime(path, ns=(old.st_atime_ns, old.st_mtime_ns))
-        splitter = spatial.SpatialSplitter(
-            1, region_path=path, region_col="region"
-        )
     assert assign(splitter)[REGION_COL].tolist() == ["B"]
     assert len(list(cache_dir.glob("*.parquet"))) == 2
-
-
-@pytest.mark.parametrize(
-    "change", ["grid_size", "x_origin", "crs", "region_col"]
-)
-def test_configuration_change_invalidates_cache(tmp_path, change):
-    path = source(tmp_path)
-    splitter = spatial.SpatialSplitter(
-        1, region_path=path, region_col="region"
-    )
-    assign(splitter)
-    if change == "region_col":
-        splitter.region_col = "missing"
-        with pytest.raises(ValueError, match="not found"):
-            assign(splitter)
-        return
-    setattr(
-        splitter,
-        change,
-        {"grid_size": 2, "x_origin": -179.5, "crs": 3857}[change],
-    )
-    fresh = spatial.SpatialSplitter(
-        splitter.grid_size,
-        crs=splitter.crs,
-        region_path=path,
-        region_col="region",
-    )
-    fresh.x_origin, fresh.y_origin = splitter.x_origin, splitter.y_origin
-    pd.testing.assert_frame_equal(assign(splitter), assign(fresh))
 
 
 @pytest.mark.parametrize("failure", ["corrupt", "read"])
@@ -264,9 +208,7 @@ def test_cache_failure_returns_source_result(
     tmp_path, cache_dir, monkeypatch, caplog, *, failure
 ):
     path = source(tmp_path)
-    expected = assign(
-        spatial.SpatialSplitter(1, region_path=path, region_col="region")
-    )
+    expected = assign(settings(1, region_path=path, region_col="region"))
 
     def fail(*_args, **_kwargs):
         raise PermissionError("test cache denied")
@@ -275,9 +217,7 @@ def test_cache_failure_returns_source_result(
         next(cache_dir.glob("*.parquet")).write_bytes(b"broken")
     else:
         monkeypatch.setattr(spatial, "_load_cache", fail)
-    actual = assign(
-        spatial.SpatialSplitter(1, region_path=path, region_col="region")
-    )
+    actual = assign(settings(1, region_path=path, region_col="region"))
     pd.testing.assert_frame_equal(actual, expected)
     assert "cache" in caplog.text.lower()
 
@@ -286,9 +226,7 @@ def test_concurrent_publish(tmp_path, cache_dir):
     path = source(tmp_path)
 
     def run(_):
-        return assign(
-            spatial.SpatialSplitter(1, region_path=path, region_col="region")
-        )
+        return assign(settings(1, region_path=path, region_col="region"))
 
     with ThreadPoolExecutor(2) as pool:
         results = list(pool.map(run, range(2)))
@@ -310,9 +248,7 @@ def test_source_change_during_build_is_visible(
 
     monkeypatch.setattr(gpd, "read_parquet", change)
     with pytest.raises(RuntimeError, match="changed"):
-        assign(
-            spatial.SpatialSplitter(1, region_path=path, region_col="region")
-        )
+        assign(settings(1, region_path=path, region_col="region"))
     assert not list(cache_dir.glob("*.parquet"))
 
 
@@ -320,7 +256,7 @@ def test_source_change_during_build_is_visible(
     "edge", [shapely.box(1, 0, 2, 1), shapely.box(1, 1, 2, 2)]
 )
 def test_zero_area_contact_stays_unmatched(tmp_path, edge):
-    splitter = spatial.SpatialSplitter(
+    splitter = settings(
         1, region_path=source(tmp_path, [edge]), region_col="region"
     )
     for _ in range(2):
@@ -330,9 +266,7 @@ def test_zero_area_contact_stays_unmatched(tmp_path, edge):
 
 def test_numeric_regions_keep_sort_order_and_type(tmp_path, caplog):
     path = source(tmp_path, [shapely.box(0, 0, 1, 1)] * 2, [10, 2])
-    splitter = spatial.SpatialSplitter(
-        1, region_path=path, region_col="region"
-    )
+    splitter = settings(1, region_path=path, region_col="region")
     result = assign(splitter, (0.2, 8.2))
     assert result[REGION_COL].tolist() == [2]
     assert "largest-area region ties" in caplog.text
@@ -353,15 +287,13 @@ def test_region_aware_public_methods_preserve_rows_and_types(tmp_path):
         },
         index=pd.Index([10, 20, 30, 40, 50], name="sample_id"),
     )
-    splitter = spatial.SpatialSplitter(
-        1, region_path=path, region_col="region"
-    )
+    splitter = settings(1, region_path=path, region_col="region")
 
-    grid_ids = splitter.assign_grid_ids(data, "lon", "lat")
-    train, test = splitter.split(
-        data, "lon", "lat", test_size=1, label_col="label"
+    grid_ids = grid_ids_with(splitter, data, "lon", "lat")
+    train, test = split_with(
+        splitter, data, "lon", "lat", test_size=1, label_col="label"
     )
-    folds = splitter.assign_folds(train, "lon", "lat", 2, "label")
+    folds = folds_with(splitter, train, "lon", "lat", 2, "label")
 
     assert grid_ids.index.tolist() == [10, 20, 30, 40]
     assert set(train.index) | set(test.index) == {10, 20, 30, 40}
@@ -397,25 +329,19 @@ def test_nonfinite_projection_does_not_publish(
 
     monkeypatch.setattr(gpd.GeoDataFrame, "to_crs", invalid_projection)
     with pytest.raises(ValueError, match="non-finite"):
-        assign(
-            spatial.SpatialSplitter(1, region_path=path, region_col="region")
-        )
+        assign(settings(1, region_path=path, region_col="region"))
     assert not list(cache_dir.glob("*.parquet"))
 
 
 def test_invalid_cache_geometry_rebuilds(tmp_path, cache_dir, caplog):
     path = source(tmp_path)
-    expected = assign(
-        spatial.SpatialSplitter(1, region_path=path, region_col="region")
-    )
+    expected = assign(settings(1, region_path=path, region_col="region"))
     cache = next(cache_dir.glob("*.parquet"))
     bad = gpd.GeoDataFrame(
         {"region": ["A"]}, geometry=[shapely.Point(float("inf"), 0)], crs=4326
     )
     bad.to_parquet(cache)
-    actual = assign(
-        spatial.SpatialSplitter(1, region_path=path, region_col="region")
-    )
+    actual = assign(settings(1, region_path=path, region_col="region"))
     pd.testing.assert_frame_equal(actual, expected)
     assert "Cannot read region cache" in caplog.text
 
@@ -440,16 +366,14 @@ def test_source_geometry_errors_propagate(
     with pytest.raises(
         shapely.errors.GEOSException, match="source geometry error"
     ):
-        assign(
-            spatial.SpatialSplitter(1, region_path=path, region_col="region")
-        )
+        assign(settings(1, region_path=path, region_col="region"))
     assert "Cannot read region cache" not in caplog.text
 
 
 @pytest.mark.parametrize("crs", [None, 3035])
 @pytest.mark.parametrize("grid_size", [0.3, 1.0, 13.7])
 def test_grid_bounds_keep_exact_formulas_and_column_order(crs, grid_size):
-    splitter = spatial.SpatialSplitter(grid_size, crs=crs)
+    splitter = settings(grid_size, crs=crs)
     bins = np.array([-2001, -1, 0, 1, 2001], dtype=np.int64)
     data = pd.DataFrame(
         {
@@ -460,10 +384,10 @@ def test_grid_bounds_keep_exact_formulas_and_column_order(crs, grid_size):
     )
     expected = pd.DataFrame({GROUP_COL: data[GROUP_COL]})
     for column, origin, values, offset, limit in (
-        (GRID_MIN_X_COL, splitter.x_origin, bins, 0, 180),
-        (GRID_MIN_Y_COL, splitter.y_origin, bins[::-1], 0, 90),
-        (GRID_MAX_X_COL, splitter.x_origin, bins, 1, 180),
-        (GRID_MAX_Y_COL, splitter.y_origin, bins[::-1], 1, 90),
+        (GRID_MIN_X_COL, splitter["x_origin"], bins, 0, 180),
+        (GRID_MIN_Y_COL, splitter["y_origin"], bins[::-1], 0, 90),
+        (GRID_MAX_X_COL, splitter["x_origin"], bins, 1, 180),
+        (GRID_MAX_Y_COL, splitter["y_origin"], bins[::-1], 1, 90),
     ):
         expected[column] = origin + (values + offset) * grid_size
         if crs is None:
@@ -501,13 +425,11 @@ def test_nullable_large_integer_regions_preserve_values_and_pools(
             ],
             [ids[0], ids[1], ids[1], None],
         )
-        first = spatial.SpatialSplitter(
-            1, region_path=path, region_col="region"
-        )
+        first = settings(1, region_path=path, region_col="region")
         for splitter in (
             first,
             first,
-            spatial.SpatialSplitter(1, region_path=path, region_col="region"),
+            settings(1, region_path=path, region_col="region"),
         ):
             caplog.clear()
             prepared = assign_data(splitter, data)
@@ -521,11 +443,11 @@ def test_nullable_large_integer_regions_preserve_values_and_pools(
                 check_exact=True,
             )
             assert "region ties for 4 spatial grids" in caplog.text
-            train, test = splitter.split(data, "lon", "lat", test_size=1)
+            train, test = split_with(splitter, data, "lon", "lat", test_size=1)
             assert len(test) == 2
             assert int(test["lon"].lt(4).sum()) == 1
             assert int(test["lon"].ge(4).sum()) == 1
-            folds = splitter.assign_folds(train, "lon", "lat", 2, "label")
+            folds = folds_with(splitter, train, "lon", "lat", 2, "label")
             outputs.append(
                 (
                     train,
@@ -553,9 +475,7 @@ def test_nullable_large_integer_regions_preserve_values_and_pools(
 
 def test_malformed_wkb_geoparquet_rebuilds(tmp_path, cache_dir, caplog):
     path = source(tmp_path)
-    expected = assign(
-        spatial.SpatialSplitter(1, region_path=path, region_col="region")
-    )
+    expected = assign(settings(1, region_path=path, region_col="region"))
     cache = next(cache_dir.glob("*.parquet"))
     table = pq.read_table(cache)
     index = table.schema.get_field_index("geometry")
@@ -563,9 +483,7 @@ def test_malformed_wkb_geoparquet_rebuilds(tmp_path, cache_dir, caplog):
         index, table.schema.field(index), pa.array([b"bad WKB"])
     )
     pq.write_table(table, cache)
-    actual = assign(
-        spatial.SpatialSplitter(1, region_path=path, region_col="region")
-    )
+    actual = assign(settings(1, region_path=path, region_col="region"))
     pd.testing.assert_frame_equal(actual, expected)
     assert "Cannot read region cache" in caplog.text
     assert len(gpd.read_parquet(cache)) == 1
@@ -592,9 +510,7 @@ def test_publication_removes_temporary_task_directory(
         monkeypatch.setattr(gpd.GeoDataFrame, "to_parquet", fail)
     elif failure == "publish":
         monkeypatch.setattr(os, "replace", fail)
-    actual = assign(
-        spatial.SpatialSplitter(1, region_path=path, region_col="region")
-    )
+    actual = assign(settings(1, region_path=path, region_col="region"))
     assert actual[REGION_COL].tolist() == ["A"]
     assert len(created) == 1
     assert (
@@ -622,18 +538,18 @@ def test_projected_public_methods_preserve_input_types_and_nanoseconds():
         }
     )
     original = data.copy(deep=True)
-    splitter = spatial.SpatialSplitter(100000, crs=3857)
-    grid_ids = splitter.assign_grid_ids(data, "lon", "lat")
+    splitter = settings(100000, crs=3857)
+    grid_ids = grid_ids_with(splitter, data, "lon", "lat")
     pd.testing.assert_index_equal(grid_ids.index, original.index)
     pd.testing.assert_frame_equal(data, original, check_exact=True)
-    train, test = splitter.split(
-        data, "lon", "lat", label_col="label", test_size=0.25
+    train, test = split_with(
+        splitter, data, "lon", "lat", label_col="label", test_size=0.25
     )
     for frame in (train, test):
         pd.testing.assert_frame_equal(
             frame, original.loc[frame.index], check_exact=True
         )
-    folds = splitter.assign_folds(train, "lon", "lat", 2, "label")
+    folds = folds_with(splitter, train, "lon", "lat", 2, "label")
     pd.testing.assert_index_equal(folds.index, train.index)
     pd.testing.assert_frame_equal(
         train, original.loc[folds.index], check_exact=True
@@ -689,8 +605,8 @@ def test_defaults_follow_module_directory(
     )
     assert module.INTERSECTION_WORKERS == expected_workers
     assert not module.REGION_CACHE_DIR.exists()
-    splitter = module.SpatialSplitter(
-        1, region_path=source(tmp_path), region_col="region"
+    splitter = settings(
+        1, region_path=source(tmp_path), region_col="region", module=module
     )
     assign(splitter)
     assert len(list(module.REGION_CACHE_DIR.glob("*.parquet"))) == 1
@@ -731,7 +647,7 @@ def test_environment_config_controls_cache_and_workers(
     assert not expected_cache.exists()
     path = source(tmp_path)
     expected = assign(
-        module.SpatialSplitter(1, region_path=path, region_col="region")
+        settings(1, region_path=path, region_col="region", module=module)
     )
     assert len(list(expected_cache.glob("*.parquet"))) == 1
 
@@ -740,6 +656,6 @@ def test_environment_config_controls_cache_and_workers(
 
     monkeypatch.setattr(module, "_read_source", fail_source_read)
     actual = assign(
-        module.SpatialSplitter(1, region_path=path, region_col="region")
+        settings(1, region_path=path, region_col="region", module=module)
     )
     pd.testing.assert_frame_equal(actual, expected)
