@@ -7,8 +7,10 @@ from pathlib import Path
 
 import duckdb
 import geopandas as gpd
+import numpy as np
 import pandas as pd
 import pyarrow as pa
+from pyproj import Transformer
 import pytest
 from shapely.geometry import shape
 
@@ -40,60 +42,81 @@ def settings(
     )
 
 
-def call_helper(config, name, *args, **options):
+def call_helper(config, name, *args, **kwargs):
     function = getattr(config["module"], name)
-    return function(*args, **options)
+    return function(*args, **kwargs)
 
 
-def prepare_with(config, df, lon_col, lat_col, **options):
+def prepare_with(config, df, lon_col, lat_col, **kwargs):
     return call_helper(
-        config, "_prepare_data", df, lon_col, lat_col, config, **options
+        config,
+        "_prepare_data",
+        df,
+        lon_col,
+        lat_col,
+        grid_size=config["grid_size"],
+        crs=config["crs"],
+        region_path=config["region_path"],
+        region_col=config["region_col"],
+        **kwargs,
     )
 
 
-def split_with(config, df, lon_col, lat_col, **options):
+def split_with(config, df, lon_col, lat_col, **kwargs):
     data = prepare_with(
-        config, df, lon_col, lat_col, warn_singleton_groups=True, **options
+        config, df, lon_col, lat_col, warn_singleton_groups=True, **kwargs
     )
     train, test = call_helper(
-        config, "_split_prepared", data, config, **options
+        config,
+        "_split_prepared",
+        data,
+        test_size=kwargs.get("test_size", 0.2),
+        random_state=kwargs.get("random_state", 42),
+        regional=config["region_path"] is not None,
+        label_col=kwargs.get("label_col"),
     )
     return call_helper(
         config,
         "_finish_frames",
         train,
         test,
-        options.get("keep_grid_id", False),
+        kwargs.get("keep_grid_id", False),
     )
 
 
-def folds_with(config, df, lon_col, lat_col, *fold_args, **options):
+def folds_with(config, df, lon_col, lat_col, *fold_args, **kwargs):
     n_splits, label_col = fold_args or (
-        options["n_splits"],
-        options["label_col"],
+        kwargs["n_splits"],
+        kwargs["label_col"],
     )
-    options = {**options, "label_col": label_col}
-    data = prepare_with(config, df, lon_col, lat_col, **options)
+    kwargs["label_col"] = label_col
+    data = prepare_with(config, df, lon_col, lat_col, **kwargs)
     return call_helper(
         config,
         "_assign_folds",
         data,
         n_splits,
         label_col,
-        random_state=options.get("random_state", 42),
+        random_state=kwargs.get("random_state", 42),
         regional=config["region_path"] is not None,
     )
 
 
-def grid_ids_with(config, df, lon_col, lat_col, **options):
-    data = prepare_with(config, df, lon_col, lat_col, **options)
+def grid_ids_with(config, df, lon_col, lat_col, **kwargs):
+    data = prepare_with(config, df, lon_col, lat_col, **kwargs)
     result = data["_spatialsplit_group"].rename("grid_id")
     result.index.name = df.index.name
     return result
 
 
 def context_with(config):
-    return call_helper(config, "_region_context", config)
+    return call_helper(
+        config,
+        "_region_context",
+        config["region_path"],
+        crs=config["crs"],
+        region_col=config["region_col"],
+    )
 
 
 METHODS = {
@@ -1052,19 +1075,20 @@ def test_grid_boundary_points_follow_floor_rule() -> None:
     assert grid_ids.tolist() == ["180_91", "181_91"]
 
 
-def test_buffer_distance_filters_only_test_grid_edges(
+def test_buffer_distance_filters_training_and_test_grid_edges(
     caplog: pytest.LogCaptureFixture,
 ) -> None:
     df = pd.DataFrame(
         {
             "sample_id": [
                 "train-left-edge",
+                "train-interior",
                 "test-left-edge",
                 "test-exact-buffer",
                 "test-interior",
             ],
-            "lon": [0.05, 1.05, 1.10, 1.50],
-            "lat": [0.50, 0.50, 0.50, 0.50],
+            "lon": [0.0625, 0.50, 1.0625, 1.125, 1.50],
+            "lat": 0.50,
         }
     )
 
@@ -1075,12 +1099,12 @@ def test_buffer_distance_filters_only_test_grid_edges(
         lat_col="lat",
         test_size=1,
         random_state=42,
-        buffer_distance=0.10,
+        buffer_distance=0.125,
         keep_grid_id=True,
     )
-    _assert_warning_logged(caplog, "Dropped 1 test rows")
+    _assert_warning_logged(caplog, "Dropped 2 rows")
 
-    assert "train-left-edge" in set(train_df["sample_id"])
+    assert set(train_df["sample_id"]) == {"train-interior"}
     assert set(test_df["sample_id"]) == {"test-exact-buffer", "test-interior"}
     assert set(test_df["grid_id"]) == {"181_90"}
 
@@ -1089,20 +1113,21 @@ def test_buffer_distance_filters_all_four_edges_without_adjacency_checks(
     caplog: pytest.LogCaptureFixture,
 ) -> None:
     df = pd.DataFrame(
-        {
-            "sample_id": [
-                "train-grid",
-                "left-edge",
-                "right-edge",
-                "bottom-edge",
-                "top-edge",
-                "center",
-                "isolated-test-left-edge",
-                "isolated-test-center",
-            ],
-            "lon": [0.50, 1.05, 1.95, 1.50, 1.50, 1.50, 4.05, 4.50],
-            "lat": [0.50, 1.50, 1.50, 1.05, 1.95, 1.50, 4.50, 4.50],
-        }
+        [
+            {"sample_id": f"{grid}-{name}", "lon": grid + x, "lat": grid + y}
+            for grid in (0, 1, 4)
+            for name, x, y in (
+                ("left-edge", 0.0625, 0.5),
+                ("right-edge", 0.9375, 0.5),
+                ("bottom-edge", 0.5, 0.0625),
+                ("top-edge", 0.5, 0.9375),
+                ("at-left", 0.125, 0.5),
+                ("at-right", 0.875, 0.5),
+                ("at-bottom", 0.5, 0.125),
+                ("at-top", 0.5, 0.875),
+                ("center", 0.5, 0.5),
+            )
+        ]
     )
 
     train_df, test_df = split_with(
@@ -1112,12 +1137,16 @@ def test_buffer_distance_filters_all_four_edges_without_adjacency_checks(
         lat_col="lat",
         test_size=2,
         random_state=42,
-        buffer_distance=0.10,
+        buffer_distance=0.125,
     )
-    _assert_warning_logged(caplog, "Dropped 5 test rows")
+    _assert_warning_logged(caplog, "Dropped 12 rows")
 
-    assert "train-grid" in set(train_df["sample_id"])
-    assert set(test_df["sample_id"]) == {"center", "isolated-test-center"}
+    assert len(train_df) == 5
+    assert len(test_df) == 10
+    pd.testing.assert_frame_equal(
+        _combined(train_df, test_df),
+        df.loc[~df["sample_id"].str.endswith("edge")],
+    )
 
 
 def test_buffer_distance_warns_when_at_least_half_grid_size(
@@ -1146,27 +1175,145 @@ def test_buffer_distance_warns_when_at_least_half_grid_size(
     assert set(test_df["lon"]) == {1.50}
 
 
-def test_buffer_distance_raises_when_all_test_rows_are_filtered(
-    caplog: pytest.LogCaptureFixture,
+@pytest.mark.parametrize("regional", [False, True])
+@pytest.mark.parametrize(
+    ("buffer_distance", "offset"), [(0.125, 0.0625), (0.625, 0.5)]
+)
+def test_buffer_distance_reports_all_rows_removed_before_region_lookup(
+    caplog, tmp_path, *, regional, buffer_distance, offset
 ) -> None:
-    df = pd.DataFrame(
-        {
-            "lon": [0.50, 1.05],
-            "lat": [0.50, 0.50],
-        }
-    )
+    df = pd.DataFrame({"lon": [offset, 1 + offset], "lat": 0.5})
 
-    with pytest.raises(ValueError, match="test_df=0"):
+    with pytest.raises(ValueError, match="grid-edge buffer filtering"):
         split_with(
-            settings(grid_size=1.0),
+            settings(
+                grid_size=1.0,
+                region_path=tmp_path / "missing.parquet" if regional else None,
+                region_col="region" if regional else None,
+            ),
             df,
             lon_col="lon",
             lat_col="lat",
             test_size=1,
             random_state=42,
-            buffer_distance=0.10,
+            buffer_distance=buffer_distance,
         )
-    _assert_warning_logged(caplog, "Dropped 1 test rows")
+    _assert_warning_logged(caplog, "Dropped 2 rows")
+    if buffer_distance > 0.5:
+        _assert_warning_logged(caplog, "half the grid size")
+
+
+def test_buffer_removes_empty_grids_before_regions_and_split(
+    tmp_path, monkeypatch
+):
+    source = pd.DataFrame(
+        {"lon": [0.5, 1.0625, 2.5, 3.5, 4.5], "lat": 0.5, "label": "a"}
+    )
+    observed_bounds = []
+
+    def regions(table, **kwargs):
+        observed_bounds.extend(
+            table[
+                [
+                    "_spatialsplit_grid_min_x",
+                    "_spatialsplit_grid_min_y",
+                    "_spatialsplit_grid_max_x",
+                    "_spatialsplit_grid_max_y",
+                ]
+            ]
+            .to_numpy()
+            .tolist()
+        )
+        return _assign_regions(table, **kwargs)
+
+    monkeypatch.setattr(split_module, "_assign_regions", regions)
+    train, test = split_module.spatialsplit(
+        source,
+        "lon",
+        "lat",
+        grid_size=1,
+        label_col="label",
+        n_splits=2,
+        test_size=0.5,
+        buffer_distance=0.125,
+        region_path=_write_regions(
+            tmp_path, [("A", _rectangle_polygon(0, 0, 5, 1))]
+        ),
+        region_col="region",
+    )
+
+    assert observed_bounds == [
+        [0, 0, 1, 1],
+        [2, 0, 3, 1],
+        [3, 0, 4, 1],
+        [4, 0, 5, 1],
+    ]
+    assert len(train) == len(test) == 2
+    assert set(train.index) | set(test.index) == {0, 2, 3, 4}
+    assert train["fold"].nunique() == 2
+
+
+@pytest.mark.parametrize("crs", [None, 3035])
+def test_buffer_distance_separates_test_and_training_folds(crs):
+    scale = 1 if crs is None else 10000
+    setback = scale / 8
+    margin = 0 if crs is None else 1
+    points = np.array(
+        [
+            (grid_x * scale + x, grid_y * scale + y)
+            for grid_x in range(4)
+            for grid_y in range(3)
+            for x, y in (
+                (setback + margin, setback + margin),
+                (setback + margin, scale - setback - margin),
+                (scale - setback - margin, setback + margin),
+                (scale - setback - margin, scale - setback - margin),
+                (setback / 2, scale / 2),
+            )
+        ]
+    )
+    if crs is not None:
+        points += (4000000, 3000000)
+    source = pd.DataFrame(points, columns=["lon", "lat"]).assign(label="a")
+    if crs is not None:
+        source[["lon", "lat"]] = np.column_stack(
+            Transformer.from_crs(crs, 4326, always_xy=True).transform(
+                source["lon"], source["lat"]
+            )
+        )
+    train, test = split_module.spatialsplit(
+        source,
+        "lon",
+        "lat",
+        grid_size=scale,
+        label_col="label",
+        n_splits=3,
+        crs=crs,
+        buffer_distance=setback,
+        test_size=0.25,
+        keep_grid_id=True,
+    )
+    retained = pd.concat([train, test])
+    coordinates = (
+        retained[["lon", "lat"]].to_numpy()
+        if crs is None
+        else _project_points(retained, crs).to_numpy()
+    )
+    roles = retained["fold"].fillna(-1).to_numpy()
+    distances = np.linalg.norm(
+        coordinates[:, None, :] - coordinates[None, :, :], axis=2
+    )
+
+    assert len(train) == 36
+    assert len(test) == 12
+    assert set(retained.index) == {
+        index for index in range(60) if index % 5 != 4
+    }
+    assert train["fold"].nunique() == 3
+    assert train.groupby("grid_id")["fold"].nunique().eq(1).all()
+    assert (
+        distances[roles[:, None] != roles[None, :]].min() >= 2 * setback - 1e-5
+    )
 
 
 def test_buffer_distance_emits_no_drop_warning_when_no_rows_filtered(
@@ -1496,6 +1643,7 @@ def test_public_result_matches_frozen_legacy_example():
         n_splits=3,
         test_size=0.25,
         random_state=42,
+        buffer_distance=None,
     )
     expected_train = original.loc[
         [100, 101, 102, 104, 105, 106, 107, 108, 111]

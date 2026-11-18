@@ -1,4 +1,4 @@
-"""Split samples and assign folds using shared spatial grids."""
+"""Filter grid edges before splitting samples and assigning folds."""
 
 from __future__ import annotations
 
@@ -77,14 +77,20 @@ def spatialsplit(
 ) -> tuple[pd.DataFrame, pd.DataFrame]:
     """Split samples and append int64 training fold assignments.
 
-    Prepare coordinates, grids and regions once, select test grids, then
-    assign folds using only the retained training rows. Split and fold
-    selection each initialize their random generator from random_state.
+    Prepare coordinates and grids, filter all grid edges, then assign
+    regions, select test grids and assign folds to retained training
+    rows. Split and fold selection each seed their random generator
+    with random_state.
 
     Supported **kwargs and defaults are crs=None, region_path=None,
     region_col=None, test_size=0.2, random_state=42, keep_grid_id=False,
     drop_na_coords=True, buffer_distance=None, and fold_col="fold".
-    The region source is GeoParquet. Distances use the grid's units.
+    buffer_distance is the inward setback on every side of every grid;
+    points exactly at that distance are retained. Distinct retained
+    grids are separated by at least twice a positive setback in the grid
+    plane.
+    None disables edge filtering. Distances use the grid's units.
+    Region assignments use full grids and a GeoParquet source.
     Region geometry caches follow MAPPING_CACHE_ROOT. Intersection
     parallelism follows MAPPING_NUM_CPUS.
 
@@ -102,32 +108,28 @@ def spatialsplit(
         Training has a final int64 fold_col column numbered from zero.
         Input columns must differ from generated internal column names.
     """
-    configuration = dict(
-        grid_size=float(grid_size),
-        crs=kwargs.get("crs"),
-        region_path=kwargs.get("region_path"),
-        region_col=kwargs.get("region_col"),
-        x_origin=_LON_ORIGIN if kwargs.get("crs") is None else 0.0,
-        y_origin=_LAT_ORIGIN if kwargs.get("crs") is None else 0.0,
-    )
     data = _prepare_data(
         df,
         lon_col,
         lat_col,
-        configuration,
+        grid_size=float(grid_size),
         label_col=label_col,
         warn_singleton_groups=True,
         **kwargs,
     )
     train, test = _split_prepared(
-        data, configuration, label_col=label_col, **kwargs
+        data,
+        test_size=kwargs.get("test_size", 0.2),
+        random_state=kwargs.get("random_state", 42),
+        regional=kwargs.get("region_path") is not None,
+        label_col=label_col,
     )
     folds = _assign_folds(
         train,
         n_splits,
         label_col,
         random_state=kwargs.get("random_state", 42),
-        regional=configuration["region_path"] is not None,
+        regional=kwargs.get("region_path") is not None,
     )
     train, test = _finish_frames(
         train, test, kwargs.get("keep_grid_id", False)
@@ -137,11 +139,17 @@ def spatialsplit(
 
 
 def _prepare_grid(
-    df: Any, lon_col: str, lat_col: str, configuration: dict, **options: Any
+    df: Any,
+    lon_col: str,
+    lat_col: str,
+    *,
+    grid_size: float,
+    crs: int | None = None,
+    label_col: str | None = None,
+    drop_na_coords: bool = True,
 ) -> Any:
-    label_col = options.get("label_col")
     data, n_labels, n_coords = _filter_rows(
-        df, (lon_col, lat_col), label_col, options.get("drop_na_coords", True)
+        df, (lon_col, lat_col), label_col, drop_na_coords
     )
     if n_labels:
         logger.warning(
@@ -151,26 +159,56 @@ def _prepare_grid(
         raise ValueError(
             f"All rows were removed due to missing labels in {label_col!r}."
         )
-    if n_coords and options.get("drop_na_coords", True):
+    if n_coords and drop_na_coords:
         logger.warning(
             "Dropped %s rows with missing lon/lat coordinates.", n_coords
         )
-    return _grid(data, configuration, lon_col, lat_col)
+    return _grid(data, lon_col, lat_col, grid_size=grid_size, crs=crs)
 
 
 def _prepare_data(
-    df: Any, lon_col: str, lat_col: str, configuration: dict, **options: Any
+    df: Any,
+    lon_col: str,
+    lat_col: str,
+    *,
+    grid_size: float,
+    label_col: str | None = None,
+    crs: int | None = None,
+    region_path: str | Path | None = None,
+    region_col: str | None = None,
+    drop_na_coords: bool = True,
+    buffer_distance: float | None = None,
+    **kwargs: Any,
 ) -> Any:
-    data = _prepare_grid(df, lon_col, lat_col, configuration, **options)
-    if options.get("warn_singleton_groups", False):
+    data = _prepare_grid(
+        df,
+        lon_col,
+        lat_col,
+        grid_size=grid_size,
+        crs=crs,
+        label_col=label_col,
+        drop_na_coords=drop_na_coords,
+    )
+    data = _filter_edges(
+        data,
+        grid_size=grid_size,
+        crs=crs,
+        buffer_distance=(
+            None if buffer_distance is None else float(buffer_distance)
+        ),
+    )
+    if kwargs.get("warn_singleton_groups", False):
         group_sizes = data[_GROUP_COL].value_counts()
         if (group_sizes == 1).any() and (group_sizes > 1).any():
             logger.warning(
                 "One or more spatial groups contain a single sample."
             )
-    if configuration["region_path"] is not None:
+    if region_path is not None:
         grid_region = _assign_regions(
-            _build_grid_polygon_table(data, configuration), configuration
+            _build_grid_polygon_table(data, grid_size=grid_size, crs=crs),
+            region_path=region_path,
+            crs=crs,
+            region_col=region_col,
         )
         data = data.join(grid_region.set_index(_GROUP_COL), on=_GROUP_COL)
         unmatched = data[_ASSIGNED_REGION_COL].isna()
@@ -190,30 +228,30 @@ def _prepare_data(
 
 
 def _split_prepared(
-    data: Any, configuration: dict, **options: Any
+    data: Any,
+    *,
+    test_size: float | int = 0.2,
+    random_state: int = 42,
+    regional: bool = False,
+    label_col: str | None = None,
 ) -> tuple[Any, Any]:
-    size = options.get("test_size", 0.2)
     test_mask = data[_GROUP_COL].isin(
         _split_pool(
             data,
-            size if isinstance(size, int) else float(size),
-            options.get("random_state", 42),
-            configuration["region_path"] is not None,
+            test_size if isinstance(test_size, int) else float(test_size),
+            random_state,
+            regional,
         )
     )
     train = data.loc[~test_mask].copy()
     test = data.loc[test_mask].copy()
-    distance = options.get("buffer_distance")
-    test = _filter_edges(
-        test, configuration, None if distance is None else float(distance)
-    )
     if train.empty or test.empty:
         raise ValueError(
             "Final train_df and test_df must both contain at least one row; "
             f"got train_df={len(train)} rows and test_df={len(test)} rows."
         )
-    if options.get("label_col") is not None:
-        _warn_unseen(train, test, options["label_col"])
+    if label_col is not None:
+        _warn_unseen(train, test, label_col)
     return train, test
 
 
@@ -247,27 +285,30 @@ def _finish_frames(
     )
 
 
-def _region_context(configuration: dict) -> tuple:
-    path = Path(configuration["region_path"]).resolve()
-    crs = configuration["crs"]
+def _region_context(
+    region_path: str | Path,
+    *,
+    crs: int | None = None,
+    region_col: str | None = None,
+) -> tuple:
+    path = Path(region_path).resolve()
     target = f"EPSG:{4326 if crs is None else crs}"
-    column = configuration["region_col"]
     manifest = _source_manifest(path)
-    identity = (str(path), target, column, manifest)
+    identity = (str(path), target, region_col, manifest)
     fingerprint = _fingerprint(identity, manifest)
     cache = Path(REGION_CACHE_DIR) / f"{fingerprint}.parquet"
     regions = None
     try:
         if cache.exists():
-            regions = _load_cache(cache, target, column)
+            regions = _load_cache(cache, target, region_col)
     except _READ_CACHE_ERRORS as exc:
         logger.warning(
             "Cannot read region cache %s: %s; read the source.", cache, exc
         )
     if regions is None:
-        regions = _read_source(path, target, column)
+        regions = _read_source(path, target, region_col)
         _check_source(path, manifest)
-        if not _parquet_matches_target(path, target, column):
+        if not _parquet_matches_target(path, target, region_col):
             try:
                 _write_cache(regions, cache, path, manifest)
             except _CACHE_ERRORS as exc:
@@ -280,14 +321,22 @@ def _region_context(configuration: dict) -> tuple:
     return (
         fingerprint,
         geometry,
-        regions[column].to_numpy(),
+        regions[region_col].to_numpy(),
         shapely.STRtree(parts),
         feature_ids,
     )
 
 
-def _assign_regions(table: Any, configuration: dict) -> Any:
-    _, geometry, names, tree, feature_ids = _region_context(configuration)
+def _assign_regions(
+    table: Any,
+    *,
+    region_path: str | Path,
+    crs: int | None = None,
+    region_col: str | None = None,
+) -> Any:
+    _, geometry, names, tree, feature_ids = _region_context(
+        region_path, crs=crs, region_col=region_col
+    )
     assignments = _updates(
         table, geometry, names, tree, feature_ids=feature_ids
     )
@@ -309,7 +358,7 @@ def _assign_regions(table: Any, configuration: dict) -> Any:
             "selected the first region after sorting by %r. "
             "Sample groups: %s.",
             int(ties.sum()),
-            configuration["region_col"],
+            region_col,
             result.loc[ties, _GROUP_COL].head(5).tolist(),
         )
     return result[[_GROUP_COL, _ASSIGNED_REGION_COL]].reset_index(drop=True)
@@ -338,27 +387,34 @@ def _filter_rows(
     return data, n_labels, n_coords
 
 
-def _grid(data: Any, configuration: dict, lon_col: str, lat_col: str) -> Any:
-    if configuration["crs"] is None:
+def _grid(
+    data: Any,
+    lon_col: str,
+    lat_col: str,
+    *,
+    grid_size: float,
+    crs: int | None = None,
+) -> Any:
+    if crs is None:
         data[_X] = data[lon_col]
         data[_Y] = data[lat_col]
     else:
         transformer = pyproj.Transformer.from_crs(
-            "EPSG:4326", f"EPSG:{configuration['crs']}", always_xy=True
+            "EPSG:4326", f"EPSG:{crs}", always_xy=True
         )
         data[_X], data[_Y] = transformer.transform(
             data[lon_col].to_numpy(), data[lat_col].to_numpy(), errcheck=True
         )
     for column, bin_id, origin, limit in (
-        (_X, _XB, configuration["x_origin"], 180),
-        (_Y, _YB, configuration["y_origin"], 90),
+        (_X, _XB, _LON_ORIGIN if crs is None else 0.0, 180),
+        (_Y, _YB, _LAT_ORIGIN if crs is None else 0.0, 90),
     ):
-        data[bin_id] = np.floor(
-            (data[column] - origin) / configuration["grid_size"]
-        ).astype(int)
-        if configuration["crs"] is None:
+        data[bin_id] = np.floor((data[column] - origin) / grid_size).astype(
+            int
+        )
+        if crs is None:
             data.loc[np.isclose(data[column], limit), bin_id] = int(
-                math.ceil((limit - origin) / configuration["grid_size"]) - 1
+                math.ceil((limit - origin) / grid_size) - 1
             )
     data[_GROUP_COL] = data[_XB].astype(str) + "_" + data[_YB].astype(str)
     return data
@@ -376,17 +432,17 @@ def _warn_unseen(train: Any, test: Any, label: str) -> None:
         )
 
 
-def _build_grid_polygon_table(data: Any, configuration: dict) -> Any:
+def _build_grid_polygon_table(
+    data: Any, *, grid_size: float, crs: int | None = None
+) -> Any:
     table = data[[_GROUP_COL, _XB, _YB]].drop_duplicates()
     for lower, upper, bin_column, origin, limit in (
-        (_XMIN, _XMAX, _XB, configuration["x_origin"], 180),
-        (_YMIN, _YMAX, _YB, configuration["y_origin"], 90),
+        (_XMIN, _XMAX, _XB, _LON_ORIGIN if crs is None else 0.0, 180),
+        (_YMIN, _YMAX, _YB, _LAT_ORIGIN if crs is None else 0.0, 90),
     ):
-        table[lower] = origin + table[bin_column] * configuration["grid_size"]
-        table[upper] = (
-            origin + (table[bin_column] + 1) * configuration["grid_size"]
-        )
-        if configuration["crs"] is None:
+        table[lower] = origin + table[bin_column] * grid_size
+        table[upper] = origin + (table[bin_column] + 1) * grid_size
+        if crs is None:
             table[[lower, upper]] = table[[lower, upper]].clip(-limit, limit)
     return table[[_GROUP_COL, _XMIN, _YMIN, _XMAX, _YMAX]]
 
@@ -681,27 +737,33 @@ def _warn_folds(metadata: Any, folds: dict[str, int], n: int) -> None:
 
 
 def _filter_edges(
-    test: Any, configuration: dict, buffer_distance: float | None
+    data: Any,
+    *,
+    grid_size: float,
+    crs: int | None = None,
+    buffer_distance: float | None = None,
 ) -> Any:
     if buffer_distance is None:
-        return test
-    if buffer_distance >= configuration["grid_size"] / 2:
+        return data
+    if buffer_distance >= grid_size / 2:
         logger.warning(
             "buffer_distance is greater than or equal to half the grid size; "
-            "test-set edge filtering may remove all test rows."
+            "grid-edge filtering may remove all rows."
         )
-    left = configuration["x_origin"] + test[_XB] * configuration["grid_size"]
-    bottom = configuration["y_origin"] + test[_YB] * configuration["grid_size"]
-    xy = test[[_X, _Y]]
+    left = (_LON_ORIGIN if crs is None else 0.0) + data[_XB] * grid_size
+    bottom = (_LAT_ORIGIN if crs is None else 0.0) + data[_YB] * grid_size
+    xy = data[[_X, _Y]]
     lo = pd.DataFrame({_X: left, _Y: bottom})
-    distances = pd.concat(
-        [xy - lo, lo + configuration["grid_size"] - xy], axis=1
-    ).min(axis=1)
+    distances = pd.concat([xy - lo, lo + grid_size - xy], axis=1).min(axis=1)
     edge_mask = distances < buffer_distance
     dropped = int(edge_mask.sum())
     if dropped:
         logger.warning(
-            "Dropped %s test rows within buffer_distance of test grid edges.",
+            "Dropped %s rows within buffer_distance of grid edges.",
             dropped,
         )
-    return test.loc[~edge_mask].copy()
+        if dropped == len(data):
+            raise ValueError(
+                "All rows were removed by grid-edge buffer filtering."
+            )
+    return data.loc[~edge_mask].copy()

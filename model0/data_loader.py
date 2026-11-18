@@ -37,7 +37,7 @@ REGION_PATH = "sync/GISData/Ecoregions2017_3035.parquet"  # 规范化生态区�
 REGION_COLUMN = "ECO_NAME"  # 边界文件中的生态区名称列
 DEFAULT_SPATIAL_GRID_SIZE = 10_000  # 投影坐标网格边长，单位：米
 DEFAULT_SPATIAL_CRS = 3035  # 空间划分使用的投影 CRS
-DEFAULT_SPATIAL_BUFFER_DISTANCE = 500  # 测试集缓冲区距离，单位：米
+DEFAULT_SPATIAL_BUFFER_DISTANCE = 500  # 所有网格每侧向内退让距离，单位：米
 DEFAULT_TEST_SIZE = 0.2  # 初始测试集比例
 DEFAULT_MULTICLASS_TRAIN_FOLD_COUNT = 10  # 训练集空间 fold 数量
 

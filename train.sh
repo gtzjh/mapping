@@ -29,7 +29,7 @@ training_args=(
     --target-level "$TARGET_LEVEL"
     --exclude-taxon "${EXCLUDE_TAXON[@]}"
     --target-taxon "${TARGET_TAXON[@]}"
-    --year '[[2020,2021,2022,2023,2024]]'
+    --year '[[2017, 2018, 2019, 2020, 2021, 2022, 2023, 2024]]'
     --model-groups '["tree"]'
     --bounding-box '{"lon_min":-10.0,"lon_max":40.0,"lat_min":35.0,"lat_max":70.0}'
     --max-coordinate-uncertainty-in-meters 10
@@ -38,13 +38,14 @@ training_args=(
     # 空间切分：距离单位为米，坐标系使用 EPSG 编号。
     --spatial-grid-size 10000
     --spatial-crs 3035
-    --spatial-buffer-distance 100
-    # 总空间折数：固定留出最后一折作学生验证，其余十折训练教师。
+    --spatial-buffer-distance 500
+    # 总空间折数：固定留出最后一折作学生验证，其余十折训练教师
+    # 空间折是按照网格划分而不是样本，确保每一折之间都是空间隔离的
     --train-fold-count 11
     # 训练资源：内存单位为 GB，时限单位为秒；null 表示不限时。
     --num-cpus 15
     --num-gpus 1
-    --memory-limit 250
+    --memory-limit 200
     --time-limit null
     --eval-metric f1_macro
     --model-root sync/predictors

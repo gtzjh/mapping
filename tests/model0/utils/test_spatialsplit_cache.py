@@ -393,7 +393,7 @@ def test_grid_bounds_keep_exact_formulas_and_column_order(crs, grid_size):
         if crs is None:
             expected[column] = expected[column].clip(-limit, limit)
     pd.testing.assert_frame_equal(
-        _build_grid_polygon_table(data, splitter),
+        _build_grid_polygon_table(data, grid_size=grid_size, crs=crs),
         expected,
         check_exact=True,
     )

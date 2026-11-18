@@ -148,7 +148,7 @@ enable = [
 ]
 
 [tool.pylint.design]
-max-args = 6
+max-args = 10
 max-positional-arguments = 4
 max-locals = 15
 max-branches = 10
