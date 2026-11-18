@@ -23,9 +23,9 @@ with patch.dict(
     {"model0.utils.spatialsplit": SimpleNamespace(spatialsplit=Mock())},
 ):
     spec.loader.exec_module(data_loader)
-FEATURE_COLUMNS = data_loader.FEATURE_COLUMNS
-LABEL_COLUMN = data_loader.LABEL_COLUMN
-BACKGROUND_LABEL = data_loader.BACKGROUND_LABEL
+FEATURE_COLUMNS = tuple(f"A{i:02d}" for i in range(64))
+LABEL_COLUMN = "label"
+BACKGROUND_LABEL = "background"
 
 
 def _source(labels):
@@ -170,16 +170,16 @@ def test_loader_splits_once_aligns_and_filters_with_training_coverage(
         )
     splitter.assert_called_once()
     assert splitter.call_args.kwargs == {
-        "lon_col": data_loader.LONGITUDE_COLUMN,
-        "lat_col": data_loader.LATITUDE_COLUMN,
+        "lon_col": "decimalLongitude",
+        "lat_col": "decimalLatitude",
         "test_size": 0.3,
         "label_col": LABEL_COLUMN,
         "random_state": 9,
         "buffer_distance": 25,
         "grid_size": 3000,
         "crs": 3857,
-        "region_path": data_loader.REGION_PATH,
-        "region_col": data_loader.REGION_COLUMN,
+        "region_path": "sync/GISData/Ecoregions2017_3035.parquet",
+        "region_col": "ECO_NAME",
         "n_splits": 3,
         "fold_col": "_spatialsplit_fold",
     }
@@ -243,12 +243,12 @@ def test_loader_uses_ten_folds_by_default(monkeypatch):
     bundle = data_loader.load(source, target_level="species")
     splitter.assert_called_once()
     assert splitter.call_args.kwargs == {
-        "lon_col": data_loader.LONGITUDE_COLUMN,
-        "lat_col": data_loader.LATITUDE_COLUMN,
+        "lon_col": "decimalLongitude",
+        "lat_col": "decimalLatitude",
         "grid_size": 10_000,
         "crs": 3035,
-        "region_path": data_loader.REGION_PATH,
-        "region_col": data_loader.REGION_COLUMN,
+        "region_path": "sync/GISData/Ecoregions2017_3035.parquet",
+        "region_col": "ECO_NAME",
         "buffer_distance": 500,
         "test_size": 0.2,
         "n_splits": 10,

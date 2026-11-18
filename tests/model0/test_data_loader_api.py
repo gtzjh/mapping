@@ -62,19 +62,10 @@ def test_data_clean_and_data_loader_only_import_utils_from_project_modules():
         assert project_imports <= {"model0.utils.spatialsplit"}
 
 
-def test_data_clean_and_data_loader_share_common_dataframe_contract_values():
+def test_data_clean_and_data_loader_share_target_levels():
     assert get_args(data_clean.TargetLevel) == get_args(
         data_loader.TargetLevel
     )
-    for name in (
-        "SPECIES_COLUMN",
-        "GENUS_COLUMN",
-        "FAMILY_COLUMN",
-        "LATITUDE_COLUMN",
-        "LONGITUDE_COLUMN",
-        "FEATURE_COLUMNS",
-    ):
-        assert getattr(data_clean, name) == getattr(data_loader, name)
 
 
 def test_loader_imports_splitter_directly_and_defines_no_classes():
@@ -107,13 +98,24 @@ def test_data_loader_has_no_binary_api(name):
     assert not hasattr(data_loader, name)
 
 
-def test_load_accepts_existing_keyword_arguments():
+def test_load_exposes_explicit_keyword_arguments_with_existing_defaults():
     parameters = inspect.signature(data_loader.load).parameters
-    assert list(parameters) == ["dataset", "target_level", "kwargs"]
+    defaults = {
+        "spatial_grid_size": 10_000,
+        "spatial_crs": 3035,
+        "spatial_buffer_distance": 500,
+        "test_size": 0.2,
+        "train_fold_count": 10,
+        "train_group_col": None,
+        "random_state": 42,
+        "target_taxa": None,
+    }
+    assert list(parameters) == ["dataset", "target_level", *defaults]
     assert (
         parameters["dataset"].kind == inspect.Parameter.POSITIONAL_OR_KEYWORD
     )
     assert parameters["target_level"].default is inspect.Parameter.empty
     assert parameters["target_level"].kind == inspect.Parameter.KEYWORD_ONLY
-    assert parameters["kwargs"].kind == inspect.Parameter.VAR_KEYWORD
-    assert data_loader.DEFAULT_MULTICLASS_TRAIN_FOLD_COUNT == 10
+    for name, default in defaults.items():
+        assert parameters[name].kind == inspect.Parameter.KEYWORD_ONLY
+        assert parameters[name].default == default
