@@ -40,7 +40,7 @@ from predictor.reader import validate_source
 from predictor.writer import build_dataset_tags
 from predictor.writer import build_output_profile as build_output_profile
 
-logger = logging.getLogger("predictor.pipeline")
+logger = logging.getLogger("predictor.predict")
 RAW_GPU = POST_GPU = PIPELINE = PINNED = True
 REUSE_BUFFERS, TORCH_THREADS, QUEUE_CAPACITY = False, 4, 2
 DECODE_THREADS, WRITE_THREADS, ZSTD_LEVEL = 2, 1, 1

@@ -102,7 +102,7 @@ CONTRACT = {
         "log_cuda_memory(stage: str, reset_peak: bool = False) -> None",
         "is_unrecoverable_cuda_error(error: BaseException) -> bool",
     ],
-    "predictor.pipeline": [
+    "predictor.predict": [
         "source_identity(tile: Path, input_root: Path) -> dict",
         "save_state(path: Path, value: Any, task_dir: Path) -> None",
         "build_model_identity(model_path: Path, context: dict) -> dict",
@@ -172,7 +172,7 @@ def test_production_limits_and_retired_backend():
         "reader.py": 229,
         "processor.py": 778,
         "writer.py": 171,
-        "pipeline.py": 1032,
+        "predict.py": 1032,
     }
     assert not (ROOT / "predictor/auditor.py").exists()
     for name, limit in limits.items():
@@ -230,6 +230,6 @@ def test_tach_exposes_only_frozen_functions():
             name.removeprefix("^").removesuffix("$") for name in item["expose"]
         }
         expected = known[module] | (
-            aliases if module == "predictor.pipeline" else set()
+            aliases if module == "predictor.predict" else set()
         )
         assert names == expected

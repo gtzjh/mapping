@@ -14,7 +14,7 @@ import torch
 from predictor import close_logging
 from predictor import configure_logging
 from predictor import diagnostic_stage
-from predictor import pipeline
+from predictor import predict as pipeline
 from predictor import processor
 
 NAMES = tuple(f"A{i:02d}" for i in range(64))

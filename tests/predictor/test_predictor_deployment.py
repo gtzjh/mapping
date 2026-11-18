@@ -10,7 +10,7 @@ import numpy as np
 import pytest
 import rasterio
 
-from predictor import pipeline
+from predictor import predict as pipeline
 from predictor import processor
 from predictor import reader
 from predictor import writer

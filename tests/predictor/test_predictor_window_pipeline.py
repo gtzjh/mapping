@@ -9,7 +9,7 @@ import numpy as np
 import pandas as pd
 import pytest
 
-from predictor import pipeline
+from predictor import predict as pipeline
 from predictor import processor
 from predictor import reader
 

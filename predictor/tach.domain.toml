@@ -16,7 +16,7 @@ path = "processor"
 depends_on = ["<domain_root>"]
 
 [[modules]]
-path = "pipeline"
+path = "predict"
 depends_on = ["<domain_root>", "reader", "writer", "processor"]
 
 [[interfaces]]
@@ -73,7 +73,7 @@ expose = [
 ]
 
 [[interfaces]]
-from = ['pipeline']
+from = ['predict']
 expose = [
     '^main$',
     '^run$',

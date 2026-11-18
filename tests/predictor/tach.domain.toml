@@ -6,7 +6,7 @@ depends_on = []
 
 [[modules]]
 path = "test_predictor_core"
-depends_on = ["//predictor", "//predictor.pipeline", "//predictor.processor", "//predictor.reader", "//predictor.writer"]
+depends_on = ["//predictor", "//predictor.predict", "//predictor.processor", "//predictor.reader", "//predictor.writer"]
 
 [[modules]]
 path = "test_predictor_gpu_window"
@@ -14,11 +14,11 @@ depends_on = ["//predictor.processor"]
 
 [[modules]]
 path = "test_predictor_native"
-depends_on = ["//predictor", "//predictor.pipeline", "//predictor.processor"]
+depends_on = ["//predictor", "//predictor.predict", "//predictor.processor"]
 
 [[modules]]
 path = "test_predictor_deployment"
-depends_on = ["//predictor.pipeline", "//predictor.processor", "//predictor.reader", "//predictor.writer"]
+depends_on = ["//predictor.predict", "//predictor.processor", "//predictor.reader", "//predictor.writer"]
 
 [[modules]]
 path = "test_predictor_window_io"
@@ -26,8 +26,8 @@ depends_on = ["//predictor.reader", "//predictor.writer"]
 
 [[modules]]
 path = "test_predictor_window_pipeline"
-depends_on = ["//predictor.pipeline", "//predictor.processor", "//predictor.reader", "//predictor.writer"]
+depends_on = ["//predictor.predict", "//predictor.processor", "//predictor.reader", "//predictor.writer"]
 
 [[modules]]
 path = "test_predictor_year_pipeline"
-depends_on = ["//predictor", "//predictor.pipeline", "//predictor.processor", "//predictor.reader", "//predictor.writer"]
+depends_on = ["//predictor", "//predictor.predict", "//predictor.processor", "//predictor.reader", "//predictor.writer"]

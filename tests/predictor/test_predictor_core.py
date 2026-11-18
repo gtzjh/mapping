@@ -22,8 +22,8 @@ from rasterio.transform import from_origin
 import torch
 
 import predictor as shared
-from predictor import pipeline
-from predictor import pipeline as mp
+from predictor import predict as mp
+from predictor import predict as pipeline
 from predictor import processor
 from predictor import reader
 from predictor import writer
@@ -131,7 +131,7 @@ def test_shell_prediction_defaults_and_overrides(tmp_path, extra):
         encoding="utf-8"
     ).splitlines() == [
         "-m",
-        "predictor.pipeline",
+        "predictor.predict",
         "--year",
         "[[2017,2018,2019,2020,2021,2022,2023,2024]]",
         "--model-dir",

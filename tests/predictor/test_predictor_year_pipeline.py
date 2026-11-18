@@ -15,7 +15,7 @@ import pytest
 import rasterio
 from rasterio.transform import from_origin
 
-from predictor import pipeline
+from predictor import predict as pipeline
 from predictor import processor
 from predictor import writer
 
