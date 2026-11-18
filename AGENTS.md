@@ -1,8 +1,7 @@
 # AGENT
 
-通用规则适用于仓库内的所有变更；专门章节仅在其声明的任务、目录或模块范围内生效。
-
-- 本地 Python 脚本、测试及 Ruff、Pylint 检查使用 `conda run -n ag <command>`（或等效的显式环境激活方式）；服务器使用 `init.sh` 配置的 Conda 环境。
+- 本地 Python 脚本、测试及 Ruff、Pylint 检查使用 `conda run -n ag <command>`（或等效的显式环境激活方式）；
+- 服务器使用 `init.sh` 配置的 Conda 环境。
 - R 脚本和测试从项目根目录使用 `Rscript <file>` 运行，不需要 `conda`。
 
 ## 项目全局环境变量
@@ -50,10 +49,10 @@
 按 `pyproject.toml` 中的 `[tool.ruff]` 及其子表配置执行自动修复和格式化，再检查结果。
 
 ```bash
-conda run -n ag ruff check path/to/file.py --fix
-conda run -n ag ruff format path/to/file.py
-conda run -n ag ruff check path/to/file.py
-conda run -n ag ruff format path/to/file.py --check
+ruff check path/to/file.py --fix
+ruff format path/to/file.py
+ruff check path/to/file.py
+ruff format path/to/file.py --check
 ```
 
 ### Pylint 检查
@@ -61,7 +60,7 @@ conda run -n ag ruff format path/to/file.py --check
 按 `pyproject.toml` 中的 `[tool.pylint]` 及其子表配置执行检查，并手动修正发现的问题。
 
 ```bash
-conda run -n ag pylint path/to/file.py
+pylint path/to/file.py
 ```
 
 ### Tach 检查
@@ -74,7 +73,7 @@ conda run -n ag pylint path/to/file.py
 - 在其他 Python 文件中新增、修改或删除对 `predictor` 或 `model0` 的导入，或新增、删除、重命名包含此类导入的文件；包括 `TYPE_CHECKING` 内的导入和动态导入。
 
 ```bash
-conda run -n ag tach check
+tach check
 ```
 
 涉及新建或修改 Python 文件时，先按“Ruff、Pylint 检查与修正”完成静态检查，再运行 Tach；仅删除文件或修改 Tach 配置时，直接运行 Tach。发生上述变动时，在相应动态测试、提交代码或发起 PR 前，Tach 必须以退出码 0 通过。检查通过后再次发生上述变动，须重新执行。
