@@ -45,7 +45,7 @@ expose = [
 
 [[interfaces]]
 from = ['data_loader']
-expose = ['^load_multiclass_dataset$']
+expose = ['^load$']
 
 [[interfaces]]
 from = ['data_loader']

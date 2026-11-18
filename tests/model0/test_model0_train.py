@@ -86,7 +86,7 @@ def restore_loggers() -> Iterator[None]:
 def train_module(monkeypatch):
     exports = {
         "model0.data_clean": {"clean_data": Mock()},
-        "model0.data_loader": {"load_multiclass_dataset": Mock()},
+        "model0.data_loader": {"load": Mock()},
         "model0.models": {
             "train_teachers": Mock(),
             "export_model": Mock(),
@@ -389,7 +389,7 @@ def setup_run(module, *, winner="ensemble_FULL", failed_cat=False):
     all_rows = pd.concat([frames["train"], frames["test"]])
     cleaned = all_rows.assign(year=[2020, 2021] * 7)
     module.clean_data.return_value = cleaned
-    module.load_multiclass_dataset.return_value = frames
+    module.load.return_value = frames
     predictor = SimpleNamespace(
         model_best=winner,
         class_labels=["a", "b"],
@@ -540,12 +540,7 @@ def test_run_task_exports_and_tests_each_required_candidate(
     assert set(train_data.index) == set(range(101, 111))
     assert "sample_weight" not in predictor_kwargs
     assert fit_kwargs["num_bag_folds"] == 5
-    assert (
-        train_module.load_multiclass_dataset.call_args.kwargs[
-            "train_fold_count"
-        ]
-        == 6
-    )
+    assert train_module.load.call_args.kwargs["train_fold_count"] == 6
     count = 4 if winner == "base_FULL" else 5
     comparisons = pd.read_csv(run_dir / "model_comparison.csv")
     assert len(comparisons) == count

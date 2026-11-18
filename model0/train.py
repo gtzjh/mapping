@@ -47,7 +47,7 @@ import pandas as pd
 import torch
 
 from model0.data_clean import clean_data
-from model0.data_loader import load_multiclass_dataset
+from model0.data_loader import load
 from model0.distill import distill_students
 from model0.evaluator import evaluate
 from model0.models import export_model
@@ -259,7 +259,7 @@ def _prepare_data(
             "strict_lifeform_filter": config["STRICT_LIFEFORM_FILTER"],
         },
     )
-    datasets = load_multiclass_dataset(
+    datasets = load(
         dataset=cleaned,
         target_level=config["TARGET_LEVEL"],
         target_taxa=config["TARGET_TAXON"] or None,

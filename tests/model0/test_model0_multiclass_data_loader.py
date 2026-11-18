@@ -68,9 +68,7 @@ def test_loader_uses_selected_level_and_preserves_input(monkeypatch, level):
         [104, 105],
         pd.Series([0, 1, 0, 1], index=[100, 101, 102, 103]),
     )
-    bundle = data_loader.load_multiclass_dataset(
-        source, target_level=level, train_fold_count=2
-    )
+    bundle = data_loader.load(source, target_level=level, train_fold_count=2)
     pd.testing.assert_frame_equal(source, original)
     for name, indices in (
         ("train", [100, 101, 102, 103]),
@@ -97,7 +95,7 @@ def test_loader_keeps_each_target_and_background(
         [106, 107, 108],
         pd.Series([0, 1, 0, 1, 0, 1], index=range(100, 106)),
     )
-    bundle = data_loader.load_multiclass_dataset(
+    bundle = data_loader.load(
         source,
         target_level="species",
         target_taxa=taxa_type(["A", "C"]),
@@ -142,7 +140,7 @@ def test_loader_rejects_invalid_generated_labels_before_spatial_work(
     )
     monkeypatch.setattr(data_loader, "spatialsplit", splitter)
     with pytest.raises(ValueError, match=match):
-        data_loader.load_multiclass_dataset(
+        data_loader.load(
             _source(labels), target_level="species", target_taxa=targets
         )
     splitter.assert_not_called()
@@ -160,7 +158,7 @@ def test_loader_splits_once_aligns_and_filters_with_training_coverage(
         pd.Series([2, 0, 2, 1, 1], index=[103, 100, 104, 102, 101]),
     )
     with caplog.at_level(logging.WARNING, logger=data_loader.__name__):
-        bundle = data_loader.load_multiclass_dataset(
+        bundle = data_loader.load(
             source,
             target_level="species",
             spatial_grid_size=3000,
@@ -214,7 +212,7 @@ def test_loader_aligns_train_groups_and_allows_missing_test_class(
         [104],
         pd.Series([1.0, 0.0, 1.0, 0.0], index=[103, 100, 101, 102]),
     )
-    bundle = data_loader.load_multiclass_dataset(
+    bundle = data_loader.load(
         source,
         target_level="species",
         train_fold_count=2,
@@ -242,9 +240,7 @@ def test_loader_uses_ten_folds_by_default(monkeypatch):
         [120],
         pd.Series(list(range(10)) * 2, index=range(100, 120)),
     )
-    bundle = data_loader.load_multiclass_dataset(
-        source, target_level="species"
-    )
+    bundle = data_loader.load(source, target_level="species")
     splitter.assert_called_once()
     assert splitter.call_args.kwargs == {
         "lon_col": data_loader.LONGITUDE_COLUMN,
@@ -278,7 +274,7 @@ def test_loader_preserves_input_columns_matching_fold_names(
         [104],
         pd.Series([0, 1, 0, 1], index=[100, 101, 102, 103]),
     )
-    bundle = data_loader.load_multiclass_dataset(
+    bundle = data_loader.load(
         source,
         target_level="species",
         train_fold_count=2,
@@ -367,7 +363,7 @@ def test_loader_rejects_unusable_final_splits(monkeypatch, case):
         monkeypatch, train_ids, test_ids, pd.Series(fold_ids, index=train_ids)
     )
     with pytest.raises(ValueError, match=match):
-        data_loader.load_multiclass_dataset(
+        data_loader.load(
             _source(labels),
             target_level="species",
             train_fold_count=fold_count,

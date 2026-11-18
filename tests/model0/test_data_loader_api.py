@@ -107,15 +107,13 @@ def test_data_loader_has_no_binary_api(name):
     assert not hasattr(data_loader, name)
 
 
-def test_load_multiclass_dataset_accepts_existing_keyword_options():
-    parameters = inspect.signature(
-        data_loader.load_multiclass_dataset
-    ).parameters
-    assert list(parameters) == ["dataset", "target_level", "options"]
+def test_load_accepts_existing_keyword_arguments():
+    parameters = inspect.signature(data_loader.load).parameters
+    assert list(parameters) == ["dataset", "target_level", "kwargs"]
     assert (
         parameters["dataset"].kind == inspect.Parameter.POSITIONAL_OR_KEYWORD
     )
     assert parameters["target_level"].default is inspect.Parameter.empty
     assert parameters["target_level"].kind == inspect.Parameter.KEYWORD_ONLY
-    assert parameters["options"].kind == inspect.Parameter.VAR_KEYWORD
+    assert parameters["kwargs"].kind == inspect.Parameter.VAR_KEYWORD
     assert data_loader.DEFAULT_MULTICLASS_TRAIN_FOLD_COUNT == 10

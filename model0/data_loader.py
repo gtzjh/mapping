@@ -42,11 +42,11 @@ DEFAULT_TEST_SIZE = 0.2  # 初始测试集比例
 DEFAULT_MULTICLASS_TRAIN_FOLD_COUNT = 10  # 训练集空间 fold 数量
 
 
-def load_multiclass_dataset(
+def load(
     dataset: pd.DataFrame,
     *,
     target_level: TargetLevel,
-    **options: Any,
+    **kwargs: Any,
 ) -> dict[str, pd.DataFrame]:
     """Build a spatial train/test split without changing input data.
 
@@ -59,7 +59,7 @@ def load_multiclass_dataset(
     Args:
         dataset: Cleaned samples with coordinates and A00-A63 features.
         target_level: Taxonomic column used to generate labels.
-        **options: Existing keyword settings retain their defaults.
+        **kwargs: Existing keyword settings retain their defaults.
             spatial_grid_size=10000, spatial_crs=3035,
             spatial_buffer_distance=500, test_size=0.2,
             train_fold_count=10, train_group_col=None,
@@ -69,9 +69,9 @@ def load_multiclass_dataset(
         Training and test frames; train may include an int64 group.
     """
     dataset, input_classes = _prepare_labels(
-        dataset, target_level, options.get("target_taxa")
+        dataset, target_level, kwargs.get("target_taxa")
     )
-    train_fold_count = options.get(
+    train_fold_count = kwargs.get(
         "train_fold_count", DEFAULT_MULTICLASS_TRAIN_FOLD_COUNT
     )
     fold_col = "_spatialsplit_fold"
@@ -81,14 +81,14 @@ def load_multiclass_dataset(
         dataset,
         lon_col=LONGITUDE_COLUMN,
         lat_col=LATITUDE_COLUMN,
-        grid_size=options.get("spatial_grid_size", DEFAULT_SPATIAL_GRID_SIZE),
-        crs=options.get("spatial_crs", DEFAULT_SPATIAL_CRS),
+        grid_size=kwargs.get("spatial_grid_size", DEFAULT_SPATIAL_GRID_SIZE),
+        crs=kwargs.get("spatial_crs", DEFAULT_SPATIAL_CRS),
         region_path=REGION_PATH,
         region_col=REGION_COLUMN,
-        test_size=options.get("test_size", DEFAULT_TEST_SIZE),
+        test_size=kwargs.get("test_size", DEFAULT_TEST_SIZE),
         label_col=LABEL_COLUMN,
-        random_state=options.get("random_state", 42),
-        buffer_distance=options.get(
+        random_state=kwargs.get("random_state", 42),
+        buffer_distance=kwargs.get(
             "spatial_buffer_distance", DEFAULT_SPATIAL_BUFFER_DISTANCE
         ),
         n_splits=train_fold_count,
@@ -102,7 +102,7 @@ def load_multiclass_dataset(
         input_classes,
         train_fold_count=train_fold_count,
     )
-    train_group_col = options.get("train_group_col")
+    train_group_col = kwargs.get("train_group_col")
     if train_group_col is not None:
         train_df[train_group_col] = folds.astype("int64")
 
