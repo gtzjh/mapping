@@ -599,13 +599,81 @@ def cleanup_failed_tile_outputs(
             )
 
 
+def _write_aligned_windows(
+    aef_dataset: rasterio.io.DatasetReader,
+    candidates: list[Path],
+    tmp_output_path: Path,
+    gdal_threads: int,
+) -> bool:
+    """Write windows and report whether retained pixels exist."""
+    profile = build_output_profile(aef_dataset, gdal_threads)
+    has_valid_lulc = False
+    with (
+        open_lulc_vrts(candidates, aef_dataset) as lulc_vrts,
+        rasterio.open(tmp_output_path, "w", **profile) as output,
+    ):
+        set_output_band_descriptions(output, aef_dataset)
+        for window in destination_windows(
+            width=aef_dataset.width, height=aef_dataset.height
+        ):
+            if process_output_window(aef_dataset, lulc_vrts, output, window):
+                has_valid_lulc = True
+    return has_valid_lulc
+
+
+def _build_aef_tile(
+    aef_vrt_path: Path,
+    lulc_paths: list[Path],
+    tmp_vrt_dir: Path,
+    *,
+    output_path: Path,
+    tmp_output_path: Path,
+    lulc_bounds_index: LulcBoundsIndex | None,
+    gdal_threads: int,
+) -> tuple[bool, str]:
+    """Build and publish one tile, propagating processing failures."""
+    output_path.parent.mkdir(parents=True, exist_ok=True)
+    remove_existing_output(output_path)
+    rewritten_vrt_path = write_local_source_vrt(aef_vrt_path, tmp_vrt_dir)
+    with rasterio.open(rewritten_vrt_path) as aef_dataset:
+        if not checked_aef_dataset(aef_dataset):
+            return False, "invalid AEF metadata"
+
+        candidates = find_lulc_candidates(
+            aef_dataset, lulc_paths, lulc_bounds_index
+        )
+        logger.info(
+            "LULC candidate count for AEF tile %s: candidate_count=%s",
+            aef_vrt_path,
+            len(candidates),
+        )
+        if not candidates:
+            logger.warning("No LULC candidates for AEF tile: %s", aef_vrt_path)
+            return False, "no LULC candidates"
+
+        has_valid_lulc = _write_aligned_windows(
+            aef_dataset, candidates, tmp_output_path, gdal_threads
+        )
+        if not has_valid_lulc:
+            tmp_output_path.unlink(missing_ok=True)
+            logger.warning(
+                "No retained LULC values after alignment for AEF tile: %s",
+                aef_vrt_path,
+            )
+            return False, "no retained LULC values"
+
+        os.replace(tmp_output_path, output_path)
+        logger.info("Wrote Step11 LULC-AEF tile: %s", output_path)
+        return True, "written"
+
+
 def process_aef_tile(
     aef_vrt_path: Path,
     year: int,
     lulc_paths: list[Path],
     tmp_vrt_dir: Path,
-    lulc_bounds_index: LulcBoundsIndex | None = None,
     *,
+    lulc_bounds_index: LulcBoundsIndex | None = None,
     gdal_threads: int = 1,
 ) -> TileProcessResult:
     """处理单个 AEF VRT，并在有有效 LULC 时输出 65 波段 GeoTIFF."""
@@ -613,60 +681,16 @@ def process_aef_tile(
     tmp_output_path = temporary_output_path(output_path)
 
     try:
-        output_path.parent.mkdir(parents=True, exist_ok=True)
-        remove_existing_output(output_path)
-        rewritten_vrt_path = write_local_source_vrt(aef_vrt_path, tmp_vrt_dir)
-        with rasterio.open(rewritten_vrt_path) as aef_dataset:
-            if not checked_aef_dataset(aef_dataset):
-                return TileProcessResult(
-                    aef_vrt_path, output_path, False, "invalid AEF metadata"
-                )
-
-            candidates = find_lulc_candidates(
-                aef_dataset, lulc_paths, lulc_bounds_index
-            )
-            logger.info(
-                "LULC candidate count for AEF tile %s: candidate_count=%s",
-                aef_vrt_path,
-                len(candidates),
-            )
-            if not candidates:
-                logger.warning(
-                    "No LULC candidates for AEF tile: %s", aef_vrt_path
-                )
-                return TileProcessResult(
-                    aef_vrt_path, output_path, False, "no LULC candidates"
-                )
-
-            profile = build_output_profile(aef_dataset, gdal_threads)
-            has_valid_lulc = False
-            with (
-                open_lulc_vrts(candidates, aef_dataset) as lulc_vrts,
-                rasterio.open(tmp_output_path, "w", **profile) as output,
-            ):
-                set_output_band_descriptions(output, aef_dataset)
-                for window in destination_windows(
-                    width=aef_dataset.width, height=aef_dataset.height
-                ):
-                    if process_output_window(
-                        aef_dataset, lulc_vrts, output, window
-                    ):
-                        has_valid_lulc = True
-            if not has_valid_lulc:
-                tmp_output_path.unlink(missing_ok=True)
-                logger.warning(
-                    "No retained LULC values after alignment for AEF tile: %s",
-                    aef_vrt_path,
-                )
-                return TileProcessResult(
-                    aef_vrt_path, output_path, False, "no retained LULC values"
-                )
-
-            os.replace(tmp_output_path, output_path)
-            logger.info("Wrote Step11 LULC-AEF tile: %s", output_path)
-            return TileProcessResult(
-                aef_vrt_path, output_path, True, "written"
-            )
+        written, reason = _build_aef_tile(
+            aef_vrt_path,
+            lulc_paths,
+            tmp_vrt_dir,
+            output_path=output_path,
+            tmp_output_path=tmp_output_path,
+            lulc_bounds_index=lulc_bounds_index,
+            gdal_threads=gdal_threads,
+        )
+        return TileProcessResult(aef_vrt_path, output_path, written, reason)
     except (RasterioError, ValueError, RuntimeError, OSError) as exc:
         cleanup_failed_tile_outputs(output_path, tmp_output_path)
         logger.warning("Skipping AEF tile %s: %s", aef_vrt_path, exc)
@@ -679,6 +703,59 @@ def validate_global_inputs() -> None:
         raise FileNotFoundError(f"AEF_DIR does not exist: {AEF_DIR}")
     if not LULC_DIR.is_dir():
         raise FileNotFoundError(f"LULC_DIR does not exist: {LULC_DIR}")
+
+
+def _process_year_tiles(
+    year: int,
+    paths: dict[str, Path],
+    *,
+    tile_workers: int,
+    gdal_threads: int,
+) -> dict[str, int]:
+    """Process a year's tiles and return counts after workers finish."""
+    aef_vrts = find_year_aef_vrts(year)
+    lulc_rasters = find_year_lulc_rasters(year)
+    logger.info(
+        "Starting Step11 extract year=%s aef_tiles=%s lulc_rasters=%s "
+        "tile_workers=%s gdal_threads=%s",
+        year,
+        len(aef_vrts),
+        len(lulc_rasters),
+        tile_workers,
+        gdal_threads,
+    )
+
+    if not aef_vrts:
+        logger.warning(
+            "No AEF VRT files found for year=%s in %s",
+            year,
+            AEF_DIR / str(year),
+        )
+    if not lulc_rasters:
+        logger.warning(
+            "No LULC raster files found for year=%s in %s", year, LULC_DIR
+        )
+    lulc_bounds_index = build_lulc_bounds_index(lulc_rasters)
+
+    process_tile = partial(
+        process_aef_tile,
+        year=year,
+        lulc_paths=lulc_rasters,
+        tmp_vrt_dir=paths["tmp_vrt_dir"],
+        lulc_bounds_index=lulc_bounds_index,
+        gdal_threads=gdal_threads,
+    )
+    with rasterio.Env(GDAL_NUM_THREADS=gdal_threads):
+        with ThreadPoolExecutor(max_workers=tile_workers) as executor:
+            results = list(executor.map(process_tile, aef_vrts))
+    written = sum(result.written for result in results)
+    skipped = len(results) - written
+    return {
+        "aef_tiles": len(aef_vrts),
+        "lulc_rasters": len(lulc_rasters),
+        "written": written,
+        "skipped": skipped,
+    }
 
 
 def process_year(
@@ -698,59 +775,23 @@ def process_year(
     paths["tmp_vrt_dir"].mkdir(parents=True, exist_ok=True)
 
     try:
-        aef_vrts = find_year_aef_vrts(year)
-        lulc_rasters = find_year_lulc_rasters(year)
-        logger.info(
-            "Starting Step11 extract year=%s aef_tiles=%s lulc_rasters=%s "
-            "tile_workers=%s gdal_threads=%s",
+        result = _process_year_tiles(
             year,
-            len(aef_vrts),
-            len(lulc_rasters),
-            plan.tile_workers,
-            plan.gdal_threads,
-        )
-
-        if not aef_vrts:
-            logger.warning(
-                "No AEF VRT files found for year=%s in %s",
-                year,
-                AEF_DIR / str(year),
-            )
-        if not lulc_rasters:
-            logger.warning(
-                "No LULC raster files found for year=%s in %s", year, LULC_DIR
-            )
-        lulc_bounds_index = build_lulc_bounds_index(lulc_rasters)
-
-        process_tile = partial(
-            process_aef_tile,
-            year=year,
-            lulc_paths=lulc_rasters,
-            tmp_vrt_dir=paths["tmp_vrt_dir"],
-            lulc_bounds_index=lulc_bounds_index,
+            paths,
+            tile_workers=plan.tile_workers,
             gdal_threads=plan.gdal_threads,
         )
-        with rasterio.Env(GDAL_NUM_THREADS=plan.gdal_threads):
-            with ThreadPoolExecutor(max_workers=plan.tile_workers) as executor:
-                results = list(executor.map(process_tile, aef_vrts))
-        written = sum(result.written for result in results)
-        skipped = len(results) - written
     finally:
         shutil.rmtree(tmp_dir, ignore_errors=True)
 
     logger.info(
         "Finished Step11 extract year=%s aef_tiles=%s written=%s skipped=%s",
         year,
-        len(aef_vrts),
-        written,
-        skipped,
+        result["aef_tiles"],
+        result["written"],
+        result["skipped"],
     )
-    return {
-        "aef_tiles": len(aef_vrts),
-        "lulc_rasters": len(lulc_rasters),
-        "written": written,
-        "skipped": skipped,
-    }
+    return result
 
 
 def main() -> None:

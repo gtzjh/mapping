@@ -337,6 +337,7 @@ def wgs84_candidate_mask(
     lon_min: float,
     lat_min: float,
     lon_max: float,
+    *,
     lat_max: float,
     buffer: float = RASTER_WGS84_BOUNDS_BUFFER,
 ) -> pd.Series:
@@ -427,108 +428,119 @@ def checked_raster_wgs84_bounds(
         ) from exc
 
 
-def extract_raster_points(
+def _project_coordinates(
+    dataset: rasterio.io.DatasetReader,
+    candidate_points: pd.DataFrame,
     raster_path: Path,
-    points: pd.DataFrame,
-    *,
-    year: int | None = None,
-) -> pd.DataFrame:
-    """按样点抽取 AEF 和 LULC；正常无结果返回空表，技术失败抛异常."""
+) -> tuple[np.ndarray, np.ndarray]:
+    """Project coordinates and preserve failure reasons."""
     try:
-        dataset_context = rasterio.open(raster_path)
-    except (RasterioIOError, ValueError, RuntimeError) as exc:
+        xs, ys = transform_coordinates(
+            "EPSG:4326",
+            dataset.crs,
+            candidate_points[LON_COLUMN].to_numpy(),
+            candidate_points[LAT_COLUMN].to_numpy(),
+        )
+    except (RasterioError, ValueError, RuntimeError) as exc:
         raise RasterProcessingError(
-            raster_path, "RASTER_OPEN_FAILED", str(exc)
+            raster_path,
+            "COORDINATE_TRANSFORM_FAILED",
+            str(exc),
         ) from exc
 
-    with dataset_context as dataset:
-        raster_bounds = checked_raster_wgs84_bounds(dataset)
-        candidate_mask = wgs84_candidate_mask(points, *raster_bounds)
-        if not candidate_mask.any():
-            return log_no_raster_rows("NO_BBOX_CANDIDATES", raster_path, year)
+    return np.asarray(xs), np.asarray(ys)
 
-        candidate_points = points.loc[
-            candidate_mask, POINT_COLUMNS
-        ].reset_index(drop=True)
-        try:
-            xs, ys = transform_coordinates(
-                "EPSG:4326",
-                dataset.crs,
-                candidate_points[LON_COLUMN].to_numpy(),
-                candidate_points[LAT_COLUMN].to_numpy(),
-            )
-        except (RasterioError, ValueError, RuntimeError) as exc:
-            raise RasterProcessingError(
-                raster_path,
-                "COORDINATE_TRANSFORM_FAILED",
-                str(exc),
-            ) from exc
 
-        xs_array = np.asarray(xs)
-        ys_array = np.asarray(ys)
-        bounds = dataset.bounds
-        x_min, x_max = sorted((bounds.left, bounds.right))
-        y_min, y_max = sorted((bounds.bottom, bounds.top))
-        in_bounds = (
-            (xs_array >= x_min)
-            & (xs_array <= x_max)
-            & (ys_array >= y_min)
-            & (ys_array <= y_max)
+def _pixel_candidates(
+    dataset: rasterio.io.DatasetReader,
+    candidate_points: pd.DataFrame,
+    raster_path: Path,
+    year: int | None,
+) -> tuple[pd.DataFrame, np.ndarray, np.ndarray]:
+    """Keep projected points with valid raster pixel indices."""
+    xs_array, ys_array = _project_coordinates(
+        dataset, candidate_points, raster_path
+    )
+    in_bounds = (
+        (xs_array >= min(dataset.bounds.left, dataset.bounds.right))
+        & (xs_array <= max(dataset.bounds.left, dataset.bounds.right))
+        & (ys_array >= min(dataset.bounds.bottom, dataset.bounds.top))
+        & (ys_array <= max(dataset.bounds.bottom, dataset.bounds.top))
+    )
+    if not in_bounds.any():
+        return (
+            log_no_raster_rows("NO_IN_BOUNDS_POINTS", raster_path, year),
+            np.empty(0, dtype=int),
+            np.empty(0, dtype=int),
         )
-        if not in_bounds.any():
-            return log_no_raster_rows("NO_IN_BOUNDS_POINTS", raster_path, year)
-
-        candidate_points = candidate_points.loc[in_bounds].reset_index(
-            drop=True
+    candidate_points = candidate_points.loc[in_bounds].reset_index(drop=True)
+    try:
+        rows, cols = rasterio.transform.rowcol(
+            dataset.transform,
+            xs_array[in_bounds],
+            ys_array[in_bounds],
+            op=np.floor,
         )
-        try:
-            rows, cols = rasterio.transform.rowcol(
-                dataset.transform,
-                xs_array[in_bounds],
-                ys_array[in_bounds],
-                op=np.floor,
-            )
-        except (RasterioError, ValueError, RuntimeError) as exc:
-            raise RasterProcessingError(
-                raster_path,
-                "COORDINATE_TRANSFORM_FAILED",
-                f"pixel index conversion failed: {exc}",
-            ) from exc
+    except (RasterioError, ValueError, RuntimeError) as exc:
+        raise RasterProcessingError(
+            raster_path,
+            "COORDINATE_TRANSFORM_FAILED",
+            f"pixel index conversion failed: {exc}",
+        ) from exc
 
-        row_array = np.asarray(rows, dtype=int)
-        col_array = np.asarray(cols, dtype=int)
-        valid_pixels = (
-            (row_array >= 0)
-            & (row_array < dataset.height)
-            & (col_array >= 0)
-            & (col_array < dataset.width)
+    rows = np.asarray(rows, dtype=int)
+    cols = np.asarray(cols, dtype=int)
+    valid_pixels = (
+        (rows >= 0)
+        & (rows < dataset.height)
+        & (cols >= 0)
+        & (cols < dataset.width)
+    )
+    if not valid_pixels.any():
+        return (
+            log_no_raster_rows("NO_VALID_PIXELS", raster_path, year),
+            np.empty(0, dtype=int),
+            np.empty(0, dtype=int),
         )
-        if not valid_pixels.any():
-            return log_no_raster_rows("NO_VALID_PIXELS", raster_path, year)
+    return (
+        candidate_points.loc[valid_pixels].reset_index(drop=True),
+        rows[valid_pixels],
+        cols[valid_pixels],
+    )
 
-        candidate_points = candidate_points.loc[valid_pixels].reset_index(
-            drop=True
-        )
-        valid_rows = row_array[valid_pixels]
-        valid_cols = col_array[valid_pixels]
-        row_min, row_max = valid_rows.min(), valid_rows.max()
-        col_min, col_max = valid_cols.min(), valid_cols.max()
-        window = Window(
-            col_off=col_min,
-            row_off=row_min,
-            width=col_max - col_min + 1,
-            height=row_max - row_min + 1,
-        )
-        try:
-            window_data = dataset.read(window=window)
-        except (RasterioIOError, ValueError, RuntimeError) as exc:
-            raise RasterProcessingError(
-                raster_path, "RASTER_READ_FAILED", str(exc)
-            ) from exc
-        extracted_values = window_data[
-            :, valid_rows - row_min, valid_cols - col_min
-        ].T
 
+def _extract_window_values(
+    dataset: rasterio.io.DatasetReader,
+    valid_rows: np.ndarray,
+    valid_cols: np.ndarray,
+    raster_path: Path,
+) -> np.ndarray:
+    """Read the minimal window covering selected pixels."""
+    row_min, row_max = valid_rows.min(), valid_rows.max()
+    col_min, col_max = valid_cols.min(), valid_cols.max()
+    window = Window(
+        col_off=col_min,
+        row_off=row_min,
+        width=col_max - col_min + 1,
+        height=row_max - row_min + 1,
+    )
+    try:
+        window_data = dataset.read(window=window)
+    except (RasterioIOError, ValueError, RuntimeError) as exc:
+        raise RasterProcessingError(
+            raster_path, "RASTER_READ_FAILED", str(exc)
+        ) from exc
+    return window_data[:, valid_rows - row_min, valid_cols - col_min].T
+
+
+def _format_extracted_values(
+    candidate_points: pd.DataFrame,
+    extracted_values: np.ndarray,
+    *,
+    raster_path: Path,
+    year: int | None,
+) -> pd.DataFrame:
+    """Remove nodata rows and assemble the original output schema."""
     aef_values = extracted_values[:, : len(BAND_COLUMNS)]
     lulc_values = extracted_values[:, len(BAND_COLUMNS)]
     valid_data = ~(
@@ -549,6 +561,49 @@ def extract_raster_points(
         axis=1,
     )
     return result.loc[:, OUTPUT_COLUMNS]
+
+
+def extract_raster_points(
+    raster_path: Path,
+    points: pd.DataFrame,
+    *,
+    year: int | None = None,
+) -> pd.DataFrame:
+    """按样点抽取 AEF 和 LULC；正常无结果返回空表，技术失败抛异常."""
+    try:
+        dataset_context = rasterio.open(raster_path)
+    except (RasterioIOError, ValueError, RuntimeError) as exc:
+        raise RasterProcessingError(
+            raster_path, "RASTER_OPEN_FAILED", str(exc)
+        ) from exc
+
+    with dataset_context as dataset:
+        raster_bounds = checked_raster_wgs84_bounds(dataset)
+        candidate_mask = wgs84_candidate_mask(
+            points,
+            lon_min=raster_bounds[0],
+            lat_min=raster_bounds[1],
+            lon_max=raster_bounds[2],
+            lat_max=raster_bounds[3],
+        )
+        if not candidate_mask.any():
+            return log_no_raster_rows("NO_BBOX_CANDIDATES", raster_path, year)
+
+        candidate_points = points.loc[
+            candidate_mask, POINT_COLUMNS
+        ].reset_index(drop=True)
+        candidate_points, valid_rows, valid_cols = _pixel_candidates(
+            dataset, candidate_points, raster_path, year
+        )
+        if candidate_points.empty:
+            return candidate_points
+        extracted_values = _extract_window_values(
+            dataset, valid_rows, valid_cols, raster_path
+        )
+
+    return _format_extracted_values(
+        candidate_points, extracted_values, raster_path=raster_path, year=year
+    )
 
 
 def validate_year_output(output_path: Path) -> int:
@@ -639,9 +694,6 @@ def _process_year_rasters(
     year: int, paths: dict[str, Path]
 ) -> dict[str, int | str]:
     """Extract and finalize a year, collecting every raster failure."""
-    tmp_dir = paths["tmp_dir"]
-    parts_dir = paths["parts_dir"]
-    output_path = paths["output_path"]
     input_path = paths["input_path"]
     if not input_path.is_file():
         logger.error("INPUT_MISSING year=%s path=%s", year, input_path)
@@ -654,7 +706,7 @@ def _process_year_rasters(
         raise YearProcessingError(year, [f"NO_MASKED_TIFS path={raster_dir}"])
 
     points = read_year_points(input_path, year)
-    parts_dir.mkdir(parents=True, exist_ok=True)
+    paths["parts_dir"].mkdir(parents=True, exist_ok=True)
     logger.info(
         "Starting Step12 year=%s with point_rows=%s raster_count=%s",
         year,
@@ -696,7 +748,7 @@ def _process_year_rasters(
             continue
 
         try:
-            part_path = write_part(part_df, parts_dir, raster_index)
+            part_path = write_part(part_df, paths["parts_dir"], raster_index)
         except Exception as exc:
             failure = f"PART_WRITE_FAILED raster={raster_path}: {exc}"
             raster_failures.append(failure)
@@ -722,7 +774,9 @@ def _process_year_rasters(
         raise YearProcessingError(year, raster_failures)
 
     try:
-        finalize_result = finalize_year(tmp_dir, parts_dir, year, output_path)
+        finalize_result = finalize_year(
+            paths["tmp_dir"], paths["parts_dir"], year, paths["output_path"]
+        )
     except Exception as exc:
         logger.error(
             "FINALIZE_FAILED year=%s stage=finalize error=%s", year, exc

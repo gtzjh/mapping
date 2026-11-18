@@ -266,6 +266,7 @@ def build_query_sql(
     year: int,
     country_codes: list[str],
     output_path: str,
+    *,
     phylum_filter: str,
     occurrence_status_filter: str,
     basis_of_record_filter: str,
@@ -426,6 +427,7 @@ def execute_query(
     s3_glob_path: str,
     year: int,
     country_codes: list[str],
+    *,
     output_path: Path,
     query_wall_timeout_seconds: int,
 ) -> None:
@@ -527,6 +529,157 @@ def count_distinct_species(
     return con.execute(count_sql).fetchone()[0]
 
 
+def _configure_download_connection(
+    con: duckdb.DuckDBPyConnection, active_proxy: str | None
+) -> None:
+    """Configure S3 access and retries on the supplied connection."""
+    con.execute("INSTALL httpfs;")
+    con.execute("LOAD httpfs;")
+    # 设置 S3、并发与网络重试参数，提升远程读取稳定性。
+    con.execute(f"SET s3_region='{REGION}';")
+    con.execute("SET s3_use_ssl=true;")
+    con.execute("SET s3_access_key_id='';")
+    con.execute("SET s3_secret_access_key='';")
+    con.execute(f"SET threads={THREADS};")
+    con.execute(f"SET memory_limit='{MEMORY_LIMIT}';")
+    con.execute("SET enable_http_metadata_cache=true;")
+    con.execute("SET enable_object_cache=true;")
+    con.execute(f"SET http_retries={HTTP_RETRIES};")
+    con.execute(f"SET http_retry_wait_ms={HTTP_RETRY_WAIT_MS};")
+    con.execute(f"SET http_retry_backoff={HTTP_RETRY_BACKOFF};")
+    con.execute(f"SET http_timeout={HTTP_TIMEOUT_SECONDS};")
+    if active_proxy:
+        con.execute(f"SET http_proxy='{_sql_quote(active_proxy)}';")
+
+
+def _export_task(
+    con: duckdb.DuckDBPyConnection,
+    year: int,
+    continent: str,
+    output_path: Path,
+    *,
+    temp_output_path: Path,
+    s3_glob_path: str,
+    country_codes: list[str],
+    task_index: int,
+    task_count: int,
+    totals: dict[str, int],
+) -> None:
+    """Validate and publish a download before updating counters."""
+    remove_temporary_output(temp_output_path)
+
+    # 已有有效文件则跳过，空文件会在检查函数中被删除后重跑。
+    if should_skip_existing_output(output_path):
+        logger.info(
+            "Task %s/%s skipped: output already exists (%s)",
+            task_index,
+            task_count,
+            output_path.name,
+        )
+        return
+
+    # 打印任务信息
+    logger.info(
+        "Task %s/%s: year=%s continent=%s output=%s",
+        task_index,
+        task_count,
+        year,
+        continent,
+        output_path.name,
+    )
+
+    # 执行筛选查询并导出单个任务 parquet 文件。
+    execute_query(
+        con=con,
+        s3_glob_path=s3_glob_path,
+        year=year,
+        country_codes=country_codes,
+        output_path=temp_output_path,
+        query_wall_timeout_seconds=QUERY_WALL_TIMEOUT_SECONDS,
+    )
+
+    # 验证临时输出并统计物种数，全部通过后才替换最终文件。
+    row_count = validate_parquet_output(
+        temp_output_path,
+        allow_empty=ALLOW_EMPTY_OUTPUT,
+    )
+    species_count = count_distinct_species(con, temp_output_path)
+    temp_output_path.replace(output_path)
+
+    totals["rows"] += row_count
+    totals["species"] += species_count
+    totals["completed"] += 1
+    logger.info(
+        "Completed year=%s continent=%s rows=%s species=%s",
+        year,
+        continent,
+        row_count,
+        species_count,
+    )
+
+
+def _run_download_tasks(
+    con: duckdb.DuckDBPyConnection,
+    s3_glob_path: str,
+    continent_codes: dict[str, list[str]],
+    tasks: list[tuple[int, str]],
+) -> dict[str, int]:
+    """Run every task, cleaning failed outputs before continuing."""
+    totals = {"rows": 0, "species": 0, "completed": 0}
+    logger.info("Start exporting tasks: total=%s", len(tasks))
+    for task_index, (year, continent) in enumerate(tasks, start=1):
+        output_path = (
+            OUTPUT_DIR / f"{_slugify_continent(continent)}_{year}.parquet"
+        )
+        temp_output_path = temporary_output_path(output_path)
+        try:
+            _export_task(
+                con,
+                year,
+                continent,
+                output_path,
+                temp_output_path=temp_output_path,
+                s3_glob_path=s3_glob_path,
+                country_codes=continent_codes[continent],
+                task_index=task_index,
+                task_count=len(tasks),
+                totals=totals,
+            )
+        except Exception as exc:
+            remove_temporary_output(temp_output_path)
+            logger.error(
+                "Task %s/%s failed: year=%s continent=%s error=%s",
+                task_index,
+                len(tasks),
+                year,
+                continent,
+                exc,
+                exc_info=True,
+            )
+            continue
+    return totals
+
+
+def _count_output_species(con: duckdb.DuckDBPyConnection) -> int:
+    """Count distinct species across all finalized output files."""
+    all_parquet = [
+        parquet_path
+        for parquet_path in sorted(OUTPUT_DIR.glob("*.parquet"))
+        if not is_temporary_output_path(parquet_path)
+    ]
+    if all_parquet:
+        files_expr = ", ".join(
+            f"'{_sql_quote(parquet_path.as_posix())}'"
+            for parquet_path in all_parquet
+        )
+        global_species_sql = f"""
+        SELECT COUNT(DISTINCT specieskey)
+        FROM read_parquet([{files_expr}]);
+        """
+        return con.execute(global_species_sql).fetchone()[0]
+    return 0
+
+
 def main() -> None:
     """按年份和大洲执行 AWS GBIF 筛选下载流程."""
     configure_file_logging(LOG_FILE)
@@ -594,122 +747,13 @@ def main() -> None:
 
     # 初始化 DuckDB 与 S3 访问参数，为后续筛选导出做准备。
     con = duckdb.connect()
-    total_rows = 0
-    total_species = 0
-    completed_tasks = 0
     try:
-        # 安装并加载 DuckDB httpfs 扩展以访问 S3。
-        con.execute("INSTALL httpfs;")
-        con.execute("LOAD httpfs;")
-        # 设置 S3、并发与网络重试参数，提升远程读取稳定性。
-        con.execute(f"SET s3_region='{REGION}';")
-        con.execute("SET s3_use_ssl=true;")
-        con.execute("SET s3_access_key_id='';")
-        con.execute("SET s3_secret_access_key='';")
-        con.execute(f"SET threads={THREADS};")
-        con.execute(f"SET memory_limit='{MEMORY_LIMIT}';")
-        con.execute("SET enable_http_metadata_cache=true;")
-        con.execute("SET enable_object_cache=true;")
-        con.execute(f"SET http_retries={HTTP_RETRIES};")
-        con.execute(f"SET http_retry_wait_ms={HTTP_RETRY_WAIT_MS};")
-        con.execute(f"SET http_retry_backoff={HTTP_RETRY_BACKOFF};")
-        con.execute(f"SET http_timeout={HTTP_TIMEOUT_SECONDS};")
-        if active_proxy:
-            con.execute(f"SET http_proxy='{_sql_quote(active_proxy)}';")
-
-        logger.info("Start exporting tasks: total=%s", len(tasks))
-        # 逐个执行“年份 + 大洲”任务，按文件粒度输出结果。
-        for task_index, (year, continent) in enumerate(tasks, start=1):
-            output_path = (
-                OUTPUT_DIR / f"{_slugify_continent(continent)}_{year}.parquet"
-            )
-            temp_output_path = temporary_output_path(output_path)
-            try:
-                remove_temporary_output(temp_output_path)
-
-                # 已有有效文件则跳过，空文件会在检查函数中被删除后重跑。
-                if should_skip_existing_output(output_path):
-                    logger.info(
-                        "Task %s/%s skipped: output already exists (%s)",
-                        task_index,
-                        len(tasks),
-                        output_path.name,
-                    )
-                    continue
-
-                # 打印任务信息
-                logger.info(
-                    "Task %s/%s: year=%s continent=%s output=%s",
-                    task_index,
-                    len(tasks),
-                    year,
-                    continent,
-                    output_path.name,
-                )
-
-                # 执行筛选查询并导出单个任务 parquet 文件。
-                execute_query(
-                    con=con,
-                    s3_glob_path=s3_glob_path,
-                    year=year,
-                    country_codes=continent_codes[continent],
-                    output_path=temp_output_path,
-                    query_wall_timeout_seconds=QUERY_WALL_TIMEOUT_SECONDS,
-                )
-
-                # 验证临时输出并统计物种数，全部通过后才替换最终文件。
-                row_count = validate_parquet_output(
-                    temp_output_path,
-                    allow_empty=ALLOW_EMPTY_OUTPUT,
-                )
-                species_count = count_distinct_species(con, temp_output_path)
-                temp_output_path.replace(output_path)
-
-                total_rows += row_count
-                total_species += species_count
-                completed_tasks += 1
-                logger.info(
-                    "Completed year=%s continent=%s rows=%s species=%s",
-                    year,
-                    continent,
-                    row_count,
-                    species_count,
-                )
-            except Exception as exc:
-                remove_temporary_output(temp_output_path)
-                logger.error(
-                    "Task %s/%s failed: year=%s continent=%s error=%s",
-                    task_index,
-                    len(tasks),
-                    year,
-                    continent,
-                    exc,
-                    exc_info=True,
-                )
-                continue
-
-        # 基于所有输出文件重新计算全局去重物种数。
-        all_parquet = [
-            parquet_path
-            for parquet_path in sorted(OUTPUT_DIR.glob("*.parquet"))
-            if not is_temporary_output_path(parquet_path)
-        ]
-        if all_parquet:
-            files_expr = ", ".join(
-                f"'{_sql_quote(parquet_path.as_posix())}'"
-                for parquet_path in all_parquet
-            )
-            global_species_sql = f"""
-            SELECT COUNT(DISTINCT specieskey)
-            FROM read_parquet([{files_expr}]);
-            """
-            total_species = con.execute(global_species_sql).fetchone()[0]
-        else:
-            total_species = 0
-
+        _configure_download_connection(con, active_proxy)
+        totals = _run_download_tasks(con, s3_glob_path, continent_codes, tasks)
+        total_species = _count_output_species(con)
         logger.info(
             "Completed task exports: completed=%s total_tasks=%s",
-            completed_tasks,
+            totals["completed"],
             len(tasks),
         )
     finally:
@@ -726,8 +770,8 @@ def main() -> None:
         "total_species_global=%s elapsed=%ss",
         snapshot_date,
         len(tasks),
-        completed_tasks,
-        total_rows,
+        totals["completed"],
+        totals["rows"],
         total_species,
         elapsed_seconds,
     )

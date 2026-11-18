@@ -36,6 +36,7 @@ from pathlib import Path
 import shlex
 import subprocess
 import tempfile
+from typing import NamedTuple
 import xml.etree.ElementTree as ET
 
 import rasterio
@@ -89,8 +90,7 @@ class DownloadEntry:
     line_number: int
 
 
-@dataclass(frozen=True)
-class VerificationRow:
+class VerificationRow(NamedTuple):
     """Download verification results for one manifest entry."""
 
     dataset: str
@@ -308,6 +308,56 @@ def check_file_readability(local_path: Path) -> tuple[bool, str]:
     return True, ""
 
 
+def _verify_entry(
+    entry: DownloadEntry,
+    remote_bytes: int | None,
+    readability_checker: Callable[[Path], tuple[bool, str]],
+) -> dict[str, object]:
+    """Collect one file's verification fields in manifest order."""
+    exists = entry.local_path.exists()
+    local_bytes = entry.local_path.stat().st_size if exists else None
+    warnings = []
+    errors = []
+    readable = None
+
+    if remote_bytes is None:
+        errors.append("remote object missing from s5cmd ls output")
+
+    size_match = None
+    if exists and remote_bytes is not None:
+        size_match = local_bytes == remote_bytes
+        if not size_match:
+            warnings.append(
+                f"size mismatch: remote={remote_bytes} local={local_bytes}"
+            )
+
+    if not exists:
+        errors.append("local file missing")
+    else:
+        readable, readability_error = readability_checker(entry.local_path)
+        if not readable:
+            errors.append(readability_error)
+
+    status = "ok"
+    if errors:
+        status = "failed"
+    elif warnings:
+        status = "warning"
+
+    return {
+        "source_uri": entry.source_uri,
+        "local_path": entry.local_path,
+        "remote_bytes": remote_bytes,
+        "local_bytes": local_bytes,
+        "exists": exists,
+        "size_match": size_match,
+        "readable": readable,
+        "status": status,
+        "warning": "; ".join(warnings),
+        "error": "; ".join(errors),
+    }
+
+
 def verify_manifest(
     dataset_name: str,
     commands_path: Path,
@@ -325,56 +375,15 @@ def verify_manifest(
         [entry.source_uri for entry in entries]
     )
 
-    rows = []
-    for entry in entries:
-        remote_bytes = remote_sizes.get(entry.source_uri)
-        exists = entry.local_path.exists()
-        local_bytes = entry.local_path.stat().st_size if exists else None
-        warnings = []
-        errors = []
-        readable = None
-
-        if remote_bytes is None:
-            errors.append("remote object missing from s5cmd ls output")
-
-        size_match = None
-        if exists and remote_bytes is not None:
-            size_match = local_bytes == remote_bytes
-            if not size_match:
-                warnings.append(
-                    f"size mismatch: remote={remote_bytes} local={local_bytes}"
-                )
-
-        if not exists:
-            errors.append("local file missing")
-        else:
-            readable, readability_error = readability_checker(entry.local_path)
-            if not readable:
-                errors.append(readability_error)
-
-        status = "ok"
-        if errors:
-            status = "failed"
-        elif warnings:
-            status = "warning"
-
-        rows.append(
-            VerificationRow(
-                dataset=dataset_name,
-                source_uri=entry.source_uri,
-                local_path=entry.local_path,
-                remote_bytes=remote_bytes,
-                local_bytes=local_bytes,
-                exists=exists,
-                size_match=size_match,
-                readable=readable,
-                status=status,
-                warning="; ".join(warnings),
-                error="; ".join(errors),
-            )
+    return [
+        VerificationRow(
+            dataset=dataset_name,
+            **_verify_entry(
+                entry, remote_sizes.get(entry.source_uri), readability_checker
+            ),
         )
-
-    return rows
+        for entry in entries
+    ]
 
 
 def summarize_rows(rows: Sequence[VerificationRow]) -> VerificationSummary:

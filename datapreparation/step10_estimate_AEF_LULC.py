@@ -562,6 +562,7 @@ def log_download_summary(
     download_uris: Sequence[str],
     objects: int,
     total_bytes: int,
+    *,
     commands_path: Path,
 ) -> None:
     """Log the estimated download size and runnable manifest command."""
@@ -634,7 +635,7 @@ def run_aef_pipeline(
     )
     objects, total_bytes = estimate_size_with_s5cmd(download_uris)
     log_download_summary(
-        "AEF", download_uris, objects, total_bytes, DOWNLOAD_CMDS
+        "AEF", download_uris, objects, total_bytes, commands_path=DOWNLOAD_CMDS
     )
 
     return {
@@ -726,7 +727,11 @@ def run_lulc_pipeline(
     )
     objects, total_bytes = estimate_size_with_s5cmd(download_uris)
     log_download_summary(
-        "LULC", download_uris, objects, total_bytes, LULC_DOWNLOAD_CMDS
+        "LULC",
+        download_uris,
+        objects,
+        total_bytes,
+        commands_path=LULC_DOWNLOAD_CMDS,
     )
 
     return {

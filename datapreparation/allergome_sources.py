@@ -1,27 +1,18 @@
-"""串行采集、即时筛选并规范化 Allergome 来源，按科、属、种归组.
+"""串行采集、筛选和规范化 Allergome 来源，按科、属、种归组.
 
 输入：sync/allergome_sources/allergome_sources_v2.csv，仅使用 Code 列。
 流程：断点差集 -> 页面缓存/下载 -> 同记录筛选 -> GBIF -> 本地归组。
-输出：同目录的 raw/<Code>.html、checkpoint.csv、normalized.jsonl、
-grouped.jsonl。
-断点：启动时截去 CSV/JSONL 未换行残片；
-以规范化记录的 code 修复 done，保留 filtered。
-合格来源全部名称查询成功后先刷新 JSONL，再刷新 done；筛除仅记 filtered，
-失败留待下次。
-每轮按已有成功记录重建分组；部分失败时分组只是当前快照，
-不代表全量完成。
-配置：下方大写变量设置路径、同记录筛选条件、COL XR、
-允许阶元及请求间隔/重试秒数。
-网络：串行请求；Allergome 请求前补足随机 8–14 秒，
-GBIF 工作和退避计入冷却时间。
-重试耗尽或远端页面无效时继续下一 Code；本地写入异常及用户中断传播，
-不提交半条来源。
-名称仅按斜杠拆分且逐次请求，不缓存匹配；谱系来自同次响应，不补查、不猜测
-上级。
-归组优先实际种、属、科，缺失写 OTHER；
-保留中间谱系、多物种关联和来源内文献证据。
-分组写入中断可在下次运行时重建；终端使用 print，
-不生成额外日志或临时分组文件。
+输出：同目录 raw/<Code>.html、checkpoint.csv、normalized.jsonl、
+grouped.jsonl；分组中断后可重建，部分失败时仅为当前快照。
+恢复：截去未换行残片，以输出 code 修复 done，保留 filtered。
+写入：名称全部查完后先刷新 JSONL，再记 done；筛除仅记 filtered。
+重试耗尽或无效页面继续下一 Code；本地写入异常及用户中断传播。
+网络：请求前补足随机 8–14 秒，GBIF 耗时及退避计入冷却。
+名称按斜杠拆分并逐次请求；谱系来自同次响应，不缓存、不补查。
+归组优先实际种、属、科，缺失记 OTHER；保留中间谱系和来源文献。
+多物种关联保留；失败下次重试，不提交半条来源。
+配置：下方大写变量设置路径、筛选、阶元、COL XR 和网络时限。
+终端使用 print，不生成额外日志或临时分组文件。
 从项目根目录运行 conda run --no-capture-output -n ag python
 datapreparation/allergome_sources.py。
 """
@@ -91,21 +82,16 @@ RANK_ORDER = {
     rank: i
     for i, rank in enumerate(
         (
-            "FAMILY SUBFAMILY INFRAFAMILY SUPERTRIBE TRIBE "
-            "SUBTRIBE INFRATRIBE "
-            "SUPRAGENERIC_NAME SUPERGENUS GENUS SUBGENUS "
-            "INFRAGENUS DIVISION_BOTANY "
-            "SUPERSECTION_BOTANY SECTION SECTION_BOTANY "
-            "SUBSECTION SUBSECTION_BOTANY "
-            "SUPERSERIES_BOTANY SERIES SERIES_BOTANY "
-            "SUBSERIES SUBSERIES_BOTANY "
-            "INFRAGENERIC_NAME SPECIES_AGGREGATE SPECIES "
-            "INFRASPECIFIC_NAME GREX KLEPTON SUBSPECIES "
-            "CULTIVAR_GROUP CONVARIETY "
-            "INFRASUBSPECIFIC_NAME PROLES RACE NATIO "
-            "ABERRATION "
-            "MORPH SUPERVARIETY VARIETY SUBVARIETY "
-            "SUPERFORM FORM SUBFORM CULTIVAR STRAIN"
+            "FAMILY SUBFAMILY INFRAFAMILY SUPERTRIBE TRIBE SUBTRIBE "
+            "INFRATRIBE SUPRAGENERIC_NAME SUPERGENUS GENUS SUBGENUS "
+            "INFRAGENUS DIVISION_BOTANY SUPERSECTION_BOTANY SECTION "
+            "SECTION_BOTANY SUBSECTION SUBSECTION_BOTANY SUPERSERIES_BOTANY "
+            "SERIES SERIES_BOTANY SUBSERIES SUBSERIES_BOTANY "
+            "INFRAGENERIC_NAME SPECIES_AGGREGATE SPECIES INFRASPECIFIC_NAME "
+            "GREX KLEPTON SUBSPECIES CULTIVAR_GROUP CONVARIETY "
+            "INFRASUBSPECIFIC_NAME PROLES RACE NATIO ABERRATION MORPH "
+            "SUPERVARIETY VARIETY SUBVARIETY SUPERFORM FORM SUBFORM "
+            "CULTIVAR STRAIN"
         ).split()
     )
 }
@@ -126,6 +112,30 @@ def _source_fields(soup: BeautifulSoup) -> dict[str, Tag]:
                 nested.decompose()
         fields[key] = value
     return fields
+
+
+def _reference_ids(references: Tag | None) -> list[str]:
+    """Read unique local bibliography identifiers in source order."""
+    ids = []
+    for anchor in references.select("a[href]") if references else []:
+        # 从普通链接或 javascript:centra(...) 中只读本站文献编号。
+        href = anchor["href"]
+        links = (
+            re.findall(r"""['"]([^'"]+)['"]""", href)
+            if href.lstrip().casefold().startswith("javascript:")
+            else [href]
+        )
+        for link in links:
+            url = urlsplit(urljoin(BASE_URL, link))
+            values = parse_qs(url.query).get("id_bib", [])
+            if (
+                url.hostname in ("www.allergome.org", "allergome.org")
+                and url.path == "/script/bibliography.php"
+                and len(values) == 1
+                and re.fullmatch(r"[0-9]+", values[0])
+            ):
+                ids.extend(values)
+    return list(dict.fromkeys(ids))
 
 
 def parse_source(content: bytes | str, code: str) -> dict[str, Any]:
@@ -189,27 +199,26 @@ def parse_source(content: bytes | str, code: str) -> dict[str, Any]:
         )
         or None
     )
-    references, ids = fields.get("References"), []
-    for anchor in references.select("a[href]") if references else []:
-        # 从普通链接或 javascript:centra(...) 中只读本站文献编号。
-        href = anchor["href"]
-        links = (
-            re.findall(r"""['"]([^'"]+)['"]""", href)
-            if href.lstrip().casefold().startswith("javascript:")
-            else [href]
-        )
-        for link in links:
-            url = urlsplit(urljoin(BASE_URL, link))
-            values = parse_qs(url.query).get("id_bib", [])
-            if (
-                url.hostname in ("www.allergome.org", "allergome.org")
-                and url.path == "/script/bibliography.php"
-                and len(values) == 1
-                and re.fullmatch(r"[0-9]+", values[0])
-            ):
-                ids.extend(values)
-    record["id_bib"] = list(dict.fromkeys(ids))
+    record["id_bib"] = _reference_ids(fields.get("References"))
     return record
+
+
+def _fetch_content(session: requests.Session, url: str) -> bytes:
+    """Fetch one page and reject unsuccessful HTTP responses."""
+    response = session.get(
+        url,
+        timeout=(CONNECT_TIMEOUT_SECONDS, READ_TIMEOUT_SECONDS),
+        allow_redirects=False,
+    )
+    print(f"{url} HTTP {response.status_code}", flush=True)
+    if response.status_code != 200:
+        raise requests.HTTPError(
+            f"HTTP {response.status_code}; "
+            f"Retry-After={response.headers.get('Retry-After')}",
+            response=response,
+        )
+    session.headers["Referer"] = url
+    return response.content
 
 
 @retry(
@@ -220,7 +229,7 @@ def parse_source(content: bytes | str, code: str) -> dict[str, Any]:
 )
 def fetch(session: requests.Session, url: str) -> bytes:
     """每次尝试前补足冷却，失败尝试也记录结束时刻."""
-    finished = getattr(session, "_allergome_finished", None)
+    finished = getattr(session, "allergome_finished", None)
     if finished is not None:
         time.sleep(
             max(
@@ -230,22 +239,9 @@ def fetch(session: requests.Session, url: str) -> bytes:
             )
         )
     try:
-        response = session.get(
-            url,
-            timeout=(CONNECT_TIMEOUT_SECONDS, READ_TIMEOUT_SECONDS),
-            allow_redirects=False,
-        )
-        print(f"{url} HTTP {response.status_code}", flush=True)
-        if response.status_code != 200:
-            raise requests.HTTPError(
-                f"HTTP {response.status_code}; "
-                f"Retry-After={response.headers.get('Retry-After')}",
-                response=response,
-            )
-        session.headers["Referer"] = url
-        return response.content
+        return _fetch_content(session, url)
     finally:
-        session._allergome_finished = time.monotonic()
+        session.allergome_finished = time.monotonic()
 
 
 @retry(
@@ -265,6 +261,42 @@ def fetch_name(query_name: str) -> dict[str, Any]:
     )
 
 
+def _source_group_targets(
+    record: dict[str, Any],
+) -> tuple[dict[tuple[str, ...], list[dict[str, Any]]], bool, bool]:
+    """Select deepest supported groups and track ambiguous names."""
+    targets = {}
+    best = 0
+    species_names, genus_names = set(), set()
+    for match in record["gbif_matches"]:
+        lineage = {
+            node["rank"]: node["name"]
+            for node in match["classification"]
+            if node["name"]
+            and node["name"] != "OTHER"
+            and RANK_ORDER.get(node["rank"], -1) < RANK_ORDER[match["rank"]]
+        }
+        lineage[match["rank"]] = match["scientific_name"]
+        family, genus, species_name = key = tuple(
+            lineage.get(rank, "OTHER")
+            for rank in ("FAMILY", "GENUS", "SPECIES")
+        )
+        if species_name != "OTHER":
+            species_names.add(species_name)
+        if genus != "OTHER":
+            genus_names.add(genus)
+        level = max(
+            (i for i, name in enumerate(key, 1) if name != "OTHER"),
+            default=0,
+        )
+        if level > best:
+            targets.clear()
+            best = level
+        if level == best:
+            targets.setdefault(key, []).append(match)
+    return targets, len(species_names) > 1, len(genus_names) > 1
+
+
 def group_sources() -> None:
     """Group normalized records with their supporting evidence."""
     groups, seen = {}, set()
@@ -274,36 +306,9 @@ def group_sources() -> None:
             if record["code"] in seen:
                 continue
             seen.add(record["code"])
-            targets = {}
-            best = 0
-            species_names, genus_names = set(), set()
-            for match in record["gbif_matches"]:
-                lineage = {
-                    node["rank"]: node["name"]
-                    for node in match["classification"]
-                    if node["name"]
-                    and node["name"] != "OTHER"
-                    and RANK_ORDER.get(node["rank"], -1)
-                    < RANK_ORDER[match["rank"]]
-                }
-                lineage[match["rank"]] = match["scientific_name"]
-                family, genus, species_name = key = tuple(
-                    lineage.get(rank, "OTHER")
-                    for rank in ("FAMILY", "GENUS", "SPECIES")
-                )
-                if species_name != "OTHER":
-                    species_names.add(species_name)
-                if genus != "OTHER":
-                    genus_names.add(genus)
-                level = max(
-                    (i for i, name in enumerate(key, 1) if name != "OTHER"),
-                    default=0,
-                )
-                if level > best:
-                    targets.clear()
-                    best = level
-                if level == best:
-                    targets.setdefault(key, []).append(match)
+            targets, multiple_species, multiple_genera = _source_group_targets(
+                record
+            )
             for key, matches in (
                 targets or {("OTHER", "OTHER", "OTHER"): []}
             ).items():
@@ -321,8 +326,8 @@ def group_sources() -> None:
                     {
                         **record,
                         "group_matches": matches,
-                        "multiple_species": len(species_names) > 1,
-                        "multiple_genera": len(genus_names) > 1,
+                        "multiple_species": multiple_species,
+                        "multiple_genera": multiple_genera,
                     }
                 )
     with GROUPED_PATH.open("w", encoding="utf-8", newline="\n") as output:
@@ -402,6 +407,50 @@ def _populate_gbif_matches(record: dict[str, Any]) -> None:
                 )
 
 
+def _initialize_session(session: requests.Session) -> None:
+    """Set request headers and complete the source-site warmup."""
+    session.headers.update(
+        {
+            "User-Agent": UserAgent(
+                platforms=["desktop"], os=["Windows"]
+            ).random,
+            "Accept": "text/html,application/xhtml+xml",
+            "Accept-Language": "en-US,en;q=0.9",
+        }
+    )
+    fetch(session, BASE_URL + "search_step1.php?clear=1")
+
+
+def _load_source(
+    code: str,
+    path: Path,
+    session: requests.Session,
+    state: dict[str, int | bool],
+) -> dict[str, Any] | None:
+    """Load or fetch one source while keeping cache writes fatal."""
+    record = None
+    if path.exists():
+        content = path.read_bytes()
+        try:
+            record = parse_source(content, code)
+        except ValueError as exc:
+            print(f"{code}: invalid cache: {exc!a}", flush=True)
+    if record is None:
+        try:
+            if not state["initialized"]:
+                _initialize_session(session)
+                state["initialized"] = True
+            content = fetch(
+                session, BASE_URL + f"dettaglio.php?id_molecule={code}"
+            )
+            record = parse_source(content, code)
+        except (requests.RequestException, OSError, ValueError) as exc:
+            print(f"{code}: source failed: {exc!a}", flush=True)
+            return None
+        path.write_bytes(content)
+    return record
+
+
 def run() -> None:
     """启动修复断点，遍历一次差集，先提交规范化结果再记 done."""
     raw_dir = OUTPUT_DIR / "raw"
@@ -434,46 +483,19 @@ def run() -> None:
             )
         )
     print(f"Pending {len(pending)} sources.", flush=True)
-    saved = filtered = failed = 0
+    state = {"saved": 0, "filtered": 0, "failed": 0, "initialized": False}
     with (
         OUTPUT_PATH.open("ab") as output,
         CHECKPOINT_PATH.open("a", encoding="utf-8", newline="") as checkpoint,
         requests.Session() as session,
     ):
         writer = csv.writer(checkpoint, lineterminator="\n")
-        initialized = False
         for code in pending:
             path = raw_dir / f"{code}.html"
-            record = None
-            if path.exists():
-                content = path.read_bytes()
-                try:
-                    record = parse_source(content, code)
-                except ValueError as exc:
-                    print(f"{code}: invalid cache: {exc!a}", flush=True)
+            record = _load_source(code, path, session, state)
             if record is None:
-                try:
-                    if not initialized:
-                        session.headers.update(
-                            {
-                                "User-Agent": UserAgent(
-                                    platforms=["desktop"], os=["Windows"]
-                                ).random,
-                                "Accept": "text/html,application/xhtml+xml",
-                                "Accept-Language": "en-US,en;q=0.9",
-                            }
-                        )
-                        fetch(session, BASE_URL + "search_step1.php?clear=1")
-                        initialized = True
-                    content = fetch(
-                        session, BASE_URL + f"dettaglio.php?id_molecule={code}"
-                    )
-                    record = parse_source(content, code)
-                except (requests.RequestException, OSError, ValueError) as exc:
-                    failed += 1
-                    print(f"{code}: source failed: {exc!a}", flush=True)
-                    continue
-                path.write_bytes(content)
+                state["failed"] += 1
+                continue
             if not all(
                 required.casefold()
                 in {value.casefold() for value in record[column] or []}
@@ -481,28 +503,28 @@ def run() -> None:
             ):
                 writer.writerow((code, "filtered"))
                 checkpoint.flush()
-                filtered += 1
+                state["filtered"] += 1
                 continue
             record = {"code": code, **record, "gbif_matches": []}
             try:
                 _populate_gbif_matches(record)
             except (requests.RequestException, OSError, ValueError) as exc:
-                failed += 1
+                state["failed"] += 1
                 print(f"{code}: GBIF failed: {exc!a}", flush=True)
                 continue
-            payload = json.dumps(
+            content = json.dumps(
                 record, ensure_ascii=False, separators=(",", ":")
             )
-            output.write((payload + "\n").encode("utf-8"))
+            output.write(f"{content}\n".encode("utf-8"))
             output.flush()
             writer.writerow((code, "done"))
             checkpoint.flush()
-            saved += 1
+            state["saved"] += 1
             print(f"{code}: saved.", flush=True)
     group_sources()
     print(
-        f"Pass: pending={len(pending)}, done={saved}, "
-        f"filtered={filtered}, failed={failed}.",
+        f"Pass: pending={len(pending)}, done={state['saved']}, "
+        f"filtered={state['filtered']}, failed={state['failed']}.",
         flush=True,
     )
 
