@@ -1,4 +1,5 @@
 # R02-02 排除分类群配置；由 train.sh 加载，共 81 个属，按名称排序。
+# 当前启用 78 个属，其余条目保留为注释。
 EXCLUDE_GENUS=(
     "Abies"
     "Acacia"
@@ -21,7 +22,7 @@ EXCLUDE_GENUS=(
     "Cormus"
     "Cornus"
     "Corylus"
-    "Cotinus"
+    # "Cotinus"
     "Crataegus"
     "Cryptomeria"
     "Cupressus"
@@ -40,7 +41,7 @@ EXCLUDE_GENUS=(
     "Laurus"
     "Ligustrum"
     "Malus"
-    "Mespilus"
+    # "Mespilus"
     "Morus"
     "Myrtus"
     "Olea"
@@ -62,7 +63,7 @@ EXCLUDE_GENUS=(
     "Rhamnus"
     "Rhododendron"
     "Rhus"
-    "Robinia"
+    # "Robinia"
     "Rosa"
     "Salix"
     "Sambucus"
