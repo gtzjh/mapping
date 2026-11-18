@@ -1,8 +1,9 @@
 #!/usr/bin/env bash
-# 接口：bash predict.sh --model-dir "模型部署目录" [--year '[[2024]]'] [--output-dir "任务目录"]。
+# 接口：bash predict.sh [--model-dir "模型部署目录"] [--year '[[2024]]'] [--output-dir "任务目录"]。
+# 默认模型为 20261118_202735_685292 训练得到的 NN_TORCH 学生部署包。
 # 默认年份组与 train.sh 相同（2017—2024）；输出目录省略时使用自动时间戳。
 # 指定目录直接作为任务目录，不追加任务或模型标识；目录必须尚不存在。
-# 必须指定完整兼容部署包目录；其他配置集中在 predictor/predict.py。
+# 模型目录必须为完整兼容部署包；其他配置集中在 predictor/predict.py。
 # 读取 supported_years.json 允许年份中的 65 波段 int8 TIFF。
 # CPU 预读 -> GPU float64 反量化和 L2 -> pinned 特征回传 pandas
 # -> 原生 predict_proba -> 通用概率编码 -> CPU 写出。
@@ -13,11 +14,15 @@
 set -euo pipefail
 source ./init.sh
 
+# 默认使用本轮蒸馏的 NN_TORCH 完整部署包，路径相对于项目根目录。
+MODEL_DIR="sync/predictors/20261118_202735_685292/deploy/student_nn_torch"
+
 # GDAL 块缓存上限，单位 MB。
 GDAL_CACHEMAX_MB=1024
 export GDAL_CACHEMAX=$((10#$GDAL_CACHEMAX_MB * 1024 * 1024))
-# 用户追加的参数放在最后，覆盖脚本中的默认年份。
+# 用户追加的参数放在最后，覆盖脚本中的默认模型和年份。
 prediction_args=(
+    --model-dir "$MODEL_DIR"
     --year '[[2017,2018,2019,2020,2021,2022,2023,2024]]'
 )
 exec python -m predictor.predict "${prediction_args[@]}" "$@"

@@ -94,7 +94,18 @@ def test_main_years_and_output_directory_last_options_win(monkeypatch):
 
 @pytest.mark.parametrize(
     "extra",
-    [[], ["--year", "[[2023],[2024]]", "--output-dir", "my output $;[]"]],
+    [
+        [],
+        ["--model-dir", "model path $;[]"],
+        [
+            "--model-dir",
+            "model path $;[]",
+            "--year",
+            "[[2023],[2024]]",
+            "--output-dir",
+            "my output $;[]",
+        ],
+    ],
 )
 def test_shell_prediction_defaults_and_overrides(tmp_path, extra):
     bash = Path("C:/Program Files/Git/bin/bash.exe")
@@ -117,8 +128,6 @@ def test_shell_prediction_defaults_and_overrides(tmp_path, extra):
             "-c",
             'export PATH="$PWD/bin:$PATH"; exec bash ./predict.sh "$@"',
             "test",
-            "--model-dir",
-            "model path $;[]",
             *extra,
         ],
         cwd=tmp_path,
@@ -132,10 +141,10 @@ def test_shell_prediction_defaults_and_overrides(tmp_path, extra):
     ).splitlines() == [
         "-m",
         "predictor.predict",
+        "--model-dir",
+        "sync/predictors/20261118_202735_685292/deploy/student_nn_torch",
         "--year",
         "[[2017,2018,2019,2020,2021,2022,2023,2024]]",
-        "--model-dir",
-        "model path $;[]",
         *extra,
     ]
 
