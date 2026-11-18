@@ -1471,10 +1471,10 @@ def test_function_contract_and_no_custom_classes():
         "grid_size",
         "label_col",
         "n_splits",
-        "options",
+        "kwargs",
     ]
     assert parameters["n_splits"].default == 10
-    assert parameters["options"].kind == inspect.Parameter.VAR_KEYWORD
+    assert parameters["kwargs"].kind == inspect.Parameter.VAR_KEYWORD
 
 
 def test_public_result_matches_frozen_legacy_example():

@@ -73,7 +73,7 @@ def spatialsplit(
     grid_size: float,
     label_col: str,
     n_splits: int = 10,
-    **options: Any,
+    **kwargs: Any,
 ) -> tuple[pd.DataFrame, pd.DataFrame]:
     """Split samples and append int64 training fold assignments.
 
@@ -81,7 +81,7 @@ def spatialsplit(
     assign folds using only the retained training rows. Split and fold
     selection each initialize their random generator from random_state.
 
-    Options retain the original defaults: crs=None, region_path=None,
+    Supported **kwargs and defaults are crs=None, region_path=None,
     region_col=None, test_size=0.2, random_state=42, keep_grid_id=False,
     drop_na_coords=True, buffer_distance=None, and fold_col="fold".
     The region source is GeoParquet. Distances use the grid's units.
@@ -95,7 +95,7 @@ def spatialsplit(
         grid_size: Grid edge length in degrees or projected units.
         label_col: Label column used to balance training folds.
         n_splits: Number of spatial folds in the training subset.
-        **options: Region, split and output options listed above.
+        **kwargs: Keyword arguments with defaults listed above.
 
     Returns:
         Training and test tables retaining indices and column types.
@@ -104,11 +104,11 @@ def spatialsplit(
     """
     configuration = dict(
         grid_size=float(grid_size),
-        crs=options.get("crs"),
-        region_path=options.get("region_path"),
-        region_col=options.get("region_col"),
-        x_origin=_LON_ORIGIN if options.get("crs") is None else 0.0,
-        y_origin=_LAT_ORIGIN if options.get("crs") is None else 0.0,
+        crs=kwargs.get("crs"),
+        region_path=kwargs.get("region_path"),
+        region_col=kwargs.get("region_col"),
+        x_origin=_LON_ORIGIN if kwargs.get("crs") is None else 0.0,
+        y_origin=_LAT_ORIGIN if kwargs.get("crs") is None else 0.0,
     )
     data = _prepare_data(
         df,
@@ -117,22 +117,22 @@ def spatialsplit(
         configuration,
         label_col=label_col,
         warn_singleton_groups=True,
-        **options,
+        **kwargs,
     )
     train, test = _split_prepared(
-        data, configuration, label_col=label_col, **options
+        data, configuration, label_col=label_col, **kwargs
     )
     folds = _assign_folds(
         train,
         n_splits,
         label_col,
-        random_state=options.get("random_state", 42),
+        random_state=kwargs.get("random_state", 42),
         regional=configuration["region_path"] is not None,
     )
     train, test = _finish_frames(
-        train, test, options.get("keep_grid_id", False)
+        train, test, kwargs.get("keep_grid_id", False)
     )
-    train.insert(len(train.columns), options.get("fold_col", "fold"), folds)
+    train.insert(len(train.columns), kwargs.get("fold_col", "fold"), folds)
     return train, test
 
 
