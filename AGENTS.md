@@ -3,7 +3,6 @@
 通用规则适用于仓库内的所有变更；专门章节仅在其声明的任务、目录或模块范围内生效。
 
 - 本地 Python 脚本、测试及 Ruff、Pylint 检查使用 `conda run -n ag <command>`（或等效的显式环境激活方式）；服务器使用 `init.sh` 配置的 Conda 环境。
-- 不做 `mypy` 检查，不运行 `py_compile`。
 - R 脚本和测试从项目根目录使用 `Rscript <file>` 运行，不需要 `conda`。
 
 ## 项目全局环境变量
@@ -18,12 +17,7 @@
 
 ## 测试目录组织
 
-- 新增或迁移测试时，`tests/` 下的目录层级必须对应被测源码的目录层级；不得将业务测试文件直接平铺在 `tests/` 根目录，也不按 Python、R 等语言另行分组。
-- `model0/` 的测试放在 `tests/model0/`，其 `utils/` 子模块的测试放在 `tests/model0/utils/`；`datapreparation/` 的测试放在 `tests/datapreparation/`，其 `step4/`、`step1_3_0_wcvp/` 等子目录的测试放在对应的同名测试子目录；`predictor/` 的测试放在 `tests/predictor/`。以后新增源码子目录时沿用此映射，不为没有测试的模块创建空目录。
-- 测试归属按实际被测模块确定，不仅依据测试文件名。跨模块流程测试放在所属业务的入口层目录；例如 `train.sh` 的训练启动测试归入 `tests/model0/`，`step4_clean.R` 的配置、年度流程和整体输出验收归入 `tests/datapreparation/`，直接测试 `datapreparation/step4/` 子模块的文件归入 `tests/datapreparation/step4/`。
-- 静态测试样例集中放在 `tests/fixtures/<业务名>/`，例如 `tests/fixtures/allergome/`；运行生成的临时文件遵循工作区临时文件规则，不混入静态样例目录。
-- 仅调整目录结构时保留已有测试文件名。移动测试后，必须同步核对源码、样例和启动脚本的定位，以及调用脚本和运行说明中的旧路径；不能批量替换所有 `parents[...]`，应区分测试文件自身与被测源码的 `__file__`。
-- 从项目根目录运行测试：Python 使用 `conda run -n ag python -m pytest <测试路径>`，R 使用 `Rscript <测试文件路径>`。目录调整后须核对测试用例无丢失，并联合检查导入、mock 和日志状态的隔离，避免测试依赖收集或执行顺序；仍须遵守静态检查门禁及本地空间切分测试禁令。
+`tests/` 下的目录结构须与被测业务模块的目录结构一致。
 
 ## `datapreparation/` 规则
 
@@ -43,25 +37,34 @@
 - `sync` 目录由用户手动同步。
 - 不要在本地运行空间切分测试；本地选择 pytest 测试范围时须排除相关测试。
 
-## Ruff、Pylint 检查与修正
+## 静态检查
 
-- 每次新建或修改 `.py` 文件后，对目标文件执行 Ruff 检查、自动修复和格式化，并执行 Pylint 检查、修正发现的问题。
-- Ruff 和 Pylint 配置分别以 `pyproject.toml` 中的 `[tool.ruff]`、`[tool.pylint]` 及其子表为准。
-- `ruff check`、`ruff format --check` 和 `pylint` 均通过后，才能进行动态测试；之后再次修改代码，须重新执行以下流程，直到全部通过。
-- Pylint 不提供自动修复；须根据检查结果修改代码，再重新执行完整流程。
-- 将示例路径替换为实际目标文件；多个文件用空格分隔。
+- 每次新建或修改 `.py` 文件后，须对目标文件依次执行 Ruff 和 Pylint 检查。`ruff check`、`ruff format --check` 和 `pylint` 全部通过后，才能运行动态测试。修正代码后须重新执行完整流程。以下命令中的示例路径须替换为实际路径，多个文件用空格分隔。
+
+- 不做 `mypy` 检查，不运行 `py_compile`。
+
+- **"禁止使用静态检查与格式化抑制标记：** 严禁在代码中新增、保留或使用任何用于跳过、禁用、忽略 Ruff 和 Pylint 检查或格式化的注释标记，包括但不限于 `# noqa`、`# ruff: ignore`、`# ruff: disable`、`# ruff: file-ignore`、`# fmt: skip`、`# fmt: off/on`、`# isort: skip`、`# pylint: disable`、`# pylint: skip-file` 等。遇到检查错误时，必须通过修改代码解决根本问题，不得通过添加抑制标记、修改检查配置、排除检查文件或绕过质量检查流程规避问题。如果确实无法合理修复，必须向用户说明原因并请求明确授权，严禁自行降低代码质量标准。"
+
+### Ruff 检查
+
+按 `pyproject.toml` 中的 `[tool.ruff]` 及其子表配置执行自动修复和格式化，再检查结果。
 
 ```bash
 conda run -n ag ruff check path/to/file.py --fix
 conda run -n ag ruff format path/to/file.py
 conda run -n ag ruff check path/to/file.py
 conda run -n ag ruff format path/to/file.py --check
+```
+
+### Pylint 检查
+
+按 `pyproject.toml` 中的 `[tool.pylint]` 及其子表配置执行检查，并手动修正发现的问题。
+
+```bash
 conda run -n ag pylint path/to/file.py
 ```
 
-**"禁止使用静态检查与格式化抑制标记：** 严禁在代码中新增、保留或使用任何用于跳过、禁用、忽略 Ruff 和 Pylint 检查或格式化的注释标记，包括但不限于 `# noqa`、`# ruff: ignore`、`# ruff: disable`、`# ruff: file-ignore`、`# fmt: skip`、`# fmt: off/on`、`# isort: skip`、`# pylint: disable`、`# pylint: skip-file` 等。遇到检查错误时，必须通过修改代码解决根本问题，不得通过添加抑制标记、修改检查配置、排除检查文件或绕过质量检查流程规避问题。如果确实无法合理修复，必须向用户说明原因并请求明确授权，严禁自行降低代码质量标准。"
-
-## Tach 架构检查
+### Tach 检查
 
 以下任一变动完成后，必须在项目根目录执行 Tach：
 
@@ -79,5 +82,3 @@ conda run -n ag tach check
 Tach 全局配置位于 `pyproject.toml` 的 `[tool.tach]`；`predictor` 和 `model0` 的内部模块与公开接口分别由各自目录下的 `tach.domain.toml` 维护，测试消费者依赖由 `tests/predictor/tach.domain.toml` 和 `tests/model0/tach.domain.toml` 维护。`pyproject.toml` 同时保留 Ruff 和 Pylint 配置。统一从项目根目录运行检查。由于当前 `root_module = "ignore"`，新增的 `predictor` 或 `model0` 消费模块须登记到 Tach 模块配置并声明允许的依赖；不得通过排除文件、忽略违规或无依据地放宽依赖来绕过检查。
 
 `model0` 内部统一使用 `model0.*` 包导入，从项目根目录通过 `bash train.sh` 启动，脚本使用 `python -m model0.train`。训练入口只依赖数据清洗、数据加载、教师训练、蒸馏和评估模块；数据加载只依赖空间切分工具，其余阶段互不依赖。空间切分工具对生产模块仅公开既有 `SpatialSplitter` 类；两个既有私有辅助函数仅向对应白盒测试开放，不得用于生产模块。不得添加重叠的 `model0` 源码根目录来兼容短导入，避免 domain 配置被重复加载。
-
-Tach 不能完整检查模块属性、动态导入和回调。审查时仍须确认生产模块之间只调用已登记的公开函数或既有公开类，不访问私有函数或模块变量、常量；Tach 通过不代表这些访问均已自动检查。
