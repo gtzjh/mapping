@@ -1,13 +1,18 @@
-"""
+"""将年度 LULC 分类栅格对齐到 AEF 网格并生成合并影像.
+
 用途：
-  将年度 LULC 分类栅格对齐到 AEF 年度 VRT 栅格，并输出包含 64 个 AEF 波段与 1 个 LULC 波段的 GeoTIFF。
+  将年度 LULC 分类栅格对齐到 AEF 年度 VRT 栅格；
+  输出包含 64 个 AEF 波段与 1 个 LULC 波段的 GeoTIFF。
 核心流程：
   1. 按 YEARS 逐年处理；每年按路径排序查找 AEF VRT 与 LULC GeoTIFF。
-  2. 独立配置 AEF tile 并发数与 GDAL 全局共享线程数，并在所有年份复用同一并行计划。
-  3. 每个 AEF VRT 改写为指向同目录本地 TIFF 的临时 VRT，并以该 VRT 的 CRS、transform、宽高作为输出网格。
+  2. 独立配置 AEF tile 并发数与 GDAL 全局共享线程数；
+     在所有年份复用同一并行计划。
+  3. 每个 AEF VRT 改写为指向同目录本地 TIFF 的临时 VRT；
+     以该 VRT 的 CRS、transform、宽高作为输出网格。
   4. 先缓存年度 LULC WGS84 bbox，再用 AEF WGS84 bbox 筛选候选 LULC。
   5. 通过 nearest-neighbor 将 LULC 对齐到 AEF 网格。
-  6. 按固定窗口先用 LULC 2/11 预筛选，仅对存在最终保留像元的窗口写出 AEF 与 LULC，其余读出为 -128。
+  6. 按固定窗口先用 LULC 2/11 预筛选；仅对存在最终保留像元的窗口
+     写出 AEF 与 LULC，其余读出为 -128。
 参考文档：
   AEF README：https://source.coop/tge-labs/aef/README.md；
   LULC STAC：https://api.impactobservatory.com/stac-aws/collections/io-10m-annual-lulc；
@@ -21,21 +26,27 @@
 可配置参数：
   YEARS、AEF_DIR、LULC_DIR、OUTPUT_DIR、LOG_FILE、TMP_DIR_TEMPLATE；
   MAX_CONCURRENT_TILES（默认 20）、GDAL_NUM_THREADS（默认 20）；
-  OUTPUT_BLOCK_SIZE（默认 1024）、AEF_NODATA、LULC_SOURCE_NODATA、OUTPUT_NODATA、OUTPUT_DTYPE；
-  LULC_RETAINED_CLASSES、OUTPUT_COMPRESSION（默认 zstd）、OUTPUT_PREDICTOR、OUTPUT_ZLEVEL、OUTPUT_ZSTD_LEVEL（默认 3）。
+  OUTPUT_BLOCK_SIZE（默认 1024）、AEF_NODATA、LULC_SOURCE_NODATA；
+  OUTPUT_NODATA、OUTPUT_DTYPE、LULC_RETAINED_CLASSES；
+  OUTPUT_COMPRESSION（默认 zstd）、OUTPUT_PREDICTOR、OUTPUT_ZLEVEL；
+  OUTPUT_ZSTD_LEVEL（默认 3）。
 重要说明：
   1. 默认相对路径要求从项目根目录运行。
-  2. 本模块独立于旧的 step11_extract_from_AEF_LULC.py；相似工具函数在本文件内复刻。
-  3. 输出为实体 65 波段 GeoTIFF；不存在保留 LULC 2/11 像元的 AEF tile 不输出。
+  2. 本模块独立于旧的 step11_extract_from_AEF_LULC.py；
+     相似工具函数在本文件内复刻。
+  3. 输出为实体 65 波段 GeoTIFF；
+     不存在保留 LULC 2/11 像元的 AEF tile 不输出。
   4. 本模块不构建内部 GeoTIFF overviews，也不生成外部 .ovr 金字塔文件。
-  5. 当前版本不处理格式错误的 XML/VRT；该异常可能从 worker pool 传播并中断年度处理，留待后续版本处理。
+  5. 当前版本不处理格式错误的 XML/VRT；
+     该异常可能从 worker pool 传播并中断年度处理，留待后续版本处理。
 """
 
 from __future__ import annotations
 
 from collections.abc import Iterator
 from concurrent.futures import ThreadPoolExecutor
-from contextlib import ExitStack, contextmanager
+from contextlib import contextmanager
+from contextlib import ExitStack
 from dataclasses import dataclass
 from functools import partial
 import logging
@@ -46,12 +57,12 @@ import xml.etree.ElementTree as ET
 
 import numpy as np
 import rasterio
-import rasterio.windows
 from rasterio.enums import Resampling
-from rasterio.errors import RasterioError, RasterioIOError
+from rasterio.errors import RasterioError
+from rasterio.errors import RasterioIOError
 from rasterio.vrt import WarpedVRT
 from rasterio.warp import transform_bounds
-
+import rasterio.windows
 
 # 项目根目录；用于拼接默认输出路径。
 PROJECT_ROOT = Path(__file__).resolve().parents[1]
@@ -59,7 +70,8 @@ PROJECT_ROOT = Path(__file__).resolve().parents[1]
 YEARS = (
     2017,
     2018,
-    2019, 2020,
+    2019,
+    2020,
     2021,
     2022,
     2023,
@@ -103,7 +115,9 @@ OUTPUT_ZLEVEL = None
 OUTPUT_ZSTD_LEVEL = 3
 LOG_FORMAT = "%(asctime)s - %(levelname)s - %(message)s"
 LOG_DATE_FORMAT = "%Y-%m-%d %H:%M:%S"
-logging.basicConfig(level=logging.INFO, format=LOG_FORMAT, datefmt=LOG_DATE_FORMAT)
+logging.basicConfig(
+    level=logging.INFO, format=LOG_FORMAT, datefmt=LOG_DATE_FORMAT
+)
 logger = logging.getLogger(__name__)
 
 RasterBounds = tuple[float, float, float, float]
@@ -113,7 +127,7 @@ _UNSET = object()
 
 @dataclass(frozen=True)
 class TileProcessResult:
-    """单个 AEF tile 的处理结果。"""
+    """单个 AEF tile 的处理结果."""
 
     aef_vrt_path: Path
     output_path: Path
@@ -123,14 +137,14 @@ class TileProcessResult:
 
 @dataclass(frozen=True)
 class ConcurrencyPlan:
-    """Step11 在整个运行期间复用的不可变并行计划。"""
+    """Step11 在整个运行期间复用的不可变并行计划."""
 
     tile_workers: int
     gdal_threads: int
 
 
 def _validate_positive_integer(value: object, name: str) -> int:
-    """验证用户并行配置为正整数，且显式拒绝 bool。"""
+    """验证用户并行配置为正整数，且显式拒绝 bool."""
     if isinstance(value, bool) or not isinstance(value, int) or value <= 0:
         raise ValueError(f"{name} must be a positive integer, got {value!r}")
     return value
@@ -140,7 +154,7 @@ def resolve_concurrency_plan(
     max_concurrent_tiles: object = _UNSET,
     gdal_num_threads: object = _UNSET,
 ) -> ConcurrencyPlan:
-    """验证独立的 tile 并发数与 GDAL 全局共享线程数。"""
+    """验证独立的 tile 并发数与 GDAL 全局共享线程数."""
     tile_workers = _validate_positive_integer(
         MAX_CONCURRENT_TILES
         if max_concurrent_tiles is _UNSET
@@ -159,7 +173,7 @@ def resolve_concurrency_plan(
 
 
 def configure_file_logging(log_file: Path) -> None:
-    """为当前脚本添加一个追加写入的文件日志 handler。"""
+    """为当前脚本添加一个追加写入的文件日志 handler."""
     log_file.parent.mkdir(parents=True, exist_ok=True)
     resolved_log_file = log_file.resolve()
     root_logger = logging.getLogger()
@@ -169,14 +183,18 @@ def configure_file_logging(log_file: Path) -> None:
         ):
             return
 
-    file_handler = logging.FileHandler(resolved_log_file, mode="a", encoding="utf-8")
+    file_handler = logging.FileHandler(
+        resolved_log_file, mode="a", encoding="utf-8"
+    )
     file_handler.setLevel(logging.INFO)
-    file_handler.setFormatter(logging.Formatter(LOG_FORMAT, datefmt=LOG_DATE_FORMAT))
+    file_handler.setFormatter(
+        logging.Formatter(LOG_FORMAT, datefmt=LOG_DATE_FORMAT)
+    )
     root_logger.addHandler(file_handler)
 
 
 def year_paths(year: int) -> dict[str, Path]:
-    """返回指定年份的输出和临时路径。"""
+    """返回指定年份的输出和临时路径."""
     tmp_dir = OUTPUT_DIR / TMP_DIR_TEMPLATE.format(year=year)
     return {
         "output_year_dir": OUTPUT_DIR / str(year),
@@ -186,7 +204,7 @@ def year_paths(year: int) -> dict[str, Path]:
 
 
 def find_year_aef_vrts(year: int) -> list[Path]:
-    """返回指定年份 AEF VRT，按路径排序。"""
+    """返回指定年份 AEF VRT，按路径排序."""
     year_dir = AEF_DIR / str(year)
     if not year_dir.is_dir():
         return []
@@ -194,14 +212,14 @@ def find_year_aef_vrts(year: int) -> list[Path]:
 
 
 def find_year_lulc_rasters(year: int) -> list[Path]:
-    """返回指定年份 LULC GeoTIFF，按路径排序。"""
+    """返回指定年份 LULC GeoTIFF，按路径排序."""
     if not LULC_DIR.is_dir():
         return []
     return sorted(LULC_DIR.glob(f"*_{year}.tif"))
 
 
 def output_path_for_aef_vrt(vrt_path: Path, year: int) -> Path:
-    """返回单个 AEF VRT 对应的 Step11 输出 GeoTIFF 路径。"""
+    """返回单个 AEF VRT 对应的 Step11 输出 GeoTIFF 路径."""
     year_dir = AEF_DIR / str(year)
     try:
         relative_path = vrt_path.relative_to(year_dir)
@@ -211,11 +229,13 @@ def output_path_for_aef_vrt(vrt_path: Path, year: int) -> Path:
 
 
 def write_local_source_vrt(vrt_path: Path, tmp_vrt_dir: Path) -> Path:
-    """将 AEF VRT 的 SourceDataset 改写为同目录本地 TIFF。"""
+    """将 AEF VRT 的 SourceDataset 改写为同目录本地 TIFF."""
     local_tiff = vrt_path.with_suffix(".tiff")
     tree = ET.parse(vrt_path)
     root = tree.getroot()
-    source_nodes = root.findall(".//SourceDataset") + root.findall(".//SourceFilename")
+    source_nodes = root.findall(".//SourceDataset") + root.findall(
+        ".//SourceFilename"
+    )
     if not source_nodes:
         raise ValueError(
             f"VRT has no SourceDataset or SourceFilename nodes: {vrt_path}"
@@ -236,12 +256,13 @@ def write_local_source_vrt(vrt_path: Path, tmp_vrt_dir: Path) -> Path:
 
 
 def raster_geometry_is_valid(dataset: rasterio.io.DatasetReader) -> bool:
-    """检查栅格 bounds 和 transform 是否足以进行对齐。"""
+    """检查栅格 bounds 和 transform 是否足以进行对齐."""
     bounds = dataset.bounds
     bounds_values = (bounds.left, bounds.right, bounds.bottom, bounds.top)
     if not all(np.isfinite(value) for value in bounds_values):
         logger.warning(
-            "Skipping %s: raster bounds contain non-finite values", dataset.name
+            "Skipping %s: raster bounds contain non-finite values",
+            dataset.name,
         )
         return False
 
@@ -257,7 +278,9 @@ def raster_geometry_is_valid(dataset: rasterio.io.DatasetReader) -> bool:
     determinant = (transform.a * transform.e) - (transform.b * transform.d)
     if not np.isfinite(determinant) or determinant == 0:
         logger.warning(
-            "Skipping %s: raster transform is invalid: %s", dataset.name, transform
+            "Skipping %s: raster transform is invalid: %s",
+            dataset.name,
+            transform,
         )
         return False
 
@@ -265,10 +288,12 @@ def raster_geometry_is_valid(dataset: rasterio.io.DatasetReader) -> bool:
 
 
 def checked_aef_dataset(dataset: rasterio.io.DatasetReader) -> bool:
-    """检查 AEF 栅格是否满足 64 波段、CRS 和几何元数据要求。"""
+    """检查 AEF 栅格是否满足 64 波段、CRS 和几何元数据要求."""
     if dataset.count != 64:
         logger.warning(
-            "Skipping %s: expected 64 bands, found %s", dataset.name, dataset.count
+            "Skipping %s: expected 64 bands, found %s",
+            dataset.name,
+            dataset.count,
         )
         return False
     if dataset.crs is None:
@@ -278,7 +303,7 @@ def checked_aef_dataset(dataset: rasterio.io.DatasetReader) -> bool:
 
 
 def raster_wgs84_bounds(dataset: rasterio.io.DatasetReader) -> RasterBounds:
-    """返回栅格 WGS84 bbox，顺序为 lon_min、lat_min、lon_max、lat_max。"""
+    """返回 WGS84 bbox，按经度下限、纬度下限、经度上限、纬度上限排序."""
     bounds = dataset.bounds
     x_min, x_max = sorted((bounds.left, bounds.right))
     y_min, y_max = sorted((bounds.bottom, bounds.top))
@@ -294,7 +319,7 @@ def raster_wgs84_bounds(dataset: rasterio.io.DatasetReader) -> RasterBounds:
 
 
 def bboxes_intersect(left: RasterBounds, right: RasterBounds) -> bool:
-    """判断两个 WGS84 bbox 是否相交或接触。"""
+    """判断两个 WGS84 bbox 是否相交或接触."""
     left_min_lon, left_min_lat, left_max_lon, left_max_lat = left
     right_min_lon, right_min_lat, right_max_lon, right_max_lat = right
     return not (
@@ -306,7 +331,7 @@ def bboxes_intersect(left: RasterBounds, right: RasterBounds) -> bool:
 
 
 def raster_path_wgs84_bounds(path: Path) -> RasterBounds:
-    """打开栅格并返回 WGS84 bbox。"""
+    """打开栅格并返回 WGS84 bbox."""
     with rasterio.open(path) as dataset:
         if dataset.crs is None:
             raise ValueError(f"Raster CRS is missing: {path}")
@@ -316,7 +341,7 @@ def raster_path_wgs84_bounds(path: Path) -> RasterBounds:
 
 
 def build_lulc_bounds_index(lulc_paths: list[Path]) -> LulcBoundsIndex:
-    """为年度 LULC 栅格预先缓存 WGS84 bbox，避免每个 AEF tile 重复打开。"""
+    """缓存年度 LULC 的 WGS84 bbox，避免每个 AEF tile 重复打开."""
     bounds_index: LulcBoundsIndex = {}
     for lulc_path in sorted(lulc_paths):
         try:
@@ -331,7 +356,7 @@ def find_lulc_candidates(
     lulc_paths: list[Path],
     lulc_bounds_index: LulcBoundsIndex | None = None,
 ) -> list[Path]:
-    """按 WGS84 bbox 相交关系筛选单个 AEF tile 的 LULC 候选。"""
+    """按 WGS84 bbox 相交关系筛选单个 AEF tile 的 LULC 候选."""
     aef_bounds = raster_wgs84_bounds(aef_dataset)
     bounds_index = (
         build_lulc_bounds_index(lulc_paths)
@@ -354,7 +379,7 @@ def destination_windows(
     height: int,
     block_size: int = OUTPUT_BLOCK_SIZE,
 ) -> Iterator[rasterio.windows.Window]:
-    """按固定输出块大小生成覆盖完整目标栅格的窗口。"""
+    """按固定输出块大小生成覆盖完整目标栅格的窗口."""
     for row_off in range(0, height, block_size):
         window_height = min(block_size, height - row_off)
         for col_off in range(0, width, block_size):
@@ -371,7 +396,7 @@ def build_output_profile(
     aef_dataset: rasterio.io.DatasetReader,
     gdal_threads: int,
 ) -> dict[str, object]:
-    """基于 AEF VRT 元数据构造 65 波段输出 GeoTIFF profile。"""
+    """基于 AEF VRT 元数据构造 65 波段输出 GeoTIFF profile."""
     profile = aef_dataset.profile.copy()
     profile.update(
         driver="GTiff",
@@ -404,7 +429,7 @@ def set_output_band_descriptions(
     output: rasterio.io.DatasetWriter,
     aef_dataset: rasterio.io.DatasetReader,
 ) -> None:
-    """设置输出前 64 个 AEF 波段名称和第 65 个 LULC 波段名称。"""
+    """设置输出前 64 个 AEF 波段名称和第 65 个 LULC 波段名称."""
     aef_description_tuple = tuple(
         description if description else f"A{band_index:02d}"
         for band_index, description in enumerate(aef_dataset.descriptions[:64])
@@ -417,7 +442,7 @@ def open_lulc_vrts(
     lulc_paths: list[Path],
     aef_dataset: rasterio.io.DatasetReader,
 ) -> Iterator[list[WarpedVRT]]:
-    """将 LULC 栅格作为对齐到 AEF 网格的 WarpedVRT 打开。"""
+    """将 LULC 栅格作为对齐到 AEF 网格的 WarpedVRT 打开."""
     with ExitStack() as stack:
         vrts = []
         for lulc_path in sorted(lulc_paths):
@@ -443,11 +468,12 @@ def read_lulc_mosaic(
     lulc_vrts: list[WarpedVRT],
     window: rasterio.windows.Window,
 ) -> np.ndarray:
-    """读取一个目标窗口的 LULC mosaic；后者有效像元覆盖前者。"""
+    """读取一个目标窗口的 LULC mosaic；后者有效像元覆盖前者."""
     shape = (int(window.height), int(window.width))
     mosaic = np.full(shape, OUTPUT_NODATA, dtype=np.int16)
     for vrt in lulc_vrts:
-        # 列表索引保留波段维度，避免 Rasterio 单波段读取在 NumPy 2.5 下修改 ndarray.shape。
+        # 列表索引保留波段维度，避免单波段读取修改 ndarray.shape。
+        # 这可兼容 Rasterio 与 NumPy 2.5。
         candidate = vrt.read(
             [1],
             window=window,
@@ -460,11 +486,13 @@ def read_lulc_mosaic(
 
 
 def validate_lulc_class_range(lulc_window: np.ndarray) -> None:
-    """检查最终会写出的 LULC 类别值是否位于 int8 有效类别范围。"""
+    """检查最终会写出的 LULC 类别值是否位于 int8 有效类别范围."""
     valid = lulc_window != OUTPUT_NODATA
     invalid_values = valid & ((lulc_window < 1) | (lulc_window > 127))
     if invalid_values.any():
-        invalid_unique = sorted(map(int, np.unique(lulc_window[invalid_values])))
+        invalid_unique = sorted(
+            map(int, np.unique(lulc_window[invalid_values]))
+        )
         raise ValueError(
             "LULC values outside valid int8 LULC class range [1, 127]: "
             f"{invalid_unique}"
@@ -472,27 +500,31 @@ def validate_lulc_class_range(lulc_window: np.ndarray) -> None:
 
 
 def remove_existing_output(output_path: Path) -> None:
-    """删除旧 final 和同目录临时输出，避免重跑残留。"""
+    """删除旧 final 和同目录临时输出，避免重跑残留."""
     output_path.unlink(missing_ok=True)
     temporary_output_path(output_path).unlink(missing_ok=True)
-    output_path.with_suffix(output_path.suffix + ".tmp").unlink(missing_ok=True)
+    output_path.with_suffix(output_path.suffix + ".tmp").unlink(
+        missing_ok=True
+    )
 
 
 def temporary_output_path(output_path: Path) -> Path:
-    """返回与 final 同目录的临时 GeoTIFF 路径。"""
+    """返回与 final 同目录的临时 GeoTIFF 路径."""
     return output_path.with_name(f"{output_path.stem}.tmp{output_path.suffix}")
 
 
 def retained_lulc_mask(lulc_window: np.ndarray) -> np.ndarray:
-    """返回 LULC 保留类别对应的布尔掩膜。"""
+    """返回 LULC 保留类别对应的布尔掩膜."""
     retained = np.zeros(lulc_window.shape, dtype=bool)
     for retained_class in LULC_RETAINED_CLASSES:
         retained |= lulc_window == retained_class
     return retained
 
 
-def final_keep_mask(aef_window: np.ndarray, retained_lulc: np.ndarray) -> np.ndarray:
-    """合并 LULC 保留类别掩膜与 AEF 64 波段有效性。"""
+def final_keep_mask(
+    aef_window: np.ndarray, retained_lulc: np.ndarray
+) -> np.ndarray:
+    """合并 LULC 保留类别掩膜与 AEF 64 波段有效性."""
     aef_valid = (aef_window != AEF_NODATA).all(axis=0)
     return retained_lulc & aef_valid
 
@@ -502,7 +534,7 @@ def mask_output_window(
     lulc_window: np.ndarray,
     keep: np.ndarray,
 ) -> tuple[np.ndarray, np.ndarray]:
-    """按最终保留掩膜同步掩膜 AEF 与 LULC 输出窗口。"""
+    """按最终保留掩膜同步掩膜 AEF 与 LULC 输出窗口."""
     masked_aef = np.where(keep, aef_window, OUTPUT_NODATA)
     masked_lulc = np.where(keep, lulc_window, OUTPUT_NODATA)
     return masked_aef, masked_lulc
@@ -512,7 +544,7 @@ def mask_output_with_retained_lulc_classes(
     aef_window: np.ndarray,
     lulc_window: np.ndarray,
 ) -> tuple[np.ndarray, np.ndarray]:
-    """仅保留 LULC 指定类别覆盖的像元，并同步掩膜 AEF 与 LULC。"""
+    """仅保留 LULC 指定类别覆盖的像元，并同步掩膜 AEF 与 LULC."""
     retained_lulc = retained_lulc_mask(lulc_window)
     keep = final_keep_mask(aef_window, retained_lulc)
     return mask_output_window(aef_window, lulc_window, keep)
@@ -524,7 +556,7 @@ def process_output_window(
     output: rasterio.io.DatasetWriter,
     window: rasterio.windows.Window,
 ) -> bool:
-    """处理单个输出窗口；仅在存在最终保留像元时读取 AEF 并写出。"""
+    """处理单个输出窗口；仅在存在最终保留像元时读取 AEF 并写出."""
     lulc_window = read_lulc_mosaic(lulc_vrts, window)
     retained_lulc = retained_lulc_mask(lulc_window)
     if not retained_lulc.any():
@@ -554,13 +586,17 @@ def process_output_window(
     return True
 
 
-def cleanup_failed_tile_outputs(output_path: Path, tmp_output_path: Path) -> None:
-    """尽量清理失败 tile 的 final 和临时输出，不让清理异常中断年度流程。"""
+def cleanup_failed_tile_outputs(
+    output_path: Path, tmp_output_path: Path
+) -> None:
+    """清理失败 tile 的 final 和临时输出，清理异常不中断年度流程."""
     for path in (tmp_output_path, output_path):
         try:
             path.unlink(missing_ok=True)
         except OSError as exc:
-            logger.warning("Could not remove failed tile output %s: %s", path, exc)
+            logger.warning(
+                "Could not remove failed tile output %s: %s", path, exc
+            )
 
 
 def process_aef_tile(
@@ -572,7 +608,7 @@ def process_aef_tile(
     *,
     gdal_threads: int = 1,
 ) -> TileProcessResult:
-    """处理单个 AEF VRT，并在有有效 LULC 时输出 65 波段 GeoTIFF。"""
+    """处理单个 AEF VRT，并在有有效 LULC 时输出 65 波段 GeoTIFF."""
     output_path = output_path_for_aef_vrt(aef_vrt_path, year)
     tmp_output_path = temporary_output_path(output_path)
 
@@ -595,7 +631,9 @@ def process_aef_tile(
                 len(candidates),
             )
             if not candidates:
-                logger.warning("No LULC candidates for AEF tile: %s", aef_vrt_path)
+                logger.warning(
+                    "No LULC candidates for AEF tile: %s", aef_vrt_path
+                )
                 return TileProcessResult(
                     aef_vrt_path, output_path, False, "no LULC candidates"
                 )
@@ -610,7 +648,9 @@ def process_aef_tile(
                 for window in destination_windows(
                     width=aef_dataset.width, height=aef_dataset.height
                 ):
-                    if process_output_window(aef_dataset, lulc_vrts, output, window):
+                    if process_output_window(
+                        aef_dataset, lulc_vrts, output, window
+                    ):
                         has_valid_lulc = True
             if not has_valid_lulc:
                 tmp_output_path.unlink(missing_ok=True)
@@ -624,7 +664,9 @@ def process_aef_tile(
 
             os.replace(tmp_output_path, output_path)
             logger.info("Wrote Step11 LULC-AEF tile: %s", output_path)
-            return TileProcessResult(aef_vrt_path, output_path, True, "written")
+            return TileProcessResult(
+                aef_vrt_path, output_path, True, "written"
+            )
     except (RasterioError, ValueError, RuntimeError, OSError) as exc:
         cleanup_failed_tile_outputs(output_path, tmp_output_path)
         logger.warning("Skipping AEF tile %s: %s", aef_vrt_path, exc)
@@ -632,7 +674,7 @@ def process_aef_tile(
 
 
 def validate_global_inputs() -> None:
-    """检查全局输入目录是否存在。"""
+    """检查全局输入目录是否存在."""
     if not AEF_DIR.is_dir():
         raise FileNotFoundError(f"AEF_DIR does not exist: {AEF_DIR}")
     if not LULC_DIR.is_dir():
@@ -643,9 +685,11 @@ def process_year(
     year: int,
     concurrency_plan: ConcurrencyPlan | None = None,
 ) -> dict[str, int]:
-    """处理单个年份所有 AEF tile。"""
+    """处理单个年份所有 AEF tile."""
     plan = (
-        concurrency_plan if concurrency_plan is not None else resolve_concurrency_plan()
+        concurrency_plan
+        if concurrency_plan is not None
+        else resolve_concurrency_plan()
     )
     paths = year_paths(year)
     tmp_dir = paths["tmp_dir"]
@@ -668,7 +712,9 @@ def process_year(
 
         if not aef_vrts:
             logger.warning(
-                "No AEF VRT files found for year=%s in %s", year, AEF_DIR / str(year)
+                "No AEF VRT files found for year=%s in %s",
+                year,
+                AEF_DIR / str(year),
             )
         if not lulc_rasters:
             logger.warning(
@@ -708,7 +754,7 @@ def process_year(
 
 
 def main() -> None:
-    """运行 Step11 LULC-AEF 影像对齐入口。"""
+    """运行 Step11 LULC-AEF 影像对齐入口."""
     configure_file_logging(LOG_FILE)
     validate_global_inputs()
     concurrency_plan = resolve_concurrency_plan()

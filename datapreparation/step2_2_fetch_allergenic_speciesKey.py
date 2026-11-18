@@ -164,6 +164,7 @@ def normalize_species_name(species_name: object) -> object:
             "GBIF normalization fallback: '%s' kept after request failure: %s",
             species_name,
             exc,
+            exc_info=True,
         )
         return species_name
 

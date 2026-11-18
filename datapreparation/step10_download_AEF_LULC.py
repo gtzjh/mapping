@@ -1,6 +1,8 @@
-"""
+"""下载 AEF/LULC 影像并校验本地文件.
+
 用途：
-  执行 Step10 生成的 AEF 与 LULC s5cmd 下载清单，并在下载后校验本地文件。
+  执行 Step10 生成的 AEF 与 LULC s5cmd 下载清单；
+  下载后校验本地文件。
 核心流程：
   1. 依次执行 AEF 与 LULC 的 s5cmd run 下载清单。
   2. 解析清单中的 cp 源路径和本地目标路径。
@@ -14,7 +16,8 @@
 输出目录与命名：
   LargeImages/AEF 与 LargeImages/LULC 为下载目标目录；
   sync/step10_estimate_AEF_LULC/download_verify_report.csv 为校验报告；
-  sync/step10_estimate_AEF_LULC/download_[dataset].stdout.log/stderr.log 为下载日志。
+  下载日志位于 sync/step10_estimate_AEF_LULC/，
+  文件名为 download_[dataset].stdout.log/stderr.log。
 可配置参数：
   DOWNLOAD_MANIFESTS、REPORT_PATH、DOWNLOAD_LOG_DIR、S5CMD_BINARY、
   S5CMD_NO_SIGN_REQUEST、S5CMD_NUM_WORKERS。
@@ -25,16 +28,17 @@
 
 from __future__ import annotations
 
+from collections.abc import Callable, Iterable, Sequence
 import csv
+from dataclasses import dataclass
 import logging
+from pathlib import Path
 import shlex
 import subprocess
 import tempfile
 import xml.etree.ElementTree as ET
-from collections.abc import Callable, Iterable, Sequence
-from dataclasses import dataclass
-from pathlib import Path
 
+import rasterio
 
 # Step10 估算脚本生成的 s5cmd 下载清单
 DOWNLOAD_MANIFESTS = {
@@ -71,11 +75,15 @@ REPORT_COLUMNS = [
 LOG_FORMAT = "%(asctime)s - %(levelname)s - %(message)s"
 LOG_DATE_FORMAT = "%Y-%m-%d %H:%M:%S"
 LOGGER = logging.getLogger(__name__)
-logging.basicConfig(level=logging.INFO, format=LOG_FORMAT, datefmt=LOG_DATE_FORMAT)
+logging.basicConfig(
+    level=logging.INFO, format=LOG_FORMAT, datefmt=LOG_DATE_FORMAT
+)
 
 
 @dataclass(frozen=True)
 class DownloadEntry:
+    """One S3 source and its local target from a download manifest."""
+
     source_uri: str
     local_path: Path
     line_number: int
@@ -83,6 +91,8 @@ class DownloadEntry:
 
 @dataclass(frozen=True)
 class VerificationRow:
+    """Download verification results for one manifest entry."""
+
     dataset: str
     source_uri: str
     local_path: Path
@@ -98,6 +108,8 @@ class VerificationRow:
 
 @dataclass(frozen=True)
 class VerificationSummary:
+    """File counts and byte totals for a verification report."""
+
     total: int
     ok: int
     warnings: int
@@ -108,14 +120,17 @@ class VerificationSummary:
 
     @property
     def has_failures(self) -> bool:
+        """Whether any file has a hard verification failure."""
         return self.failed > 0
 
     @property
     def has_total_size_warning(self) -> bool:
+        """Whether local and remote byte totals differ."""
         return self.remote_bytes != self.local_bytes
 
 
 def human_size(num_bytes: int) -> str:
+    """Format a byte count using binary units."""
     num = float(num_bytes)
     for unit in ["B", "KiB", "MiB", "GiB", "TiB", "PiB"]:
         if num < 1024 or unit == "PiB":
@@ -125,6 +140,7 @@ def human_size(num_bytes: int) -> str:
 
 
 def parse_s5cmd_cp_manifest(commands_path: Path) -> list[DownloadEntry]:
+    """Parse supported copy commands while preserving manifest order."""
     if not commands_path.exists():
         raise FileNotFoundError(f"s5cmd manifest not found: {commands_path}")
 
@@ -165,6 +181,7 @@ def parse_s5cmd_cp_manifest(commands_path: Path) -> list[DownloadEntry]:
 
 
 def s5cmd_base_command() -> list[str]:
+    """Build the s5cmd command prefix from the configured options."""
     command = [S5CMD_BINARY, "--numworkers", str(S5CMD_NUM_WORKERS)]
     if S5CMD_NO_SIGN_REQUEST:
         command.append("--no-sign-request")
@@ -172,6 +189,7 @@ def s5cmd_base_command() -> list[str]:
 
 
 def run_s5cmd_manifest(dataset_name: str, commands_path: Path) -> None:
+    """Run a download manifest and retain its stdout and stderr logs."""
     if not commands_path.exists():
         raise FileNotFoundError(f"s5cmd manifest not found: {commands_path}")
 
@@ -181,7 +199,9 @@ def run_s5cmd_manifest(dataset_name: str, commands_path: Path) -> None:
     stderr_path = DOWNLOAD_LOG_DIR / f"download_{dataset_key}.stderr.log"
     command = [*s5cmd_base_command(), "run", str(commands_path)]
 
-    LOGGER.info("Downloading %s with s5cmd manifest: %s", dataset_name, commands_path)
+    LOGGER.info(
+        "Downloading %s with s5cmd manifest: %s", dataset_name, commands_path
+    )
     LOGGER.info("+ %s", " ".join(command))
     LOGGER.info("%s stdout log: %s", dataset_name, stdout_path)
     LOGGER.info("%s stderr log: %s", dataset_name, stderr_path)
@@ -200,7 +220,10 @@ def run_s5cmd_manifest(dataset_name: str, commands_path: Path) -> None:
 
 
 def collect_remote_sizes(source_uris: Sequence[str]) -> dict[str, int]:
-    with tempfile.NamedTemporaryFile("w", suffix=".s5cmd", delete=False) as f:
+    """Query S3 object sizes and map them back to the requested URIs."""
+    with tempfile.NamedTemporaryFile(
+        "w", suffix=".s5cmd", delete=False, encoding="utf-8"
+    ) as f:
         commands_path = Path(f.name)
         for uri in sorted(set(source_uris)):
             f.write(f'ls "{uri}"\n')
@@ -221,6 +244,7 @@ def collect_remote_sizes(source_uris: Sequence[str]) -> dict[str, int]:
 
 
 def parse_s5cmd_ls_stdout(stdout: str) -> dict[str, int]:
+    """Read object sizes from valid s5cmd listing rows."""
     sizes = {}
     for line in stdout.splitlines():
         parts = line.split(maxsplit=3)
@@ -237,6 +261,7 @@ def parse_s5cmd_ls_stdout(stdout: str) -> dict[str, int]:
 
 
 def s3_object_key(source_uri: str) -> str:
+    """Extract the object key from an S3 URI."""
     bucket_and_key = source_uri.removeprefix("s3://")
     _, separator, object_key = bucket_and_key.partition("/")
     if not separator or not object_key:
@@ -248,6 +273,7 @@ def match_remote_sizes_to_source_uris(
     source_uris: Sequence[str],
     listed_sizes: dict[str, int],
 ) -> dict[str, int]:
+    """Match listing sizes by full URI first, then by object key."""
     remote_sizes = {}
     for source_uri in source_uris:
         object_key = s3_object_key(source_uri)
@@ -259,6 +285,7 @@ def match_remote_sizes_to_source_uris(
 
 
 def check_file_readability(local_path: Path) -> tuple[bool, str]:
+    """Check VRT or GeoTIFF readability and report any failure."""
     suffix = local_path.suffix.lower()
     if suffix == ".vrt":
         try:
@@ -269,11 +296,12 @@ def check_file_readability(local_path: Path) -> tuple[bool, str]:
 
     if suffix in {".tif", ".tiff"}:
         try:
-            import rasterio
-
             with rasterio.open(local_path) as dataset:
                 _ = (dataset.count, dataset.width, dataset.height)
-        except Exception as exc:  # rasterio raises several GDAL-backed exceptions.
+        except Exception as exc:
+            LOGGER.warning(
+                "GeoTIFF read failed: %s", local_path, exc_info=True
+            )
             return False, f"GeoTIFF read failed: {exc}"
         return True, ""
 
@@ -287,10 +315,15 @@ def verify_manifest(
     remote_size_collector: Callable[
         [Sequence[str]], dict[str, int]
     ] = collect_remote_sizes,
-    readability_checker: Callable[[Path], tuple[bool, str]] = check_file_readability,
+    readability_checker: Callable[
+        [Path], tuple[bool, str]
+    ] = check_file_readability,
 ) -> list[VerificationRow]:
+    """Verify entries and warn on size differences."""
     entries = parse_s5cmd_cp_manifest(commands_path)
-    remote_sizes = remote_size_collector([entry.source_uri for entry in entries])
+    remote_sizes = remote_size_collector(
+        [entry.source_uri for entry in entries]
+    )
 
     rows = []
     for entry in entries:
@@ -345,6 +378,7 @@ def verify_manifest(
 
 
 def summarize_rows(rows: Sequence[VerificationRow]) -> VerificationSummary:
+    """Summarize verification outcomes and local/remote byte totals."""
     return VerificationSummary(
         total=len(rows),
         ok=sum(row.status == "ok" for row in rows),
@@ -357,6 +391,7 @@ def summarize_rows(rows: Sequence[VerificationRow]) -> VerificationSummary:
 
 
 def write_report(rows: Iterable[VerificationRow], report_path: Path) -> None:
+    """Write verification rows in the configured CSV column order."""
     report_path.parent.mkdir(parents=True, exist_ok=True)
     with report_path.open("w", encoding="utf-8", newline="") as f:
         writer = csv.DictWriter(f, fieldnames=REPORT_COLUMNS)
@@ -370,9 +405,13 @@ def write_report(rows: Iterable[VerificationRow], report_path: Path) -> None:
                     "remote_bytes": ""
                     if row.remote_bytes is None
                     else row.remote_bytes,
-                    "local_bytes": "" if row.local_bytes is None else row.local_bytes,
+                    "local_bytes": ""
+                    if row.local_bytes is None
+                    else row.local_bytes,
                     "exists": row.exists,
-                    "size_match": "" if row.size_match is None else row.size_match,
+                    "size_match": ""
+                    if row.size_match is None
+                    else row.size_match,
                     "readable": "" if row.readable is None else row.readable,
                     "status": row.status,
                     "warning": row.warning,
@@ -382,6 +421,7 @@ def write_report(rows: Iterable[VerificationRow], report_path: Path) -> None:
 
 
 def log_summary(summary: VerificationSummary) -> None:
+    """Log verification totals and any aggregate size warning."""
     LOGGER.info(
         "Step10 download verification summary: total=%s ok=%s warnings=%s "
         "failed=%s size_mismatches=%s",
@@ -406,6 +446,7 @@ def log_summary(summary: VerificationSummary) -> None:
 
 
 def main() -> None:
+    """Download and verify datasets, raising on hard failures."""
     all_rows = []
     for dataset_name, commands_path in DOWNLOAD_MANIFESTS.items():
         run_s5cmd_manifest(dataset_name, commands_path)

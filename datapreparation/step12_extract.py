@@ -635,11 +635,113 @@ def finalize_year(
     }
 
 
+def _process_year_rasters(
+    year: int, paths: dict[str, Path]
+) -> dict[str, int | str]:
+    """Extract and finalize a year, collecting every raster failure."""
+    tmp_dir = paths["tmp_dir"]
+    parts_dir = paths["parts_dir"]
+    output_path = paths["output_path"]
+    input_path = paths["input_path"]
+    if not input_path.is_file():
+        logger.error("INPUT_MISSING year=%s path=%s", year, input_path)
+        raise YearProcessingError(year, [f"INPUT_MISSING path={input_path}"])
+
+    raster_paths = find_year_masked_tifs(year)
+    if not raster_paths:
+        raster_dir = MASKED_TIF_DIR / str(year)
+        logger.error("NO_MASKED_TIFS year=%s path=%s", year, raster_dir)
+        raise YearProcessingError(year, [f"NO_MASKED_TIFS path={raster_dir}"])
+
+    points = read_year_points(input_path, year)
+    parts_dir.mkdir(parents=True, exist_ok=True)
+    logger.info(
+        "Starting Step12 year=%s with point_rows=%s raster_count=%s",
+        year,
+        len(points),
+        len(raster_paths),
+    )
+
+    raster_failures: list[str] = []
+    no_result_rasters = 0
+    for raster_index, raster_path in enumerate(raster_paths):
+        try:
+            part_df = extract_raster_points(raster_path, points, year=year)
+        except RasterProcessingError as exc:
+            failure = f"{exc.reason} raster={raster_path}: {exc.detail}"
+            raster_failures.append(failure)
+            logger.error(
+                "%s year=%s raster=%s stage=extract error=%s",
+                exc.reason,
+                year,
+                raster_path,
+                exc.detail,
+            )
+            continue
+        except Exception as exc:
+            failure = f"RASTER_PROCESSING_FAILED raster={raster_path}: {exc}"
+            raster_failures.append(failure)
+            logger.error(
+                "RASTER_PROCESSING_FAILED year=%s raster=%s "
+                "stage=extract error=%s",
+                year,
+                raster_path,
+                exc,
+                exc_info=True,
+            )
+            continue
+
+        if part_df.empty:
+            no_result_rasters += 1
+            continue
+
+        try:
+            part_path = write_part(part_df, parts_dir, raster_index)
+        except Exception as exc:
+            failure = f"PART_WRITE_FAILED raster={raster_path}: {exc}"
+            raster_failures.append(failure)
+            logger.error(
+                "PART_WRITE_FAILED year=%s raster=%s "
+                "stage=part_write error=%s",
+                year,
+                raster_path,
+                exc,
+                exc_info=True,
+            )
+            continue
+
+        logger.info(
+            "Wrote Step12 part for year=%s raster=%s rows=%s path=%s",
+            year,
+            raster_path,
+            len(part_df),
+            part_path,
+        )
+
+    if raster_failures:
+        raise YearProcessingError(year, raster_failures)
+
+    try:
+        finalize_result = finalize_year(tmp_dir, parts_dir, year, output_path)
+    except Exception as exc:
+        logger.error(
+            "FINALIZE_FAILED year=%s stage=finalize error=%s", year, exc
+        )
+        raise YearProcessingError(year, [f"FINALIZE_FAILED: {exc}"]) from exc
+
+    return {
+        "status": finalize_result["status"],
+        "raster_count": len(raster_paths),
+        "no_result_rasters": no_result_rasters,
+        "part_rows": finalize_result["part_rows"],
+        "final_rows": finalize_result["final_rows"],
+    }
+
+
 def process_year(year: int) -> dict[str, int | str]:
     """处理单年；技术失败不发布结果，正常无结果不写空 parquet."""
     paths = year_paths(year)
     tmp_dir = paths["tmp_dir"]
-    parts_dir = paths["parts_dir"]
     output_path = paths["output_path"]
     result: dict[str, int | str] | None = None
     run_error: YearProcessingError | None = None
@@ -655,112 +757,13 @@ def process_year(year: int) -> dict[str, int | str]:
                 year, [f"CLEANUP_FAILED stage=reset: {exc}"]
             ) from exc
 
-        input_path = paths["input_path"]
-        if not input_path.is_file():
-            logger.error("INPUT_MISSING year=%s path=%s", year, input_path)
-            raise YearProcessingError(
-                year, [f"INPUT_MISSING path={input_path}"]
-            )
-
-        raster_paths = find_year_masked_tifs(year)
-        if not raster_paths:
-            raster_dir = MASKED_TIF_DIR / str(year)
-            logger.error("NO_MASKED_TIFS year=%s path=%s", year, raster_dir)
-            raise YearProcessingError(
-                year, [f"NO_MASKED_TIFS path={raster_dir}"]
-            )
-
-        points = read_year_points(input_path, year)
-        parts_dir.mkdir(parents=True, exist_ok=True)
-        logger.info(
-            "Starting Step12 year=%s with point_rows=%s raster_count=%s",
-            year,
-            len(points),
-            len(raster_paths),
-        )
-
-        raster_failures: list[str] = []
-        no_result_rasters = 0
-        for raster_index, raster_path in enumerate(raster_paths):
-            try:
-                part_df = extract_raster_points(raster_path, points, year=year)
-            except RasterProcessingError as exc:
-                failure = f"{exc.reason} raster={raster_path}: {exc.detail}"
-                raster_failures.append(failure)
-                logger.error(
-                    "%s year=%s raster=%s stage=extract error=%s",
-                    exc.reason,
-                    year,
-                    raster_path,
-                    exc.detail,
-                )
-                continue
-            except Exception as exc:
-                failure = (
-                    f"RASTER_PROCESSING_FAILED raster={raster_path}: {exc}"
-                )
-                raster_failures.append(failure)
-                logger.error(
-                    "RASTER_PROCESSING_FAILED year=%s raster=%s "
-                    "stage=extract error=%s",
-                    year,
-                    raster_path,
-                    exc,
-                )
-                continue
-
-            if part_df.empty:
-                no_result_rasters += 1
-                continue
-
-            try:
-                part_path = write_part(part_df, parts_dir, raster_index)
-            except Exception as exc:
-                failure = f"PART_WRITE_FAILED raster={raster_path}: {exc}"
-                raster_failures.append(failure)
-                logger.error(
-                    "PART_WRITE_FAILED year=%s raster=%s "
-                    "stage=part_write error=%s",
-                    year,
-                    raster_path,
-                    exc,
-                )
-                continue
-
-            logger.info(
-                "Wrote Step12 part for year=%s raster=%s rows=%s path=%s",
-                year,
-                raster_path,
-                len(part_df),
-                part_path,
-            )
-
-        if raster_failures:
-            raise YearProcessingError(year, raster_failures)
-
-        try:
-            finalize_result = finalize_year(
-                tmp_dir, parts_dir, year, output_path
-            )
-        except Exception as exc:
-            logger.error(
-                "FINALIZE_FAILED year=%s stage=finalize error=%s", year, exc
-            )
-            raise YearProcessingError(
-                year, [f"FINALIZE_FAILED: {exc}"]
-            ) from exc
-
-        result = {
-            "status": finalize_result["status"],
-            "raster_count": len(raster_paths),
-            "no_result_rasters": no_result_rasters,
-            "part_rows": finalize_result["part_rows"],
-            "final_rows": finalize_result["final_rows"],
-        }
+        result = _process_year_rasters(year, paths)
     except YearProcessingError as exc:
         run_error = exc
     except Exception as exc:
-        logger.error("YEAR_PROCESSING_FAILED year=%s error=%s", year, exc)
+        logger.error(
+            "YEAR_PROCESSING_FAILED year=%s error=%s", year, exc, exc_info=True
+        )
         run_error = YearProcessingError(
             year, [f"YEAR_PROCESSING_FAILED: {exc}"]
         )

@@ -293,6 +293,13 @@ def build_query_sql(
           OR NOT list_has_any(src.issue, [{issues_literal}])
         )"""
 
+    parquet_source = (
+        f"read_parquet('{_sql_quote(s3_glob_path)}', hive_partitioning=false)"
+    )
+    uncertainty_filter = (
+        "src.coordinateuncertaintyinmeters BETWEEN 0 AND "
+        f"{max_coordinate_uncertainty}"
+    )
     # DuckDB COPY 直接将筛选结果写入单个 parquet 文件。
     return f"""
     COPY (
@@ -313,7 +320,7 @@ def build_query_sql(
         src.year,
         src.month,
         src.day
-      FROM read_parquet('{_sql_quote(s3_glob_path)}', hive_partitioning=false) AS src
+      FROM {parquet_source} AS src
       WHERE src.phylum = '{_sql_quote(phylum_filter)}'
         AND src.countrycode IN ({codes_literal})
         AND src.occurrencestatus = '{_sql_quote(occurrence_status_filter)}'
@@ -321,7 +328,7 @@ def build_query_sql(
         AND src.year = {year}
         AND src.decimallatitude IS NOT NULL
         AND src.decimallongitude IS NOT NULL
-        AND src.coordinateuncertaintyinmeters BETWEEN 0 AND {max_coordinate_uncertainty}
+        AND {uncertainty_filter}
         {issue_filter_sql}
     ) TO '{_sql_quote(output_path)}' (FORMAT PARQUET);
     """
@@ -355,7 +362,10 @@ def remove_temporary_output(path: Path) -> None:
         path.unlink(missing_ok=True)
     except Exception as exc:
         logger.warning(
-            "Failed to remove temporary output: %s error=%s", path.name, exc
+            "Failed to remove temporary output: %s error=%s",
+            path.name,
+            exc,
+            exc_info=True,
         )
 
 
@@ -454,6 +464,7 @@ def execute_query(
                 year,
                 output_path.name,
                 exc,
+                exc_info=True,
             )
 
     # 用独立 timer 限制单次查询墙钟时间，超时后中断 DuckDB 查询。
@@ -492,6 +503,7 @@ def should_skip_existing_output(path: Path) -> bool:
             "Invalid parquet file, removing and rerunning: %s - error: %s",
             path.name,
             exc,
+            exc_info=True,
         )
         path.unlink()
         return False

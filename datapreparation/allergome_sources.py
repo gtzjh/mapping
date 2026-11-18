@@ -39,6 +39,7 @@ from urllib.parse import urljoin
 from urllib.parse import urlsplit
 
 from bs4 import BeautifulSoup
+from bs4 import Tag
 from fake_useragent import UserAgent
 from pygbif import species
 import requests
@@ -110,11 +111,8 @@ RANK_ORDER = {
 }
 
 
-def parse_source(content: bytes | str, code: str) -> dict[str, Any]:
-    """只解析六个输出字段，并检查远端页面是否对应当前来源."""
-    soup = BeautifulSoup(content, "html.parser")
-    for node in soup.find_all(["script", "style"]):
-        node.decompose()
+def _source_fields(soup: BeautifulSoup) -> dict[str, Tag]:
+    """Extract source fields and remove nested label rows."""
     fields = {}
     for label in soup.select("td.td_grigio"):
         key = " ".join(label.get_text(" ", strip=True).split())
@@ -127,6 +125,15 @@ def parse_source(content: bytes | str, code: str) -> dict[str, Any]:
             if nested.parent is not None:
                 nested.decompose()
         fields[key] = value
+    return fields
+
+
+def parse_source(content: bytes | str, code: str) -> dict[str, Any]:
+    """只解析六个输出字段，并检查远端页面是否对应当前来源."""
+    soup = BeautifulSoup(content, "html.parser")
+    for node in soup.find_all(["script", "style"]):
+        node.decompose()
+    fields = _source_fields(soup)
     found, name = [
         " ".join(fields[key].get_text(" ", strip=True).split())
         if key in fields
@@ -327,6 +334,74 @@ def group_sources() -> None:
     print(f"Saved {len(groups)} groups.", flush=True)
 
 
+def _populate_gbif_matches(record: dict[str, Any]) -> None:
+    """Append ordered matches and propagate lookup failures."""
+    code = record["code"]
+    for source_term in record["source_terms"] or []:
+        for fragment in source_term.split("/"):
+            query_name = fragment.strip()
+            print(f"Record {code}: {query_name!a}", flush=True)
+            response = fetch_name(query_name)
+            usage = response.get("usage") or {}
+            status = usage.get("status")
+            accepted = response.get("acceptedUsage") or (
+                usage if status == "ACCEPTED" else {}
+            )
+            if (
+                (response.get("diagnostics") or {}).get("matchType") == "EXACT"
+                and status in {"ACCEPTED", "SYNONYM"}
+                and any(
+                    taxon.get("rank") == "KINGDOM"
+                    and taxon.get("name") == KINGDOM
+                    for taxon in response.get("classification") or []
+                )
+                and accepted.get("canonicalName")
+                and accepted.get("rank") in ALLOWED_RANKS
+            ):
+                classification = [
+                    {
+                        "rank": node.get("rank"),
+                        "name": node.get("name"),
+                    }
+                    for node in response["classification"]
+                ]
+                family_index = next(
+                    (
+                        i
+                        for i, node in enumerate(classification)
+                        if node["rank"] == "FAMILY"
+                    ),
+                    0,
+                )
+                classification = classification[family_index:]
+                leaf_index = next(
+                    (
+                        i
+                        for i, node in enumerate(classification)
+                        if RANK_ORDER.get(node["rank"], -1)
+                        >= RANK_ORDER[accepted["rank"]]
+                    ),
+                    len(classification),
+                )
+                classification = classification[:leaf_index] + [
+                    {
+                        "rank": accepted["rank"],
+                        "name": accepted["canonicalName"],
+                    }
+                ]
+                record["gbif_matches"].append(
+                    {
+                        "source_term": source_term,
+                        "query_name": query_name,
+                        "scientific_name": accepted["canonicalName"],
+                        "rank": accepted["rank"],
+                        "match_type": "EXACT",
+                        "status": status,
+                        "classification": classification,
+                    }
+                )
+
+
 def run() -> None:
     """启动修复断点，遍历一次差集，先提交规范化结果再记 done."""
     raw_dir = OUTPUT_DIR / "raw"
@@ -410,75 +485,7 @@ def run() -> None:
                 continue
             record = {"code": code, **record, "gbif_matches": []}
             try:
-                for source_term in record["source_terms"] or []:
-                    for fragment in source_term.split("/"):
-                        query_name = fragment.strip()
-                        print(f"Record {code}: {query_name!a}", flush=True)
-                        response = fetch_name(query_name)
-                        usage = response.get("usage") or {}
-                        status = usage.get("status")
-                        accepted = response.get("acceptedUsage") or (
-                            usage if status == "ACCEPTED" else {}
-                        )
-                        if (
-                            (response.get("diagnostics") or {}).get(
-                                "matchType"
-                            )
-                            == "EXACT"
-                            and status in {"ACCEPTED", "SYNONYM"}
-                            and any(
-                                taxon.get("rank") == "KINGDOM"
-                                and taxon.get("name") == KINGDOM
-                                for taxon in response.get("classification")
-                                or []
-                            )
-                            and accepted.get("canonicalName")
-                            and accepted.get("rank") in ALLOWED_RANKS
-                        ):
-                            classification = [
-                                {
-                                    "rank": node.get("rank"),
-                                    "name": node.get("name"),
-                                }
-                                for node in response["classification"]
-                            ]
-                            family_index = next(
-                                (
-                                    i
-                                    for i, node in enumerate(classification)
-                                    if node["rank"] == "FAMILY"
-                                ),
-                                0,
-                            )
-                            classification = classification[family_index:]
-                            leaf_index = next(
-                                (
-                                    i
-                                    for i, node in enumerate(classification)
-                                    if RANK_ORDER.get(node["rank"], -1)
-                                    >= RANK_ORDER[accepted["rank"]]
-                                ),
-                                len(classification),
-                            )
-                            classification = classification[:leaf_index] + [
-                                {
-                                    "rank": accepted["rank"],
-                                    "name": accepted["canonicalName"],
-                                }
-                            ]
-                            record["gbif_matches"].append(
-                                {
-                                    "source_term": source_term,
-                                    "query_name": query_name,
-                                    "scientific_name": accepted[
-                                        "canonicalName"
-                                    ],
-                                    "rank": accepted["rank"],
-                                    "match_type": "EXACT",
-                                    "status": status,
-                                    "classification": classification,
-                                }
-                            )
+                _populate_gbif_matches(record)
             except (requests.RequestException, OSError, ValueError) as exc:
                 failed += 1
                 print(f"{code}: GBIF failed: {exc!a}", flush=True)

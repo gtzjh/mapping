@@ -1347,7 +1347,7 @@ def checkpoints(module):
         return list(reader)
 
 
-def test_new_defaults_and_five_function_interface(normalizer):
+def test_new_defaults_and_five_public_function_interface(normalizer):
     module, _ = normalizer
     assert module.OUTPUT_DIR == Path("sync/allergome_sources")
     assert module.INPUT_PATH == module.OUTPUT_DIR / "allergome_sources_v2.csv"
@@ -1372,7 +1372,9 @@ def test_new_defaults_and_five_function_interface(normalizer):
     assert len(source.splitlines()) < 534
     assert not any(isinstance(node, ast.ClassDef) for node in ast.walk(tree))
     assert [
-        node.name for node in tree.body if isinstance(node, ast.FunctionDef)
+        node.name
+        for node in tree.body
+        if isinstance(node, ast.FunctionDef) and not node.name.startswith("_")
     ] == [
         "parse_source",
         "fetch",

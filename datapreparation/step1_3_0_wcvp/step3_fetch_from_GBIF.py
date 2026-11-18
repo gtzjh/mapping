@@ -351,7 +351,10 @@ def load_completed_hashes(output_path: Path) -> set[str]:
         return set(df["row_hash"].dropna().astype(str))
     except Exception as exc:
         LOGGER.warning(
-            "Failed to load completed hashes from %s: %s", output_path, exc
+            "Failed to load completed hashes from %s: %s",
+            output_path,
+            exc,
+            exc_info=True,
         )
         return set()
 
