@@ -1,34 +1,50 @@
-"""串行采集、即时筛选并规范化 Allergome 来源，按科、属、种归组。
+"""串行采集、即时筛选并规范化 Allergome 来源，按科、属、种归组.
 
 输入：sync/allergome_sources/allergome_sources_v2.csv，仅使用 Code 列。
 流程：断点差集 -> 页面缓存/下载 -> 同记录筛选 -> GBIF -> 本地归组。
-输出：同目录的 raw/<Code>.html、checkpoint.csv、normalized.jsonl、grouped.jsonl。
-断点：启动时截去 CSV/JSONL 未换行残片，以规范化记录的 code 修复 done，保留 filtered。
-合格来源全部名称查询成功后先刷新 JSONL，再刷新 done；筛除仅记 filtered，失败留待下次。
-每轮直接按已有成功记录重建分组；部分失败时分组只是当前快照，不代表全量完成。
-配置：下方大写变量设置路径、同记录筛选条件、COL XR、允许阶元及请求间隔/重试秒数。
-网络：串行请求；Allergome 请求前补足随机 8–14 秒，GBIF 工作和退避计入冷却时间。
-重试耗尽或远端页面无效时继续下一 Code；本地写入异常及用户中断传播，不提交半条来源。
-名称仅按斜杠拆分且逐次请求，不缓存匹配；谱系来自同次响应，不补查、不猜测上级。
-归组优先实际种、属、科，缺失写 OTHER；保留中间谱系、多物种关联和来源内文献证据。
-分组写入中断可在下次运行时重建；终端使用 print，不生成额外日志或临时分组文件。
-从项目根目录运行 conda run --no-capture-output -n ag python datapreparation/allergome_sources.py。
+输出：同目录的 raw/<Code>.html、checkpoint.csv、normalized.jsonl、
+grouped.jsonl。
+断点：启动时截去 CSV/JSONL 未换行残片；
+以规范化记录的 code 修复 done，保留 filtered。
+合格来源全部名称查询成功后先刷新 JSONL，再刷新 done；筛除仅记 filtered，
+失败留待下次。
+每轮按已有成功记录重建分组；部分失败时分组只是当前快照，
+不代表全量完成。
+配置：下方大写变量设置路径、同记录筛选条件、COL XR、
+允许阶元及请求间隔/重试秒数。
+网络：串行请求；Allergome 请求前补足随机 8–14 秒，
+GBIF 工作和退避计入冷却时间。
+重试耗尽或远端页面无效时继续下一 Code；本地写入异常及用户中断传播，
+不提交半条来源。
+名称仅按斜杠拆分且逐次请求，不缓存匹配；谱系来自同次响应，不补查、不猜测
+上级。
+归组优先实际种、属、科，缺失写 OTHER；
+保留中间谱系、多物种关联和来源内文献证据。
+分组写入中断可在下次运行时重建；终端使用 print，
+不生成额外日志或临时分组文件。
+从项目根目录运行 conda run --no-capture-output -n ag python
+datapreparation/allergome_sources.py。
 """
 
+from copy import deepcopy
 import csv
 import json
+from pathlib import Path
 import random
 import re
 import time
-from copy import deepcopy
-from pathlib import Path
-from urllib.parse import parse_qs, urljoin, urlsplit
+from typing import Any
+from urllib.parse import parse_qs
+from urllib.parse import urljoin
+from urllib.parse import urlsplit
 
-import requests
 from bs4 import BeautifulSoup
 from fake_useragent import UserAgent
 from pygbif import species
-from tenacity import retry, stop_after_attempt, wait_exponential
+import requests
+from tenacity import retry
+from tenacity import stop_after_attempt
+from tenacity import wait_exponential
 
 # 输入、输出均相对项目根目录；仅使用 v2 的 Code，不迁移旧产物。
 OUTPUT_DIR = Path("sync/allergome_sources")
@@ -68,25 +84,34 @@ ALLOWED_RANKS = {
     "SUBSPECIES",
     "VARIETY",
 }
-# 科以下由高到低的 GBIF 阶元；兼容植物学中间阶元别名，科以上节点默认高于此表。
+# 科以下由高到低的 GBIF 阶元；兼容植物学中间阶元别名，科以上节点默认高于
+# 此表。
 RANK_ORDER = {
     rank: i
     for i, rank in enumerate(
-        (  # noqa: SIM905 -- Keep the ordered rank table compact.
-            "FAMILY SUBFAMILY INFRAFAMILY SUPERTRIBE TRIBE SUBTRIBE INFRATRIBE "
-            "SUPRAGENERIC_NAME SUPERGENUS GENUS SUBGENUS INFRAGENUS DIVISION_BOTANY "
-            "SUPERSECTION_BOTANY SECTION SECTION_BOTANY SUBSECTION SUBSECTION_BOTANY "
-            "SUPERSERIES_BOTANY SERIES SERIES_BOTANY SUBSERIES SUBSERIES_BOTANY "
-            "INFRAGENERIC_NAME SPECIES_AGGREGATE SPECIES INFRASPECIFIC_NAME GREX KLEPTON SUBSPECIES "
-            "CULTIVAR_GROUP CONVARIETY INFRASUBSPECIFIC_NAME PROLES RACE NATIO ABERRATION "
-            "MORPH SUPERVARIETY VARIETY SUBVARIETY SUPERFORM FORM SUBFORM CULTIVAR STRAIN"
+        (
+            "FAMILY SUBFAMILY INFRAFAMILY SUPERTRIBE TRIBE "
+            "SUBTRIBE INFRATRIBE "
+            "SUPRAGENERIC_NAME SUPERGENUS GENUS SUBGENUS "
+            "INFRAGENUS DIVISION_BOTANY "
+            "SUPERSECTION_BOTANY SECTION SECTION_BOTANY "
+            "SUBSECTION SUBSECTION_BOTANY "
+            "SUPERSERIES_BOTANY SERIES SERIES_BOTANY "
+            "SUBSERIES SUBSERIES_BOTANY "
+            "INFRAGENERIC_NAME SPECIES_AGGREGATE SPECIES "
+            "INFRASPECIFIC_NAME GREX KLEPTON SUBSPECIES "
+            "CULTIVAR_GROUP CONVARIETY "
+            "INFRASUBSPECIFIC_NAME PROLES RACE NATIO "
+            "ABERRATION "
+            "MORPH SUPERVARIETY VARIETY SUBVARIETY "
+            "SUPERFORM FORM SUBFORM CULTIVAR STRAIN"
         ).split()
     )
 }
 
 
-def parse_source(content, code):
-    """只解析六个输出字段，并检查远端页面是否对应当前来源。"""
+def parse_source(content: bytes | str, code: str) -> dict[str, Any]:
+    """只解析六个输出字段，并检查远端页面是否对应当前来源."""
     soup = BeautifulSoup(content, "html.parser")
     for node in soup.find_all(["script", "style"]):
         node.decompose()
@@ -109,9 +134,13 @@ def parse_source(content, code):
         for key in ("Allergome Code", "Name")
     ]
     if found != code or not name:
-        raise ValueError(f"Expected source {code}; found Code={found!r}, Name={name!r}")
+        raise ValueError(
+            f"Expected source {code}; found Code={found!r}, Name={name!r}"
+        )
     icon = soup.select_one('img[src*="allergens_"]')
-    status = (icon.get("alt") or icon.get("title") or "").casefold() if icon else ""
+    status = (
+        (icon.get("alt") or icon.get("title") or "").casefold() if icon else ""
+    )
     if "molecule" in status and "source" not in status:
         raise ValueError(f"Code {code} is a molecule page")
     record = {"name": name}
@@ -129,12 +158,16 @@ def parse_source(content, code):
                 if "search_step2.php" in a["href"] and a.get_text(strip=True)
             ] or re.split(
                 r"[,;\n]+",
-                cell.get_text("\n", strip=True).split("... other Source Terms")[0],
+                cell.get_text("\n", strip=True).split(
+                    "... other Source Terms"
+                )[0],
             )
         record[key] = (
             list(
                 dict.fromkeys(
-                    " ".join(value.split()) for value in values if value.strip()
+                    " ".join(value.split())
+                    for value in values
+                    if value.strip()
                 )
             )
             or None
@@ -178,8 +211,8 @@ def parse_source(content, code):
     after=lambda state: print(state.outcome.exception(), flush=True),
     reraise=True,
 )
-def fetch(session, url):
-    """每次尝试前补足冷却，失败尝试也记录结束时刻。"""
+def fetch(session: requests.Session, url: str) -> bytes:
+    """每次尝试前补足冷却，失败尝试也记录结束时刻."""
     finished = getattr(session, "_allergome_finished", None)
     if finished is not None:
         time.sleep(
@@ -198,7 +231,8 @@ def fetch(session, url):
         print(f"{url} HTTP {response.status_code}", flush=True)
         if response.status_code != 200:
             raise requests.HTTPError(
-                f"HTTP {response.status_code}; Retry-After={response.headers.get('Retry-After')}",
+                f"HTTP {response.status_code}; "
+                f"Retry-After={response.headers.get('Retry-After')}",
                 response=response,
             )
         session.headers["Referer"] = url
@@ -213,8 +247,8 @@ def fetch(session, url):
     before_sleep=lambda state: print(state, flush=True),
     reraise=True,
 )
-def fetch_name(query_name):
-    """逐次请求 GBIF，不缓存名称或追加谱系补查。"""
+def fetch_name(query_name: str) -> dict[str, Any]:
+    """逐次请求 GBIF，不缓存名称或追加谱系补查."""
     return species.name_backbone(
         scientificName=query_name,
         kingdom=KINGDOM,
@@ -224,8 +258,8 @@ def fetch_name(query_name):
     )
 
 
-def group_sources():
-    """从完整规范化结果归组，保留来源身份、全部匹配及当前组的支持依据。"""
+def group_sources() -> None:
+    """Group normalized records with their supporting evidence."""
     groups, seen = {}, set()
     with OUTPUT_PATH.open(encoding="utf-8") as source:
         for line in source:
@@ -242,7 +276,8 @@ def group_sources():
                     for node in match["classification"]
                     if node["name"]
                     and node["name"] != "OTHER"
-                    and RANK_ORDER.get(node["rank"], -1) < RANK_ORDER[match["rank"]]
+                    and RANK_ORDER.get(node["rank"], -1)
+                    < RANK_ORDER[match["rank"]]
                 }
                 lineage[match["rank"]] = match["scientific_name"]
                 family, genus, species_name = key = tuple(
@@ -254,14 +289,17 @@ def group_sources():
                 if genus != "OTHER":
                     genus_names.add(genus)
                 level = max(
-                    (i for i, name in enumerate(key, 1) if name != "OTHER"), default=0
+                    (i for i, name in enumerate(key, 1) if name != "OTHER"),
+                    default=0,
                 )
                 if level > best:
                     targets.clear()
                     best = level
                 if level == best:
                     targets.setdefault(key, []).append(match)
-            for key, matches in (targets or {("OTHER", "OTHER", "OTHER"): []}).items():
+            for key, matches in (
+                targets or {("OTHER", "OTHER", "OTHER"): []}
+            ).items():
                 family, genus, species_name = key
                 group = groups.setdefault(
                     key,
@@ -283,13 +321,14 @@ def group_sources():
     with GROUPED_PATH.open("w", encoding="utf-8", newline="\n") as output:
         for group in groups.values():
             output.write(
-                json.dumps(group, ensure_ascii=False, separators=(",", ":")) + "\n"
+                json.dumps(group, ensure_ascii=False, separators=(",", ":"))
+                + "\n"
             )
     print(f"Saved {len(groups)} groups.", flush=True)
 
 
-def run():
-    """启动修复断点，遍历一次差集，先提交规范化结果再记 done。"""
+def run() -> None:
+    """启动修复断点，遍历一次差集，先提交规范化结果再记 done."""
     raw_dir = OUTPUT_DIR / "raw"
     raw_dir.mkdir(parents=True, exist_ok=True)
     for path in (OUTPUT_PATH, CHECKPOINT_PATH):
@@ -382,19 +421,25 @@ def run():
                             usage if status == "ACCEPTED" else {}
                         )
                         if (
-                            (response.get("diagnostics") or {}).get("matchType")
+                            (response.get("diagnostics") or {}).get(
+                                "matchType"
+                            )
                             == "EXACT"
                             and status in {"ACCEPTED", "SYNONYM"}
                             and any(
                                 taxon.get("rank") == "KINGDOM"
                                 and taxon.get("name") == KINGDOM
-                                for taxon in response.get("classification") or []
+                                for taxon in response.get("classification")
+                                or []
                             )
                             and accepted.get("canonicalName")
                             and accepted.get("rank") in ALLOWED_RANKS
                         ):
                             classification = [
-                                {"rank": node.get("rank"), "name": node.get("name")}
+                                {
+                                    "rank": node.get("rank"),
+                                    "name": node.get("name"),
+                                }
                                 for node in response["classification"]
                             ]
                             family_index = next(
@@ -425,7 +470,9 @@ def run():
                                 {
                                     "source_term": source_term,
                                     "query_name": query_name,
-                                    "scientific_name": accepted["canonicalName"],
+                                    "scientific_name": accepted[
+                                        "canonicalName"
+                                    ],
                                     "rank": accepted["rank"],
                                     "match_type": "EXACT",
                                     "status": status,
@@ -436,7 +483,9 @@ def run():
                 failed += 1
                 print(f"{code}: GBIF failed: {exc!a}", flush=True)
                 continue
-            payload = json.dumps(record, ensure_ascii=False, separators=(",", ":"))
+            payload = json.dumps(
+                record, ensure_ascii=False, separators=(",", ":")
+            )
             output.write((payload + "\n").encode("utf-8"))
             output.flush()
             writer.writerow((code, "done"))
@@ -445,7 +494,8 @@ def run():
             print(f"{code}: saved.", flush=True)
     group_sources()
     print(
-        f"Pass: pending={len(pending)}, done={saved}, filtered={filtered}, failed={failed}.",
+        f"Pass: pending={len(pending)}, done={saved}, "
+        f"filtered={filtered}, failed={failed}.",
         flush=True,
     )
 
