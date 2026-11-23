@@ -11,59 +11,89 @@ indent-width = 4
 # 使用 B909、D421、DOC201、DOC402、FURB118 等预览规则。
 # 即使只显式选择预览规则，预览模式也可能改变稳定规则的行为或修复。
 preview = true
-explicit-preview-rules = true
+explicit-preview-rules = false  # 启用所有预览规则，不仅限显式选择的
 
 select = [
+    # ========== 基础检查 ==========
     "E4", "E7", "E9", "F",  # 基础检查；E7 含 E701、E731、E741
     "E501", "W505",          # 代码 79；独立注释和文档字符串 72
-    "I", "N", "D",          # 导入排序、命名和 Google 文档字符串
-    "D421",                  # 属性文档措辞；预览规则
-    "DOC201", "DOC402",      # 返回值、生成值文档；预览规则
-    "B006", "B008",          # 可变默认值、默认参数中的函数调用
-    "B009", "B010",          # 部分常量名称的 getattr / setattr
-    "B909",                  # 部分遍历时修改容器的情况；预览规则
-    "BLE001",                # 部分过宽的异常捕获
-    "C417",                  # 部分 map(lambda ...) 用法
-    "C901",                  # 函数圈复杂度上限
+    "W",                     # 完整警告类别
+    
+    # ========== 完整类别启用（最严格模式）==========
+    "ANN",      # 完整类型标注检查（包含 ANN401 禁止 typing.Any）
+    "ASYNC",    # 异步代码检查
+    "B",        # Bugbear 所有检查
+    "C4",       # 列表推导式、数据结构简化
+    "DTZ",      # datetime 时区要求
+    "EM",       # 异常消息字符串字面量
+    "ERA",      # 注释掉的代码
+    "FA",       # future annotations
+    "FLY",      # 静态字符串拼接
+    "FURB",     # refurb 现代化
+    "I",        # 导入排序
+    "ICN",      # import 惯例名称
+    "INT",      # 隐式字符串拼接
+    "ISC",      # 字符串拼接优化
+    "LOG",      # 日志格式
+    "N",        # 命名约定
+    "NPY",      # NumPy 特定
+    "PD",       # pandas 最佳实践
+    "PERF",     # 性能反模式
+    "PGH",      # Pygrep 钩子
+    "PIE",      # 杂项代码质量
+    "PL",       # 完整 Pylint 移植规则（PLC、PLE、PLR、PLW）
+    "PT",       # pytest 最佳实践
+    "PTH",      # pathlib 优先于 os.path
+    "PYI",      # .pyi 类型存根
+    "Q",        # 字符串引号
+    "RET",      # return 语句
+    "RSE",      # 异常抛出改进
+    "RUF",      # Ruff 特定规则
+    "S",        # 安全检查
+    "SIM",      # 代码简化
+    "SLF",      # 私有成员访问
+    "SLOT",     # __slots__ 优化
+    "T10",      # 调试器语句
+    "T20",      # print 语句
+    "TC",       # TYPE_CHECKING 块优化
+    "TID",      # 禁止导入
+    "TRY",      # 异常处理
+    "UP",       # Python 现代化升级
+    "YTT",      # sys.version_info 检查
+    
+    # ========== 文档字符串 ==========
+    "D",        # Google 文档字符串
+    "DOC",      # 文档字符串覆盖率
+    
+    # ========== Google pylintrc 补充的检查 ==========
+    "A001", "A002",  # 内置名称遮蔽
     "G001", "G002", "G003", "G004",  # 日志消息延迟格式化
-    "PLE1205", "PLE1206",   # 部分日志模板参数数量问题
-    "ANN001", "ANN002", "ANN003",  # 参数标注；也会检查私有函数
-    "ANN201", "ANN205", "ANN206",  # 部分函数和方法的返回类型标注
-    "ARG001", "ARG002", "ARG003", "ARG004", "ARG005",  # 未使用参数
-    "PLC0415",               # 部分函数、类内导入
-    "PLC1802", "PLW0603",   # 容器判空、global 声明
-    "SIM115", "SIM118",     # 部分文件上下文管理器、字典成员检查
-    "FURB118", "FURB129",   # 部分简单运算函数与 readlines() 循环
-    "UP019", "RUF013",      # typing.Text、部分隐式 Optional
-    "PYI026", "PYI033",      # 部分类别名、旧式类型注释
-    "S307",                  # 内置 eval；合理例外需人工处理
-    "EXE003", "EXE004", "EXE005",  # 部分 shebang 问题
-    "TID252",                # 相对导入
-    "TD004", "TD005", "TD006", "TD007",  # TODO 的部分格式要求
-]
-
-# 新增：参考 Google pylintrc 补充的检查
-extend-select = [
-    "A001", "A002",
-    "PLE0307", "PLE0604", "PLE0605", "PLE0643", "PLE1507",
-    "PLW0127", "PLW0128", "PLW0133", "PLW0177", "PLW0711",
-    "PLW1501", "PLW1508", "PLW1514", "PLW2101",
-    # 异常控制流与异常链
-    "B012", "B904",
-    # HTTP 请求超时与证书验证
-    "S113", "S501",
+    "EXE003", "EXE004", "EXE005",  # shebang 问题
 ]
 
 # 不启用 TD003：Ruff 0.16.6 会误报 Google 指南中的无协议 TODO 链接。
 # 不启用 S101：Google 允许测试断言和不影响关键逻辑的断言。
 # 不启用 DOC501：Google 不要求记录违反 API 前置条件时抛出的异常。
-ignore = ["D206", "D207", "D208", "D300"]
+ignore = [
+    "D206", "D207", "D208", "D300",  # 格式化器处理的格式问题
+    "TD003",   # TODO 链接格式（会误报）
+    "S101",    # assert 使用（测试和前置条件允许）
+    "DOC501",  # 异常文档（Google 不要求前置条件异常）
+    "COM812", "ISC001",  # 与格式化器冲突的规则
+]
 
 # 这些修复可能改变求值、迭代或对象行为；由人检查后处理。
-unfixable = ["B009", "B010", "PLC1802", "FURB118", "FURB129", "SIM118", "C417"]
+# 收紧到最小必要集合，只保留最高风险的
+unfixable = ["B009", "B010", "FURB118"]
 
 # 如项目封装了其他日志对象，请按实际模块名在此补充。
 logger-objects = ["absl.logging", "tensorflow.io.logging"]
+
+# 严格模式：不允许自定义 typing 扩展
+typing-modules = []
+
+# 确保 __init__.py 也检查导入
+ignore-init-module-imports = false
 
 [lint.mccabe]
 max-complexity = 10
@@ -90,9 +120,19 @@ force-single-line = true
 single-line-exclusions = ["collections.abc", "typing", "typing_extensions"]
 
 [lint.per-file-ignores]
-# 近似处理测试文档与类型标注例外；也会放宽测试文件中的辅助代码。
-"test_*.py" = ["D100", "D101", "D102", "D103", "ANN001", "ANN002", "ANN003", "ANN201", "ANN205", "ANN206"]
-"*_test.py" = ["D100", "D101", "D102", "D103", "ANN001", "ANN002", "ANN003", "ANN201", "ANN205", "ANN206"]
+# 收紧测试文件豁免，仅豁免顶层模块文档和部分不影响测试质量的规则
+"test_*.py" = [
+    "D100",    # 顶层模块文档
+    "S101",    # assert 使用（测试必需）
+    "PLR2004", # 魔术数字（测试数据允许）
+    "PLR0913", # 过多参数（测试夹具组合）
+]
+"*_test.py" = [
+    "D100",
+    "S101",
+    "PLR2004",
+    "PLR0913",
+]
 
 [format]
 # 预览模式只为 lint 启用；格式化器仍使用稳定样式。

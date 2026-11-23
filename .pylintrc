@@ -6,21 +6,39 @@ load-plugins=pylint.extensions.broad_try_clause
 # 使用白名单，只启用下面列出的检查。
 disable=all
 enable=
-    # 异常处理
+    # ========== 异常处理 ==========
     try-except-raise,
     too-many-try-statements,
     bad-except-order,
     catching-non-exception,
     raising-bad-type,
     bad-exception-cause,
+    raising-non-exception,
+    lost-exception,
+    bare-except,
+    broad-except,
+    broad-exception-caught,
 
-    # 变量与控制流
+    # ========== 变量与控制流 ==========
     possibly-used-before-assignment,
+    used-before-assignment,
+    undefined-variable,
     undefined-loop-variable,
     cell-var-from-loop,
     unreachable,
-
-    # 冗余逻辑与包装
+    
+    # ========== 未使用项 ==========
+    unused-variable,
+    unused-argument,
+    unused-import,
+    unused-wildcard-import,
+    
+    # ========== 重定义 ==========
+    redefined-outer-name,
+    redefined-builtin,
+    redefined-argument-from-local,
+    
+    # ========== 冗余逻辑与包装 ==========
     no-else-return,
     no-else-raise,
     no-else-break,
@@ -28,19 +46,32 @@ enable=
     useless-return,
     unnecessary-lambda,
     useless-parent-delegation,
-
-    # 逻辑复杂度
+    pointless-statement,
+    expression-not-assigned,
+    unnecessary-pass,
+    useless-else-on-loop,
+    
+    # ========== 简化建议 ==========
+    singleton-comparison,
+    unneeded-not,
+    simplifiable-if-expression,
+    simplifiable-if-statement,
+    consider-using-in,
+    consider-using-ternary,
+    
+    # ========== 逻辑复杂度 ==========
     too-many-nested-blocks,
     too-many-branches,
     too-many-boolean-expressions,
 
-    # 函数规模与接口复杂度
+    # ========== 函数规模与接口复杂度 ==========
     too-many-statements,
     too-many-locals,
     too-many-arguments,
     too-many-positional-arguments,
+    too-many-return-statements,
 
-    # 函数调用与返回值
+    # ========== 函数调用与返回值 ==========
     no-value-for-parameter,
     too-many-function-args,
     unexpected-keyword-arg,
@@ -48,51 +79,92 @@ enable=
     missing-kwoa,
     positional-only-arguments-expected,
     assignment-from-no-return,
+    inconsistent-return-statements,
 
-    # 对象操作与解包
+    # ========== 对象操作与解包 ==========
     not-callable,
     unsubscriptable-object,
     not-an-iterable,
     not-a-mapping,
     unsupported-assignment-operation,
+    unsupported-binary-operation,
     invalid-slice-index,
     unbalanced-tuple-unpacking,
 
-    # 上下文管理器
+    # ========== 上下文管理器 ==========
     not-context-manager,
     not-async-context-manager,
 
-    # 类设计
+    # ========== 类设计 ==========
     too-many-ancestors,
     too-many-instance-attributes,
     too-many-public-methods,
     abstract-class-instantiated,
     invalid-length-returned,
-
-    # 日志与子进程
+    super-init-not-called,
+    attribute-defined-outside-init,
+    access-member-before-definition,
+    
+    # ========== 命名约定 ==========
+    invalid-name,
+    disallowed-name,
+    
+    # ========== 日志与子进程 ==========
     logging-unsupported-format,
+    logging-not-lazy,
+    logging-format-interpolation,
     subprocess-run-check,
 
-    # 模块依赖与访问边界
+    # ========== 模块依赖与访问边界 ==========
     cyclic-import,
-    protected-access
+    protected-access,
+    import-error,
+    relative-import,
+    
+    # ========== import 顺序与位置 ==========
+    wrong-import-order,
+    wrong-import-position,
+    ungrouped-imports,
+    
+    # ========== 危险默认值 ==========
+    dangerous-default-value,
+    
+    # ========== 字符串 ==========
+    anomalous-backslash-in-string,
+    anomalous-unicode-escape-in-string,
+    
+    # ========== 文档字符串 ==========
+    missing-module-docstring,
+    missing-class-docstring,
+    missing-function-docstring,
+    empty-docstring,
+    
+    # ========== 其他质量检查 ==========
+    fixme,
+    deprecated-module,
+    deprecated-method,
+    deprecated-argument,
+    duplicate-code
 
 [DESIGN]
-max-args=20
-max-positional-arguments=10
-max-locals=15
-max-branches=10
-max-statements=50
-max-bool-expr=5
+# 收紧函数与类的复杂度阈值
+max-args=15                 # 从 20 降到 15
+max-positional-arguments=8  # 从 10 降到 8
+max-locals=12               # 从 15 降到 12
+max-branches=8              # 从 10 降到 8
+max-statements=40           # 从 50 降到 40
+max-bool-expr=4             # 从 5 降到 4
+max-returns=6               # 新增：限制返回语句数量
 max-parents=3
-max-attributes=10
-max-public-methods=12
+max-attributes=8            # 从 10 降到 8
+max-public-methods=10       # 从 12 降到 10
+min-public-methods=1        # 新增：确保类有实际行为
 
 [REFACTORING]
-max-nested-blocks=3
+max-nested-blocks=2         # 从 3 降到 2
 
 [BROAD_TRY_CLAUSE]
-max-try-statements=5
+max-try-statements=3        # 从 5 降到 3
 
 [REPORTS]
 reports=no
