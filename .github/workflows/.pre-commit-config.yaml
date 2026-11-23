@@ -7,41 +7,41 @@ repos:
     hooks:
       - id: ruff-fix
         name: Ruff 自动修复
-        entry: conda run --no-capture-output -n ag ruff check --fix
+        entry: ruff check --fix
         language: unsupported
         require_serial: true
       - id: ruff-format
         name: Ruff 格式化
-        entry: conda run --no-capture-output -n ag ruff format
+        entry: ruff format
         language: unsupported
         require_serial: true
       - id: ruff-check
         name: Ruff 检查
-        entry: conda run --no-capture-output -n ag ruff check
+        entry: ruff check
         language: unsupported
         require_serial: true
       - id: ruff-format-check
         name: Ruff 格式检查
-        entry: conda run --no-capture-output -n ag ruff format --check
+        entry: ruff format --check
         language: unsupported
         require_serial: true
       - id: python-compile
         name: Python 编译检查
-        entry: conda run --no-capture-output -n ag python -m py_compile
+        entry: python -m py_compile
         language: unsupported
         require_serial: true
       - id: mypy
         name: mypy 类型检查
-        entry: conda run --no-capture-output -n ag python -m mypy --config-file mypy.ini
+        entry: python -m mypy --config-file mypy.ini
         language: unsupported
         require_serial: true
       - id: pylint
         name: Pylint 检查
-        entry: conda run --no-capture-output -n ag pylint --rcfile=.pylintrc
+        entry: pylint --rcfile=.pylintrc
         language: unsupported
         require_serial: true
       - id: semgrep
         name: Semgrep 检查
-        entry: conda run --no-capture-output -n ag semgrep scan --config .semgrep.yml --error --strict
+        entry: semgrep scan --config .semgrep.yml --error --strict
         language: unsupported
         require_serial: true

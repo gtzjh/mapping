@@ -1,0 +1,36 @@
+name: Python 静态检查
+
+on:
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  check:
+    if: github.event.deleted != true
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          fetch-depth: 0
+
+      - name: 准备项目环境
+        run: |
+          "$CONDA/bin/conda" env create --file environment.yml --prefix "$RUNNER_TEMP/python-check"
+
+      - name: 运行 pre-commit
+        env:
+          BEFORE_SHA: ${{ github.event.before }}
+          AFTER_SHA: ${{ github.event.after }}
+          FULL_CHECK: ${{ github.event_name == 'workflow_dispatch' || github.event.created == true }}
+        run: |
+          if [[ "$FULL_CHECK" == true ]]; then
+            scope=(--all-files)
+          else
+            scope=(--from-ref "$BEFORE_SHA" --to-ref "$AFTER_SHA")
+          fi
+          "$CONDA/bin/conda" run --no-capture-output --prefix "$RUNNER_TEMP/python-check" \
+            pre-commit run --config .github/workflows/.pre-commit-config.yaml "${scope[@]}"

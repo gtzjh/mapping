@@ -13,14 +13,17 @@ dependencies:
   - tenacity=9.1
   - boto3=1.43
   - pytest
+  - pre-commit>=4.4.0
   - ruff
   - mypy
+  - pylint
   - s5cmd
   - pygbif
   - mamba
+  - autogluon
   - requests
   - beautifulsoup4
-  - pip
   - fake-useragent
-
-  # 另外用 mamba 安装 autogluon
+  - pip
+  - pip:
+      - semgrep
