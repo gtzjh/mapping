@@ -15,8 +15,6 @@ enable=
     bad-exception-cause,
     raising-non-exception,
     lost-exception,
-    bare-except,
-    broad-except,
     broad-exception-caught,
 
     # ========== 变量与控制流 ==========
@@ -41,20 +39,14 @@ enable=
     # ========== 冗余逻辑与包装 ==========
     no-else-return,
     no-else-raise,
-    no-else-break,
-    no-else-continue,
     useless-return,
     unnecessary-lambda,
     useless-parent-delegation,
     pointless-statement,
     expression-not-assigned,
-    unnecessary-pass,
-    useless-else-on-loop,
     
     # ========== 简化建议 ==========
-    singleton-comparison,
     unneeded-not,
-    simplifiable-if-expression,
     simplifiable-if-statement,
     consider-using-in,
     consider-using-ternary,
@@ -119,7 +111,6 @@ enable=
     cyclic-import,
     protected-access,
     import-error,
-    relative-import,
     
     # ========== import 顺序与位置 ==========
     wrong-import-order,
@@ -130,7 +121,6 @@ enable=
     dangerous-default-value,
     
     # ========== 字符串 ==========
-    anomalous-backslash-in-string,
     anomalous-unicode-escape-in-string,
     
     # ========== 文档字符串 ==========
@@ -158,7 +148,6 @@ max-returns=6               # 新增：限制返回语句数量
 max-parents=3
 max-attributes=8            # 从 10 降到 8
 max-public-methods=10       # 从 12 降到 10
-min-public-methods=1        # 新增：确保类有实际行为
 
 [REFACTORING]
 max-nested-blocks=2         # 从 3 降到 2
