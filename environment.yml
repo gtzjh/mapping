@@ -20,7 +20,7 @@ dependencies:
   - s5cmd
   - pygbif
   - mamba
-  - autogluon
+  - autogluon.tabular
   - requests
   - beautifulsoup4
   - fake-useragent
