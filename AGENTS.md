@@ -41,7 +41,7 @@
 每次新增或修改 Python 文件后，负责修改的 Agent 应立即在已激活的项目环境中，从仓库根目录主动检查本次改动的所有 Python 文件，无需等待暂存或提交。
 
 ```sh
-pre-commit run --files model0/models.py
+pre-commit run --files path/to/file.py
 ```
 
 检查失败或工具自动改写文件后，核对并修正改动，从头重跑检查，全部通过后再运行动态测试。禁止跳过或抑制检查。提交时，已安装的钩子会自动复查暂存内容。
