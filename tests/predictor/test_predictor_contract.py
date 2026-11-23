@@ -1,13 +1,10 @@
 """冻结接口和生产文件约束的静态契约测试."""
 
 import ast
-from importlib import import_module
 from pathlib import Path
 import re
-import sys
 
 ROOT = Path(__file__).resolve().parents[2]
-TOML = import_module("tomllib" if sys.version_info >= (3, 11) else "tomli")
 CONTRACT = {
     "predictor": [
         (
@@ -194,42 +191,3 @@ def test_production_limits_and_retired_backend():
         "transform_features",
     ):
         assert marker not in processing
-
-
-def test_tach_exposes_only_frozen_functions():
-    contract = CONTRACT
-    known = {
-        module: {value.split("(")[0] for value in values}
-        for module, values in contract.items()
-    }
-    aliases = {
-        "build_dataset_tags",
-        "build_output_profile",
-        "close_logging",
-        "diagnostic_stage",
-        "log_cuda_memory",
-        "prepare_prediction",
-        "process_window",
-        "read_windows",
-        "validate_source",
-    }
-    domain = TOML.loads(
-        (ROOT / "predictor/tach.domain.toml").read_text(encoding="utf-8-sig")
-    )
-    interfaces = []
-    for item in domain["interfaces"]:
-        name = item["from"][0]
-        module = (
-            "predictor" if name == "<domain_root>" else f"predictor.{name}"
-        )
-        interfaces.append(dict(item, **{"from": [f"^{module}$"]}))
-    for item in interfaces:
-        pattern = item["from"][0]
-        module = pattern[1:-1].replace(chr(92), "")
-        names = {
-            name.removeprefix("^").removesuffix("$") for name in item["expose"]
-        }
-        expected = known[module] | (
-            aliases if module == "predictor.predict" else set()
-        )
-        assert names == expected

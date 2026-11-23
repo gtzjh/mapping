@@ -1,0 +1,99 @@
+[MAIN]
+# Pylint 自带扩展，用于检查 try 块中的语句是否过多。
+load-plugins=pylint.extensions.broad_try_clause
+
+[MESSAGES CONTROL]
+# 使用白名单，只启用下面列出的检查。
+disable=all
+enable=
+    # 异常处理
+    try-except-raise,
+    too-many-try-statements,
+    bad-except-order,
+    catching-non-exception,
+    raising-bad-type,
+    bad-exception-cause,
+
+    # 变量与控制流
+    possibly-used-before-assignment,
+    undefined-loop-variable,
+    cell-var-from-loop,
+    unreachable,
+
+    # 冗余逻辑与包装
+    no-else-return,
+    no-else-raise,
+    no-else-break,
+    no-else-continue,
+    useless-return,
+    unnecessary-lambda,
+    useless-parent-delegation,
+
+    # 逻辑复杂度
+    too-many-nested-blocks,
+    too-many-branches,
+    too-many-boolean-expressions,
+
+    # 函数规模与接口复杂度
+    too-many-statements,
+    too-many-locals,
+    too-many-arguments,
+    too-many-positional-arguments,
+
+    # 函数调用与返回值
+    no-value-for-parameter,
+    too-many-function-args,
+    unexpected-keyword-arg,
+    redundant-keyword-arg,
+    missing-kwoa,
+    positional-only-arguments-expected,
+    assignment-from-no-return,
+
+    # 对象操作与解包
+    not-callable,
+    unsubscriptable-object,
+    not-an-iterable,
+    not-a-mapping,
+    unsupported-assignment-operation,
+    invalid-slice-index,
+    unbalanced-tuple-unpacking,
+
+    # 上下文管理器
+    not-context-manager,
+    not-async-context-manager,
+
+    # 类设计
+    too-many-ancestors,
+    too-many-instance-attributes,
+    too-many-public-methods,
+    abstract-class-instantiated,
+    invalid-length-returned,
+
+    # 日志与子进程
+    logging-unsupported-format,
+    subprocess-run-check,
+
+    # 模块依赖与访问边界
+    cyclic-import,
+    protected-access
+
+[DESIGN]
+max-args=20
+max-positional-arguments=10
+max-locals=15
+max-branches=10
+max-statements=50
+max-bool-expr=5
+max-parents=3
+max-attributes=10
+max-public-methods=12
+
+[REFACTORING]
+max-nested-blocks=3
+
+[BROAD_TRY_CLAUSE]
+max-try-statements=5
+
+[REPORTS]
+reports=no
+score=no
