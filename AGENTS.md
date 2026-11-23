@@ -1,6 +1,6 @@
 # AGENT
 
-- 本地 Python 脚本、测试及静态检查均使用 `conda run -n ag <command>` 或显式激活的 `ag` 环境。
+- 本地 Python 脚本和测试使用 `conda run -n ag <command>` 或显式激活的 `ag` 环境。
 - 服务器使用 `init.sh` 配置的 Conda 环境。
 - R 脚本和测试从项目根目录使用 `Rscript <file>` 运行，不需要 `conda`。
 
@@ -38,12 +38,12 @@
 
 ## 静态检查
 
-- 每次新增或修改 `.py` 文件后，从项目根目录运行
-  `.\.github\workflows\python-check.ps1 <文件或目录>`，
-  覆盖本次全部新增和修改的 Python 文件；全部通过后再运行动态测试。
-- 检查流程以 `.github/workflows/.pre-commit-config.yaml` 为准。
-  任一步失败或自动修改文件后，修正并从头重跑。
-- 无参数运行仅检查暂存区版本；检查工作区当前内容须指定文件或目录。
+- 静态检查使用本机已激活的项目环境和仓库根目录的 `.pre-commit-config.yaml`，以下命令从仓库根目录运行。
+- 运行一次 `pre-commit install` 安装提交钩子。`git add` 后可运行 `pre-commit run` 预查本次暂存的版本。
+- 每次新增或修改 Python 文件后，运行 `pre-commit run --files <文件1> <文件2> ...`，
+  列出本次全部新增和修改的具体 `.py` 文件路径，包括尚未暂存或未跟踪的文件。工作区当前内容全部通过后再运行动态测试。
+- 合并前，在干净的待合入分支上运行 `pre-commit run --from-ref <目标分支> --to-ref HEAD`，检查该分支改过的文件。
+- 任一步失败或自动修改文件后，修正并从头重跑。
 - 不得跳过检查、遗漏目标文件、忽略失败退出码或修改配置规避错误；
   禁止新增、保留或使用抑制检查及跳过格式化的注释。
   确实无法合理修复时，说明原因并请求明确授权。

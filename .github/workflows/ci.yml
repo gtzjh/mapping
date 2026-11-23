@@ -1,4 +1,4 @@
-name: Python 静态检查
+name: CI
 
 on:
   push:
@@ -33,4 +33,4 @@ jobs:
             scope=(--from-ref "$BEFORE_SHA" --to-ref "$AFTER_SHA")
           fi
           "$CONDA/bin/conda" run --no-capture-output --prefix "$RUNNER_TEMP/python-check" \
-            pre-commit run --config .github/workflows/.pre-commit-config.yaml "${scope[@]}"
+            pre-commit run "${scope[@]}"
