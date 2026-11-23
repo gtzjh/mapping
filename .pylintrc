@@ -6,6 +6,9 @@ load-plugins=pylint.extensions.broad_try_clause
 # 使用白名单，只启用下面列出的检查。
 disable=all
 enable=
+    # ========== 类型检查相关 ==========
+    useless-suppression,
+
     # ========== 异常处理 ==========
     try-except-raise,
     too-many-try-statements,

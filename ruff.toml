@@ -39,7 +39,7 @@ select = [
     "NPY",      # NumPy 特定
     "PD",       # pandas 最佳实践
     "PERF",     # 性能反模式
-    "PGH",      # Pygrep 钩子
+    "PGH",      # Pygrep 钩子（包含 PGH003 禁止空白 type: ignore）
     "PIE",      # 杂项代码质量
     "PL",       # 完整 Pylint 移植规则（PLC、PLE、PLR、PLW）
     "PT",       # pytest 最佳实践
@@ -48,7 +48,7 @@ select = [
     "Q",        # 字符串引号
     "RET",      # return 语句
     "RSE",      # 异常抛出改进
-    "RUF",      # Ruff 特定规则
+    "RUF",      # Ruff 特定规则（包含 RUF100 检测未使用的 noqa）
     "S",        # 安全检查
     "SIM",      # 代码简化
     "SLF",      # 私有成员访问
@@ -58,7 +58,7 @@ select = [
     "TC",       # TYPE_CHECKING 块优化
     "TID",      # 禁止导入
     "TRY",      # 异常处理
-    "UP",       # Python 现代化升级
+    "UP",       # Python 现代化升级（包含 UP037 检测字符串类型注解）
     "YTT",      # sys.version_info 检查
     
     # ========== 文档字符串 ==========
@@ -91,9 +91,6 @@ logger-objects = ["absl.logging", "tensorflow.io.logging"]
 
 # 严格模式：不允许自定义 typing 扩展
 typing-modules = []
-
-# 确保 __init__.py 也检查导入
-ignore-init-module-imports = false
 
 [lint.mccabe]
 max-complexity = 10
