@@ -1,0 +1,80 @@
+# Semgrep config
+# Usage: semgrep --config .semgrep.yml predictor/
+
+rules:
+  - id: forbid-typing-cast
+    pattern-either:
+      - pattern: typing.cast(...)
+      - pattern: typing_extensions.cast(...)
+    message: "Avoid typing.cast(). Use a precise source type or narrow the value before use."
+    severity: ERROR
+    languages: [python]
+    metadata:
+      category: type-safety
+
+  # S608 checks SQL-looking strings. Check formatting passed directly to execute() as well.
+  - id: sql-injection-format
+    patterns:
+      - pattern-either:
+          - pattern: $CURSOR.execute(f"...", ...)
+          - pattern: $CURSOR.execute("..." % ..., ...)
+          - pattern: $CURSOR.execute("..." + ..., ...)
+      - pattern-not: $CURSOR.execute("..." % (), ...)
+    message: "SQL query uses string formatting. Use parameterized queries to prevent SQL injection"
+    severity: ERROR
+    languages: [python]
+    metadata:
+      category: security
+      cwe: "CWE-89: SQL Injection"
+
+  # S324 allows MD5 and SHA-1 when explicitly used for non-security purposes.
+  - id: weak-crypto-algorithm
+    pattern-either:
+      - pattern: hashlib.md5(..., usedforsecurity=False, ...)
+      - pattern: hashlib.sha1(..., usedforsecurity=False, ...)
+    message: "MD5/SHA1 are cryptographically weak. Use SHA256 or stronger"
+    severity: WARNING
+    languages: [python]
+    metadata:
+      category: security
+      cwe: "CWE-327: Use of a Broken or Risky Cryptographic Algorithm"
+
+  # S105-S107 miss api_key and unseparated suffixes such as clientsecret.
+  - id: hardcoded-password
+    pattern-regex: |-
+      (?:api_key|[A-Za-z0-9](?:password|passwd|pwd|secret|token))\s*=\s*["'][^"']{3,}["']
+    message: "Possible hardcoded credential detected"
+    severity: WARNING
+    languages: [python]
+    metadata:
+      category: security
+      cwe: "CWE-798: Use of Hard-coded Credentials"
+
+  - id: assert-used
+    pattern: assert $X
+    message: "assert statements are removed when Python is run with -O flag. Use proper error handling"
+    severity: WARNING
+    languages: [python]
+    metadata:
+      category: best-practice
+
+  # E722 permits reraising. Pylint's try-except-raise covers a handler containing only raise.
+  - id: bare-except
+    patterns:
+      - pattern: |
+          try:
+              ...
+          except:
+              $...BEFORE
+              raise
+              $...AFTER
+      - pattern-not: |
+          try:
+              ...
+          except:
+              raise
+    message: "Bare except clause catches all exceptions. Specify exception types"
+    severity: WARNING
+    languages: [python]
+    metadata:
+      category: best-practice
