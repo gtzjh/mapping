@@ -78,3 +78,25 @@ rules:
     languages: [python]
     metadata:
       category: best-practice
+
+  - id: forbid-variadic-parameters
+    languages: [python]
+    severity: ERROR
+    message: "Do not define variadic positional or keyword parameters. Use explicit parameters."
+    patterns:
+      - pattern-either:
+          - pattern: |
+              def $FUNC(..., *$ARG, ...):
+                  ...
+          - pattern: |
+              def $FUNC(..., **$ARG):
+                  ...
+          - pattern: |
+              async def $FUNC(..., *$ARG, ...):
+                  ...
+          - pattern: |
+              async def $FUNC(..., **$ARG):
+                  ...
+          - pattern: "lambda $...BEFORE, *$ARG, $...AFTER: ..."
+          - pattern: "lambda $...BEFORE, **$ARG: ..."
+      - focus-metavariable: $ARG

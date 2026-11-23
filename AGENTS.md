@@ -38,42 +38,12 @@
 
 ## 静态检查
 
-- 每次新建或修改 `.py` 文件后，从项目根目录对目标文件串行执行：Ruff 自动修复和格式化 → Ruff 复查 → `py_compile` → mypy → Pylint。任一步失败即停止，修正代码后从 Ruff 重新开始。全部通过后再运行动态测试。以下命令中的示例路径须替换为实际路径，多个文件用空格分隔。
-
-- Ruff、`py_compile`、mypy 和 Pylint 均须覆盖本次新增或修改的所有 `.py` 文件。不得跳过检查步骤、排除目标文件、忽略失败退出码或通过修改配置规避错误。
-- 禁止新增、保留或使用抑制 Ruff、mypy、Pylint 检查或跳过格式化的注释，包括 `# noqa`、`# ruff: ignore`、`# ruff: disable`、`# ruff: file-ignore`、`# fmt: skip`、`# fmt: off/on`、`# isort: skip`、`# type: ignore`（含指定错误码的形式）、`# mypy: ignore-errors`、`# pylint: disable`、`# pylint: skip-file` 等。遇到错误须修正代码。确实无法合理修复时，须向用户说明原因并请求明确授权。
-
-### Ruff 检查
-
-按项目根目录的 `ruff.toml` 执行自动修复和格式化，再检查结果。
-
-```bash
-ruff check path/to/file.py --fix
-ruff format path/to/file.py
-ruff check path/to/file.py
-ruff format path/to/file.py --check
-```
-
-### py_compile 编译检查
-
-使用当前 Conda 环境的 Python 编译目标文件。
-
-```bash
-python -m py_compile path/to/file.py
-```
-
-### mypy 类型检查
-
-使用项目根目录的 `mypy.ini` 对同一组文件执行严格类型检查。
-
-```bash
-python -m mypy --config-file mypy.ini path/to/file.py
-```
-
-### Pylint 检查
-
-按项目根目录的 `.pylintrc` 执行检查，并手动修正发现的问题。
-
-```bash
-pylint path/to/file.py
-```
+- 每次新增或修改 `.py` 文件后，从项目根目录运行
+  `.\.github\workflows\python-check.ps1 <文件或目录>`，
+  覆盖本次全部新增和修改的 Python 文件；全部通过后再运行动态测试。
+- 检查流程以 `.github/workflows/.pre-commit-config.yaml` 为准。
+  任一步失败或自动修改文件后，修正并从头重跑。
+- 无参数运行仅检查暂存区版本；检查工作区当前内容须指定文件或目录。
+- 不得跳过检查、遗漏目标文件、忽略失败退出码或修改配置规避错误；
+  禁止新增、保留或使用抑制检查及跳过格式化的注释。
+  确实无法合理修复时，说明原因并请求明确授权。
