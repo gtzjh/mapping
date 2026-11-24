@@ -92,6 +92,10 @@ logger-objects = ["absl.logging", "tensorflow.io.logging"]
 # 严格模式：不允许自定义 typing 扩展
 typing-modules = []
 
+[lint.pylint]
+max-args = 15
+max-positional-args = 5
+
 [lint.mccabe]
 max-complexity = 10
 
