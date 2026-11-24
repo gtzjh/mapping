@@ -2,14 +2,14 @@
 
 用途：
   合并 WCVP 与 GIFT 已分类生活型数据；
-  通过 GBIF 查询生成最终候选物种 CSV。
+  查询 GBIF speciesKey 和匹配状态，写入 CSV 供 step1_4 筛选。
 流程：
   读取两份已分类 CSV 并校验列；合并后按 family/genus/taxon_name 去重；
   在内存中生成 row_hash；读取已有输出以支持断点续传；
   并发查询 GBIF accepted speciesKey；逐行追加明确应答结果。
 参考文档：
-  datapreparation/step1_3_0_wcvp/README.md；
-  datapreparation/step1_3_0_wcvp/README_WCVP.xlsx。
+  sync/step1_3_0_wcvp/README.md；
+  sync/step1_3_0_wcvp/README_WCVP.xlsx。
 输入目录与命名：
   sync/step1_3_0_wcvp/classified_lifeform_from_wcvp.csv；
   sync/step1_3_0_wcvp/classified_lifeform_from_GIFT.csv；
@@ -40,7 +40,7 @@ from tenacity import retry
 from tenacity import stop_after_attempt
 from tenacity import wait_exponential
 
-PROJECT_ROOT = Path(__file__).resolve().parents[2]
+PROJECT_ROOT = Path(__file__).resolve().parents[1]
 DATA_DIR = PROJECT_ROOT / "sync" / "step1_3_0_wcvp"
 
 # WCVP 已分类生活型输入 CSV 路径。
@@ -95,7 +95,7 @@ def _load_and_validate_csv(
 
 
 def load_wcvp_classified_part(path: Path) -> pd.DataFrame:
-    """读取 step1 输出."""
+    """读取 step1_1 输出的 WCVP 生活型已分类记录."""
     return _load_and_validate_csv(
         path,
         required_columns={
@@ -115,7 +115,7 @@ def load_wcvp_classified_part(path: Path) -> pd.DataFrame:
 
 
 def load_gift_classified_part(path: Path) -> pd.DataFrame:
-    """读取 step2 输出."""
+    """读取 step1_2 输出的 GIFT 生活型补充分类记录."""
     return _load_and_validate_csv(
         path,
         required_columns={

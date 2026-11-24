@@ -3,23 +3,25 @@
 # 用途：
 #   为 WCVP 未分类生活型物种补齐 GIFT Growth_form_1，并输出 lifeform_category。
 # 流程：
-#   读取 sync/step1_3_0_wcvp/unclassified_lifeform_from_wcvp.csv；
-#   规范化物种名；匹配 GIFT 物种；优先读取本地 species_traits.csv 缓存；
-#   缓存不可用时在线获取 GIFT_traits；仅保留 tree、shrub、herb。
+#   规范化物种名，与 GIFT_species() 在线返回的名录精确匹配。
+#   按 Growth_form_1 筛选出 tree、shrub、herb。
 # 参考文档：
-#   datapreparation/step1_3_0_wcvp/README.md；
-#   datapreparation/step1_3_0_wcvp/README_WCVP.xlsx。
+#   sync/step1_3_0_wcvp/README.md；
+#   sync/step1_3_0_wcvp/README_WCVP.xlsx。
 # 输入目录与命名：
-#   sync/step1_3_0_wcvp/unclassified_lifeform_from_wcvp.csv；
-#   sync/step1_3_0_wcvp/trait_meta.csv；
-#   sync/step1_3_0_wcvp/species_traits.csv（可选本地缓存）。
+#   sync/step1_3_0_wcvp/unclassified_lifeform_from_wcvp.csv。
+# 本地缓存（sync/step1_3_0_wcvp/）：
+#   trait_meta.csv 缓存 GIFT 性状元数据。存在时读取，缺失时调用
+#   GIFT_traits_meta() 在线获取并写回该文件。
+#   species_traits.csv 是可选的只读物种性状缓存。仅在 species_name 和
+#   Growth_form_1 两列齐全且覆盖全部已匹配物种时采用。
+#   缓存缺失或不满足上述条件时，通过 GIFT_traits() 在线获取性状。
 # 输出目录与命名：
 #   sync/step1_3_0_wcvp/classified_lifeform_from_GIFT.csv。
 # 需配置参数：
 #   TRAIT_IDS、INPUT_PATH、TRAIT_META_PATH、SPECIES_TRAITS_PATH、OUTPUT_PATH。
 # 重要说明：
-#   species_traits.csv 只有覆盖全部 matched_species 时才作为本地缓存使用；
-#   Rscript 从仓库根目录运行；GIFT_species 与缓存缺失或覆盖不全时的 GIFT_traits 需要网络连接。
+#   从仓库根目录运行 Rscript。
 
 library(GIFT)
 library(tidyverse)
@@ -276,7 +278,8 @@ traits_by_species <- matched_species |>
 result <- wcvp_species |>
   # 关联GIFT匹配和性状数据
   left_join(traits_by_species, by = "species_name") |>
-  # 选择并排列输出列，统一列名与 step1 输出保持对称
+  # 前四列沿用 step1_1 的 family、genus、taxon_name、lifeform_description。
+  # 后续列记录名称规范化、GIFT 匹配和生活型分类结果。
   select(family, genus = genus_input, taxon_name, lifeform_description, normalized_name,
          species_name, has_species_rank, work_ID, gift_species, gift_author,
          matched, resolved, accepted, lifeform_category = Growth_form_1) |>

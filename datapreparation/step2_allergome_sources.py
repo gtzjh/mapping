@@ -1,9 +1,9 @@
 """串行采集、筛选和规范化 Allergome 来源，按科、属、种归组.
 
-输入：sync/allergome_sources/allergome_sources_v2.csv，仅使用 Code 列。
+输入：sync/step2_allergome_sources/allergome_sources_v2.csv（Code 列）。
 流程：断点差集 -> 页面缓存/下载 -> 同记录筛选 -> GBIF -> 本地归组。
-输出：同目录 raw/<Code>.html、checkpoint.csv、normalized.jsonl、
-grouped.jsonl；分组中断后可重建，部分失败时仅为当前快照。
+输出到 sync/step2_allergome_sources/：raw/<Code>.html、checkpoint.csv、
+normalized.jsonl 和 grouped.jsonl（可重建，部分失败时为当前快照）。
 恢复：截去未换行残片，以输出 code 修复 done，保留 filtered。
 写入：名称全部查完后先刷新 JSONL，再记 done；筛除仅记 filtered。
 重试耗尽或无效页面继续下一 Code；本地写入异常及用户中断传播。
@@ -12,9 +12,9 @@ grouped.jsonl；分组中断后可重建，部分失败时仅为当前快照。
 归组优先实际种、属、科，缺失记 OTHER；保留中间谱系和来源文献。
 多物种关联保留；失败下次重试，不提交半条来源。
 配置：下方大写变量设置路径、筛选、阶元、COL XR 和网络时限。
-终端使用 print，不生成额外日志或临时分组文件。
-从项目根目录运行 conda run --no-capture-output -n ag python
-datapreparation/allergome_sources.py。
+独立于 step1 和 step3，训练目标手工整理到 model0/taxon_target.sh。
+在已激活的 ag 环境中从项目根目录运行，进度打印到终端：
+  python datapreparation/step2_allergome_sources.py
 """
 
 from copy import deepcopy
@@ -39,7 +39,7 @@ from tenacity import stop_after_attempt
 from tenacity import wait_exponential
 
 # 输入、输出均相对项目根目录；仅使用 v2 的 Code，不迁移旧产物。
-OUTPUT_DIR = Path("sync/allergome_sources")
+OUTPUT_DIR = Path("sync/step2_allergome_sources")
 INPUT_PATH = OUTPUT_DIR / "allergome_sources_v2.csv"
 CHECKPOINT_PATH = OUTPUT_DIR / "checkpoint.csv"
 OUTPUT_PATH = OUTPUT_DIR / "normalized.jsonl"

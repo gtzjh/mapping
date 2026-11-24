@@ -18,11 +18,11 @@ from pygbif import species
 import pytest
 import requests
 
-from datapreparation import allergome_sources as crawl
+from datapreparation import step2_allergome_sources as crawl
 
 ROOT = Path(__file__).resolve().parents[2]
 
-SOURCE = ROOT / "datapreparation/allergome_sources.py"
+SOURCE = ROOT / "datapreparation/step2_allergome_sources.py"
 FIXTURES = ROOT / "tests/fixtures/allergome"
 RANKS = (
     "FAMILY",
@@ -1349,7 +1349,7 @@ def checkpoints(module):
 
 def test_new_defaults_and_five_public_function_interface(normalizer):
     module, _ = normalizer
-    assert module.OUTPUT_DIR == Path("sync/allergome_sources")
+    assert module.OUTPUT_DIR == Path("sync/step2_allergome_sources")
     assert module.INPUT_PATH == module.OUTPUT_DIR / "allergome_sources_v2.csv"
     assert module.OUTPUT_PATH == module.OUTPUT_DIR / "normalized.jsonl"
     assert module.GROUPED_PATH == module.OUTPUT_DIR / "grouped.jsonl"

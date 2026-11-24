@@ -41,7 +41,11 @@ WCVP_INPUT = (
     / "selected_species_from_wcvp_and_GIFT.csv"
 )
 POLL_INPUT = (
-    PROJECT_ROOT / "sync" / "step1_2_expand_species" / "expand_species.parquet"
+    PROJECT_ROOT
+    / "sync"
+    / ".deprecated"
+    / "step1_2_expand_species"
+    / "expand_species.parquet"
 )
 OUTPUT_DIR = PROJECT_ROOT / "sync" / "step1_3_combine_species"
 LOG_DIR = OUTPUT_DIR

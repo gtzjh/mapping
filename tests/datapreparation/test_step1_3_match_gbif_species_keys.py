@@ -4,7 +4,7 @@ from pathlib import Path
 import pandas as pd
 import pytest
 
-from datapreparation.step1_3_0_wcvp import step3_fetch_from_GBIF as gbif_step
+from datapreparation import step1_3_match_gbif_species_keys as gbif_step
 
 BUSINESS_COLUMNS = [
     "family",

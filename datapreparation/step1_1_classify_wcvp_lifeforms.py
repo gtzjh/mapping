@@ -7,8 +7,8 @@
   选取 family/genus/taxon_name/lifeform_description；
   按目标生活型关键词拆分；写出两份 CSV。
 参考文档：
-  datapreparation/step1_3_0_wcvp/README.md；
-  datapreparation/step1_3_0_wcvp/README_WCVP.xlsx。
+  sync/step1_3_0_wcvp/README.md；
+  sync/step1_3_0_wcvp/README_WCVP.xlsx。
 输入目录与命名：
   sync/step1_3_0_wcvp/wcvp_names.csv。
 输出目录与命名：
@@ -26,7 +26,7 @@ from pathlib import Path
 
 import pandas as pd
 
-PROJECT_ROOT = Path(__file__).resolve().parents[2]
+PROJECT_ROOT = Path(__file__).resolve().parents[1]
 DATA_DIR = PROJECT_ROOT / "sync" / "step1_3_0_wcvp"
 WCVP_NAMES_PATH = DATA_DIR / "wcvp_names.csv"
 WCVP_OUTPUT_DIR = DATA_DIR
