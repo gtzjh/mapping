@@ -79,7 +79,7 @@ repos:
         require_serial: true
       - id: mypy
         name: mypy 类型检查
-        entry: python -m mypy --config-file mypy.ini
+        entry: python -X utf8 -m mypy --config-file mypy.ini
         files: '\.py$'
         language: unsupported
         require_serial: true
