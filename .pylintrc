@@ -103,6 +103,9 @@ enable=
     deprecated-argument,
     duplicate-code
 
+[IMPORTS]
+deprecated-modules=contextlib
+
 [DESIGN]
 max-args=15
 max-positional-arguments=8

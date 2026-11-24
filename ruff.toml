@@ -78,8 +78,9 @@ ignore = [
     "PLR1711",
     "PLW0717", "PLW1510",
     "RET502", "RET503",
-    "SIM201", "SIM202", "SIM208",
+    "SIM105", "SIM201", "SIM202", "SIM208",
     "SLF001",
+    "TC001", "TC002", "TC003",
 ]
 
 unfixable = ["B009", "B010", "FURB118"]
@@ -108,6 +109,11 @@ ignore-one-line-docstrings = true
 
 [lint.flake8-tidy-imports]
 ban-relative-imports = "all"
+
+[lint.flake8-tidy-imports.banned-api]
+"contextlib".msg = "Do not import or use contextlib."
+"typing.TYPE_CHECKING".msg = "Do not use TYPE_CHECKING."
+"typing_extensions.TYPE_CHECKING".msg = "Do not use TYPE_CHECKING."
 
 [lint.isort]
 force-sort-within-sections = true
