@@ -6,7 +6,7 @@ repos:
     hooks:
       - id: jarl-fix
         name: Jarl 自动修复
-        entry: jarl check --fix --allow-dirty
+        entry: jarl check --fix --allow-dirty --min-r-version 4.5
         files: '\.[Rr]$'
         exclude: '^renv/'
         language: unsupported
@@ -20,7 +20,7 @@ repos:
         require_serial: true
       - id: jarl-check
         name: Jarl 检查
-        entry: jarl check
+        entry: jarl check --min-r-version 4.5
         files: '\.[Rr]$'
         exclude: '^renv/'
         language: unsupported

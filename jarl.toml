@@ -1,19 +1,7 @@
 [lint]
-select = [
-  "all_equal",
-  "cyclomatic_complexity",
-  "equals_na",
-  "implicit_assignment",
-  "library_call",
-  "missing_argument",
-  "pipe_consistency",
-  "quotes",
-  "seq",
-  "seq2",
-  "true_false_symbol",
-  "undesirable_function",
-  "undesirable_operator",
-]
+select = ["ALL"]
+# R 4.5 不支持 notin，internal_function 已由 undesirable_operator 替代。
+ignore = ["notin", "internal_function"]
 unfixable = ["equals_na"]
 
 [lint.cyclomatic_complexity]
@@ -53,4 +41,4 @@ functions = [
 ]
 
 [lint.undesirable_operator]
-operators = ["<<-", "->", "->>", "%>%", "%T>%", "%<>%", "%$%"]
+extend-operators = ["->", "%>%", "%T>%", "%<>%", "%$%"]
