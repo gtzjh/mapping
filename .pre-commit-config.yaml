@@ -4,6 +4,41 @@ fail_fast: true
 repos:
   - repo: local
     hooks:
+      - id: jarl-fix
+        name: Jarl 自动修复
+        entry: jarl check --fix --allow-dirty
+        files: '\.[Rr]$'
+        exclude: '^renv/'
+        language: unsupported
+        require_serial: true
+      - id: air-format
+        name: Air 格式化
+        entry: air format
+        files: '\.[Rr]$'
+        exclude: '^renv/'
+        language: unsupported
+        require_serial: true
+      - id: jarl-check
+        name: Jarl 检查
+        entry: jarl check
+        files: '\.[Rr]$'
+        exclude: '^renv/'
+        language: unsupported
+        require_serial: true
+      - id: air-format-check
+        name: Air 格式检查
+        entry: air format --check
+        files: '\.[Rr]$'
+        exclude: '^renv/'
+        language: unsupported
+        require_serial: true
+      - id: lintr
+        name: lintr 检查
+        entry: Rscript tools/lint.R
+        files: '\.[Rr]$'
+        exclude: '^renv/'
+        language: unsupported
+        require_serial: true
       - id: ruff-fix
         name: Ruff 自动修复
         entry: ruff check --fix

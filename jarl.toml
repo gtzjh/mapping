@@ -1,0 +1,56 @@
+[lint]
+select = [
+  "all_equal",
+  "cyclomatic_complexity",
+  "equals_na",
+  "implicit_assignment",
+  "library_call",
+  "missing_argument",
+  "pipe_consistency",
+  "quotes",
+  "seq",
+  "seq2",
+  "true_false_symbol",
+  "undesirable_function",
+  "undesirable_operator",
+]
+unfixable = ["equals_na"]
+
+[lint.cyclomatic_complexity]
+max-complexity = 20
+
+[lint.implicit_assignment]
+skipped-functions = [
+  "bquote",
+  "capture.output",
+  "expression",
+  "expr",
+  "quo",
+  "quos",
+  "quote",
+]
+
+[lint.missing_argument]
+skipped-functions = ["alist", "quote", "switch"]
+
+[lint.quotes]
+quote = "double"
+
+[lint.undesirable_function]
+functions = [
+  "attach",
+  "subset",
+  "sapply",
+  "apply",
+  "ifelse",
+  "browser",
+  "commandArgs",
+  "setwd",
+  "install.packages",
+  { "system" = "Use system2() with the executable and arguments specified separately." },
+  "x11",
+  "X11",
+]
+
+[lint.undesirable_operator]
+operators = ["<<-", "->", "->>", "%>%", "%T>%", "%<>%", "%$%"]

@@ -1,0 +1,6 @@
+[format]
+indent-style = "space"
+indent-width = 2
+line-width = 80
+assignment-style = "arrow"
+default-table = false

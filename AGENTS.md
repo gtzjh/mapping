@@ -1,7 +1,6 @@
 # AGENT
 
-- 本地 Python 脚本和测试使用 `conda run -n ag <command>` 或显式激活的 `ag` 环境。
-- 服务器使用 `init.sh` 配置的 Conda 环境。
+- 本项目使用conda管理环境，环境名称为 `ag`，后续运行和测试使用 `conda run -n ag <command>`  或先显式激活的 `ag` 环境。
 - R 脚本和测试从项目根目录使用 `Rscript <file>` 运行，不需要 `conda`。
 
 ## 项目全局环境变量
@@ -38,10 +37,10 @@
 
 ## 静态检查
 
-每次新增或修改 Python 文件后，负责修改的 Agent 应立即在已激活的项目环境中，从仓库根目录主动检查本次改动的所有 Python 文件，无需等待暂存或提交。
+每次新增或修改 Python 或 R 文件后，负责修改的 Agent 应立即从仓库根目录主动检查本次改动的所有 Python 和 R 文件，无需等待暂存或提交。运行前，确保当前环境可调用 pre-commit 及对应钩子所需的工具，并已按项目配置准备好相关依赖。
 
 ```sh
-pre-commit run --files path/to/file.py
+pre-commit run --files path/to/file.py path/to/file.R
 ```
 
 检查失败或工具自动改写文件后，核对并修正改动，从头重跑检查，全部通过后再运行动态测试。禁止跳过或抑制检查。提交时，已安装的钩子会自动复查暂存内容。

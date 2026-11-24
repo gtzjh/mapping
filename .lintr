@@ -1,0 +1,38 @@
+linters: linters_with_defaults(
+    # 只允许使用 lintr 官方的 linters_with_defaults(...) 配置写法。
+    # 只可启用、禁用或配置 lintr 内置检查器。禁止定义、加载或引用任何自定义 lint 检查器。
+    assignment_linter = NULL,
+    brace_linter = NULL,
+    class_equals_linter = class_equals_linter(),
+    commas_linter = NULL,
+    condition_message_linter = condition_message_linter(),
+    equals_na_linter = NULL,
+    fixed_regex_linter = fixed_regex_linter(),
+    function_left_parentheses_linter = NULL,
+    indentation_linter = NULL,
+    infix_spaces_linter = NULL,
+    line_length_linter = line_length_linter(length = 80L),
+    object_length_linter = NULL,
+    object_name_linter = object_name_linter(styles = c("snake_case", "symbols", "SNAKE_CASE")),
+    object_overwrite_linter = object_overwrite_linter(),
+    object_usage_linter = NULL,
+    paren_body_linter = NULL,
+    pipe_consistency_linter = NULL,
+    pipe_continuation_linter = NULL,
+    quotes_linter = NULL,
+    return_linter = return_linter(
+      return_style = "explicit",
+      allow_implicit_else = FALSE,
+      return_functions = c("abort", "cli_abort")
+    ),
+    semicolon_linter = NULL,
+    seq_linter = NULL,
+    spaces_inside_linter = NULL,
+    spaces_left_parentheses_linter = NULL,
+    T_and_F_symbol_linter = NULL,
+    trailing_blank_lines_linter = NULL,
+    trailing_whitespace_linter = NULL,
+    undesirable_operator_linter = undesirable_operator_linter(op = ":="),
+    whitespace_linter = NULL
+  )
+encoding: "UTF-8"
