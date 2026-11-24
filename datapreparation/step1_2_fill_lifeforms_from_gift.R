@@ -23,135 +23,189 @@
 # 重要说明：
 #   从仓库根目录运行 Rscript。
 
-library(GIFT)
-library(tidyverse)
+# dplyr 数据掩码中的列由 rlang 提供的代词引用。
+.data <- rlang::.data
 
 # 设置脚本参数
 TRAIT_IDS <- "1.2.1"
-INPUT_PATH <- "sync/step1_3_0_wcvp/unclassified_lifeform_from_wcvp.csv"
-TRAIT_META_PATH <- "sync/step1_3_0_wcvp/trait_meta.csv"
-SPECIES_TRAITS_PATH <- "sync/step1_3_0_wcvp/species_traits.csv"
-OUTPUT_PATH <- "sync/step1_3_0_wcvp/classified_lifeform_from_GIFT.csv"
+INPUT_PATH <- file.path(
+  "sync",
+  "step1_3_0_wcvp",
+  "unclassified_lifeform_from_wcvp.csv"
+)
+TRAIT_META_PATH <- file.path("sync", "step1_3_0_wcvp", "trait_meta.csv")
+SPECIES_TRAITS_PATH <- file.path("sync", "step1_3_0_wcvp", "species_traits.csv")
+OUTPUT_PATH <- file.path(
+  "sync",
+  "step1_3_0_wcvp",
+  "classified_lifeform_from_GIFT.csv"
+)
 
 # 配置GIFT网络连接，禁用代理以直连
 configure_gift_network <- function() {
   # 清除所有代理环境变量
   proxy_vars <- c(
-    "http_proxy", "https_proxy", "all_proxy",
-    "HTTP_PROXY", "HTTPS_PROXY", "ALL_PROXY"
+    "http_proxy",
+    "https_proxy",
+    "all_proxy",
+    "HTTP_PROXY",
+    "HTTPS_PROXY",
+    "ALL_PROXY"
   )
   Sys.unsetenv(proxy_vars)
 
   # 设置GIFT服务器的直连配置
   no_proxy <- "gift.uni-goettingen.de,.uni-goettingen.de,localhost,127.0.0.1"
-  Sys.setenv(no_proxy = no_proxy, NO_PROXY = no_proxy)
+  xfun::set_envvar(c(no_proxy = no_proxy, NO_PROXY = no_proxy))
+  configured <- Sys.getenv(c("no_proxy", "NO_PROXY"), names = FALSE) == no_proxy
+  return(invisible(configured))
 }
 
 # 规范化物种名（去掉杂交符号和空白）
 normalize_taxon_name <- function(name) {
   # 替换杂交符号和空白，返回标准二名法格式
-  name |>
-    str_replace_all(fixed("×"), " ") |>
-    str_replace_all("\\b[xX]\\b", " ") |>
-    str_squish()
+  normalized <- name |>
+    stringr::str_replace_all(stringr::fixed("×"), " ") |>
+    stringr::str_replace_all("\\b[xX]\\b", " ") |>
+    stringr::str_squish()
+  return(normalized)
 }
 
 # 从WCVP文件读取并清洗物种信息
 prepare_wcvp_species <- function(input_path) {
   # 读取原始数据并提取相关字段
-  read_csv(input_path, show_col_types = FALSE) |>
+  species <- readr::read_csv(input_path, show_col_types = FALSE) |>
     # 标准化物种名并提取属名和种加词
-    mutate(
-      genus_input      = genus,
-      taxon_name       = str_squish(taxon_name),
-      normalized_name  = normalize_taxon_name(taxon_name),
-      genus            = word(normalized_name, 1),
-      epithet          = word(normalized_name, 2),
-      species_name     = str_c(genus, epithet, sep = " "),
-      has_species_rank = !is.na(epithet)
+    dplyr::mutate(
+      genus_input = .data$genus,
+      taxon_name = stringr::str_squish(.data$taxon_name),
+      normalized_name = normalize_taxon_name(.data$taxon_name),
+      genus = stringr::word(.data$normalized_name, 1L),
+      epithet = stringr::word(.data$normalized_name, 2L),
+      species_name = stringr::str_c(.data$genus, .data$epithet, sep = " "),
+      has_species_rank = !is.na(.data$epithet)
     ) |>
     # 过滤掉无效的物种名记录
-    filter(!is.na(taxon_name), taxon_name != "") |>
+    dplyr::filter(
+      !is.na(.data$taxon_name),
+      nzchar(.data$taxon_name, keepNA = TRUE)
+    ) |>
     # 仅保留关键列
-    select(family, genus_input, taxon_name, lifeform_description,
-           normalized_name, genus, epithet, species_name, has_species_rank)
+    dplyr::select(
+      "family",
+      "genus_input",
+      "taxon_name",
+      "lifeform_description",
+      "normalized_name",
+      "genus",
+      "epithet",
+      "species_name",
+      "has_species_rank"
+    )
+  return(species)
 }
 
 # 从GIFT数据库查询未精确匹配的物种
 lookup_gift_species <- function(unmatched) {
   # 如果无未匹配物种，返回空表
-  if (nrow(unmatched) == 0) return(tibble())
+  if (nrow(unmatched) == 0L) {
+    return(tibble::tibble())
+  }
 
   # 对单个物种进行GIFT库查询
   lookup_one <- function(species_name, genus, epithet) {
-    tryCatch(
+    lookup_result <- tryCatch(
       # 调用GIFT API查询该属和种加词
-      GIFT_species_lookup(genus, epithet, FALSE) |>
-        as_tibble() |>
-        mutate(species_name = species_name),
-      error = function(e) tibble()
+      GIFT::GIFT_species_lookup(genus, epithet, FALSE) |>
+        tibble::as_tibble() |>
+        dplyr::mutate(species_name = species_name),
+      error = function(e) return(tibble::tibble())
     )
+    return(lookup_result)
   }
 
   # 对所有未匹配物种并行查询并合并结果
-  pmap_dfr(unmatched, lookup_one) |>
+  matches <- purrr::pmap_dfr(unmatched, lookup_one) |>
     # 过滤掉没有有效work_ID的结果
-    filter(!is.na(work_ID), !is.na(work_species)) |>
+    dplyr::filter(!is.na(.data$work_ID), !is.na(.data$work_species)) |>
     # 按匹配质量指标排序
-    arrange(species_name, desc(accepted), desc(resolved), desc(matched),
-            desc(overallscore), desc(epithetscore)) |>
+    dplyr::arrange(
+      .data$species_name,
+      dplyr::desc(.data$accepted),
+      dplyr::desc(.data$resolved),
+      dplyr::desc(.data$matched),
+      dplyr::desc(.data$overallscore),
+      dplyr::desc(.data$epithetscore)
+    ) |>
     # 每个物种只保留排名最高的匹配
-    slice_head(n = 1, by = species_name) |>
+    dplyr::slice_head(n = 1L, by = "species_name") |>
     # 提取并重命名关键字段
-    transmute(
-      species_name,
-      work_ID      = as.character(work_ID),
-      gift_species = work_species,
-      gift_author  = work_author,
-      matched, resolved, accepted
+    dplyr::transmute(
+      .data$species_name,
+      work_ID = as.character(.data$work_ID),
+      gift_species = .data$work_species,
+      gift_author = .data$work_author,
+      .data$matched,
+      .data$resolved,
+      .data$accepted
     )
+  return(matches)
 }
 
 # 将多个trait值折叠为分号分隔的字符串
 collapse_trait_values <- function(values) {
   # 移除NA并排序
-  vals <- sort(unique(na.omit(values)))
+  vals <- sort(unique(stats::na.omit(values)))
   # 如果无值则返回NA，否则用分号连接
-  if (length(vals) == 0) NA_character_ else str_c(vals, collapse = "; ")
+  if (!length(vals)) {
+    return(NA_character_)
+  }
+  return(stringr::str_c(vals, collapse = "; "))
 }
 
 # 读取或下载trait元数据，并筛选目标trait
 load_trait_meta <- function(trait_meta_path, trait_ids) {
   if (!file.exists(trait_meta_path)) {
-    GIFT_traits_meta() |> write_csv(trait_meta_path, na = "")
+    GIFT::GIFT_traits_meta() |> readr::write_csv(trait_meta_path, na = "")
   }
 
-  read_csv(trait_meta_path, show_col_types = FALSE) |>
-    filter(Lvl3 %in% trait_ids) |>
-    select(trait_ID = Lvl3, trait_name = Trait2)
+  meta <- readr::read_csv(trait_meta_path, show_col_types = FALSE) |>
+    dplyr::filter(.data$Lvl3 %in% trait_ids) |>
+    dplyr::select(trait_ID = "Lvl3", trait_name = "Trait2")
+  return(meta)
 }
 
 # 从本地缓存或GIFT数据库获取Growth_form_1性状数据
-load_growth_form_traits <- function(species_traits_path, matched_species, trait_ids, trait_meta) {
+load_growth_form_traits <- function(
+  species_traits_path,
+  matched_species,
+  trait_ids,
+  trait_meta
+) {
   if (file.exists(species_traits_path)) {
-    cached_traits <- read_csv(species_traits_path, show_col_types = FALSE)
+    cached_traits <- readr::read_csv(
+      species_traits_path,
+      show_col_types = FALSE
+    )
     required_columns <- c("species_name", "Growth_form_1")
     missing_columns <- setdiff(required_columns, names(cached_traits))
-    if (length(missing_columns) == 0) {
+    if (length(missing_columns) == 0L) {
       matched_species_names <- sort(unique(matched_species$species_name))
       cached_species_names <- sort(unique(cached_traits$species_name))
-      uncovered_species_names <- setdiff(matched_species_names, cached_species_names)
+      uncovered_species_names <- setdiff(
+        matched_species_names,
+        cached_species_names
+      )
 
-      if (length(uncovered_species_names) == 0) {
-        return(
-          cached_traits |>
-            transmute(
-              species_name,
-              trait_name = "Growth_form_1",
-              trait_value = Growth_form_1
-            ) |>
-            distinct()
-        )
+      if (length(uncovered_species_names) == 0L) {
+        cached_values <- cached_traits |>
+          dplyr::transmute(
+            .data$species_name,
+            trait_name = "Growth_form_1",
+            trait_value = .data$Growth_form_1
+          ) |>
+          dplyr::distinct()
+        return(cached_values)
       }
 
       message(
@@ -166,36 +220,36 @@ load_growth_form_traits <- function(species_traits_path, matched_species, trait_
     } else {
       message(
         "species_traits cache missing required columns: ",
-        str_c(missing_columns, collapse = ", "),
+        stringr::str_c(missing_columns, collapse = ", "),
         "; falling back to online GIFT_traits()."
       )
     }
   }
 
-  GIFT_traits(trait_IDs = trait_ids) |>
-    as_tibble() |>
+  online_values <- GIFT::GIFT_traits(trait_IDs = trait_ids) |>
+    tibble::as_tibble() |>
     # 统一work_ID为字符类型
-    mutate(work_ID = as.character(work_ID)) |>
+    dplyr::mutate(work_ID = as.character(.data$work_ID)) |>
     # 仅保留已匹配物种的性状数据
-    semi_join(distinct(matched_species, work_ID), by = "work_ID") |>
+    dplyr::semi_join(
+      dplyr::distinct(matched_species, .data$work_ID),
+      by = "work_ID"
+    ) |>
     # 将宽格式性状数据转换为长格式
-    pivot_longer(
-      matches("^(trait_value|agreement|cv|n|references)_"),
-      names_to      = c(".value", "trait_ID"),
+    tidyr::pivot_longer(
+      tidyselect::matches("^(trait_value|agreement|cv|n|references)_"),
+      names_to = c(".value", "trait_ID"),
       names_pattern = "^(trait_value|agreement|cv|n|references)_(.+)$"
     ) |>
     # 去重并仅保留关键列
-    distinct(work_ID, trait_ID, trait_value) |>
-    left_join(trait_meta, by = "trait_ID") |>
-    left_join(
-      distinct(matched_species, species_name, work_ID),
+    dplyr::distinct(.data$work_ID, .data$trait_ID, .data$trait_value) |>
+    dplyr::left_join(trait_meta, by = "trait_ID") |>
+    dplyr::left_join(
+      dplyr::distinct(matched_species, .data$species_name, .data$work_ID),
       by = "work_ID"
     ) |>
-    transmute(
-      species_name,
-      trait_name,
-      trait_value
-    )
+    dplyr::select("species_name", "trait_name", "trait_value")
+  return(online_values)
 }
 
 # 配置GIFT网络连接
@@ -210,88 +264,116 @@ trait_meta <- load_trait_meta(TRAIT_META_PATH, TRAIT_IDS)
 # 读取并清洗WCVP未知物种列表
 wcvp_species <- prepare_wcvp_species(INPUT_PATH)
 
-# print(wcvp_species)
 
 # 提取具有完整属名和种加词的物种用于GIFT查询
 lookup_species <- wcvp_species |>
-  filter(has_species_rank) |>
-  distinct(species_name, genus, epithet)
+  dplyr::filter(has_species_rank) |>
+  dplyr::distinct(species_name, genus, epithet)
 
-# print(lookup_species)
 
 # 从GIFT数据库获取标准物种名列表
-gift_species <- GIFT_species() |>
-  as_tibble() |>
+gift_species <- GIFT::GIFT_species() |>
+  tibble::as_tibble() |>
   # 提取work_ID和物种名用于匹配
-  transmute(
-    work_ID      = as.character(work_ID),
-    gift_species = str_squish(work_species),
-    gift_author  = work_author
+  dplyr::transmute(
+    work_ID = as.character(work_ID),
+    gift_species = stringr::str_squish(work_species),
+    gift_author = work_author
   ) |>
   # 每个物种名仅保留一条记录
-  distinct(gift_species, .keep_all = TRUE)
+  dplyr::distinct(gift_species, .keep_all = TRUE)
 
-# print(gift_species)
 
 # 精确匹配WCVP物种到GIFT数据库
 matched_exact <- lookup_species |>
   # 基于物种名进行左连接
-  left_join(gift_species, by = c("species_name" = "gift_species")) |>
+  dplyr::left_join(gift_species, by = c(species_name = "gift_species")) |>
   # 为未匹配物种标记匹配状态
-  mutate(
-    gift_species = if_else(is.na(work_ID), NA_character_, species_name),
-    matched      = if_else(is.na(work_ID), NA, TRUE),
-    resolved     = if_else(is.na(work_ID), NA, TRUE),
-    accepted     = if_else(is.na(work_ID), NA, TRUE)
+  dplyr::mutate(
+    gift_species = dplyr::if_else(is.na(work_ID), NA_character_, species_name),
+    matched = dplyr::if_else(is.na(work_ID), NA, TRUE),
+    resolved = dplyr::if_else(is.na(work_ID), NA, TRUE),
+    accepted = dplyr::if_else(is.na(work_ID), NA, TRUE)
   )
 
-# cat("\n=== matched 列的记录统计 ===\n")
-# cat("匹配成功的记录数：", sum(matched_exact$matched == TRUE, na.rm = TRUE), "\n")
-# cat("匹配失败的记录数：", sum(is.na(matched_exact$matched)) + sum(matched_exact$matched == FALSE, na.rm = TRUE), "\n")
 
 # 精确匹配的物种进入下一步
 matched_species <- matched_exact |>
   # 仅保留精确匹配成功的记录
-  filter(!is.na(work_ID)) |>
+  dplyr::filter(!is.na(work_ID)) |>
   # 每个物种仅保留一条记录
-  distinct(species_name, .keep_all = TRUE)
+  dplyr::distinct(species_name, .keep_all = TRUE)
 
 # 从本地缓存或GIFT获取Growth_form_1性状数据
-trait_values <- load_growth_form_traits(SPECIES_TRAITS_PATH, matched_species, TRAIT_IDS, trait_meta)
+trait_values <- load_growth_form_traits(
+  SPECIES_TRAITS_PATH,
+  matched_species,
+  TRAIT_IDS,
+  trait_meta
+)
 
 # 按物种聚合性状数据
 traits_by_species <- matched_species |>
   # 提取匹配和来源信息
-  select(species_name, work_ID, gift_species, gift_author, matched, resolved, accepted) |>
+  dplyr::select(
+    species_name,
+    work_ID,
+    gift_species,
+    gift_author,
+    matched,
+    resolved,
+    accepted
+  ) |>
   # 关联性状值
-  left_join(trait_values, by = "species_name") |>
+  dplyr::left_join(trait_values, by = "species_name") |>
   # 按物种和trait分组并折叠多个trait值
-  summarise(
+  dplyr::summarise(
     trait_value = collapse_trait_values(trait_value),
-    .by = c(species_name, work_ID, gift_species, gift_author,
-            matched, resolved, accepted, trait_name)
+    .by = c(
+      species_name,
+      work_ID,
+      gift_species,
+      gift_author,
+      matched,
+      resolved,
+      accepted,
+      trait_name
+    )
   ) |>
   # 将长格式转回宽格式（每个trait为一列）
-  pivot_wider(names_from = trait_name, values_from = trait_value)
+  tidyr::pivot_wider(names_from = trait_name, values_from = trait_value)
 
 # 生成最终输出并保存
 result <- wcvp_species |>
   # 关联GIFT匹配和性状数据
-  left_join(traits_by_species, by = "species_name") |>
+  dplyr::left_join(traits_by_species, by = "species_name") |>
   # 前四列沿用 step1_1 的 family、genus、taxon_name、lifeform_description。
   # 后续列记录名称规范化、GIFT 匹配和生活型分类结果。
-  select(family, genus = genus_input, taxon_name, lifeform_description, normalized_name,
-         species_name, has_species_rank, work_ID, gift_species, gift_author,
-         matched, resolved, accepted, lifeform_category = Growth_form_1) |>
+  dplyr::select(
+    family,
+    genus = genus_input,
+    taxon_name,
+    lifeform_description,
+    normalized_name,
+    species_name,
+    has_species_rank,
+    work_ID,
+    gift_species,
+    gift_author,
+    matched,
+    resolved,
+    accepted,
+    lifeform_category = Growth_form_1
+  ) |>
   # 按原始物种名排序
-  arrange(taxon_name)
+  dplyr::arrange(taxon_name)
 
 # 计算筛选前后的记录数
 total_records <- nrow(result)
 
 # 筛选lifeform_category为tree、shrub或herb的记录
 filtered_result <- result |>
-  filter(lifeform_category %in% c("tree", "shrub", "herb"))
+  dplyr::filter(lifeform_category %in% c("tree", "shrub", "herb"))
 
 kept_records <- nrow(filtered_result)
 removed_records <- total_records - kept_records
@@ -299,10 +381,13 @@ removed_records <- total_records - kept_records
 
 # 统计排除的记录详情
 excluded_result <- result |>
-  filter(!lifeform_category %in% c("tree", "shrub", "herb"))
+  dplyr::filter(!lifeform_category %in% c("tree", "shrub", "herb"))
 
-excluded_other        <- sum(excluded_result$lifeform_category == "other", na.rm = TRUE)
-excluded_na           <- sum(is.na(excluded_result$lifeform_category))
+excluded_other <- sum(
+  excluded_result$lifeform_category == "other",
+  na.rm = TRUE
+)
+excluded_na <- sum(is.na(excluded_result$lifeform_category))
 excluded_other_values <- removed_records - excluded_other - excluded_na
 
 # 打印统计信息
@@ -313,7 +398,11 @@ cat("排除的记录数：", removed_records, "  其中：\n")
 cat("  ├─ lifeform_category = 'other'：", excluded_other, "\n")
 cat("  ├─ lifeform_category = NA（空值）：", excluded_na, "\n")
 cat("  └─ 其他值：", excluded_other_values, "\n")
-cat("保留比例：", sprintf("%.2f%%", kept_records / total_records * 100), "\n\n")
+cat(
+  "保留比例：",
+  sprintf("%.2f%%", kept_records / total_records * 100L),
+  "\n\n"
+)
 
 # 写入CSV文件
-write_csv(filtered_result, OUTPUT_PATH, na = "")
+readr::write_csv(filtered_result, OUTPUT_PATH, na = "")

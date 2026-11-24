@@ -1,15 +1,28 @@
+"""Check WCVP/GIFT lifeform selection and candidate table contents."""
+
 from pathlib import Path
 
 import pandas as pd
+import pytest
 
 from datapreparation import step1_4_build_candidate_species as combine_step
 
 
+def _check_equal(actual: object, expected: object, context: str = "") -> None:
+    """Show both complete values and the input context on a mismatch."""
+    if actual == expected:
+        return
+    message = f"{context}\nactual = {actual!r}\nexpected = {expected!r}"
+    raise AssertionError(message)
+
+
 def _write_wcvp_csv(path: Path, rows: list[dict[str, object]]) -> None:
+    """Write the input records with their CSV header."""
     pd.DataFrame(rows).to_csv(path, index=False)
 
 
 def test_normalize_lifeform_value_maps_descriptions_to_three_classes() -> None:
+    """Map known descriptions and leave unknown values unmapped."""
     cases = {
         "Tree": "tree",
         " evergreen TREE ": "tree",
@@ -33,22 +46,32 @@ def test_normalize_lifeform_value_maps_descriptions_to_three_classes() -> None:
     }
 
     for raw_value, expected in cases.items():
-        assert combine_step.normalize_lifeform_value(raw_value) == expected
+        actual = combine_step.normalize_lifeform_value(raw_value)
+        _check_equal(
+            actual, expected, f"normalize_lifeform_value({raw_value!r})"
+        )
 
 
 def test_derive_lifeform_prefers_gift_trait_over_wcvp_trait() -> None:
+    """Prefer a recognized GIFT trait when both sources match."""
     row = pd.Series({"WCVP_TRAIT": "Tree", "GIFT_TRAIT": "herb"})
 
-    assert combine_step.derive_lifeform(row) == "herb"
+    _check_equal(
+        combine_step.derive_lifeform(row), "herb", f"derive_lifeform({row!r})"
+    )
 
 
 def test_derive_lifeform_falls_back_to_wcvp_when_gift_is_unmappable() -> None:
+    """Use the WCVP trait for an unmapped GIFT description."""
     row = pd.Series({"WCVP_TRAIT": "Shrub", "GIFT_TRAIT": "liana"})
 
-    assert combine_step.derive_lifeform(row) == "shrub"
+    _check_equal(
+        combine_step.derive_lifeform(row), "shrub", f"derive_lifeform({row!r})"
+    )
 
 
 def test_load_wcvp_data_filters_and_adds_lifeform(tmp_path: Path) -> None:
+    """Retain mapped accepted records in the original order."""
     wcvp_path = tmp_path / "selected_species_from_wcvp_and_GIFT.csv"
     _write_wcvp_csv(
         wcvp_path,
@@ -112,36 +135,40 @@ def test_load_wcvp_data_filters_and_adds_lifeform(tmp_path: Path) -> None:
 
     result = combine_step.load_wcvp_data(wcvp_path)
 
-    assert result.columns.tolist() == combine_step.OUTPUT_COLUMNS
-    assert result.to_dict("records") == [
-        {
-            "family": "F1",
-            "genus": "G1",
-            "species": "G1 alpha",
-            "speciesKey": 101,
-            "lifeform": "tree",
-        },
-        {
-            "family": "F2",
-            "genus": "G2",
-            "species": "G2 beta",
-            "speciesKey": 102,
-            "lifeform": "shrub",
-        },
-        {
-            "family": "F3",
-            "genus": "G3",
-            "species": "G3 gamma",
-            "speciesKey": 103,
-            "lifeform": "herb",
-        },
-    ]
-    assert set(result["lifeform"]) == {"tree", "shrub", "herb"}
+    _check_equal(result.columns.tolist(), combine_step.OUTPUT_COLUMNS)
+    _check_equal(
+        result.to_dict("records"),
+        [
+            {
+                "family": "F1",
+                "genus": "G1",
+                "species": "G1 alpha",
+                "speciesKey": 101,
+                "lifeform": "tree",
+            },
+            {
+                "family": "F2",
+                "genus": "G2",
+                "species": "G2 beta",
+                "speciesKey": 102,
+                "lifeform": "shrub",
+            },
+            {
+                "family": "F3",
+                "genus": "G3",
+                "species": "G3 gamma",
+                "speciesKey": 103,
+                "lifeform": "herb",
+            },
+        ],
+    )
+    _check_equal(set(result["lifeform"]), {"tree", "shrub", "herb"})
 
 
 def test_main_writes_wcvp_only_candidate_parquet(
-    tmp_path: Path, monkeypatch
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
+    """Write WCVP/GIFT candidates without a Pollination file."""
     wcvp_path = tmp_path / "selected_species_from_wcvp_and_GIFT.csv"
     poll_path = tmp_path / "missing_expand_species.parquet"
     output_dir = tmp_path / "step1_3_combine_species"
@@ -170,12 +197,15 @@ def test_main_writes_wcvp_only_candidate_parquet(
     combine_step.main()
 
     output_df = pd.read_parquet(output)
-    assert output_df.to_dict("records") == [
-        {
-            "family": "F1",
-            "genus": "G1",
-            "species": "G1 alpha",
-            "speciesKey": 101,
-            "lifeform": "tree",
-        }
-    ]
+    _check_equal(
+        output_df.to_dict("records"),
+        [
+            {
+                "family": "F1",
+                "genus": "G1",
+                "species": "G1 alpha",
+                "speciesKey": 101,
+                "lifeform": "tree",
+            }
+        ],
+    )

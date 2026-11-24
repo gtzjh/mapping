@@ -1,44 +1,63 @@
 """Merge WCVP/GIFT lifeforms and resolve accepted GBIF species.
 
-用途：
-  合并 WCVP 与 GIFT 已分类生活型数据；
-  查询 GBIF speciesKey 和匹配状态，写入 CSV 供 step1_4 筛选。
-流程：
-  读取两份已分类 CSV 并校验列；合并后按 family/genus/taxon_name 去重；
-  在内存中生成 row_hash；读取已有输出以支持断点续传；
-  并发查询 GBIF accepted speciesKey；逐行追加明确应答结果。
-参考文档：
-  sync/step1_3_0_wcvp/README.md；
+用途
+  合并 WCVP 与 GIFT 已分类生活型数据。
+  查询 GBIF speciesKey 和匹配状态, 写入 CSV 供 step1_4 筛选。
+流程
+  读取两份已分类 CSV 并校验列。合并后按 family/genus/taxon_name 去重。
+  在内存中生成 row_hash。读取已有输出以支持断点续传。
+  并发查询 GBIF accepted speciesKey。逐行追加明确应答结果。
+参考文档
+  sync/step1_3_0_wcvp/README.md。
   sync/step1_3_0_wcvp/README_WCVP.xlsx。
-输入目录与命名：
-  sync/step1_3_0_wcvp/classified_lifeform_from_wcvp.csv；
-  sync/step1_3_0_wcvp/classified_lifeform_from_GIFT.csv；
-  已有输出 CSV 可选，用于断点续传。
-输出目录与命名：
+输入目录与命名
+  sync/step1_3_0_wcvp/classified_lifeform_from_wcvp.csv。
+  sync/step1_3_0_wcvp/classified_lifeform_from_GIFT.csv。
+  已有输出 CSV 可选, 用于断点续传。
+输出目录与命名
   sync/step1_3_0_wcvp/selected_species_from_wcvp_and_GIFT.csv。
-需配置参数：
+需配置参数
   CLASSIFIED_INPUT_PATH、GIFT_CLASSIFIED_INPUT_PATH、OUTPUT_PATH、
   MAX_WORKERS、_GBIF_RETRY_KWARGS。
-重要说明：
-  不写合并中间缓存；row_hash 基于业务字段生成，
-  供断点续传识别已处理记录；
-  gbif_status 为 None 的网络失败记录不写入，后续运行会继续重试。
+重要说明
+  不写合并中间缓存。row_hash 基于业务字段生成,
+  供断点续传识别已处理记录。
+  gbif_status 为 None 的网络失败记录不写入, 后续运行会继续重试。
 """
 
+from collections.abc import Generator, Mapping
 from concurrent.futures import as_completed
 from concurrent.futures import ThreadPoolExecutor
+from contextlib import contextmanager
 import hashlib
 import logging
+from operator import methodcaller
 from pathlib import Path
 import threading
-from typing import Any
+from typing import TYPE_CHECKING
 
 import pandas as pd
-from pygbif import species
+from requests.exceptions import RequestException
 from tenacity import before_sleep_log
-from tenacity import retry
 from tenacity import stop_after_attempt
 from tenacity import wait_exponential
+
+from pygbif import species
+
+if TYPE_CHECKING:
+    from _typeshed import SupportsItems
+
+    from typings.tenacity_options import GBIFRetryOptions
+    from typings.tenacity_options import retry
+
+    StringSeries = pd.Series[str]
+    OutputRow = SupportsItems[object, object]
+else:
+    from tenacity import retry
+
+    GBIFRetryOptions = dict[str, object]
+    StringSeries = pd.Series
+    OutputRow = Mapping
 
 PROJECT_ROOT = Path(__file__).resolve().parents[1]
 DATA_DIR = PROJECT_ROOT / "sync" / "step1_3_0_wcvp"
@@ -49,10 +68,10 @@ CLASSIFIED_INPUT_PATH = DATA_DIR / "classified_lifeform_from_wcvp.csv"
 # GIFT 补充分类生活型输入 CSV 路径。
 GIFT_CLASSIFIED_INPUT_PATH = DATA_DIR / "classified_lifeform_from_GIFT.csv"
 
-# GBIF 验证后的最终输出 CSV 路径，已有文件用于断点续传。
+# GBIF 验证后的最终输出 CSV 路径, 已有文件用于断点续传。
 OUTPUT_PATH = DATA_DIR / "selected_species_from_wcvp_and_GIFT.csv"
 
-# GBIF 并发查询线程数，默认 100。
+# GBIF 并发查询线程数, 默认 100。
 MAX_WORKERS = 100
 
 CSV_LOCK = threading.Lock()
@@ -67,17 +86,13 @@ logging.basicConfig(
 
 LOGGER = logging.getLogger(__name__)
 
-# GBIF API 重试策略，默认最多 6 次，指数退避 2-10 秒。
-_GBIF_RETRY_KWARGS: dict[str, Any] = dict(
-    stop=stop_after_attempt(6),
-    wait=wait_exponential(
-        multiplier=2,
-        min=2,
-        max=10,
-    ),
-    before_sleep=before_sleep_log(LOGGER, logging.WARNING),
-    reraise=True,
-)
+# GBIF API 重试策略, 默认最多 6 次, 指数退避 2-10 秒。
+_GBIF_RETRY_KWARGS: GBIFRetryOptions = {
+    "stop": stop_after_attempt(6),
+    "wait": wait_exponential(multiplier=2, min=2, max=10),
+    "before_sleep": before_sleep_log(LOGGER, logging.WARNING),
+    "reraise": True,
+}
 
 
 def _load_and_validate_csv(
@@ -86,11 +101,15 @@ def _load_and_validate_csv(
     select_columns: list[str],
     rename_map: dict[str, str],
 ) -> pd.DataFrame:
-    """读取 CSV，校验必要列，选取子集并重命名."""
+    """读取 CSV, 校验必要列, 选取子集并重命名."""
     df = pd.read_csv(path, encoding="utf-8")
     missing_columns = required_columns - set(df.columns)
     if missing_columns:
-        raise KeyError(f"缺少必要列: {sorted(missing_columns)}，文件: {path}")
+        message = (
+            f"缺少必要列: {sorted(missing_columns)}"
+            f"\N{FULLWIDTH COMMA}文件: {path}"
+        )
+        raise KeyError(message)
     return df.loc[:, select_columns].copy().rename(columns=rename_map)
 
 
@@ -144,7 +163,7 @@ def build_final_target_list(
 ) -> pd.DataFrame:
     """合并两部分并按物种唯一键去重."""
     merged_df = pd.concat([wcvp_df, gift_df], ignore_index=True)
-    merged_df.dropna(subset=["family", "genus", "taxon_name"], inplace=True)
+    merged_df = merged_df.dropna(subset=["family", "genus", "taxon_name"])
 
     merged_df["family"] = merged_df["family"].astype(str).str.strip()
     merged_df["genus"] = merged_df["genus"].astype(str).str.strip()
@@ -153,11 +172,10 @@ def build_final_target_list(
     final_df = merged_df.drop_duplicates(
         subset=["family", "genus", "taxon_name"], keep="first"
     ).copy()
-    final_df.sort_values(by=["family", "genus", "taxon_name"], inplace=True)
-    return final_df
+    return final_df.sort_values(by=["family", "genus", "taxon_name"])
 
 
-def _generate_hash(row: pd.Series, columns: list[str]) -> str:
+def _generate_hash(row: StringSeries, columns: list[str]) -> str:
     """基于行内全部业务字段生成短哈希编码."""
     payload = "|".join(
         f"{col}={'' if pd.isna(row.get(col)) else str(row.get(col))}"
@@ -167,23 +185,24 @@ def _generate_hash(row: pd.Series, columns: list[str]) -> str:
 
 
 def build_hash_index(df: pd.DataFrame) -> pd.DataFrame:
-    """为数据生成 row_hash 列，并将其设置为索引."""
+    """为数据生成 row_hash 列, 并将其设置为索引."""
     indexed_df = df.copy()
     source_columns = list(indexed_df.columns)
     indexed_df["row_hash"] = indexed_df.apply(
         lambda row: _generate_hash(row, source_columns), axis=1
     )
-    indexed_df.set_index("row_hash", inplace=True, drop=True)
-    return indexed_df
+    # Preserve pandas' label restriction on the original index update.
+    if not indexed_df.flags.allows_duplicate_labels:
+        message = (
+            "Cannot specify 'inplace=True' when "
+            "'self.flags.allows_duplicate_labels' is False."
+        )
+        raise ValueError(message)
+    return indexed_df.set_index("row_hash", drop=True)
 
 
 def build_gbif_target_df(wcvp_path: Path, gift_path: Path) -> pd.DataFrame:
-    """读取两份已分类输入，并生成带 row_hash 索引的 GBIF 查询目标."""
-    if not wcvp_path.exists():
-        raise FileNotFoundError(f"未找到输入文件: {wcvp_path}")
-    if not gift_path.exists():
-        raise FileNotFoundError(f"未找到输入文件: {gift_path}")
-
+    """读取两份已分类输入, 并生成带 row_hash 索引的 GBIF 查询目标."""
     wcvp_classified_part = load_wcvp_classified_part(wcvp_path)
     gift_classified_part = load_gift_classified_part(gift_path)
     final_species_df = build_final_target_list(
@@ -198,15 +217,30 @@ def build_gbif_target_df(wcvp_path: Path, gift_path: Path) -> pd.DataFrame:
 
 
 @retry(**_GBIF_RETRY_KWARGS)
-def _gbif_name_backbone(species_name: str) -> dict[str, Any]:
-    """调用 GBIF name_backbone，失败时按 tenacity 策略重试."""
+def _gbif_name_backbone(species_name: str) -> Mapping[str, object]:
+    """查询 GBIF 植物名称骨干匹配."""
     return species.name_backbone(species_name, kingdom="Plantae")
 
 
 @retry(**_GBIF_RETRY_KWARGS)
-def _gbif_name_usage(usage_key: int) -> dict[str, Any]:
-    """调用 GBIF name_usage，失败时按 tenacity 策略重试."""
+def _gbif_name_usage(usage_key: int) -> object:
+    """按标识符查询 GBIF 名称用法."""
     return species.name_usage(key=usage_key)
+
+
+@contextmanager
+def _gbif_request(endpoint: str) -> Generator[None, None, None]:
+    """Translate lookup failures at the boundary of the GBIF client."""
+    try:
+        yield
+    except Exception as error:
+        message = f"GBIF {endpoint} request failed"
+        raise RequestException(message) from error
+
+
+def _source_error(failure: Exception) -> BaseException:
+    """Retrieve the original exception from a failed request or read."""
+    return failure if failure.__cause__ is None else failure.__cause__
 
 
 def _resolve_accepted_usage(
@@ -214,14 +248,17 @@ def _resolve_accepted_usage(
 ) -> tuple[int | None, str | None]:
     """Resolve an accepted usage key with the same fallback policy."""
     try:
-        accepted_lookup = _gbif_name_usage(int(accepted_key))
-    except Exception as exc:
+        with _gbif_request("name_usage"):
+            accepted_lookup = _gbif_name_usage(int(accepted_key))
+    except RequestException as failure:
+        error = _source_error(failure)
         LOGGER.exception(
             "GBIF accepted usage lookup failed: name='%s', "
             "accepted_key=%s, error=%s",
             normalized_name,
             accepted_key,
-            exc,
+            error,
+            exc_info=(type(error), error, error.__traceback__),
         )
         return None, status
 
@@ -259,6 +296,30 @@ def _resolve_accepted_usage(
     return None, accepted_status
 
 
+def _lookup_synonym_target(
+    usage_key: int | str, name: str
+) -> int | str | None:
+    """Look up the accepted key for a synonym."""
+    try:
+        with _gbif_request("name_usage"):
+            usage_lookup = _gbif_name_usage(int(usage_key))
+    except RequestException as failure:
+        error = _source_error(failure)
+        LOGGER.exception(
+            "GBIF name_usage failed for synonym usage_key=%s, name='%s': %s",
+            usage_key,
+            name,
+            error,
+            exc_info=(type(error), error, error.__traceback__),
+        )
+        return None
+    if isinstance(usage_lookup, dict):
+        return usage_lookup.get("acceptedKey") or usage_lookup.get(
+            "acceptedUsageKey"
+        )
+    return None
+
+
 def resolve_accepted_species_in_gbif(
     species_name: str,
 ) -> tuple[int | None, str | None]:
@@ -269,16 +330,23 @@ def resolve_accepted_species_in_gbif(
         return None, None
 
     try:
-        backbone_result = _gbif_name_backbone(normalized_name)
-    except Exception as exc:
+        with _gbif_request("name_backbone"):
+            backbone_result = _gbif_name_backbone(normalized_name)
+    except RequestException as failure:
+        error = _source_error(failure)
         LOGGER.exception(
-            "GBIF backbone lookup failed for '%s': %s", normalized_name, exc
+            "GBIF backbone lookup failed for '%s': %s",
+            normalized_name,
+            error,
+            exc_info=(type(error), error, error.__traceback__),
         )
         return None, None
 
-    usage_data = (
-        backbone_result.get("usage")
-        if isinstance(backbone_result.get("usage"), dict)
+    # Retry callbacks can return a different snapshot on each read.
+    read_usage = methodcaller("get", "usage")
+    usage_data: object = (
+        read_usage(backbone_result)
+        if isinstance(read_usage(backbone_result), dict)
         else backbone_result
     )
     if not isinstance(usage_data, dict):
@@ -316,25 +384,12 @@ def resolve_accepted_species_in_gbif(
         or usage_data.get("synonym") is True
         or status in synonym_like_status
     )
-    if not should_follow_accepted:
-        return None, status
-
-    if accepted_key is None and usage_key is not None:
-        try:
-            usage_lookup = _gbif_name_usage(int(usage_key))
-        except Exception as exc:
-            LOGGER.exception(
-                "GBIF name_usage failed for synonym "
-                "usage_key=%s, name='%s': %s",
-                usage_key,
-                normalized_name,
-                exc,
-            )
-            usage_lookup = {}
-        if isinstance(usage_lookup, dict):
-            accepted_key = usage_lookup.get("acceptedKey") or usage_lookup.get(
-                "acceptedUsageKey"
-            )
+    if (
+        should_follow_accepted
+        and accepted_key is None
+        and usage_key is not None
+    ):
+        accepted_key = _lookup_synonym_target(usage_key, normalized_name)
 
     if accepted_key is None:
         return None, status
@@ -342,24 +397,34 @@ def resolve_accepted_species_in_gbif(
     return _resolve_accepted_usage(accepted_key, normalized_name, status)
 
 
-def load_completed_hashes(output_path: Path) -> set[str]:
-    """读取已有输出 CSV，返回已处理的 row_hash 集合."""
-    if not output_path.exists():
-        return set()
+def _read_completed_hashes(output_path: Path) -> set[str]:
+    """Attach the checkpoint path to decoding errors."""
     try:
         df = pd.read_csv(output_path, usecols=["row_hash"])
         return set(df["row_hash"].dropna().astype(str))
-    except Exception as exc:
+    except Exception as error:
+        message = f"Could not read checkpoint CSV {output_path}"
+        raise OSError(message) from error
+
+
+def load_completed_hashes(output_path: Path) -> set[str]:
+    """读取已有输出 CSV, 返回已处理的 row_hash 集合."""
+    if not output_path.exists():
+        return set()
+    try:
+        return _read_completed_hashes(output_path)
+    except OSError as failure:
+        error = _source_error(failure)
         LOGGER.warning(
             "Failed to load completed hashes from %s: %s",
             output_path,
-            exc,
-            exc_info=True,
+            error,
+            exc_info=(type(error), error, error.__traceback__),
         )
         return set()
 
 
-def append_result_row(row_dict: dict) -> None:
+def append_result_row(row_dict: OutputRow) -> None:
     """在线程锁保护下追加一行结果到输出 CSV."""
     with CSV_LOCK:
         write_header = (
@@ -371,7 +436,7 @@ def append_result_row(row_dict: dict) -> None:
 
 
 def main() -> None:
-    """并发查询 GBIF，逐行追加结果到输出 CSV（支持断点续传）."""
+    """并发查询 GBIF, 逐行追加结果到输出 CSV(支持断点续传)."""
     df = build_gbif_target_df(
         CLASSIFIED_INPUT_PATH, GIFT_CLASSIFIED_INPUT_PATH
     )
@@ -406,15 +471,17 @@ def main() -> None:
         for future in as_completed(futures):
             row_hash, row = futures[future]
             try:
-                species_key, gbif_status = future.result()
-            except Exception as exc:
+                with _gbif_request("parallel lookup"):
+                    species_key, gbif_status = future.result()
+            except RequestException as failure:
+                error = _source_error(failure)
                 LOGGER.exception(
                     "GBIF parallel lookup failed for row_hash=%s: %s",
                     row_hash,
-                    exc,
+                    error,
+                    exc_info=(type(error), error, error.__traceback__),
                 )
-                species_key, gbif_status = None, None
-
+                continue
             if gbif_status is not None:
                 result_row = row.to_dict()
                 result_row["row_hash"] = row_hash

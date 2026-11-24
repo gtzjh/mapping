@@ -26,4 +26,5 @@ dependencies:
   - fake-useragent
   - pip
   - pip:
+      - pandas-stubs==2.3.3.251201
       - semgrep
