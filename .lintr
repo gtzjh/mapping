@@ -1,6 +1,4 @@
 linters: linters_with_defaults(
-    # 只允许使用 lintr 官方的 linters_with_defaults(...) 配置写法。
-    # 只可启用、禁用或配置 lintr 内置检查器。禁止定义、加载或引用任何自定义 lint 检查器。
     defaults = all_linters(),
     absolute_path_linter = absolute_path_linter(lax = FALSE),
     backport_linter = backport_linter(r_version = "4.5.0"),

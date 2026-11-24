@@ -1,110 +1,91 @@
-# Google Python Style 的 Ruff 近似配置；无法单靠 Ruff 覆盖整个指南。
-# 五项 PEP 8 选择：代码 79、文档 72、E701、E731、E741。
-# 已用 Ruff 0.16.6 验证；规则有误报、漏报，升级 Ruff 后应重新检查。
-
-# 如项目未声明最低 Python 版本，请按实际需要取消注释并修改：
 target-version = "py312"
 line-length = 79
 indent-width = 4
 
 [lint]
-# 使用 B909、D421、DOC201、DOC402、FURB118 等预览规则。
-# 即使只显式选择预览规则，预览模式也可能改变稳定规则的行为或修复。
 preview = true
-explicit-preview-rules = false  # 启用所有预览规则，不仅限显式选择的
+explicit-preview-rules = false
 
 select = [
-    # ========== 基础检查 ==========
-    "E4", "E7", "E9", "F",  # 基础检查；E7 含 E701、E731、E741
-    "E501", "W505",          # 代码 79；独立注释和文档字符串 72
-    "W",                     # 完整警告类别
+    "E4", "E7", "E9", "F",
+    "E501", "W505",
+    "W",
     
-    # ========== 完整类别启用（最严格模式）==========
-    "ANN",      # 完整类型标注检查（包含 ANN401 禁止 typing.Any）
-    "ASYNC",    # 异步代码检查
-    "B",        # Bugbear 所有检查
-    "C4",       # 列表推导式、数据结构简化
-    "DTZ",      # datetime 时区要求
-    "EM",       # 异常消息字符串字面量
-    "ERA",      # 注释掉的代码
-    "FA",       # future annotations
-    "FLY",      # 静态字符串拼接
-    "FURB",     # refurb 现代化
-    "I",        # 导入排序
-    "ICN",      # import 惯例名称
-    "INT",      # 隐式字符串拼接
-    "ISC",      # 字符串拼接优化
-    "LOG",      # 日志格式
-    "N",        # 命名约定
-    "NPY",      # NumPy 特定
-    "PD",       # pandas 最佳实践
-    "PERF",     # 性能反模式
-    "PGH",      # Pygrep 钩子（包含 PGH003 禁止空白 type: ignore）
-    "PIE",      # 杂项代码质量
-    "PL",       # 完整 Pylint 移植规则（PLC、PLE、PLR、PLW）
-    "PT",       # pytest 最佳实践
-    "PTH",      # pathlib 优先于 os.path
-    "PYI",      # .pyi 类型存根
-    "Q",        # 字符串引号
-    "RET",      # return 语句
-    "RSE",      # 异常抛出改进
-    "RUF",      # Ruff 特定规则（包含 RUF100 检测未使用的 noqa）
-    "S",        # 安全检查
-    "SIM",      # 代码简化
-    "SLF",      # 私有成员访问
-    "SLOT",     # __slots__ 优化
-    "T10",      # 调试器语句
-    "T20",      # print 语句
-    "TC",       # TYPE_CHECKING 块优化
-    "TID",      # 禁止导入
-    "TRY",      # 异常处理
-    "UP",       # Python 现代化升级（包含 UP037 检测字符串类型注解）
-    "YTT",      # sys.version_info 检查
+    "ANN",
+    "ASYNC",
+    "B",
+    "C4",
+    "DTZ",
+    "EM",
+    "ERA",
+    "FA",
+    "FLY",
+    "FURB",
+    "I",
+    "ICN",
+    "INT",
+    "ISC",
+    "LOG",
+    "N",
+    "NPY",
+    "PD",
+    "PERF",
+    "PGH",
+    "PIE",
+    "PL",
+    "PT",
+    "PTH",
+    "PYI",
+    "Q",
+    "RET",
+    "RSE",
+    "RUF",
+    "S",
+    "SIM",
+    "SLF",
+    "SLOT",
+    "T10",
+    "T20",
+    "TC",
+    "TID",
+    "TRY",
+    "UP",
+    "YTT",
     
-    # ========== 文档字符串 ==========
-    "D",        # Google 文档字符串
-    "DOC",      # 文档字符串覆盖率
+    "D",
+    "DOC",
     
-    # ========== Google pylintrc 补充的检查 ==========
-    "G004",  # 检查日志消息中的 f-string
-    "EXE003", "EXE004", "EXE005",  # shebang 问题
+    "G004",
+    "EXE003", "EXE004", "EXE005",
 ]
 
-# 不启用 TD003：Ruff 0.16.6 会误报 Google 指南中的无协议 TODO 链接。
-# 不启用 S101：Google 允许测试断言和不影响关键逻辑的断言。
-# 不启用 DOC501：Google 不要求记录违反 API 前置条件时抛出的异常。
 ignore = [
-    "D206", "D207", "D208", "D300",  # 格式化器处理的格式问题
-    "TD003",   # TODO 链接格式（会误报）
-    "S101",    # assert 使用（测试和前置条件允许）
-    "DOC501",  # 异常文档（Google 不要求前置条件异常）
-    "COM812", "ISC001",  # 与格式化器冲突的规则
-    # 以下检查由 Pylint 负责。
-    "B006", "B023",  # 可变默认参数、闭包引用循环变量
-    "B015", "B018",  # 无效果的比较和表达式
-    "B016", "B030",  # 抛出或捕获无效异常类型
-    "D100", "D101", "D102", "D103", "D104", "D105", "D106", "D107",  # 缺少文档字符串
-    "E402",  # 模块导入位置
-    "E713", "E714",  # 成员和身份比较中的否定
-    "F821", "F823", "F841", "F901",  # 未定义名称、赋值前引用、未使用变量、异常类型
-    "N801", "N802", "N803", "N806", "N815", "N816", "N999",  # 命名约定
-    "PLE0303",  # __len__ 返回值
-    "PLR0913", "PLR0914", "PLR0915", "PLR0917", "PLR1702",  # 参数、局部变量、语句数和嵌套深度
-    "PLR1711",  # 冗余的空返回语句
-    "PLW0717", "PLW1510",  # try 块语句数、子进程返回码检查
-    "RET502", "RET503",  # 混用有返回值和无返回值的路径
-    "SIM201", "SIM202", "SIM208",  # 对 ==、!= 比较结果取反及双重否定
-    "SLF001",  # 访问受保护成员
+    "D206", "D207", "D208", "D300",
+    "TD003",
+    "S101",
+    "DOC501",
+    "COM812", "ISC001",
+    "B006", "B023",
+    "B015", "B018",
+    "B016", "B030",
+    "D100", "D101", "D102", "D103", "D104", "D105", "D106", "D107",
+    "E402",
+    "E713", "E714",
+    "F821", "F823", "F841", "F901",
+    "N801", "N802", "N803", "N806", "N815", "N816", "N999",
+    "PLE0303",
+    "PLR0913", "PLR0914", "PLR0915", "PLR0917", "PLR1702",
+    "PLR1711",
+    "PLW0717", "PLW1510",
+    "RET502", "RET503",
+    "SIM201", "SIM202", "SIM208",
+    "SLF001",
 ]
 
-# 这些修复可能改变求值、迭代或对象行为；由人检查后处理。
-# 收紧到最小必要集合，只保留最高风险的
 unfixable = ["B009", "B010", "FURB118"]
 
-# 如项目封装了其他日志对象，请按实际模块名在此补充。
 logger-objects = ["absl.logging", "tensorflow.io.logging"]
 
-# 严格模式：不允许自定义 typing 扩展
 typing-modules = []
 
 [lint.pylint]
@@ -123,7 +104,6 @@ max-doc-length = 72
 convention = "google"
 
 [lint.pydoclint]
-# Google 允许信息充分的一行文档省略 Args、Returns、Yields 等段落。
 ignore-one-line-docstrings = true
 
 [lint.flake8-tidy-imports]
@@ -133,15 +113,13 @@ ban-relative-imports = "all"
 force-sort-within-sections = true
 order-by-type = false
 case-sensitive = false
-# 尽量按 Google 指南分行；可能与 Ruff 格式化器发生冲突。
 force-single-line = true
 single-line-exclusions = ["collections.abc", "typing", "typing_extensions"]
 
 [lint.per-file-ignores]
-# 测试文件允许使用断言和直接写出的数值。
 "test_*.py" = [
-    "S101",    # assert 使用（测试必需）
-    "PLR2004", # 魔术数字（测试数据允许）
+    "S101",
+    "PLR2004",
 ]
 "*_test.py" = [
     "S101",
@@ -149,7 +127,6 @@ single-line-exclusions = ["collections.abc", "typing", "typing_extensions"]
 ]
 
 [format]
-# 预览模式只为 lint 启用；格式化器仍使用稳定样式。
 preview = false
 indent-style = "space"
 quote-style = "double"

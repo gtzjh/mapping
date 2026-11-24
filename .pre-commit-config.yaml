@@ -5,35 +5,35 @@ repos:
   - repo: local
     hooks:
       - id: jarl-fix
-        name: Jarl 自动修复
+        name: Jarl auto-fix
         entry: jarl check --fix --allow-dirty --min-r-version 4.5
         files: '\.[Rr]$'
         exclude: '^renv/'
         language: unsupported
         require_serial: true
       - id: air-format
-        name: Air 格式化
+        name: Air format
         entry: air format
         files: '\.[Rr]$'
         exclude: '^renv/'
         language: unsupported
         require_serial: true
       - id: jarl-check
-        name: Jarl 检查
+        name: Jarl lint
         entry: jarl check --min-r-version 4.5
         files: '\.[Rr]$'
         exclude: '^renv/'
         language: unsupported
         require_serial: true
       - id: air-format-check
-        name: Air 格式检查
+        name: Air format check
         entry: air format --check
         files: '\.[Rr]$'
         exclude: '^renv/'
         language: unsupported
         require_serial: true
       - id: lintr
-        name: lintr 检查
+        name: lintr check
         entry: >-
           Rscript -e 'renv::load(project = ".");
           failed <- FALSE;
@@ -48,49 +48,49 @@ repos:
         language: unsupported
         require_serial: true
       - id: ruff-fix
-        name: Ruff 自动修复
+        name: Ruff auto-fix
         entry: ruff check --fix
         files: '\.py$'
         language: unsupported
         require_serial: true
       - id: ruff-format
-        name: Ruff 格式化
+        name: Ruff format
         entry: ruff format
         files: '\.py$'
         language: unsupported
         require_serial: true
       - id: ruff-check
-        name: Ruff 检查
+        name: Ruff lint
         entry: ruff check
         files: '\.py$'
         language: unsupported
         require_serial: true
       - id: ruff-format-check
-        name: Ruff 格式检查
+        name: Ruff format check
         entry: ruff format --check
         files: '\.py$'
         language: unsupported
         require_serial: true
       - id: python-compile
-        name: Python 编译检查
+        name: Python compile check
         entry: python -m py_compile
         files: '\.py$'
         language: unsupported
         require_serial: true
       - id: mypy
-        name: mypy 类型检查
+        name: mypy type check
         entry: python -X utf8 -m mypy --config-file mypy.ini
         files: '\.py$'
         language: unsupported
         require_serial: true
       - id: pylint
-        name: Pylint 检查
+        name: Pylint lint
         entry: pylint --rcfile=.pylintrc
         files: '\.py$'
         language: unsupported
         require_serial: true
       - id: semgrep
-        name: Semgrep 检查
+        name: Semgrep scan
         entry: semgrep scan --config .semgrep.yml --error --strict
         files: '\.py$'
         language: unsupported

@@ -1,6 +1,3 @@
-# Semgrep config
-# Usage: semgrep --config .semgrep.yml predictor/
-
 rules:
   - id: forbid-typing-cast
     pattern-either:
@@ -12,7 +9,6 @@ rules:
     metadata:
       category: type-safety
 
-  # S608 checks SQL-looking strings. Check formatting passed directly to execute() as well.
   - id: sql-injection-format
     patterns:
       - pattern-either:
@@ -27,7 +23,6 @@ rules:
       category: security
       cwe: "CWE-89: SQL Injection"
 
-  # S324 allows MD5 and SHA-1 when explicitly used for non-security purposes.
   - id: weak-crypto-algorithm
     pattern-either:
       - pattern: hashlib.md5(..., usedforsecurity=False, ...)
@@ -39,7 +34,6 @@ rules:
       category: security
       cwe: "CWE-327: Use of a Broken or Risky Cryptographic Algorithm"
 
-  # S105-S107 miss api_key and unseparated suffixes such as clientsecret.
   - id: hardcoded-password
     pattern-regex: |-
       (?:api_key|[A-Za-z0-9](?:password|passwd|pwd|secret|token))\s*=\s*["'][^"']{3,}["']
@@ -58,7 +52,6 @@ rules:
     metadata:
       category: best-practice
 
-  # E722 permits reraising. Pylint's try-except-raise covers a handler containing only raise.
   - id: bare-except
     patterns:
       - pattern: |

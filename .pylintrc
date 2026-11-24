@@ -1,15 +1,11 @@
 [MAIN]
-# Pylint 自带扩展，用于检查 try 块中的语句是否过多。
 load-plugins=pylint.extensions.broad_try_clause
 
 [MESSAGES CONTROL]
-# 使用白名单，只启用下面列出的检查。
 disable=all
 enable=
-    # ========== 类型检查相关 ==========
     useless-suppression,
 
-    # ========== 异常处理 ==========
     too-many-try-statements,
     bad-except-order,
     catching-non-exception,
@@ -18,7 +14,6 @@ enable=
     raising-non-exception,
     broad-exception-caught,
 
-    # ========== 变量与控制流 ==========
     possibly-used-before-assignment,
     used-before-assignment,
     undefined-variable,
@@ -26,36 +21,29 @@ enable=
     cell-var-from-loop,
     unreachable,
     
-    # ========== 未使用项 ==========
     unused-variable,
     unused-argument,
     unused-import,
     unused-wildcard-import,
     
-    # ========== 重定义 ==========
     redefined-outer-name,
     redefined-builtin,
     
-    # ========== 冗余逻辑与包装 ==========
     useless-return,
     useless-parent-delegation,
     pointless-statement,
     expression-not-assigned,
     
-    # ========== 简化建议 ==========
     unneeded-not,
     consider-using-ternary,
     
-    # ========== 逻辑复杂度 ==========
     too-many-nested-blocks,
 
-    # ========== 函数规模与接口复杂度 ==========
     too-many-statements,
     too-many-locals,
     too-many-arguments,
     too-many-positional-arguments,
 
-    # ========== 函数调用与返回值 ==========
     no-value-for-parameter,
     too-many-function-args,
     unexpected-keyword-arg,
@@ -65,7 +53,6 @@ enable=
     assignment-from-no-return,
     inconsistent-return-statements,
 
-    # ========== 对象操作与解包 ==========
     not-callable,
     unsubscriptable-object,
     not-an-iterable,
@@ -75,11 +62,9 @@ enable=
     invalid-slice-index,
     unbalanced-tuple-unpacking,
 
-    # ========== 上下文管理器 ==========
     not-context-manager,
     not-async-context-manager,
 
-    # ========== 类设计 ==========
     too-many-ancestors,
     too-many-instance-attributes,
     abstract-class-instantiated,
@@ -88,38 +73,30 @@ enable=
     attribute-defined-outside-init,
     access-member-before-definition,
     
-    # ========== 命名约定 ==========
     invalid-name,
     disallowed-name,
     
-    # ========== 日志与子进程 ==========
     logging-unsupported-format,
     logging-not-lazy,
     logging-format-interpolation,
     subprocess-run-check,
 
-    # ========== 模块依赖与访问边界 ==========
     cyclic-import,
     protected-access,
     import-error,
     
-    # ========== import 顺序与位置 ==========
     wrong-import-order,
     wrong-import-position,
     ungrouped-imports,
     
-    # ========== 危险默认值 ==========
     dangerous-default-value,
     
-    # ========== 字符串 ==========
     anomalous-unicode-escape-in-string,
     
-    # ========== 文档字符串 ==========
     missing-module-docstring,
     missing-class-docstring,
     missing-function-docstring,
     
-    # ========== 其他质量检查 ==========
     fixme,
     deprecated-module,
     deprecated-method,
@@ -127,19 +104,18 @@ enable=
     duplicate-code
 
 [DESIGN]
-# Pylint 检查函数参数、局部变量和语句数量，以及类的继承和属性数量。
-max-args=15                 # 从 20 降到 15
-max-positional-arguments=8  # 从 10 降到 8
+max-args=15
+max-positional-arguments=8
 max-locals=20
-max-statements=40           # 从 50 降到 40
+max-statements=40
 max-parents=3
-max-attributes=8            # 从 10 降到 8
+max-attributes=8
 
 [REFACTORING]
-max-nested-blocks=2         # 从 3 降到 2
+max-nested-blocks=2
 
 [BROAD_TRY_CLAUSE]
-max-try-statements=3        # 从 5 降到 3
+max-try-statements=3
 
 [REPORTS]
 reports=no
