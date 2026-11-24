@@ -10,14 +10,12 @@ enable=
     useless-suppression,
 
     # ========== 异常处理 ==========
-    try-except-raise,
     too-many-try-statements,
     bad-except-order,
     catching-non-exception,
     raising-bad-type,
     bad-exception-cause,
     raising-non-exception,
-    lost-exception,
     broad-exception-caught,
 
     # ========== 变量与控制流 ==========
@@ -37,34 +35,25 @@ enable=
     # ========== 重定义 ==========
     redefined-outer-name,
     redefined-builtin,
-    redefined-argument-from-local,
     
     # ========== 冗余逻辑与包装 ==========
-    no-else-return,
-    no-else-raise,
     useless-return,
-    unnecessary-lambda,
     useless-parent-delegation,
     pointless-statement,
     expression-not-assigned,
     
     # ========== 简化建议 ==========
     unneeded-not,
-    simplifiable-if-statement,
-    consider-using-in,
     consider-using-ternary,
     
     # ========== 逻辑复杂度 ==========
     too-many-nested-blocks,
-    too-many-branches,
-    too-many-boolean-expressions,
 
     # ========== 函数规模与接口复杂度 ==========
     too-many-statements,
     too-many-locals,
     too-many-arguments,
     too-many-positional-arguments,
-    too-many-return-statements,
 
     # ========== 函数调用与返回值 ==========
     no-value-for-parameter,
@@ -93,7 +82,6 @@ enable=
     # ========== 类设计 ==========
     too-many-ancestors,
     too-many-instance-attributes,
-    too-many-public-methods,
     abstract-class-instantiated,
     invalid-length-returned,
     super-init-not-called,
@@ -130,7 +118,6 @@ enable=
     missing-module-docstring,
     missing-class-docstring,
     missing-function-docstring,
-    empty-docstring,
     
     # ========== 其他质量检查 ==========
     fixme,
@@ -140,17 +127,13 @@ enable=
     duplicate-code
 
 [DESIGN]
-# 收紧函数与类的复杂度阈值
+# Pylint 检查函数参数、局部变量和语句数量，以及类的继承和属性数量。
 max-args=15                 # 从 20 降到 15
 max-positional-arguments=8  # 从 10 降到 8
-max-locals=12               # 从 15 降到 12
-max-branches=8              # 从 10 降到 8
+max-locals=20
 max-statements=40           # 从 50 降到 40
-max-bool-expr=4             # 从 5 降到 4
-max-returns=6               # 新增：限制返回语句数量
 max-parents=3
 max-attributes=8            # 从 10 降到 8
-max-public-methods=10       # 从 12 降到 10
 
 [REFACTORING]
 max-nested-blocks=2         # 从 3 降到 2

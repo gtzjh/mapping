@@ -66,8 +66,7 @@ select = [
     "DOC",      # 文档字符串覆盖率
     
     # ========== Google pylintrc 补充的检查 ==========
-    "A001", "A002",  # 内置名称遮蔽
-    "G001", "G002", "G003", "G004",  # 日志消息延迟格式化
+    "G004",  # 检查日志消息中的 f-string
     "EXE003", "EXE004", "EXE005",  # shebang 问题
 ]
 
@@ -80,6 +79,22 @@ ignore = [
     "S101",    # assert 使用（测试和前置条件允许）
     "DOC501",  # 异常文档（Google 不要求前置条件异常）
     "COM812", "ISC001",  # 与格式化器冲突的规则
+    # 以下检查由 Pylint 负责。
+    "B006", "B023",  # 可变默认参数、闭包引用循环变量
+    "B015", "B018",  # 无效果的比较和表达式
+    "B016", "B030",  # 抛出或捕获无效异常类型
+    "D100", "D101", "D102", "D103", "D104", "D105", "D106", "D107",  # 缺少文档字符串
+    "E402",  # 模块导入位置
+    "E713", "E714",  # 成员和身份比较中的否定
+    "F821", "F823", "F841", "F901",  # 未定义名称、赋值前引用、未使用变量、异常类型
+    "N801", "N802", "N803", "N806", "N815", "N816", "N999",  # 命名约定
+    "PLE0303",  # __len__ 返回值
+    "PLR0913", "PLR0914", "PLR0915", "PLR0917", "PLR1702",  # 参数、局部变量、语句数和嵌套深度
+    "PLR1711",  # 冗余的空返回语句
+    "PLW0717", "PLW1510",  # try 块语句数、子进程返回码检查
+    "RET502", "RET503",  # 混用有返回值和无返回值的路径
+    "SIM201", "SIM202", "SIM208",  # 对 ==、!= 比较结果取反及双重否定
+    "SLF001",  # 访问受保护成员
 ]
 
 # 这些修复可能改变求值、迭代或对象行为；由人检查后处理。
@@ -93,8 +108,10 @@ logger-objects = ["absl.logging", "tensorflow.io.logging"]
 typing-modules = []
 
 [lint.pylint]
-max-args = 15
-max-positional-args = 5
+max-public-methods = 10
+max-returns = 6
+max-branches = 8
+max-bool-expr = 4
 
 [lint.mccabe]
 max-complexity = 10
@@ -121,18 +138,14 @@ force-single-line = true
 single-line-exclusions = ["collections.abc", "typing", "typing_extensions"]
 
 [lint.per-file-ignores]
-# 收紧测试文件豁免，仅豁免顶层模块文档和部分不影响测试质量的规则
+# 测试文件允许使用断言和直接写出的数值。
 "test_*.py" = [
-    "D100",    # 顶层模块文档
     "S101",    # assert 使用（测试必需）
     "PLR2004", # 魔术数字（测试数据允许）
-    "PLR0913", # 过多参数（测试夹具组合）
 ]
 "*_test.py" = [
-    "D100",
     "S101",
     "PLR2004",
-    "PLR0913",
 ]
 
 [format]
