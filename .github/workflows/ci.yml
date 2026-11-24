@@ -17,22 +17,15 @@ jobs:
         with:
           fetch-depth: 0
 
-      - name: Conda 创建环境并安装 Mamba
+      - name: 安装 Mamba
         run: |
-          python_spec=$(awk '/^  - python=/{print $2; exit}' environment.yml)
-          "$CONDA/bin/conda" create --yes --prefix "$RUNNER_TEMP/python-check" \
-            --override-channels --channel conda-forge "$python_spec" mamba
+          "$CONDA/bin/conda" create --yes --prefix "$RUNNER_TEMP/mamba-bootstrap" \
+            --override-channels --channel conda-forge mamba
 
-      - name: Mamba 安装 autogluon.tabular
+      - name: Mamba 按 environment.yml 创建项目环境
         run: |
-          "$RUNNER_TEMP/python-check/bin/mamba" install --yes \
-            --root-prefix "$CONDA" --prefix "$RUNNER_TEMP/python-check" \
-            --override-channels --channel conda-forge autogluon.tabular
-
-      - name: 按 environment.yml 补齐其余依赖
-        run: |
-          "$RUNNER_TEMP/python-check/bin/mamba" install --yes \
-            --root-prefix "$CONDA" --prefix "$RUNNER_TEMP/python-check" --file environment.yml
+          "$RUNNER_TEMP/mamba-bootstrap/bin/mamba" create -f environment.yml --yes \
+            --root-prefix "$CONDA" --prefix "$RUNNER_TEMP/python-check"
 
       - name: 运行 pre-commit
         env:
