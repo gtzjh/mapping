@@ -34,7 +34,15 @@ repos:
         require_serial: true
       - id: lintr
         name: lintr 检查
-        entry: Rscript tools/lint.R
+        entry: >-
+          Rscript -e 'renv::load(project = ".");
+          failed <- FALSE;
+          for (file in commandArgs(trailingOnly = TRUE)) {
+            lints <- lintr::lint(file);
+            print(lints);
+            failed <- failed || length(lints) > 0L;
+          };
+          quit(status = as.integer(failed))'
         files: '\.[Rr]$'
         exclude: '^renv/'
         language: unsupported
