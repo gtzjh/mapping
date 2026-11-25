@@ -26,6 +26,12 @@
 
 - LaTeX 文件中不要混用 Markdown 格式，例如不要在 LaTeX 注释中添加 Markdown 标题井号。
 
+- `article/si.tex` 的标题使用 `section`、`subsection` 和 `subsubsection`，标题前不手写 `Text S...` 或章节编号；更细的条目使用普通正文形式的 `1)`、`2)`、`3)`，每组从 `1)` 开始，不使用 `paragraph`、`subparagraph`、`item` 或 `enumerate`。保留 `Supporting Information Figures` 和 `Supporting Information Tables` 标题。
+
+- 修改文章 `.tex` 文件后，人工核对标题空行、已有命令与新增命令的区别、植物学名斜体，以及正文与补充材料的交叉引用；确保引用指向现存内容，引文键均存在于 `bib.bib`。结合上下文判断注释、转义及特殊文本环境。
+
+- 研究数据版本、参数、样本数量和结果等事实须有依据；尚未核实的内容以明确的待补标记保留，不得臆造。
+
 ## 论文写作协作流程
 
 1. **限定范围。** 每次先与用户确定一个自然段、`subsection` 或 `subsubsection`，在该范围内讨论和写作。
