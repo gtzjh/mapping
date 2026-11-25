@@ -14,14 +14,8 @@ import csv
 from pathlib import Path
 import sys
 from types import ModuleType
-from typing import TYPE_CHECKING
 
 import pandas as pd
-
-if TYPE_CHECKING:
-    from typings import pandas_missing
-else:
-    pandas_missing = pd
 
 PROJECT_ROOT = Path(__file__).resolve().parents[1]
 DATA_DIR = PROJECT_ROOT / "sync" / "step1_3_0_wcvp"
@@ -61,7 +55,7 @@ def matches_target_lifeform(lifeform_description: object) -> bool:
     Returns:
         是否包含任一目标生活型关键词。
     """
-    if pandas_missing.isna(lifeform_description):
+    if pd.isna(lifeform_description):
         return False
 
     normalized_description = str(lifeform_description).strip().lower()

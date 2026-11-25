@@ -25,39 +25,28 @@
   gbif_status 为 None 的网络失败记录不写入, 后续运行会继续重试。
 """
 
-from collections.abc import Generator, Mapping
+from collections.abc import Callable, Mapping
 from concurrent.futures import as_completed
+from concurrent.futures import Future
 from concurrent.futures import ThreadPoolExecutor
-from contextlib import contextmanager
 import hashlib
 import logging
 from operator import methodcaller
 from pathlib import Path
 import threading
-from typing import TYPE_CHECKING
 
 import pandas as pd
 from requests.exceptions import RequestException
 from tenacity import before_sleep_log
+from tenacity import retry
 from tenacity import stop_after_attempt
 from tenacity import wait_exponential
 
 from pygbif import species
 
-if TYPE_CHECKING:
-    from _typeshed import SupportsItems
-
-    from typings.tenacity_options import GBIFRetryOptions
-    from typings.tenacity_options import retry
-
-    StringSeries = pd.Series[str]
-    OutputRow = SupportsItems[object, object]
-else:
-    from tenacity import retry
-
-    GBIFRetryOptions = dict[str, object]
-    StringSeries = pd.Series
-    OutputRow = Mapping
+GBIFRetryOptions = dict[str, object]
+StringSeries = pd.Series
+OutputRow = Mapping
 
 PROJECT_ROOT = Path(__file__).resolve().parents[1]
 DATA_DIR = PROJECT_ROOT / "sync" / "step1_3_0_wcvp"
@@ -228,14 +217,25 @@ def _gbif_name_usage(usage_key: int) -> object:
     return species.name_usage(key=usage_key)
 
 
-@contextmanager
-def _gbif_request(endpoint: str) -> Generator[None, None, None]:
+def _gbif_request(endpoint: str, lookup: Callable[[], object]) -> object:
     """Translate lookup failures at the boundary of the GBIF client."""
     try:
-        yield
+        return lookup()
     except Exception as error:
         message = f"GBIF {endpoint} request failed"
         raise RequestException(message) from error
+
+
+def _gbif_future_result(
+    future: Future[tuple[int | None, str | None]],
+) -> tuple[int | None, str | None]:
+    """Translate failures from reading or unpacking a parallel match."""
+    try:
+        species_key, status = future.result()
+    except Exception as error:
+        message = "GBIF parallel lookup request failed"
+        raise RequestException(message) from error
+    return species_key, status
 
 
 def _source_error(failure: Exception) -> BaseException:
@@ -248,8 +248,9 @@ def _resolve_accepted_usage(
 ) -> tuple[int | None, str | None]:
     """Resolve an accepted usage key with the same fallback policy."""
     try:
-        with _gbif_request("name_usage"):
-            accepted_lookup = _gbif_name_usage(int(accepted_key))
+        accepted_lookup = _gbif_request(
+            "name_usage", lambda: _gbif_name_usage(int(accepted_key))
+        )
     except RequestException as failure:
         error = _source_error(failure)
         LOGGER.exception(
@@ -301,8 +302,9 @@ def _lookup_synonym_target(
 ) -> int | str | None:
     """Look up the accepted key for a synonym."""
     try:
-        with _gbif_request("name_usage"):
-            usage_lookup = _gbif_name_usage(int(usage_key))
+        usage_lookup = _gbif_request(
+            "name_usage", lambda: _gbif_name_usage(int(usage_key))
+        )
     except RequestException as failure:
         error = _source_error(failure)
         LOGGER.exception(
@@ -330,8 +332,9 @@ def resolve_accepted_species_in_gbif(
         return None, None
 
     try:
-        with _gbif_request("name_backbone"):
-            backbone_result = _gbif_name_backbone(normalized_name)
+        backbone_result = _gbif_request(
+            "name_backbone", lambda: _gbif_name_backbone(normalized_name)
+        )
     except RequestException as failure:
         error = _source_error(failure)
         LOGGER.exception(
@@ -471,8 +474,7 @@ def main() -> None:
         for future in as_completed(futures):
             row_hash, row = futures[future]
             try:
-                with _gbif_request("parallel lookup"):
-                    species_key, gbif_status = future.result()
+                species_key, gbif_status = _gbif_future_result(future)
             except RequestException as failure:
                 error = _source_error(failure)
                 LOGGER.exception(

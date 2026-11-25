@@ -11,34 +11,15 @@
 同目录的 step1_3_combine_species.log 记录运行过程。
 """
 
-from collections.abc import Callable
-from contextlib import ExitStack
+from collections.abc import Hashable
 import logging
 from operator import methodcaller
 from pathlib import Path
 import sys
 import time
 from types import TracebackType
-from typing import TYPE_CHECKING, TypeVar
 
 import pandas as pd
-
-RowT = TypeVar("RowT")
-
-if TYPE_CHECKING:
-    from mypy_extensions import Arg
-    from pandas._typing import NDFrameT as TraitRow
-
-    from typings import pandas_csv
-    from typings import pandas_missing
-
-    _TraitCallback = Callable[[Arg(RowT, "row")], str | None]
-else:
-    TraitRow = pd.Series
-    pandas_csv = pd
-    pandas_missing = pd
-    _TraitCallback = Callable[[RowT], str | None]
-
 
 PROJECT_ROOT = Path(__file__).resolve().parent.parent
 # WCVP/GIFT 合并清单的输入路径。
@@ -72,7 +53,7 @@ WCVP_INPUT_COLUMNS = [
     "WCVP_TRAIT",
     "GIFT_TRAIT",
 ]
-WCVP_DTYPE_MAP = {
+WCVP_DTYPE_MAP: dict[Hashable, type[str]] = {
     "family": str,
     "genus": str,
     "taxon_name": str,
@@ -143,7 +124,7 @@ def _root_logger() -> logging.Logger:
 
 def normalize_lifeform_value(value: object) -> str | None:
     """Map a WCVP/GIFT lifeform value to tree, shrub, or herb."""
-    if value is None or pandas_missing.isna(value):
+    if value is None or pd.isna(value):
         return None
 
     normalized_value = str(value).strip().lower()
@@ -157,15 +138,7 @@ def normalize_lifeform_value(value: object) -> str | None:
     return None
 
 
-def _for_row_type(
-    _row_type: type[TraitRow],
-) -> Callable[[_TraitCallback[TraitRow]], _TraitCallback[TraitRow]]:
-    """Bind the accepted row class independently of its column types."""
-    return lambda callback: callback
-
-
-@_for_row_type(pd.Series)
-def derive_lifeform(row: TraitRow) -> str | None:
+def derive_lifeform(row: pd.Series) -> str | None:
     """Derive standardized lifeform, preferring GIFT over WCVP."""
     for get_trait in _TRAIT_GETTERS:
         lifeform = normalize_lifeform_value(get_trait(row))
@@ -177,7 +150,7 @@ def derive_lifeform(row: TraitRow) -> str | None:
 def load_wcvp_data(wcvp_path: Path) -> pd.DataFrame:
     """Load and filter WCVP data."""
     _root_logger().info("Loading WCVP data from: %s", wcvp_path)
-    wcvp_df = pandas_csv.read_csv(
+    wcvp_df = pd.read_csv(
         wcvp_path,
         usecols=WCVP_INPUT_COLUMNS,
         dtype=WCVP_DTYPE_MAP,
@@ -237,25 +210,39 @@ def _exit_on_error(
             "Unexpected error: %s",
             exc,
             exc_info=(type(exc), exc, traceback),
-            # 记录发起处理的 main。中间两层是本回调和 ExitStack。
-            stacklevel=3,
+            # 将日志归属到调用本函数的 main。
+            stacklevel=2,
         )
         sys.exit(1)
+
+
+def _write_candidate_table(wcvp_df: pd.DataFrame, start_time: float) -> None:
+    """Write and log the candidate species table."""
+    wcvp_df[OUTPUT_COLUMNS].to_parquet(OUTPUT, index=False)
+    _root_logger().info(
+        "✓ Candidate species written to: %s", OUTPUT, stacklevel=2
+    )
+    _root_logger().info("Total rows in output: %s", len(wcvp_df), stacklevel=2)
+    _root_logger().info(
+        "Total execution time: %.2f seconds",
+        time.monotonic() - start_time,
+        stacklevel=2,
+    )
 
 
 def main() -> None:
     """Generate the candidate species table."""
     _configure_logging()
     start_time = time.monotonic()
-    with ExitStack() as stack:
-        stack.push(_exit_on_error)
+    completed = False
+    try:
         wcvp_df = load_wcvp_data(WCVP_INPUT)
-        wcvp_df[OUTPUT_COLUMNS].to_parquet(OUTPUT, index=False)
-        _root_logger().info("✓ Candidate species written to: %s", OUTPUT)
-        _root_logger().info("Total rows in output: %s", len(wcvp_df))
-        _root_logger().info(
-            "Total execution time: %.2f seconds", time.monotonic() - start_time
-        )
+        _write_candidate_table(wcvp_df, start_time)
+        completed = True
+    finally:
+        # 仅在本次处理失败时读取异常, 避免误用调用者正在处理的异常。
+        if not completed:
+            _exit_on_error(*sys.exc_info())
 
 
 if __name__ == "__main__":

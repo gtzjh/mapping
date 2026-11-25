@@ -2,18 +2,12 @@
 
 import hashlib
 from pathlib import Path
-from typing import TYPE_CHECKING
 
 import numpy as np
 import pandas as pd
 import pytest
 
 from datapreparation import step1_3_match_gbif_species_keys as gbif_step
-
-if TYPE_CHECKING:
-    StringSeries = pd.Series[str]
-else:
-    StringSeries = pd.Series
 
 BUSINESS_COLUMNS = [
     "family",
@@ -28,7 +22,7 @@ def _write_csv(path: Path, rows: list[dict[str, object]]) -> None:
     pd.DataFrame(rows).to_csv(path, index=False)
 
 
-def _expected_hash(row: StringSeries) -> str:
+def _expected_hash(row: pd.Series) -> str:
     payload = "|".join(
         f"{column}={'' if pd.isna(row.get(column)) else str(row.get(column))}"
         for column in BUSINESS_COLUMNS

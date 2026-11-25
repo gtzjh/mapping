@@ -26,7 +26,6 @@ import re
 import sys
 import time
 from types import ModuleType
-from typing import TYPE_CHECKING
 from urllib.parse import parse_qs
 from urllib.parse import urljoin
 from urllib.parse import urlsplit
@@ -41,12 +40,7 @@ from tenacity import wait_exponential
 
 from pygbif import species
 
-if TYPE_CHECKING:
-    from pygbif.species import BackboneResponse
-    from pygbif.species import Usage
-else:
-    BackboneResponse = dict[str, object]
-
+BackboneResponse = dict[str, object]
 _Source = dict[str, str | list[str] | None]
 _Groups = dict[tuple[str, ...], list[dict[str, object]]]
 _FINISHED_ATTRIBUTE = "allergome_finished"
@@ -267,7 +261,7 @@ def fetch(session: requests.Session, url: str) -> bytes:
     before_sleep=_report,
     reraise=True,
 )
-def fetch_name(query_name: str) -> BackboneResponse:
+def fetch_name(query_name: str) -> "species.BackboneResponse":
     """逐次请求 GBIF, 不缓存名称或追加谱系补查."""
     return species.name_backbone(
         scientificName=query_name,
@@ -276,6 +270,10 @@ def fetch_name(query_name: str) -> BackboneResponse:
         checklistKey=CHECKLIST_KEY,
         timeout=TIMEOUT,
     )
+
+
+# Preserve the runtime hint that pygbif's stub cannot supply.
+fetch_name.__annotations__["return"] = BackboneResponse
 
 
 def _group_record(line: str, seen: set[str], groups: _Groups) -> None:
@@ -347,9 +345,9 @@ def _name_match(code: str, term: str, query: str) -> dict[str, object] | None:
     """Resolve one name and retain its lineage to the accepted leaf."""
     _report(f"Record {code}: {query!a}")
     response = fetch_name(query)
-    usage: Usage = response.get("usage") or {}
+    usage = response.get("usage") or {}
     status = usage.get("status")
-    accepted: Usage = response.get("acceptedUsage") or (
+    accepted = response.get("acceptedUsage") or (
         usage if status == "ACCEPTED" else {}
     )
     match_type = (response.get("diagnostics") or {}).get("matchType")

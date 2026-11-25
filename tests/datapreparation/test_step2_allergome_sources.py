@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import ast
 import builtins
-from contextlib import redirect_stdout
+from collections.abc import Callable, Sequence, Sized
 import csv
 import gzip
 import importlib.util
@@ -14,10 +14,11 @@ from operator import itemgetter
 import os
 from pathlib import Path
 import socket
+import sys
 from types import MethodType
 from types import ModuleType
 from types import SimpleNamespace
-from typing import IO, NoReturn, TYPE_CHECKING
+from typing import IO, NoReturn
 from unittest.mock import Mock
 
 import pytest
@@ -26,10 +27,7 @@ import requests
 from datapreparation import step2_allergome_sources as crawl
 from pygbif import species
 
-if TYPE_CHECKING:
-    from collections.abc import Callable, Sequence, Sized
-
-    InputRow = dict[str, Sequence[object]]
+InputRow = dict[str, Sequence[object]]
 
 # These JSON fields contain arrays of records in the pipeline's output.
 source_entries: Callable[[dict[str, object]], list[dict[str, object]]] = (
@@ -517,8 +515,9 @@ def test_unicode_query_with_gbk_terminal(
         io.TextIOWrapper(
             io.BytesIO(), encoding="gbk", errors="strict"
         ) as terminal,
-        redirect_stdout(terminal),
+        monkeypatch.context() as patch,
     ):
+        patch.setattr(sys, "stdout", terminal)
         module.run()
 
     check_equal(api.call_args.kwargs["scientificName"], term)
