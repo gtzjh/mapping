@@ -1,9 +1,9 @@
 # =============================================================================
 # 用途
-#   提供 Step4 输入文件解析、年份分组、候选 speciesKey 读取和模块输入校验。
+#   提供 Step4 输入文件解析、年份分组、候选物种读取和模块输入校验。
 #
 # 核心流程
-#   1. 读取候选物种 speciesKey。
+#   1. 读取候选物种的 speciesKey 和 lifeform，生成物种键向量和 lifeform 众数表。
 #   2. 从 continent_year.parquet 文件名解析大洲和年份，并校验请求年份完整性。
 #   3. 按年份组织输入文件，读取全年数据并校验关键列。
 #
@@ -15,7 +15,7 @@
 #   sync/step1_3_combine_species/candidate_species.parquet。
 #
 # 输出
-#   文件信息 tibble、年份文件分组、年度输入 tibble 或候选 speciesKey 向量。
+#   文件信息 tibble、年份文件分组、年度输入 tibble 或候选物种键和 lifeform 众数表。
 #
 # 可配置参数
 #   expected_continents、min_year、max_year、input_file_regex、required_cols。
@@ -24,74 +24,86 @@
 #   本模块不依赖 sibling 文件中的局部变量；调用者需显式传入配置。
 # =============================================================================
 
-
-load_candidate_species_keys <- function(candidate_file) {
-  log_info("Load candidate species keys: {candidate_file}")
-  keys <- arrow::read_parquet(candidate_file, col_select = "speciesKey") |>
-    dplyr::pull(speciesKey) |>
+load_candidate_species <- function(candidate_file) {
+  logger::log_info("Load candidate species keys: {candidate_file}")
+  .data <- rlang::.data
+  candidates <- arrow::read_parquet(
+    candidate_file,
+    col_select = c("speciesKey", "lifeform")
+  )
+  keys <- candidates |>
+    dplyr::pull(dplyr::all_of("speciesKey")) |>
     as.integer() |>
     stats::na.omit() |>
     unique()
-  log_info("Loaded {length(keys)} candidate species keys")
-  keys
-}
+  logger::log_info("Loaded {length(keys)} candidate species keys")
 
+  logger::log_info("Load candidate lifeform lookup: {candidate_file}")
+  lifeform_lookup <- candidates |>
+    dplyr::filter(!is.na(.data$speciesKey), !is.na(.data$lifeform)) |>
+    dplyr::mutate(speciesKey = as.integer(.data$speciesKey)) |>
+    dplyr::count(.data$speciesKey, .data$lifeform, name = "n") |>
+    dplyr::arrange(.data$speciesKey, dplyr::desc(.data$n), .data$lifeform) |>
+    dplyr::slice(1L, .by = dplyr::all_of("speciesKey")) |>
+    dplyr::select(dplyr::all_of(c("speciesKey", "lifeform")))
+  logger::log_info("Loaded lifeform for {nrow(lifeform_lookup)} species keys")
 
-validate_year_bound <- function(year_value, param_name) {
-  if (length(year_value) != 1 || is.na(year_value)) {
-    stop(sprintf("%s must be a single four-digit integer.", param_name))
-  }
-
-  numeric_year <- suppressWarnings(as.numeric(year_value))
-  if (!is.finite(numeric_year) || numeric_year != as.integer(numeric_year)) {
-    stop(sprintf("%s must be a single four-digit integer.", param_name))
-  }
-
-  year <- as.integer(numeric_year)
-  if (year < 1000L || year > 9999L) {
-    stop(sprintf("%s must be a single four-digit integer.", param_name))
-  }
-
-  year
+  return(list(keys = keys, lifeform_lookup = lifeform_lookup))
 }
 
 
 format_year_range_label <- function(min_year, max_year) {
-  glue::glue("{min_year}-{max_year}")
+  return(glue::glue("{min_year}-{max_year}"))
 }
 
 
 filter_file_info_by_year <- function(file_info, min_year, max_year) {
-  filtered_file_info <- file_info |>
-    dplyr::filter(year >= min_year, year <= max_year)
-
-  if (nrow(filtered_file_info) == 0) {
-    available_years <- sort(unique(file_info$year))
-    stop(glue::glue(
-      "No input files matched the selected year range ({format_year_range_label(min_year, max_year)}). Available years: {paste(available_years, collapse = ', ')}"
-    ))
-  }
-
-  log_info(
-    "Year range {format_year_range_label(min_year, max_year)}; matched {paste(sort(unique(filtered_file_info$year)), collapse = ', ')}"
+  .data <- rlang::.data
+  filtered_file_info <- dplyr::filter(
+    file_info,
+    .data$year >= min_year,
+    .data$year <= max_year
   )
 
-  filtered_file_info
+  if (nrow(filtered_file_info) == 0.0) {
+    available_years <- sort(unique(file_info$year))
+    stop(
+      glue::glue(
+        "No input files matched the selected year range ",
+        "({format_year_range_label(min_year, max_year)}). ",
+        "Available years: {paste(available_years, collapse = ', ')}"
+      ),
+      call. = FALSE
+    )
+  }
+
+  logger::log_info(
+    paste0(
+      "Year range {format_year_range_label(min_year, max_year)}; ",
+      "matched {paste(sort(unique(filtered_file_info$year)), collapse = ', ')}"
+    )
+  )
+
+  return(filtered_file_info)
 }
 
 
-validate_requested_years_complete <- function(file_info, min_year, max_year) {
+validate_requested_years <- function(file_info, min_year, max_year) {
   requested_years <- seq.int(min_year, max_year)
   present_years <- sort(unique(file_info$year))
   missing_years <- setdiff(requested_years, present_years)
 
-  if (length(missing_years) > 0) {
-    stop(glue::glue(
-      "Missing requested yearly global inputs detected: {paste(missing_years, collapse = ', ')}"
-    ))
+  if (length(missing_years) > 0.0) {
+    stop(
+      glue::glue(
+        "Missing requested yearly global inputs detected: ",
+        "{paste(missing_years, collapse = ', ')}"
+      ),
+      call. = FALSE
+    )
   }
 
-  invisible(TRUE)
+  return(invisible(TRUE))
 }
 
 
@@ -102,86 +114,109 @@ parse_input_file_info <- function(
   max_year,
   input_file_regex
 ) {
+  .data <- rlang::.data
   file_info <- tibble::tibble(
     path = parquet_files,
     file = basename(parquet_files)
   ) |>
     dplyr::mutate(
-      match = stringr::str_match(file, input_file_regex),
-      continent = match[, 2],
-      year = as.integer(match[, 3])
+      match = stringr::str_match(.data$file, input_file_regex),
+      continent = .data$match[, 2.0],
+      year = as.integer(.data$match[, 3.0])
     ) |>
-    dplyr::select(-match)
+    dplyr::select(-dplyr::all_of("match"))
 
   invalid_files <- file_info |>
-    dplyr::filter(is.na(continent) | is.na(year))
+    dplyr::filter(is.na(.data$continent) | is.na(.data$year))
 
-  if (nrow(invalid_files) > 0) {
-    stop(glue::glue(
-      "Input files do not match pattern '[continent]_[year].parquet': {paste(invalid_files$file, collapse = ', ')}"
-    ))
+  if (nrow(invalid_files) > 0.0) {
+    stop(
+      glue::glue(
+        "Input files do not match pattern '[continent]_[year].parquet': ",
+        "{paste(invalid_files$file, collapse = ', ')}"
+      ),
+      call. = FALSE
+    )
   }
 
-  min_year <- validate_year_bound(min_year, "MIN_YEAR")
-  max_year <- validate_year_bound(max_year, "MAX_YEAR")
-  if (min_year > max_year) {
-    stop(glue::glue("MIN_YEAR ({min_year}) cannot be greater than MAX_YEAR ({max_year})."))
-  }
+  min_year <- as.integer(suppressWarnings(as.numeric(min_year)))
+  max_year <- as.integer(suppressWarnings(as.numeric(max_year)))
 
   file_info <- filter_file_info_by_year(
     file_info = file_info,
     min_year = min_year,
     max_year = max_year
   )
-  validate_requested_years_complete(file_info, min_year, max_year)
+  validate_requested_years(file_info, min_year, max_year)
 
-  unexpected_continents <- setdiff(sort(unique(file_info$continent)), expected_continents)
-  if (length(unexpected_continents) > 0) {
-    stop(glue::glue(
-      "Unexpected continent names in input files: {paste(unexpected_continents, collapse = ', ')}"
-    ))
+  unexpected_continents <- setdiff(
+    sort(unique(file_info$continent)),
+    expected_continents
+  )
+  if (length(unexpected_continents) > 0.0) {
+    stop(
+      glue::glue(
+        "Unexpected continent names in input files: ",
+        "{paste(unexpected_continents, collapse = ', ')}"
+      ),
+      call. = FALSE
+    )
   }
 
   duplicate_entries <- file_info |>
-    dplyr::count(year, continent, name = "n_files") |>
-    dplyr::filter(n_files > 1)
+    dplyr::count(.data$year, .data$continent, name = "n_files") |>
+    dplyr::filter(.data$n_files > 1.0)
 
-  if (nrow(duplicate_entries) > 0) {
+  if (nrow(duplicate_entries) > 0.0) {
     duplicate_labels <- duplicate_entries |>
-      dplyr::mutate(label = glue::glue("{continent}_{year} ({n_files} files)")) |>
-      dplyr::pull(label)
-    stop(glue::glue(
-      "Duplicate continent-year inputs found: {paste(duplicate_labels, collapse = ', ')}"
-    ))
+      dplyr::mutate(
+        label = glue::glue("{continent}_{year} ({n_files} files)")
+      ) |>
+      dplyr::pull(dplyr::all_of("label"))
+    stop(
+      glue::glue(
+        "Duplicate continent-year inputs found: ",
+        "{paste(duplicate_labels, collapse = ', ')}"
+      ),
+      call. = FALSE
+    )
   }
 
   completeness <- file_info |>
-    dplyr::group_by(year) |>
+    dplyr::group_by(.data$year) |>
     dplyr::summarise(
-      missing_continents = list(setdiff(expected_continents, continent)),
+      missing_continents = list(setdiff(expected_continents, .data$continent)),
       .groups = "drop"
     )
 
   incomplete_years <- completeness |>
-    dplyr::filter(lengths(missing_continents) > 0)
+    dplyr::filter(lengths(.data$missing_continents) > 0.0)
 
-  if (nrow(incomplete_years) > 0) {
+  if (nrow(incomplete_years) > 0.0) {
     missing_labels <- incomplete_years |>
       dplyr::mutate(
         missing_label = purrr::map_chr(
-          missing_continents,
-          ~ paste(.x, collapse = ", ")
+          .data$missing_continents,
+          paste,
+          collapse = ", "
         ),
         label = glue::glue("{year}: missing {missing_label}")
       ) |>
-      dplyr::pull(label)
-    stop(glue::glue(
-      "Incomplete yearly global inputs detected: {paste(missing_labels, collapse = '; ')}"
-    ))
+      dplyr::pull(dplyr::all_of("label"))
+    stop(
+      glue::glue(
+        "Incomplete yearly global inputs detected: ",
+        "{paste(missing_labels, collapse = '; ')}"
+      ),
+      call. = FALSE
+    )
   }
 
-  file_info |>
-    dplyr::arrange(year, match(continent, expected_continents))
+  return(dplyr::arrange(
+    file_info,
+    .data$year,
+    match(.data$continent, expected_continents)
+  ))
 }
 
 
@@ -205,16 +240,23 @@ build_year_file_groups <- function(
     factor(file_info$year, levels = sort(unique(file_info$year)))
   )
 
-  log_info("Built {length(year_groups)} yearly groups from {nrow(file_info)} parquet files")
-  year_groups
+  logger::log_info(
+    paste0(
+      "Built {length(year_groups)} yearly groups ",
+      "from {nrow(file_info)} parquet files"
+    )
+  )
+  return(year_groups)
 }
 
 
 load_year_data <- function(year, year_files) {
-  log_info("[{year}] Load {length(year_files)} continent files")
-  log_info("[{year}] Files: {paste(basename(year_files), collapse = ', ')}")
+  logger::log_info("[{year}] Load {length(year_files)} continent files")
+  logger::log_info(
+    "[{year}] Files: {paste(basename(year_files), collapse = ', ')}"
+  )
 
-  df <- arrow::open_dataset(
+  year_data <- arrow::open_dataset(
     sources = year_files,
     format = "parquet",
     unify_schemas = TRUE
@@ -222,13 +264,15 @@ load_year_data <- function(year, year_files) {
     dplyr::collect() |>
     tibble::as_tibble()
 
-  log_info("[{year}] Loaded {nrow(df)} rows before species filter")
-  df
+  logger::log_info(
+    "[{year}] Loaded {nrow(year_data)} rows before species filter"
+  )
+  return(year_data)
 }
 
 
 column_has_nonempty_values <- function(x) {
-  if (length(x) == 0) {
+  if (length(x) == 0.0) {
     return(FALSE)
   }
 
@@ -240,7 +284,7 @@ column_has_nonempty_values <- function(x) {
     return(any(!is.na(x) & nzchar(trimws(x))))
   }
 
-  any(!is.na(x))
+  return(!all(is.na(x)))
 }
 
 
@@ -251,37 +295,54 @@ validate_module_input_columns <- function(
   allow_empty = FALSE
 ) {
   missing_cols <- setdiff(required_cols, names(df))
-  if (length(missing_cols) > 0) {
-    stop(glue::glue(
-      "{context} columns must include: {paste(missing_cols, collapse = ', ')}"
-    ))
+  if (length(missing_cols) > 0.0) {
+    stop(
+      glue::glue(
+        "{context} columns must include: {paste(missing_cols, collapse = ', ')}"
+      ),
+      call. = FALSE
+    )
   }
   if (!is.data.frame(df)) {
-    stop(glue::glue("{context} must be a data frame."))
+    stop(glue::glue("{context} must be a data frame."), call. = FALSE)
   }
-  if (!allow_empty && nrow(df) < 1) {
-    stop(glue::glue("{context} must be a data frame with at least one row."))
+  if (!allow_empty && nrow(df) < 1.0) {
+    stop(
+      glue::glue("{context} must be a data frame with at least one row."),
+      call. = FALSE
+    )
   }
-  if (allow_empty && nrow(df) == 0) {
-    log_info(
-      "[{context}] Required columns OK for empty input: {paste(required_cols, collapse = ', ')}"
+  if (allow_empty && nrow(df) == 0.0) {
+    logger::log_info(
+      paste0(
+        "[{context}] Required columns OK for empty input: ",
+        "{paste(required_cols, collapse = ', ')}"
+      )
     )
     return(invisible(TRUE))
   }
 
   empty_cols <- required_cols[
-    !vapply(required_cols, function(col) column_has_nonempty_values(df[[col]]), logical(1))
+    !vapply(
+      required_cols,
+      function(col) return(column_has_nonempty_values(df[[col]])),
+      logical(1L)
+    )
   ]
 
-  if (length(empty_cols) > 0) {
-    stop(glue::glue(
-      "{context} has required columns with no non-empty values: {paste(empty_cols, collapse = ', ')}"
-    ))
+  if (length(empty_cols) > 0.0) {
+    stop(
+      glue::glue(
+        "{context} has required columns with no non-empty values: ",
+        "{paste(empty_cols, collapse = ', ')}"
+      ),
+      call. = FALSE
+    )
   }
 
-  log_info(
+  logger::log_info(
     "[{context}] Required columns OK: {paste(required_cols, collapse = ', ')}"
   )
 
-  invisible(TRUE)
+  return(invisible(TRUE))
 }

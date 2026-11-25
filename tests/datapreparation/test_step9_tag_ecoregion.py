@@ -1,3 +1,5 @@
+"""Check point tagging and ecoregion output generation."""
+
 import json
 from pathlib import Path
 
@@ -12,14 +14,17 @@ import datapreparation.step9_tag_ecoregion as step9_module
 
 @pytest.fixture
 def step9():
+    """Provide the ecoregion module under test."""
     return step9_module
 
 
 def test_step9_default_input_uses_step4_clean(step9) -> None:
+    """Use the step 4 output directory as the default input."""
     assert step9.INPUT_DIR == step9.PROJECT_ROOT / "sync" / "step4_clean"
 
 
 def _write_points_parquet(path: Path, rows: list[dict[str, object]]) -> None:
+    """Write point records to a Parquet file."""
     path.parent.mkdir(parents=True, exist_ok=True)
     columns = {
         "id": [row.get("id") for row in rows],
@@ -36,6 +41,7 @@ def _write_ecoregions_geojson(
     features: list[tuple[str, list[list[float]]]]
     | list[tuple[str, str, str, list[list[float]]]],
 ) -> None:
+    """Write ecoregion polygons to GeoJSON."""
     path.parent.mkdir(parents=True, exist_ok=True)
     geojson_features = []
     for feature in features:
@@ -64,6 +70,7 @@ def _write_ecoregions_geojson(
 
 
 def test_safe_ecoregion_filename_sanitizes_common_punctuation(step9) -> None:
+    """Sanitize common punctuation in ecoregion filenames."""
     assert (
         step9.safe_ecoregion_filename("A/B (test), zone")
         == "A_B_test_zone.parquet"
@@ -75,11 +82,13 @@ def test_safe_ecoregion_filename_sanitizes_common_punctuation(step9) -> None:
 
 
 def test_safe_ecoregion_filename_rejects_empty_stem(step9) -> None:
+    """Reject an ecoregion filename with an empty stem."""
     with pytest.raises(ValueError, match="ECO_NAME"):
         step9.safe_ecoregion_filename("///")
 
 
 def test_validate_ecoregion_filenames_rejects_collisions(step9) -> None:
+    """Reject ecoregion names that produce the same filename."""
     with pytest.raises(ValueError, match="filename"):
         step9.validate_ecoregion_filenames(("A/B", "A B"))
 
@@ -88,6 +97,7 @@ def test_build_input_files_uses_configured_years_and_global_filenames(
     tmp_path: Path,
     step9,
 ) -> None:
+    """Build global input paths for the configured years."""
     assert step9.build_input_files(
         input_dir=tmp_path,
         target_years=(2020, 2024),
@@ -101,6 +111,7 @@ def test_build_input_files_uses_configured_years_and_global_filenames(
 def test_build_input_files_requires_year_placeholder(
     tmp_path: Path, step9
 ) -> None:
+    """Require a year placeholder in the input file pattern."""
     with pytest.raises(ValueError, match="year"):
         step9.build_input_files(tmp_path, (2020,), "global.parquet")
 
@@ -108,6 +119,7 @@ def test_build_input_files_requires_year_placeholder(
 def test_build_year_output_dir_rejects_path_like_year(
     tmp_path: Path, step9
 ) -> None:
+    """Reject a year resembling a relative path."""
     with pytest.raises(ValueError, match="year"):
         step9.build_year_output_dir(tmp_path, "../2024")
 
@@ -115,6 +127,7 @@ def test_build_year_output_dir_rejects_path_like_year(
 def test_build_year_temp_output_dir_uses_dot_tmp_year(
     tmp_path: Path, step9
 ) -> None:
+    """Place a year temporary directory beneath .tmp."""
     assert step9.build_year_temp_output_dir(tmp_path, 2024) == (
         tmp_path / ".tmp" / "2024"
     )
@@ -124,6 +137,7 @@ def test_build_year_final_output_file_uses_global_year_name(
     tmp_path: Path,
     step9,
 ) -> None:
+    """Name a final year output file using the global year pattern."""
     assert step9.build_year_final_output_file(tmp_path, 2024) == (
         tmp_path / "global_2024.parquet"
     )
@@ -133,6 +147,7 @@ def test_validate_parquet_columns_reports_missing_required_column(
     tmp_path: Path,
     step9,
 ) -> None:
+    """Report a required column missing from a Parquet file."""
     input_file = tmp_path / "missing.parquet"
     pq.write_table(
         pa.table(
@@ -153,6 +168,7 @@ def test_read_candidate_points_projects_three_columns_and_applies_bbox(
     step9,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
+    """Read three point columns with a bounding box filter."""
     input_file = tmp_path / "points.parquet"
     captured_call = {}
     table = pa.table(
@@ -193,6 +209,7 @@ def test_load_grouped_ecoregions_groups_same_eco_name_geometries(
     tmp_path: Path,
     step9,
 ) -> None:
+    """Group geometries sharing an ecoregion name."""
     ecoregion_file = tmp_path / "ecoregions.geojson"
     _write_ecoregions_geojson(
         ecoregion_file,
@@ -217,6 +234,7 @@ def test_load_grouped_ecoregions_rejects_sources_with_no_valid_ecoregions(
     tmp_path: Path,
     step9,
 ) -> None:
+    """Reject sources without valid ecoregion names or geometries."""
     ecoregion_file = tmp_path / "ecoregions.geojson"
     _write_ecoregions_geojson(
         ecoregion_file,
@@ -232,6 +250,7 @@ def test_load_grouped_ecoregions_fallback_rejects_malformed_geojson(
     step9,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
+    """Reject malformed GeoJSON in the fallback loader."""
     ecoregion_file = tmp_path / "ecoregions.geojson"
     ecoregion_file.write_text(
         json.dumps(
@@ -267,6 +286,7 @@ def test_filter_points_within_ecoregion_excludes_boundary_and_bad_coordinates(
     tmp_path: Path,
     step9,
 ) -> None:
+    """Exclude boundary points and invalid coordinates."""
     ecoregion_file = tmp_path / "ecoregions.geojson"
     _write_ecoregions_geojson(
         ecoregion_file,
@@ -297,6 +317,7 @@ def test_process_ecoregion_writes_four_columns_and_removes_zero_match_output(
     tmp_path: Path,
     step9,
 ) -> None:
+    """Write four columns and remove outputs with no matching points."""
     input_file = tmp_path / "points.parquet"
     output_dir = tmp_path / ".tmp" / "2024"
     stale_output = output_dir / "eco_b.parquet"
@@ -354,6 +375,7 @@ def test_write_year_global_table_deduplicates_and_joins_attributes(
     tmp_path: Path,
     step9,
 ) -> None:
+    """Deduplicate yearly points and join ecoregion attributes."""
     temp_year_dir = tmp_path / ".tmp" / "2024"
     output_file = tmp_path / "global_2024.parquet"
     temp_year_dir.mkdir(parents=True)
@@ -407,6 +429,7 @@ def test_write_year_global_table_keeps_first_row_by_file_and_row_order(
     tmp_path: Path,
     step9,
 ) -> None:
+    """Keep the first duplicate according to file and row order."""
     temp_year_dir = tmp_path / ".tmp" / "2024"
     output_file = tmp_path / "global_2024.parquet"
     temp_year_dir.mkdir(parents=True)
@@ -461,6 +484,7 @@ def test_write_year_global_table_writes_empty_six_column_file(
     tmp_path: Path,
     step9,
 ) -> None:
+    """Write six columns when a global output has no points."""
     temp_year_dir = tmp_path / ".tmp" / "2024"
     output_file = tmp_path / "global_2024.parquet"
     temp_year_dir.mkdir(parents=True)
@@ -492,6 +516,7 @@ def test_read_ecoregion_attributes_rejects_conflicting_attributes(
     tmp_path: Path,
     step9,
 ) -> None:
+    """Reject inconsistent attributes for one ecoregion."""
     ecoregion_file = tmp_path / "ecoregions.geojson"
     _write_ecoregions_geojson(
         ecoregion_file,
@@ -520,6 +545,7 @@ def test_process_year_file_resets_output_dir_and_writes_ecoregion_files(
     step9,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
+    """Reset the output directory and write ecoregion files."""
     input_file = tmp_path / "global_2024.parquet"
     output_dir = tmp_path / "output"
     stale_dir = output_dir / ".tmp" / "2024"
@@ -607,6 +633,7 @@ def test_main_processes_configured_year_files(
     monkeypatch: pytest.MonkeyPatch,
     step9,
 ) -> None:
+    """Process each configured year input file."""
     input_dir = tmp_path / "input"
     output_dir = tmp_path / "output"
     input_dir.mkdir()

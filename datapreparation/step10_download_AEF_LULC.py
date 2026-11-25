@@ -1,28 +1,28 @@
 """下载 AEF/LULC 影像并校验本地文件.
 
-用途：
-  执行 Step10 生成的 AEF 与 LULC s5cmd 下载清单；
+用途:
+  执行 Step10 生成的 AEF 与 LULC s5cmd 下载清单;
   下载后校验本地文件。
-核心流程：
+核心流程:
   1. 依次执行 AEF 与 LULC 的 s5cmd run 下载清单。
   2. 解析清单中的 cp 源路径和本地目标路径。
-  3. 用 s5cmd ls 获取远端对象大小，检查本地文件是否存在并可读取。
-  4. 将每个对象的校验状态写入 CSV 报告；存在硬错误时终止脚本。
-参考文档：
+  3. 用 s5cmd ls 获取远端对象大小,检查本地文件是否存在并可读取。
+  4. 将每个对象的校验状态写入 CSV 报告;存在硬错误时终止脚本。
+参考文档:
   s5cmd: https://github.com/peak/s5cmd
-输入目录与命名：
+输入目录与命名:
   sync/step10_estimate_AEF_LULC/download_AEF.s5cmd
   sync/step10_estimate_AEF_LULC/download_LULC.s5cmd
-输出目录与命名：
-  LargeImages/AEF 与 LargeImages/LULC 为下载目标目录；
-  sync/step10_estimate_AEF_LULC/download_verify_report.csv 为校验报告；
-  下载日志位于 sync/step10_estimate_AEF_LULC/，
+输出目录与命名:
+  LargeImages/AEF 与 LargeImages/LULC 为下载目标目录;
+  sync/step10_estimate_AEF_LULC/download_verify_report.csv 为校验报告;
+  下载日志位于 sync/step10_estimate_AEF_LULC/,
   文件名为 download_[dataset].stdout.log/stderr.log。
-可配置参数：
+可配置参数:
   DOWNLOAD_MANIFESTS、REPORT_PATH、DOWNLOAD_LOG_DIR、S5CMD_BINARY、
   S5CMD_NO_SIGN_REQUEST、S5CMD_NUM_WORKERS。
-重要说明：
-  本地总字节数与远端总字节数不一致时只记录 warning，不作为硬错误。
+重要说明:
+  本地总字节数与远端总字节数不一致时只记录 warning,不作为硬错误。
   本地文件缺失、远端对象缺失、GeoTIFF/VRT 无法读取会作为硬错误。
 """
 
@@ -56,7 +56,7 @@ REPORT_PATH = DOWNLOAD_LOG_DIR / "download_verify_report.csv"
 # s5cmd 可执行文件及公开桶访问参数
 S5CMD_BINARY = "s5cmd"
 S5CMD_NO_SIGN_REQUEST = True
-# 通过本机代理访问公开桶时限制并发，避免连接资源耗尽
+# 通过本机代理访问公开桶时限制并发,避免连接资源耗尽
 S5CMD_NUM_WORKERS = 100
 
 REPORT_COLUMNS = [

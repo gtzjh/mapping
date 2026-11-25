@@ -1,3 +1,5 @@
+"""Test extraction of point records from masked raster data."""
+
 from __future__ import annotations
 
 from collections.abc import Iterator
@@ -20,6 +22,7 @@ from datapreparation import step12_extract as step12
 
 @contextmanager
 def capture_step12_logs(caplog: pytest.LogCaptureFixture) -> Iterator[None]:
+    """Capture the step 12 logger output in the pytest log fixture."""
     old_handlers = list(step12.logger.handlers)
     old_propagate = step12.logger.propagate
     for handler in old_handlers:
@@ -41,6 +44,7 @@ def build_point_row(
     lat: float = 1.0,
     lon: float = 2.0,
 ) -> dict[str, object]:
+    """Build a point record using the configured output column names."""
     return {
         step12.ID_COLUMN: row_id,
         step12.YEAR_COLUMN: year,
@@ -55,18 +59,18 @@ def build_row(
     lat: float = 1.0,
     lon: float = 2.0,
     *,
-    band_value: int | float | None = 7,
-    lulc_value: int | float | None = 2,
+    band_value: float | None = 7,
+    lulc_value: float | None = 2,
 ) -> dict[str, object]:
+    """Build an extracted point record with AEF and LULC values."""
     row = build_point_row(row_id, year=year, lat=lat, lon=lon)
-    row.update(
-        {band_column: band_value for band_column in step12.BAND_COLUMNS}
-    )
+    row.update(dict.fromkeys(step12.BAND_COLUMNS, band_value))
     row[step12.LULC_COLUMN] = lulc_value
     return row
 
 
 def normalized_dequantized(raw_values: list[int | float]) -> np.ndarray:
+    """Dequantize and normalize the given AEF values."""
     values = np.asarray(raw_values, dtype="float64")
     dequantized_values = (
         (values / step12.AEF_DEQUANTIZATION_SCALE) ** 2
@@ -81,9 +85,10 @@ def write_test_raster(
     *,
     transform: Affine | None = None,
     crs: str | None = "EPSG:4326",
-    nodata: int | float | None = None,
+    nodata: float | None = None,
     dtype: str | None = None,
 ) -> None:
+    """Write an array as a test raster with the requested metadata."""
     path.parent.mkdir(parents=True, exist_ok=True)
     raster_dtype = dtype if dtype is not None else str(data.dtype)
     with rasterio.open(
@@ -110,6 +115,7 @@ def masked_raster_data(
     band_value: int = 7,
     lulc_value: int = 2,
 ) -> np.ndarray:
+    """Create an AEF and LULC raster array for tests."""
     data = np.full((65, height, width), band_value, dtype=np.int8)
     data[64, :, :] = lulc_value
     return data
@@ -119,6 +125,7 @@ def test_constants_and_path_helpers_use_configured_paths(
     monkeypatch: pytest.MonkeyPatch,
     tmp_path: Path,
 ) -> None:
+    """Check constants and path helpers use configured paths."""
     assert step12.INPUT_DIR == step12.PROJECT_ROOT / "sync" / "step4_clean"
     monkeypatch.setattr(step12, "INPUT_DIR", tmp_path / "sync" / "step4_clean")
     monkeypatch.setattr(
@@ -128,7 +135,7 @@ def test_constants_and_path_helpers_use_configured_paths(
         step12, "OUTPUT_DIR", tmp_path / "sync" / "step12_extract"
     )
 
-    assert step12.MASKED_TIF_DIR == tmp_path / "LargeImages" / "masked"
+    assert tmp_path / "LargeImages" / "masked" == step12.MASKED_TIF_DIR
     assert step12.year_paths(2024) == {
         "input_path": tmp_path
         / "sync"
@@ -157,6 +164,7 @@ def test_constants_and_path_helpers_use_configured_paths(
 
 @contextmanager
 def isolated_root_handlers() -> Iterator[logging.Logger]:
+    """Restore root logger handlers after each logging test."""
     root_logger = logging.getLogger()
     old_handlers = list(root_logger.handlers)
     try:
@@ -174,6 +182,7 @@ def isolated_root_handlers() -> Iterator[logging.Logger]:
 def test_configure_file_logging_adds_single_root_file_handler(
     tmp_path: Path,
 ) -> None:
+    """Check configure file logging adds single root file handler."""
     log_file = tmp_path / "logs" / "step12.log"
     with isolated_root_handlers() as root_logger:
         step12.configure_file_logging(log_file)
@@ -193,6 +202,7 @@ def test_configure_file_logging_adds_single_root_file_handler(
 def test_read_year_points_reads_only_required_point_columns(
     tmp_path: Path,
 ) -> None:
+    """Check read year points reads only required point columns."""
     input_path = tmp_path / "global_2024.parquet"
     row = {
         **build_point_row("id-1"),
@@ -211,6 +221,7 @@ def test_read_year_points_reads_only_required_point_columns(
 def test_read_year_points_reports_missing_required_columns(
     tmp_path: Path,
 ) -> None:
+    """Check read year points reports missing required columns."""
     input_path = tmp_path / "global_2024.parquet"
     pd.DataFrame(
         [
@@ -234,6 +245,7 @@ def test_find_year_masked_tifs_returns_formal_and_logs_temporary_tifs(
     tmp_path: Path,
     caplog: pytest.LogCaptureFixture,
 ) -> None:
+    """Check TIFF discovery returns final files and logs temps."""
     masked_dir = tmp_path / "LargeImages" / "masked"
     formal_a = masked_dir / "2024" / "30N" / "a.tif"
     formal_b = masked_dir / "2024" / "30N" / "b.tif"
@@ -264,6 +276,7 @@ def test_find_year_masked_tifs_returns_formal_and_logs_temporary_tifs(
 def test_checked_raster_wgs84_bounds_raises_for_invalid_metadata(
     tmp_path: Path,
 ) -> None:
+    """Check invalid raster metadata raises an error."""
     raster_path = tmp_path / "bad_count.tif"
     write_test_raster(raster_path, np.zeros((64, 2, 2), dtype=np.int8))
 
@@ -277,6 +290,7 @@ def test_checked_raster_wgs84_bounds_raises_for_invalid_metadata(
 def test_checked_raster_wgs84_bounds_raises_for_missing_crs(
     tmp_path: Path,
 ) -> None:
+    """Check raster metadata without a CRS raises an error."""
     raster_path = tmp_path / "missing_crs.tif"
     write_test_raster(raster_path, masked_raster_data(), crs=None)
 
@@ -291,6 +305,7 @@ def test_checked_raster_wgs84_bounds_wraps_rasterio_transform_failure(
     monkeypatch: pytest.MonkeyPatch,
     tmp_path: Path,
 ) -> None:
+    """Check Rasterio bounds transform failures are wrapped."""
     raster_path = tmp_path / "masked.tif"
     write_test_raster(raster_path, masked_raster_data())
 
@@ -313,6 +328,7 @@ def test_checked_raster_wgs84_bounds_wraps_rasterio_transform_failure(
 
 
 def test_empty_output_frame_includes_lulc_column() -> None:
+    """Check empty output frame includes lulc column."""
     result = step12.empty_output_frame()
 
     assert result.empty
@@ -323,6 +339,7 @@ def test_empty_output_frame_includes_lulc_column() -> None:
 def test_drop_all_empty_band_rows_keeps_partial_missing_rows_and_lulc() -> (
     None
 ):
+    """Check partially empty AEF rows and LULC values are retained."""
     full_row = build_row("full", lulc_value=2)
     partial_missing_row = build_row("partial", lulc_value=11)
     partial_missing_row["A00"] = None
@@ -340,7 +357,8 @@ def test_drop_all_empty_band_rows_keeps_partial_missing_rows_and_lulc() -> (
 
 
 def test_prepare_aef_embeddings_normalizes_and_preserves_lulc() -> None:
-    raw_band_values = {band_column: 1 for band_column in step12.BAND_COLUMNS}
+    """Check prepare aef embeddings normalizes and preserves lulc."""
+    raw_band_values = dict.fromkeys(step12.BAND_COLUMNS, 1)
     raw_band_values.update({"A00": 127, "A01": -127, "A02": 0})
     raw = pd.DataFrame(
         [
@@ -368,6 +386,7 @@ def test_prepare_aef_embeddings_normalizes_and_preserves_lulc() -> None:
 def test_finalize_year_reads_parts_deduplicates_normalizes_and_cleans_tmp(
     tmp_path: Path,
 ) -> None:
+    """Check finalization deduplicates, normalizes, and cleans up."""
     tmp_dir = tmp_path / "_tmp_2024"
     parts_dir = tmp_dir / "parts"
     parts_dir.mkdir(parents=True)
@@ -402,6 +421,7 @@ def test_finalize_year_reads_whole_parts_directory_once(
     monkeypatch: pytest.MonkeyPatch,
     tmp_path: Path,
 ) -> None:
+    """Check finalize year reads whole parts directory once."""
     tmp_dir = tmp_path / "_tmp_2024"
     parts_dir = tmp_dir / "parts"
     parts_dir.mkdir(parents=True)
@@ -432,6 +452,7 @@ def test_finalize_year_reads_whole_parts_directory_once(
 def test_finalize_year_returns_no_valid_rows_without_writing_empty_output(
     tmp_path: Path,
 ) -> None:
+    """Check finalization does not write an empty output."""
     tmp_dir = tmp_path / "_tmp_2024"
     parts_dir = tmp_dir / "parts"
     parts_dir.mkdir(parents=True)
@@ -453,6 +474,7 @@ def test_finalize_year_does_not_publish_when_no_embedding_can_be_normalized(
     tmp_path: Path,
     caplog: pytest.LogCaptureFixture,
 ) -> None:
+    """Check finalization skips unnormalizable embeddings."""
     tmp_dir = tmp_path / "_tmp_2024"
     parts_dir = tmp_dir / "parts"
     parts_dir.mkdir(parents=True)
@@ -485,6 +507,7 @@ def test_finalize_year_cleanup_failure_prevents_publication(
     monkeypatch: pytest.MonkeyPatch,
     tmp_path: Path,
 ) -> None:
+    """Check finalize year cleanup failure prevents publication."""
     tmp_dir = tmp_path / "_tmp_2024"
     parts_dir = tmp_dir / "parts"
     parts_dir.mkdir(parents=True)
@@ -513,6 +536,7 @@ def test_finalize_year_removes_partial_temporary_output_on_write_failure(
     monkeypatch: pytest.MonkeyPatch,
     tmp_path: Path,
 ) -> None:
+    """Check failed output writes remove the temporary file."""
     tmp_dir = tmp_path / "_tmp_2024"
     parts_dir = tmp_dir / "parts"
     parts_dir.mkdir(parents=True)
@@ -541,6 +565,7 @@ def test_finalize_year_replace_failure_cleans_tmp_and_preserves_output(
     monkeypatch: pytest.MonkeyPatch,
     tmp_path: Path,
 ) -> None:
+    """Check failed final replacement preserves the prior output."""
     tmp_dir = tmp_path / "_tmp_2024"
     parts_dir = tmp_dir / "parts"
     parts_dir.mkdir(parents=True)
@@ -552,13 +577,17 @@ def test_finalize_year_replace_failure_cleans_tmp_and_preserves_output(
         columns=step12.OUTPUT_COLUMNS,
     ).to_parquet(parts_dir / "part_000000.parquet")
 
-    monkeypatch.setattr(
-        step12.os,
-        "replace",
-        lambda *_args, **_kwargs: (_ for _ in ()).throw(
-            OSError("replace denied")
-        ),
-    )
+    original_replace = Path.replace
+
+    def fail_final_replace(source: Path, target: Path) -> Path:
+        if source == step12.temporary_output_path(output_path) and (
+            target == output_path
+        ):
+            assert source.exists()
+            raise OSError("replace denied")
+        return original_replace(source, target)
+
+    monkeypatch.setattr(Path, "replace", fail_final_replace)
 
     with pytest.raises(OSError, match="replace denied"):
         step12.finalize_year(tmp_dir, parts_dir, 2024, output_path)
@@ -570,6 +599,7 @@ def test_finalize_year_replace_failure_cleans_tmp_and_preserves_output(
 def test_finalize_year_writes_stable_schema_from_mixed_raw_part_dtypes(
     tmp_path: Path,
 ) -> None:
+    """Check mixed input types produce a stable output schema."""
     tmp_dir = tmp_path / "_tmp_2024"
     parts_dir = tmp_dir / "parts"
     parts_dir.mkdir(parents=True)
@@ -608,6 +638,7 @@ def test_finalize_year_writes_stable_schema_from_mixed_raw_part_dtypes(
 def test_extract_raster_points_extracts_65_bands_and_drops_aef_and_lulc_nodata(
     tmp_path: Path,
 ) -> None:
+    """Check all bands are extracted and nodata rows are dropped."""
     raster_path = tmp_path / "masked.tif"
     data = masked_raster_data(width=3, height=2, band_value=5, lulc_value=2)
     data[:, 0, 0] = 9
@@ -644,6 +675,7 @@ def test_extract_raster_points_reads_one_minimum_window_not_sample(
     monkeypatch: pytest.MonkeyPatch,
     tmp_path: Path,
 ) -> None:
+    """Check extraction reads a minimal window instead of samples."""
     raster_path = tmp_path / "masked.tif"
     data = masked_raster_data(width=4, height=4, band_value=5, lulc_value=2)
     data[0, 1, 1] = 21
@@ -716,6 +748,7 @@ def test_extract_raster_points_reads_one_minimum_window_not_sample(
 def test_extract_raster_points_reprojects_wgs84_points_to_raster_crs(
     tmp_path: Path,
 ) -> None:
+    """Check extraction reprojects WGS84 points to the raster CRS."""
     raster_path = tmp_path / "masked_mercator.tif"
     data = masked_raster_data(width=2, height=2, band_value=3, lulc_value=2)
     write_test_raster(
@@ -744,6 +777,7 @@ def test_extract_raster_points_logs_no_bbox_candidates(
     tmp_path: Path,
     caplog: pytest.LogCaptureFixture,
 ) -> None:
+    """Check extract raster points logs no bbox candidates."""
     raster_path = tmp_path / "masked.tif"
     write_test_raster(raster_path, masked_raster_data())
     points = pd.DataFrame(
@@ -770,6 +804,7 @@ def test_extract_raster_points_logs_all_nodata(
     tmp_path: Path,
     caplog: pytest.LogCaptureFixture,
 ) -> None:
+    """Check extract raster points logs all nodata."""
     raster_path = tmp_path / "masked.tif"
     data = np.full((65, 2, 2), step12.AEF_NODATA, dtype=np.int8)
     write_test_raster(raster_path, data, nodata=step12.AEF_NODATA)
@@ -798,6 +833,7 @@ def test_extract_raster_points_logs_no_in_bounds_points(
     tmp_path: Path,
     caplog: pytest.LogCaptureFixture,
 ) -> None:
+    """Check extract raster points logs no in bounds points."""
     raster_path = tmp_path / "masked.tif"
     write_test_raster(raster_path, masked_raster_data())
     points = pd.DataFrame(
@@ -829,6 +865,7 @@ def test_extract_raster_points_logs_no_valid_pixels(
     tmp_path: Path,
     caplog: pytest.LogCaptureFixture,
 ) -> None:
+    """Check extract raster points logs no valid pixels."""
     raster_path = tmp_path / "masked.tif"
     write_test_raster(raster_path, masked_raster_data())
     points = pd.DataFrame(
@@ -856,6 +893,7 @@ def test_extract_raster_points_logs_no_valid_pixels(
 
 
 def test_extract_raster_points_raises_for_open_failure(tmp_path: Path) -> None:
+    """Check extract raster points raises for open failure."""
     raster_path = tmp_path / "corrupt.tif"
     raster_path.write_bytes(b"not a tif")
     points = pd.DataFrame(
@@ -877,6 +915,7 @@ def test_extract_raster_points_raises_for_coordinate_transform_failure(
     monkeypatch: pytest.MonkeyPatch,
     tmp_path: Path,
 ) -> None:
+    """Check extraction raises on coordinate transform failure."""
     raster_path = tmp_path / "masked.tif"
     write_test_raster(raster_path, masked_raster_data())
     points = pd.DataFrame(
@@ -899,6 +938,7 @@ def test_extract_raster_points_wraps_rasterio_coordinate_transform_failure(
     monkeypatch: pytest.MonkeyPatch,
     tmp_path: Path,
 ) -> None:
+    """Check Rasterio coordinate transform failures are wrapped."""
     raster_path = tmp_path / "masked.tif"
     write_test_raster(raster_path, masked_raster_data())
     points = pd.DataFrame(
@@ -923,6 +963,7 @@ def test_extract_raster_points_wraps_rasterio_pixel_index_failure(
     monkeypatch: pytest.MonkeyPatch,
     tmp_path: Path,
 ) -> None:
+    """Check extraction wraps Rasterio pixel index failures."""
     raster_path = tmp_path / "masked.tif"
     write_test_raster(raster_path, masked_raster_data())
     points = pd.DataFrame(
@@ -950,6 +991,7 @@ def test_extract_raster_points_raises_for_raster_read_failure(
     monkeypatch: pytest.MonkeyPatch,
     tmp_path: Path,
 ) -> None:
+    """Check extract raster points raises for raster read failure."""
     raster_path = tmp_path / "masked.tif"
     write_test_raster(raster_path, masked_raster_data())
     points = pd.DataFrame(
@@ -990,6 +1032,7 @@ def test_extract_raster_points_raises_for_raster_read_failure(
 
 
 def test_write_part_writes_to_parts_directory(tmp_path: Path) -> None:
+    """Check write part writes to parts directory."""
     parts_dir = tmp_path / "parts"
     part_df = pd.DataFrame([build_row("id-1")], columns=step12.OUTPUT_COLUMNS)
 
@@ -1004,6 +1047,7 @@ def test_write_part_removes_partial_temporary_file_on_failure(
     monkeypatch: pytest.MonkeyPatch,
     tmp_path: Path,
 ) -> None:
+    """Check write part removes partial temporary file on failure."""
     parts_dir = tmp_path / "parts"
     part_df = pd.DataFrame([build_row("id-1")], columns=step12.OUTPUT_COLUMNS)
     part_path = parts_dir / "part_000003.parquet"
@@ -1029,6 +1073,7 @@ def test_write_part_replace_failure_cleans_tmp_and_preserves_existing(
     monkeypatch: pytest.MonkeyPatch,
     tmp_path: Path,
 ) -> None:
+    """Check failed part replacement preserves the existing file."""
     parts_dir = tmp_path / "parts"
     parts_dir.mkdir()
     part_df = pd.DataFrame([build_row("id-1")], columns=step12.OUTPUT_COLUMNS)
@@ -1036,13 +1081,15 @@ def test_write_part_replace_failure_cleans_tmp_and_preserves_existing(
     temporary_path = step12.temporary_part_path(part_path)
     original_part = b"previous part"
     part_path.write_bytes(original_part)
-    monkeypatch.setattr(
-        step12.os,
-        "replace",
-        lambda *_args, **_kwargs: (_ for _ in ()).throw(
-            OSError("replace denied")
-        ),
-    )
+    original_replace = Path.replace
+
+    def fail_part_replace(source: Path, target: Path) -> Path:
+        if source == temporary_path and target == part_path:
+            assert source.exists()
+            raise OSError("replace denied")
+        return original_replace(source, target)
+
+    monkeypatch.setattr(Path, "replace", fail_part_replace)
 
     with pytest.raises(OSError, match="replace denied"):
         step12.write_part(part_df, parts_dir, 3)
@@ -1055,6 +1102,7 @@ def test_process_year_writes_parts_finalizes_and_removes_tmp(
     monkeypatch: pytest.MonkeyPatch,
     tmp_path: Path,
 ) -> None:
+    """Check process year writes parts finalizes and removes tmp."""
     input_dir = tmp_path / "sync" / "step4_clean"
     masked_dir = tmp_path / "LargeImages" / "masked"
     output_dir = tmp_path / "sync" / "step12_extract"
@@ -1118,6 +1166,7 @@ def test_process_year_part_write_failure_blocks_publication_and_cleans_up(
     tmp_path: Path,
     caplog: pytest.LogCaptureFixture,
 ) -> None:
+    """Check failed part writes prevent publication and clean up."""
     input_dir = tmp_path / "sync" / "step4_clean"
     masked_dir = tmp_path / "LargeImages" / "masked"
     output_dir = tmp_path / "sync" / "step12_extract"
@@ -1186,6 +1235,7 @@ def test_process_year_returns_no_valid_rows_without_output(
     tmp_path: Path,
     caplog: pytest.LogCaptureFixture,
 ) -> None:
+    """Check process year returns no valid rows without output."""
     input_dir = tmp_path / "sync" / "step4_clean"
     masked_dir = tmp_path / "LargeImages" / "masked"
     output_dir = tmp_path / "sync" / "step12_extract"
@@ -1233,6 +1283,7 @@ def test_process_year_deletes_old_output_then_fails_for_missing_input(
     tmp_path: Path,
     caplog: pytest.LogCaptureFixture,
 ) -> None:
+    """Check missing input removes old output and fails the year."""
     output_dir = tmp_path / "step12"
     output_dir.mkdir()
     output_path = output_dir / "global_2024.parquet"
@@ -1266,6 +1317,7 @@ def test_process_year_reset_cleanup_failure_stops_before_extraction(
     tmp_path: Path,
     caplog: pytest.LogCaptureFixture,
 ) -> None:
+    """Check cleanup failure stops extraction before it starts."""
     output_dir = tmp_path / "output"
     monkeypatch.setattr(step12, "OUTPUT_DIR", output_dir)
     monkeypatch.setattr(
@@ -1301,6 +1353,7 @@ def test_process_year_fails_when_only_temporary_tifs_exist(
     monkeypatch: pytest.MonkeyPatch,
     tmp_path: Path,
 ) -> None:
+    """Check process year fails when only temporary tifs exist."""
     input_dir = tmp_path / "sync" / "step4_clean"
     input_dir.mkdir(parents=True)
     pd.DataFrame(
@@ -1325,6 +1378,7 @@ def test_process_year_continues_rasters_but_does_not_publish_after_failure(
     tmp_path: Path,
     caplog: pytest.LogCaptureFixture,
 ) -> None:
+    """Check raster failures prevent publication for the year."""
     input_dir = tmp_path / "sync" / "step4_clean"
     masked_dir = tmp_path / "masked"
     output_dir = tmp_path / "output"
@@ -1381,6 +1435,7 @@ def test_process_year_logs_invalid_raster_metadata_only_as_error(
     caplog: pytest.LogCaptureFixture,
     failure_kind: str,
 ) -> None:
+    """Check process year logs invalid raster metadata only as error."""
     input_dir = tmp_path / "sync" / "step4_clean"
     masked_dir = tmp_path / "masked"
     output_dir = tmp_path / "output"
@@ -1436,9 +1491,9 @@ def test_process_year_logs_invalid_raster_metadata_only_as_error(
             logging.WARNING,
             logger=step12.logger.name,
         ),
+        pytest.raises(step12.YearProcessingError) as error,
     ):
-        with pytest.raises(step12.YearProcessingError) as error:
-            step12.process_year(2024)
+        step12.process_year(2024)
 
     assert any(
         "INVALID_RASTER_METADATA" in failure
@@ -1467,6 +1522,7 @@ def test_process_year_cleanup_failure_is_a_year_failure(
     tmp_path: Path,
     caplog: pytest.LogCaptureFixture,
 ) -> None:
+    """Check process year cleanup failure is a year failure."""
     input_dir = tmp_path / "sync" / "step4_clean"
     masked_dir = tmp_path / "masked"
     output_dir = tmp_path / "output"
@@ -1510,6 +1566,7 @@ def test_process_year_cleanup_failure_removes_published_output(
     tmp_path: Path,
     caplog: pytest.LogCaptureFixture,
 ) -> None:
+    """Check process year cleanup failure removes published output."""
     input_dir = tmp_path / "sync" / "step4_clean"
     masked_dir = tmp_path / "masked"
     output_dir = tmp_path / "output"
@@ -1556,6 +1613,7 @@ def test_process_year_preserves_failures_when_cleanup_output_retraction_fails(
     tmp_path: Path,
     caplog: pytest.LogCaptureFixture,
 ) -> None:
+    """Check cleanup preserves failures when retraction fails."""
     input_dir = tmp_path / "sync" / "step4_clean"
     masked_dir = tmp_path / "masked"
     output_dir = tmp_path / "output"
@@ -1618,6 +1676,7 @@ def test_main_continues_all_years_and_raises_failed_year_summary(
     caplog: pytest.LogCaptureFixture,
     tmp_path: Path,
 ) -> None:
+    """Check main continues all years and raises failed year summary."""
     processed: list[int] = []
     monkeypatch.setattr(step12, "YEARS", (2024, 2023, 2021, 2022))
     monkeypatch.setattr(step12, "LOG_FILE", tmp_path / "step12.log")
@@ -1650,9 +1709,9 @@ def test_main_continues_all_years_and_raises_failed_year_summary(
             logging.INFO,
             logger=step12.logger.name,
         ),
+        pytest.raises(RuntimeError, match="failed years: 2022, 2023"),
     ):
-        with pytest.raises(RuntimeError, match="failed years: 2022, 2023"):
-            step12.main()
+        step12.main()
 
     assert processed == [2024, 2023, 2021, 2022]
     assert "YEAR_FAILED year=2022" in caplog.text
@@ -1668,6 +1727,7 @@ def test_main_exits_normally_for_success_and_no_valid_rows(
     caplog: pytest.LogCaptureFixture,
     tmp_path: Path,
 ) -> None:
+    """Check main exits normally for success and no valid rows."""
     monkeypatch.setattr(step12, "YEARS", (2023, 2024))
     monkeypatch.setattr(step12, "LOG_FILE", tmp_path / "step12.log")
     monkeypatch.setattr(

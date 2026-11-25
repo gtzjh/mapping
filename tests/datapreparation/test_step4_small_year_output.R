@@ -8,64 +8,26 @@ required_env_vars <- c(
   "STEP4_MAX_YEAR"
 )
 
-missing_env_vars <- required_env_vars[Sys.getenv(required_env_vars, unset = "") == ""]
-if (length(missing_env_vars) > 0) {
-  stop(sprintf(
-    "Missing required environment variables: %s",
-    paste(missing_env_vars, collapse = ", ")
-  ))
+missing_env_vars <- required_env_vars[
+  !nzchar(Sys.getenv(required_env_vars, unset = ""))
+]
+if (length(missing_env_vars) > 0L) {
+  stop(
+    sprintf(
+      "Missing required environment variables: %s",
+      toString(missing_env_vars)
+    ),
+    call. = FALSE
+  )
 }
 
-suppressPackageStartupMessages({
-  library(CoordinateCleaner)
-  library(arrow)
-  library(dplyr)
-  library(tibble)
-  library(stringr)
-  library(purrr)
-  library(glue)
-  library(DBI)
-  library(duckdb)
-})
-
-source("datapreparation/step4_clean.R")
-
-test_defaults <- list(
-  input_dir = "sync/step3_download_aws",
-  output_dir = "sync/step4_clean",
-  candidate_species_file = "sync/step1_3_combine_species/candidate_species.parquet",
-  region_shapefile = "sync/GISData/regions/ISO3166A2_4326.shp",
-  log_file = "sync/step4_clean/step4_clean.log",
-  min_year = 2016L,
-  max_year = 2025L,
-  expected_continents = c("africa", "asia", "europe", "north_america", "oceania", "south_america"),
-  input_file_regex = "^(.+)_([0-9]{4})\\.parquet$",
-  output_file_prefix = "global",
-  max_deletion_ratio = 0.5,
-  max_uncertainty = 10,
-  lon = "decimalLongitude",
-  lat = "decimalLatitude",
-  species_col = "species",
-  dataset_col = "datasetKey",
-  uncertainty_col = "coordinateUncertaintyInMeters",
-  year_col = "year",
-  dataset_check_min_records = 10,
-  dataset_check_min_unique_coords = 4,
-  aohi_taxa = c("Aves", "Insecta", "Mammalia", "Plantae"),
-  aohi_buffer = 10000,
-  centroids_buffer = 1000,
-  centroids_test = "both",
-  gbif_buffer = 1000,
-  institutions_buffer = 100,
-  institutions_geod = FALSE,
-  institutions_verify_mltpl = 10,
-  zero_buffer = 0.5
-)
+source(file.path("datapreparation", "step4_clean.R"))
 
 assert_true <- function(value, label) {
   if (!isTRUE(value)) {
-    stop(sprintf("Assertion failed: %s", label))
+    stop(sprintf("Assertion failed: %s", label), call. = FALSE)
   }
+  return(invisible(NULL))
 }
 
 assert_error_matches <- function(expr, pattern, label) {
@@ -82,12 +44,13 @@ assert_error_matches <- function(expr, pattern, label) {
     grepl(pattern, conditionMessage(error), fixed = TRUE),
     paste(label, "message contains", pattern)
   )
-  invisible(error)
+  return(invisible(error))
 }
 
-config <- build_step4_config(test_defaults)
+config <- build_step4_config()
 assert_true(
-  normalizePath(config$log_file, mustWork = FALSE) == normalizePath(Sys.getenv("STEP4_LOG_FILE"), mustWork = FALSE),
+  normalizePath(config$log_file, mustWork = FALSE) ==
+    normalizePath(Sys.getenv("STEP4_LOG_FILE"), mustWork = FALSE),
   "config log_file equals STEP4_LOG_FILE override"
 )
 assert_true(
@@ -101,7 +64,7 @@ assert_true(
 synthetic_missing_year_files <- file.path(
   "synthetic-input",
   paste0(
-    rep(config$expected_continents, times = 2),
+    rep(config$expected_continents, times = 2L),
     "_",
     rep(c(2016L, 2018L), each = length(config$expected_continents)),
     ".parquet"
@@ -119,21 +82,65 @@ assert_error_matches(
   "missing requested year"
 )
 
-output_paths <- main(config)
+check_main_logging <- function(config, run_main, assert_failure) {
+  current_appender <- function(lines) {
+    return(invisible(lines))
+  }
+  original_appender <- logger::log_appender(current_appender)
+  on.exit(logger::log_appender(original_appender), add = TRUE)
+  result <- withVisible(run_main(config))
+  assert_true(!result$visible, "main returns invisibly")
+  assert_true(
+    identical(logger::log_appender(), current_appender),
+    "main restores appender after success"
+  )
+
+  tmp_dir <- tempfile("step4-startup-error-")
+  dir.create(tmp_dir)
+  on.exit(unlink(tmp_dir, recursive = TRUE), add = TRUE)
+  bad_config <- config
+  bad_config$log_file <- file.path(tmp_dir, "error.log")
+  bad_config$candidate_species_file <- file.path(
+    tmp_dir,
+    "bad-candidates.parquet"
+  )
+  writeLines("Invalid Parquet", bad_config$candidate_species_file)
+  assert_failure(
+    run_main(bad_config),
+    "Parquet",
+    "corrupt candidate table errors even with existing yearly outputs"
+  )
+  assert_true(
+    identical(logger::log_appender(), current_appender),
+    "main restores appender after error"
+  )
+  return(result$value)
+}
+
+output_paths <- check_main_logging(config, main, assert_error_matches)
 
 expected_years <- seq.int(config$min_year, config$max_year)
 for (year in expected_years) {
-  output_file <- file.path(config$output_dir, paste0(config$output_file_prefix, "_", year, ".parquet"))
-  assert_true(file.exists(output_file), sprintf("output file exists for %s", year))
-
-  output_data <- arrow::read_parquet(output_file)
-  assert_true(nrow(output_data) > 0, sprintf("output file is non-empty for %s", year))
-  assert_true(
-    identical(names(output_data), names(STEP4_DATA_SCHEMA)),
-    sprintf("output columns exactly match STEP4_DATA_SCHEMA for %s", year)
+  output_file <- file.path(
+    config$output_dir,
+    paste0(config$output_file_prefix, "_", year, ".parquet")
   )
   assert_true(
-    !any(is.na(output_data[[config$id_column]])),
+    file.exists(output_file),
+    sprintf("output file exists for %s", year)
+  )
+
+  output_data <- arrow::read_parquet(output_file)
+  assert_true(
+    nrow(output_data) > 0L,
+    sprintf("output file is non-empty for %s", year)
+  )
+  assert_true(
+    identical(names(output_data), names(config$data_schema)),
+    sprintf("output columns exactly match the Step4 schema for %s", year)
+  )
+  assert_true(
+    !anyNA(output_data[[config$id_column]]),
     sprintf("id has no missing values for %s", year)
   )
   assert_true(
@@ -141,7 +148,7 @@ for (year in expected_years) {
     sprintf("output has lifeform column for %s", year)
   )
   assert_true(
-    !any(is.na(output_data$lifeform)),
+    !anyNA(output_data$lifeform),
     sprintf("lifeform has no missing values for %s", year)
   )
   assert_true(
@@ -151,6 +158,12 @@ for (year in expected_years) {
 }
 
 assert_true(
-  identical(unname(output_paths), file.path(config$output_dir, paste0(config$output_file_prefix, "_", expected_years, ".parquet"))),
+  identical(
+    unname(output_paths),
+    file.path(
+      config$output_dir,
+      paste0(config$output_file_prefix, "_", expected_years, ".parquet")
+    )
+  ),
   "main returns expected output paths invisibly"
 )

@@ -14,6 +14,9 @@ linters: linters_with_defaults(
       allow_implicit_else = FALSE,
       return_functions = c("abort", "cli_abort")
     ),
+    undesirable_function_linter = undesirable_function_linter(
+      fun = modify_defaults(default_undesirable_functions, source = NULL)
+    ),
     undesirable_operator_linter = undesirable_operator_linter(op = ":=")
   )
 encoding: "UTF-8"

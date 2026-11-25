@@ -3,9 +3,9 @@
 #   Step4+Step5 合并后的公开入口：清洗 GBIF 年度全球坐标并输出最终格式。
 #
 # 核心流程
-#   1. 从 sync/step3_download_aws 读取各大洲年度 parquet，并按候选 speciesKey 过滤。
+#   1. 读取候选物种表，统一各大洲年度 parquet 的物种键并筛选候选记录。
 #   2. 执行坐标预处理、CoordinateCleaner 坐标检查和 dataset-level 异常检查。
-#   3. 通过 speciesKey 众数折叠拼接 lifeform（herb/shrub/tree）列。
+#   3. 按物种键拼接候选表中最常见的 lifeform（herb/shrub/tree）。
 #   4. 使用区域边界完成国家/地区一致性过滤，生成稳定 id 和最终 schema。
 #
 # 参考文档
@@ -14,108 +14,103 @@
 #
 # 输入
 #   sync/step3_download_aws/[continent]_[year].parquet；
-#   sync/step1_3_combine_species/candidate_species.parquet（含 speciesKey + lifeform）；
+#   sync/step1_3_combine_species/candidate_species.parquet；
+#   候选物种表含物种键和 lifeform。
 #   sync/GISData/regions/ISO3166A2_4326.shp。
 #
 # 输出
-#   sync/step4_clean/global_<year>.parquet，列名和顺序等于 STEP4_DATA_SCHEMA。
+#   sync/step4_clean/global_<year>.parquet，列名和顺序由 config$data_schema 指定。
 #
 # 可配置参数
 #   DEFAULTS 提供生产默认值；STEP4_* 环境变量可覆盖输入/输出/候选物种/区域文件/日志/年份。
+#   STEP4_MIN_YEAR / STEP4_MAX_YEAR 默认分别为 2016 / 2025，未设置或为空时使用默认值。
 #
 # 重要说明
 #   "NA" 是 Namibia 国家代码，不能当作缺失值；已有旧 Step4 中间 schema 输出会自动重跑。
-#   lifeform 同一 speciesKey 出现多值时取众数，同频则按字母序取第一个。
+#   同一物种键对应多个 lifeform 时取众数，同频按字母序取第一个。
+#   依赖 renv 中的 logger，运行期间将 INFO/WARN 写到控制台和日志文件。
 # =============================================================================
 
-
-suppressPackageStartupMessages({
-  library(CoordinateCleaner)
-  library(arrow)
-  library(dplyr)
-  library(tibble)
-  library(stringr)
-  library(purrr)
-  library(glue)
-  if (requireNamespace("logger", quietly = TRUE)) {
-    library(logger)
-  }
-  if (requireNamespace("checkmate", quietly = TRUE)) {
-    library(checkmate)
-  }
-  library(DBI)
-  library(duckdb)
-})
-
-
 DEFAULTS <- list(
-  input_dir = "sync/step3_download_aws",
-  output_dir = "sync/step4_clean",
-  candidate_species_file = "sync/step1_3_combine_species/candidate_species.parquet",
-  region_shapefile = "sync/GISData/regions/ISO3166A2_4326.shp",
-  log_file = "sync/step4_clean/step4_clean.log",
+  input_dir = file.path("sync", "step3_download_aws"),
+  output_dir = file.path("sync", "step4_clean"),
+  candidate_species_file = file.path(
+    "sync",
+    "step1_3_combine_species",
+    "candidate_species.parquet"
+  ),
+  region_shapefile = file.path(
+    "sync",
+    "GISData",
+    "regions",
+    "ISO3166A2_4326.shp"
+  ),
+  log_file = file.path("sync", "step4_clean", "step4_clean.log"),
+  # 填写年度 parquet 文件名所用的起始和结束年份，含两端。
   min_year = 2016L,
   max_year = 2025L,
-  expected_continents = c("africa", "asia", "europe", "north_america", "oceania", "south_america"),
-  input_file_regex = "^(.+)_([0-9]{4})\\.parquet$",
+  expected_continents = c(
+    "africa",
+    "asia",
+    "europe",
+    "north_america",
+    "oceania",
+    "south_america"
+  ),
+  input_file_regex = "^(.+)_([0-9]{4})[.]parquet$",
   output_file_prefix = "global",
   max_deletion_ratio = 0.5,
-  max_uncertainty = 10,
+  max_uncertainty = 10.0,
   lon = "decimalLongitude",
   lat = "decimalLatitude",
   species_col = "species",
   dataset_col = "datasetKey",
   uncertainty_col = "coordinateUncertaintyInMeters",
   year_col = "year",
-  dataset_check_min_records = 10,
-  dataset_check_min_unique_coords = 4,
+  dataset_check_min_records = 10.0,
+  dataset_check_min_unique_coords = 4.0,
   aohi_taxa = c("Aves", "Insecta", "Mammalia", "Plantae"),
-  aohi_buffer = 10000,
-  centroids_buffer = 1000,
+  aohi_buffer = 10000.0,
+  centroids_buffer = 1000.0,
   centroids_test = "both",
-  gbif_buffer = 1000,
-  institutions_buffer = 100,
+  gbif_buffer = 1000.0,
+  institutions_buffer = 100.0,
   institutions_geod = FALSE,
-  institutions_verify_mltpl = 10,
-  zero_buffer = 0.5
+  institutions_verify_mltpl = 10.0,
+  zero_buffer = 0.5,
+  data_schema = c(
+    specieskey = "INTEGER",
+    countryCode = "STRING",
+    decimalLatitude = "DOUBLE",
+    decimalLongitude = "DOUBLE",
+    coordinateUncertaintyInMeters = "DOUBLE",
+    datasetKey = "STRING",
+    phylum = "STRING",
+    class = "STRING",
+    order = "STRING",
+    family = "STRING",
+    genus = "STRING",
+    species = "STRING",
+    lifeform = "STRING",
+    scientificName = "STRING",
+    year = "SMALLINT",
+    id = "STRING"
+  ),
+  id_column = "id",
+  id_hash_function = "md5",
+  country_code_column = "countryCode",
+  region_country_code_field = "ISO_A2_EH",
+  row_id_column = "_step5_region_filter_row_id",
+  row_hash_column = "_step5_row_hash",
+  duckdb_spatial_extension = "spatial"
 )
 
 
-source("datapreparation/step4/logging.R")
-source("datapreparation/step4/inputs.R")
-source("datapreparation/step4/coordinate_checks.R")
-source("datapreparation/step4/dataset_checks.R")
-source("datapreparation/step4/format.R")
-
-
-# Step4 输出列与 DuckDB SQL 类型；顺序需与旧 Step5 格式化 schema 语义保持一致。
-STEP4_DATA_SCHEMA <- c(
-  specieskey = "INTEGER",
-  countryCode = "STRING",
-  decimalLatitude = "DOUBLE",
-  decimalLongitude = "DOUBLE",
-  coordinateUncertaintyInMeters = "DOUBLE",
-  datasetKey = "STRING",
-  phylum = "STRING",
-  class = "STRING",
-  order = "STRING",
-  family = "STRING",
-  genus = "STRING",
-  species = "STRING",
-  lifeform = "STRING",
-  scientificName = "STRING",
-  year = "SMALLINT",
-  id = "STRING"
-)
-
-# 固定旧 Step5 格式化字段约定；后续模块通过 build_step4_config() 读取。
-STEP4_ID_COLUMN <- "id"
-STEP4_ID_HASH_FUNCTION <- "md5"
-STEP4_COUNTRY_CODE_COLUMN <- "countryCode"
-STEP4_REGION_COUNTRY_CODE_FIELD <- "ISO_A2_EH"
-STEP4_ROW_ID_COLUMN <- "_step5_region_filter_row_id"
-STEP4_ROW_HASH_COLUMN <- "_step5_row_hash"
-STEP4_DUCKDB_SPATIAL_EXTENSION <- "spatial"
+source(file.path("datapreparation", "step4", "logging.R"))
+source(file.path("datapreparation", "step4", "inputs.R"))
+source(file.path("datapreparation", "step4", "coordinate_checks.R"))
+source(file.path("datapreparation", "step4", "dataset_checks.R"))
+source(file.path("datapreparation", "step4", "format.R"))
 
 
 get_env_value <- function(name, default) {
@@ -123,145 +118,39 @@ get_env_value <- function(name, default) {
   if (is.na(value) || identical(value, "")) {
     return(default)
   }
-  value
+  return(value)
 }
 
 
-get_env_integer <- function(name, default) {
-  value <- get_env_value(name, default)
-  coerce_integer_value(value, name)
-}
-
-
-coerce_integer_value <- function(value, name) {
-
-  if (length(value) != 1 || is.na(value)) {
-    stop(sprintf("%s must be a single integer value.", name))
-  }
-
-  if (is.integer(value)) {
-    return(value)
-  }
-
-  if (is.numeric(value)) {
-    if (!is.finite(value) || value != as.integer(value)) {
-      stop(sprintf("%s must be an integer value.", name))
-    }
-    return(as.integer(value))
-  }
-
-  text_value <- trimws(as.character(value))
-  if (!grepl("^[0-9]+$", text_value)) {
-    stop(sprintf("%s must be an integer value.", name))
-  }
-
-  as.integer(text_value)
-}
-
-
-validate_year_range <- function(min_year, max_year) {
-  min_year <- coerce_integer_value(min_year, "MIN_YEAR")
-  max_year <- coerce_integer_value(max_year, "MAX_YEAR")
-
-  if (min_year < 1000L || min_year > 9999L) {
-    stop(sprintf("MIN_YEAR (%s) must be a four-digit integer.", min_year))
-  }
-
-  if (max_year < 1000L || max_year > 9999L) {
-    stop(sprintf("MAX_YEAR (%s) must be a four-digit integer.", max_year))
-  }
-
-  if (min_year > max_year) {
-    stop(sprintf("MIN_YEAR (%s) cannot be greater than MAX_YEAR (%s).", min_year, max_year))
-  }
-
-  list(min_year = min_year, max_year = max_year)
-}
-
-
-build_step4_config <- function(defaults) {
-  min_year <- get_env_integer("STEP4_MIN_YEAR", defaults$min_year)
-  max_year <- get_env_integer("STEP4_MAX_YEAR", defaults$max_year)
-  year_range <- validate_year_range(min_year, max_year)
-
-  list(
-    input_dir = get_env_value("STEP4_INPUT_DIR", defaults$input_dir),
-    output_dir = get_env_value("STEP4_OUTPUT_DIR", defaults$output_dir),
-    candidate_species_file = get_env_value(
-      "STEP4_CANDIDATE_SPECIES_FILE",
-      defaults$candidate_species_file
-    ),
-    region_shapefile = get_env_value("STEP4_REGION_SHAPEFILE", defaults$region_shapefile),
-    log_file = get_env_value("STEP4_LOG_FILE", defaults$log_file),
-    min_year = year_range$min_year,
-    max_year = year_range$max_year,
-    expected_continents = defaults$expected_continents,
-    input_file_regex = defaults$input_file_regex,
-    output_file_prefix = defaults$output_file_prefix,
-    max_deletion_ratio = defaults$max_deletion_ratio,
-    max_uncertainty = defaults$max_uncertainty,
-    lon = defaults$lon,
-    lat = defaults$lat,
-    species_col = defaults$species_col,
-    dataset_col = defaults$dataset_col,
-    uncertainty_col = defaults$uncertainty_col,
-    year_col = defaults$year_col,
-    dataset_check_min_records = defaults$dataset_check_min_records,
-    dataset_check_min_unique_coords = defaults$dataset_check_min_unique_coords,
-    aohi_taxa = defaults$aohi_taxa,
-    aohi_buffer = defaults$aohi_buffer,
-    centroids_buffer = defaults$centroids_buffer,
-    centroids_test = defaults$centroids_test,
-    gbif_buffer = defaults$gbif_buffer,
-    institutions_buffer = defaults$institutions_buffer,
-    institutions_geod = defaults$institutions_geod,
-    institutions_verify_mltpl = defaults$institutions_verify_mltpl,
-    zero_buffer = defaults$zero_buffer,
-    data_schema = STEP4_DATA_SCHEMA,
-    id_column = STEP4_ID_COLUMN,
-    id_hash_function = STEP4_ID_HASH_FUNCTION,
-    country_code_column = STEP4_COUNTRY_CODE_COLUMN,
-    region_country_code_field = STEP4_REGION_COUNTRY_CODE_FIELD,
-    row_id_column = STEP4_ROW_ID_COLUMN,
-    row_hash_column = STEP4_ROW_HASH_COLUMN,
-    duckdb_spatial_extension = STEP4_DUCKDB_SPATIAL_EXTENSION
-  )
-}
-
-
-load_candidate_lifeform_lookup <- function(candidate_file) {
-  log_info("Load candidate lifeform lookup: {candidate_file}")
-  raw <- arrow::read_parquet(
-    candidate_file,
-    col_select = c("speciesKey", "lifeform")
-  ) |>
-    dplyr::filter(!is.na(.data$speciesKey), !is.na(.data$lifeform)) |>
-    dplyr::mutate(speciesKey = as.integer(.data$speciesKey))
-
-  lookup <- raw |>
-    dplyr::count(.data$speciesKey, .data$lifeform, name = "n") |>
-    dplyr::arrange(.data$speciesKey, dplyr::desc(.data$n), .data$lifeform) |>
-    dplyr::group_by(.data$speciesKey) |>
-    dplyr::slice(1L) |>
-    dplyr::ungroup() |>
-    dplyr::select(.data$speciesKey, .data$lifeform)
-
-  log_info("Loaded lifeform for {nrow(lookup)} species keys")
-  lookup
+build_step4_config <- function() {
+  return(utils::modifyList(
+    DEFAULTS,
+    list(
+      input_dir = get_env_value("STEP4_INPUT_DIR", DEFAULTS$input_dir),
+      output_dir = get_env_value("STEP4_OUTPUT_DIR", DEFAULTS$output_dir),
+      candidate_species_file = get_env_value(
+        "STEP4_CANDIDATE_SPECIES_FILE",
+        DEFAULTS$candidate_species_file
+      ),
+      region_shapefile = get_env_value(
+        "STEP4_REGION_SHAPEFILE",
+        DEFAULTS$region_shapefile
+      ),
+      log_file = get_env_value("STEP4_LOG_FILE", DEFAULTS$log_file),
+      min_year = as.integer(get_env_value("STEP4_MIN_YEAR", DEFAULTS$min_year)),
+      max_year = as.integer(get_env_value("STEP4_MAX_YEAR", DEFAULTS$max_year))
+    )
+  ))
 }
 
 
 filter_by_species_key <- function(df, candidate_keys) {
-  species_col <- if ("specieskey" %in% names(df)) "specieskey" else "speciesKey"
-  if (!species_col %in% names(df)) {
-    stop("Input dataframe must contain 'specieskey' or 'speciesKey' column.")
-  }
-
+  .data <- rlang::.data
   n_in <- nrow(df)
-  df_filtered <- df |>
-    dplyr::filter(as.integer(.data[[species_col]]) %in% candidate_keys)
+  df_filtered <- dplyr::filter(df, .data$specieskey %in% candidate_keys)
+  log_filter_step <- get("log_filter_step", mode = "function")
   log_filter_step("filter_by_species_key", n_in, nrow(df_filtered))
-  df_filtered
+  return(df_filtered)
 }
 
 
@@ -273,15 +162,20 @@ prepare_input <- function(
   species_col,
   max_uncertainty_m
 ) {
-  log_info("Start: preprocess input")
+  logger::log_info("Start: preprocess input")
 
+  .data <- rlang::.data
   n_in <- nrow(df)
   prepared <- df |>
     dplyr::filter(
-      !is.na(.data[[lon]]), !is.na(.data[[lat]]),
-      !is.na(.data[[species_col]]), .data[[species_col]] != "",
-      is.na(.data[[uncertainty_col]]) | .data[[uncertainty_col]] <= max_uncertainty_m
+      !is.na(.data[[lon]]),
+      !is.na(.data[[lat]]),
+      !is.na(.data[[species_col]]),
+      nzchar(.data[[species_col]], keepNA = TRUE),
+      is.na(.data[[uncertainty_col]]) |
+        .data[[uncertainty_col]] <= max_uncertainty_m
     )
+  log_filter_step <- get("log_filter_step", mode = "function")
   log_filter_step("prepare_input", n_in, nrow(prepared))
 
   result <- CoordinateCleaner::cc_val(
@@ -295,27 +189,25 @@ prepare_input <- function(
 
   log_filter_step("cc_val", nrow(prepared), nrow(result))
 
-  result
+  return(result)
 }
 
 
 build_step4_output_path <- function(year, config) {
-  file.path(
+  return(file.path(
     config$output_dir,
-    paste0(config$output_file_prefix, "_", year, ".parquet")
-  )
+    glue::glue("{config$output_file_prefix}_{year}.parquet")
+  ))
 }
 
 
 validate_step4_year_input <- function(df, year, config) {
-  if (!("specieskey" %in% names(df)) && !("speciesKey" %in% names(df))) {
-    stop(glue::glue("[{year}] Input columns must include 'specieskey' or 'speciesKey'."))
-  }
-
-  species_key_col <- if ("specieskey" %in% names(df)) "specieskey" else "speciesKey"
-  schema_input_cols <- setdiff(names(config$data_schema), c(config$id_column, "specieskey", "lifeform"))
+  schema_input_cols <- setdiff(
+    names(config$data_schema),
+    c(config$id_column, "specieskey", "lifeform")
+  )
   required_cols <- unique(c(
-    species_key_col,
+    "specieskey",
     schema_input_cols,
     config$lon,
     config$lat,
@@ -325,35 +217,49 @@ validate_step4_year_input <- function(df, year, config) {
     config$year_col
   ))
 
-  validate_module_input_columns(
+  validate_module_input_columns <- get(
+    "validate_module_input_columns",
+    mode = "function"
+  )
+  return(validate_module_input_columns(
     df = df,
     required_cols = required_cols,
     context = glue::glue("{year} raw Step4 input")
-  )
+  ))
 }
 
 
-normalize_step4_species_key_column <- function(df) {
+normalize_step4_species_key <- function(df) {
   if (!("specieskey" %in% names(df)) && "speciesKey" %in% names(df)) {
-    df <- dplyr::rename(df, specieskey = .data$speciesKey)
+    df <- dplyr::rename(df, specieskey = dplyr::all_of("speciesKey"))
   }
-  df
+  return(dplyr::mutate(
+    df,
+    dplyr::across(dplyr::any_of("specieskey"), as.integer)
+  ))
 }
 
 
-process_step4_year <- function(year, year_files, candidate_species_keys, lifeform_lookup, config) {
-  year <- as.integer(year)
+process_step4_year <- function(
+  year,
+  year_files,
+  candidate_species_keys,
+  lifeform_lookup,
+  config
+) {
   out_path <- build_step4_output_path(year, config)
 
+  check_output_file <- get("check_output_file", mode = "function")
   output_status <- check_output_file(out_path, config$data_schema)
   if (identical(output_status, "skip")) {
     return(out_path)
   }
 
-  log_info("[{year}] Start Step4 processing")
+  logger::log_info("[{year}] Start Step4 processing")
+  load_year_data <- get("load_year_data", mode = "function")
   year_data <- load_year_data(year, year_files)
+  year_data <- normalize_step4_species_key(year_data)
   validate_step4_year_input(year_data, year, config)
-  year_data <- normalize_step4_species_key_column(year_data)
 
   filtered <- filter_by_species_key(year_data, candidate_species_keys)
   prepared <- prepare_input(
@@ -364,7 +270,8 @@ process_step4_year <- function(year, year_files, candidate_species_keys, lifefor
     species_col = config$species_col,
     max_uncertainty_m = config$max_uncertainty
   )
-  coordinate_cleaned <- run_coordinate_cleaning_pipeline(
+  run_coordinate_checks <- get("run_coordinate_checks", mode = "function")
+  coordinate_cleaned <- run_coordinate_checks(
     df = prepared,
     lon = config$lon,
     lat = config$lat,
@@ -379,6 +286,7 @@ process_step4_year <- function(year, year_files, candidate_species_keys, lifefor
     centroids_buffer = config$centroids_buffer,
     centroids_test = config$centroids_test
   )
+  run_dataset_check <- get("run_dataset_check", mode = "function")
   cleaned <- run_dataset_check(
     df = coordinate_cleaned,
     lon = config$lon,
@@ -389,13 +297,16 @@ process_step4_year <- function(year, year_files, candidate_species_keys, lifefor
     warn_threshold = config$max_deletion_ratio
   )
 
-  cleaned <- cleaned |>
-    dplyr::mutate(specieskey = as.integer(specieskey)) |>
-    dplyr::left_join(
-      lifeform_lookup,
-      by = c("specieskey" = "speciesKey")
-    )
+  cleaned <- dplyr::left_join(
+    cleaned,
+    lifeform_lookup,
+    by = c(specieskey = "speciesKey")
+  )
 
+  validate_module_input_columns <- get(
+    "validate_module_input_columns",
+    mode = "function"
+  )
   validate_module_input_columns(
     df = cleaned,
     required_cols = setdiff(names(config$data_schema), config$id_column),
@@ -403,27 +314,38 @@ process_step4_year <- function(year, year_files, candidate_species_keys, lifefor
     allow_empty = TRUE
   )
 
+  format_cleaned_year_data <- get("format_cleaned_year_data", mode = "function")
   format_cleaned_year_data(cleaned, out_path, config)
-  log_info("[{year}] Finished Step4 output: {out_path}")
-  out_path
+  logger::log_info("[{year}] Finished Step4 output: {out_path}")
+  return(out_path)
 }
 
 
 main <- function(config) {
-  configure_step4_logging(config$log_file)
+  configure_step4_logging <- get("configure_step4_logging", mode = "function")
+  previous_appender <- configure_step4_logging(config$log_file)
+  on.exit(logger::log_appender(previous_appender), add = TRUE)
   dir.create(config$output_dir, showWarnings = FALSE, recursive = TRUE)
 
-  log_info("Start Step4 merged pipeline: {config$min_year}-{config$max_year}")
+  logger::log_info(
+    "Start Step4 merged pipeline: {config$min_year}-{config$max_year}"
+  )
 
   parquet_files <- list.files(
     path = config$input_dir,
     pattern = "\\.parquet$",
     full.names = TRUE
   )
-  if (length(parquet_files) == 0) {
-    stop(glue::glue("No parquet files found in input directory: {config$input_dir}"))
+  if (length(parquet_files) == 0.0) {
+    stop(
+      glue::glue(
+        "No parquet files found in input directory: {config$input_dir}"
+      ),
+      call. = FALSE
+    )
   }
 
+  build_year_file_groups <- get("build_year_file_groups", mode = "function")
   year_groups <- build_year_file_groups(
     parquet_files = parquet_files,
     expected_continents = config$expected_continents,
@@ -431,30 +353,28 @@ main <- function(config) {
     max_year = config$max_year,
     input_file_regex = config$input_file_regex
   )
-  candidate_species_keys <- load_candidate_species_keys(config$candidate_species_file)
-  lifeform_lookup <- load_candidate_lifeform_lookup(config$candidate_species_file)
+  load_candidate_species <- get("load_candidate_species", mode = "function")
+  candidates <- load_candidate_species(config$candidate_species_file)
 
-  output_paths <- mapply(
-    FUN = process_step4_year,
-    year = as.integer(names(year_groups)),
-    year_files = year_groups,
-    MoreArgs = list(
-      candidate_species_keys = candidate_species_keys,
-      lifeform_lookup = lifeform_lookup,
-      config = config
-    ),
-    SIMPLIFY = TRUE,
-    USE.NAMES = FALSE
+  output_paths <- purrr::map2_chr(
+    as.integer(names(year_groups)),
+    year_groups,
+    process_step4_year,
+    candidate_species_keys = candidates$keys,
+    lifeform_lookup = candidates$lifeform_lookup,
+    config = config
   )
 
-  log_info("Finished Step4 merged pipeline: {length(output_paths)} yearly outputs")
-  invisible(output_paths)
+  logger::log_info(
+    "Finished Step4 merged pipeline: {length(output_paths)} yearly outputs"
+  )
+  return(invisible(output_paths))
 }
 
 
 # 命令行 Rscript 运行（顶层框架）或交互式会话 source() 时执行整条流水线；
 # 非交互式 source()（如 Rscript 批处理测试）仅加载函数定义，不触发 main()。
 if (sys.nframe() == 0L || interactive()) {
-  config <- build_step4_config(DEFAULTS)
+  config <- build_step4_config()
   main(config)
 }

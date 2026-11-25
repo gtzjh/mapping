@@ -1,38 +1,38 @@
 """Filter GBIF AWS snapshots and publish yearly continent parquet files.
 
-用途：
-    从 AWS S3 GBIF 开放快照读取 occurrence Parquet；
-    按年份和大洲筛选维管植物出现记录，导出本地文件。
+用途:
+    从 AWS S3 GBIF 开放快照读取 occurrence Parquet;
+    按年份和大洲筛选维管植物出现记录,导出本地文件。
 
-核心流程：
+核心流程:
     1. 检测或使用指定快照日期。
     2. 加载 ISO 国家代码表并构建大洲映射。
-    3. 逐个执行“年份 + 大洲” DuckDB 查询，先导出临时 Parquet。
-    4. 临时文件验证和统计通过后，再原子替换为最终输出文件。
-    5. 查询失败时按策略重试；单次查询超时则中断，
+    3. 逐个执行“年份 + 大洲” DuckDB 查询,先导出临时 Parquet。
+    4. 临时文件验证和统计通过后,再原子替换为最终输出文件。
+    5. 查询失败时按策略重试;单次查询超时则中断,
        再进入重试或后续任务。
 
-参考文档：
+参考文档:
     - GBIF AWS Open Data:
     s3://gbif-open-data-ap-southeast-2/occurrence/YYYY-MM-DD/
     - DuckDB httpfs / S3 读取与 HTTP 超时配置
 
-输入目录与命名：
-    - GBIF 源数据：
+输入目录与命名:
+    - GBIF 源数据:
       s3://{BUCKET}/occurrence/{SNAPSHOT_DATE}/occurrence.parquet/*
-    - 国家代码表：sync/ISO_3166-1_alpha-2.csv
+    - 国家代码表:sync/ISO_3166-1_alpha-2.csv
 
-输出目录与命名：
-    - 输出目录：sync/step3_download_aws/
-    - 输出文件：{continent}_{year}.parquet
-    - 临时文件：.{continent}_{year}.tmp.parquet
-    - 日志文件：sync/step3_download_aws/step3_download_aws.log
+输出目录与命名:
+    - 输出目录:sync/step3_download_aws/
+    - 输出文件:{continent}_{year}.parquet
+    - 临时文件:.{continent}_{year}.tmp.parquet
+    - 日志文件:sync/step3_download_aws/step3_download_aws.log
 
-注意：
-    - 任务按“年份 + 大洲”顺序逐个执行，DuckDB 内部可并行扫描。
+注意:
+    - 任务按“年份 + 大洲”顺序逐个执行,DuckDB 内部可并行扫描。
     - 本模块不支持多个进程同时写同一输出目录。
-    - 任务失败只清理临时文件，不删除已有最终输出文件。
-    - 代理或网络持续异常时，超时会中断当前查询并进入重试或后续任务。
+    - 任务失败只清理临时文件,不删除已有最终输出文件。
+    - 代理或网络持续异常时,超时会中断当前查询并进入重试或后续任务。
 """
 
 from itertools import product
@@ -66,22 +66,22 @@ logging.basicConfig(
 logger = logging.getLogger(__name__)
 
 
-# 用户可配置（常用）
-YEAR_MIN = 2016  # 下载年份起点，闭区间
-YEAR_MAX = 2025  # 下载年份终点，闭区间
-MAX_COORDINATE_UNCERTAINTY = 10  # 允许保留的最大坐标不确定性（米）
+# 用户可配置(常用)
+YEAR_MIN = 2016  # 下载年份起点,闭区间
+YEAR_MAX = 2025  # 下载年份终点,闭区间
+MAX_COORDINATE_UNCERTAINTY = 10  # 允许保留的最大坐标不确定性(米)
 PHYLUM_FILTER = "Tracheophyta"  # GBIF phylum 筛选值
 OCCURRENCE_STATUS_FILTER = "PRESENT"  # GBIF occurrenceStatus 筛选值
 BASIS_OF_RECORD_FILTER = "HUMAN_OBSERVATION"  # GBIF basisOfRecord 筛选值
 SNAPSHOT_DATE: str | None = (
-    None  # 固定快照日期（YYYY-MM-DD）；None 表示自动检测最新快照
+    None  # 固定快照日期(YYYY-MM-DD);None 表示自动检测最新快照
 )
 THREADS = 16  # DuckDB 并发线程数
 MEMORY_LIMIT = "12GB"  # DuckDB 内存限制
 USE_PROXY = True  # 是否启用本地代理
 PROXY_URL = "http://localhost:7890"  # 本地代理 URL
 ALLOW_EMPTY_OUTPUT = False  # 是否接受 0 行任务输出
-# 用户可配置：按顺序下载的大洲 slug，必须存在于 ISO 国家代码表的
+# 用户可配置:按顺序下载的大洲 slug,必须存在于 ISO 国家代码表的
 # Continent 列映射中。
 CONTINENT_LIST = [
     "europe",
@@ -91,7 +91,7 @@ CONTINENT_LIST = [
     "oceania",
     "south_america",
 ]
-# 用户可配置：需要排除的 GBIF 地理问题标记。
+# 用户可配置:需要排除的 GBIF 地理问题标记。
 GEO_ISSUES = [
     "ZERO_COORDINATE",
     "COORDINATE_INVALID",
@@ -99,10 +99,10 @@ GEO_ISSUES = [
     "COUNTRY_COORDINATE_MISMATCH",
 ]
 
-# 一般情况下不需要用户配置（高级/内部参数）
+# 一般情况下不需要用户配置(高级/内部参数)
 PROJECT_ROOT = (
     Path(__file__).resolve().parent.parent
-)  # 项目根目录，默认取本脚本上级目录的上级目录
+)  # 项目根目录,默认取本脚本上级目录的上级目录
 DATA_DIR = PROJECT_ROOT / "sync"  # 项目数据目录
 OUTPUT_DIR = DATA_DIR / "step3_download_aws"  # 下载结果输出目录
 ISO_COUNTRY_CSV = (
@@ -115,18 +115,16 @@ REGION = "ap-southeast-2"  # GBIF 开放数据 S3 区域
 BUCKET = "gbif-open-data-ap-southeast-2"  # GBIF 开放数据 S3 bucket
 OCCURRENCE_PREFIX = "occurrence/"  # GBIF occurrence 快照目录前缀
 HTTP_RETRIES = 30  # DuckDB HTTP 读取重试次数
-HTTP_RETRY_WAIT_MS = 1000  # DuckDB HTTP 重试初始等待时间（毫秒）
+HTTP_RETRY_WAIT_MS = 1000  # DuckDB HTTP 重试初始等待时间(毫秒)
 HTTP_RETRY_BACKOFF = 2  # DuckDB HTTP 重试退避倍数
-HTTP_TIMEOUT_SECONDS = 60 * 6  # DuckDB HTTP 请求超时时间（秒）
-QUERY_WALL_TIMEOUT_SECONDS = (
-    60 * 60 * 2
-)  # 单个 DuckDB 查询的墙钟超时时间（秒）
+HTTP_TIMEOUT_SECONDS = 60 * 6  # DuckDB HTTP 请求超时时间(秒)
+QUERY_WALL_TIMEOUT_SECONDS = 60 * 60 * 2  # 单个 DuckDB 查询的墙钟超时时间(秒)
 QUERY_RETRY_ATTEMPTS = 10  # 单个查询失败后的 tenacity 重试次数
 QUERY_RETRY_MULTIPLIER = 1  # 查询重试指数退避乘数
-QUERY_RETRY_MIN_SECONDS = 60  # 查询重试最短等待时间（秒）
-QUERY_RETRY_MAX_SECONDS = 300  # 查询重试最长等待时间（秒）
-DATE_PATTERN = re.compile(r"^\d{4}-\d{2}-\d{2}$")  # 日期格式校验：YYYY-MM-DD
-# 一般不需要用户调整：输出 parquet 必须包含的列名。
+QUERY_RETRY_MIN_SECONDS = 60  # 查询重试最短等待时间(秒)
+QUERY_RETRY_MAX_SECONDS = 300  # 查询重试最长等待时间(秒)
+DATE_PATTERN = re.compile(r"^\d{4}-\d{2}-\d{2}$")  # 日期格式校验:YYYY-MM-DD
+# 一般不需要用户调整:输出 parquet 必须包含的列名。
 EXPECTED_OUTPUT_COLUMNS = [
     "specieskey",
     "countryCode",
@@ -148,7 +146,7 @@ EXPECTED_OUTPUT_COLUMNS = [
 
 
 def _sql_quote(value: str) -> str:
-    """转义 Python 字符串，供 DuckDB SQL 字符串字面量使用."""
+    """转义 Python 字符串,供 DuckDB SQL 字符串字面量使用."""
     return value.replace("'", "''")
 
 
@@ -158,7 +156,7 @@ def load_continent_country_codes(csv_path: Path) -> dict[str, list[str]]:
         csv_path, dtype=str, encoding="utf-8", keep_default_na=False
     )
 
-    # 显式过滤真正的空字符串，保留 Namibia 的合法国家代码 "NA"。
+    # 显式过滤真正的空字符串,保留 Namibia 的合法国家代码 "NA"。
     mapping: dict[str, list[str]] = {}
     for continent_name, group in df.groupby("Continent"):
         slug = continent_name.lower().replace(" ", "_")
@@ -168,8 +166,8 @@ def load_continent_country_codes(csv_path: Path) -> dict[str, list[str]]:
 
 
 def initialize_global_proxy(proxy_url: str | None) -> str | None:
-    """应用模块级代理设置，并返回实际启用的代理 URL."""
-    # 代理关闭或 URL 为空时，不修改进程环境变量。
+    """应用模块级代理设置,并返回实际启用的代理 URL."""
+    # 代理关闭或 URL 为空时,不修改进程环境变量。
     if not USE_PROXY:
         logger.info("Proxy disabled for this run.")
         return None
@@ -180,12 +178,12 @@ def initialize_global_proxy(proxy_url: str | None) -> str | None:
         )
         return None
 
-    # 同时设置大小写代理变量，兼容 boto3、DuckDB 和底层 HTTP 客户端。
+    # 同时设置大小写代理变量,兼容 boto3、DuckDB 和底层 HTTP 客户端。
     os.environ["http_proxy"] = proxy_url
     os.environ["https_proxy"] = proxy_url
     os.environ["HTTP_PROXY"] = proxy_url
     os.environ["HTTPS_PROXY"] = proxy_url
-    # 显式启用本地代理时，保持 S3 流量走代理。
+    # 显式启用本地代理时,保持 S3 流量走代理。
     os.environ.pop("NO_PROXY", None)
     os.environ.pop("no_proxy", None)
     logger.info("Using local proxy: %s", proxy_url)
@@ -194,7 +192,7 @@ def initialize_global_proxy(proxy_url: str | None) -> str | None:
 
 def configure_file_logging(log_file: Path) -> None:
     """为当前脚本添加一个追加写入的文件日志 handler."""
-    # 创建日志目录，并避免重复添加同一路径的 FileHandler。
+    # 创建日志目录,并避免重复添加同一路径的 FileHandler。
     log_file.parent.mkdir(parents=True, exist_ok=True)
     resolved_log_file = log_file.resolve()
     root_logger = logging.getLogger()
@@ -243,7 +241,7 @@ def detect_latest_snapshot_date(
         prefixes = page.get("CommonPrefixes", [])
         for item in prefixes:
             raw_prefix = item.get("Prefix", "")
-            # 期望格式：occurrence/YYYY-MM-DD/
+            # 期望格式:occurrence/YYYY-MM-DD/
             parts = raw_prefix.strip("/").split("/")
             if len(parts) != 2:
                 continue
@@ -270,18 +268,18 @@ def build_query_sql(
     phylum_filter: str,
     occurrence_status_filter: str,
     basis_of_record_filter: str,
-    max_coordinate_uncertainty: int | float,
+    max_coordinate_uncertainty: float,
     excluded_geo_issues: list[str],
 ) -> str:
     """构建将单个“年份 + 大洲”任务导出为 parquet 的 DuckDB SQL."""
-    # 校验内部调用假设，避免生成空国家列表或无效数值的 SQL。
+    # 校验内部调用假设,避免生成空国家列表或无效数值的 SQL。
     assert isinstance(year, int), "year must be int"
     assert country_codes, "country_codes must not be empty"
     assert max_coordinate_uncertainty >= 0, (
         "max_coordinate_uncertainty must be >= 0"
     )
 
-    # 构造 SQL 字面量，所有外部字符串都先转义。
+    # 构造 SQL 字面量,所有外部字符串都先转义。
     codes_literal = ", ".join(f"'{_sql_quote(c)}'" for c in country_codes)
     issues_literal = ", ".join(
         f"'{_sql_quote(item)}'" for item in excluded_geo_issues
@@ -358,7 +356,7 @@ def is_temporary_output_path(path: Path) -> bool:
 
 
 def remove_temporary_output(path: Path) -> None:
-    """删除临时输出文件；文件不存在时不报错."""
+    """删除临时输出文件;文件不存在时不报错."""
     try:
         path.unlink(missing_ok=True)
     except Exception as exc:
@@ -383,13 +381,13 @@ def cleanup_stale_temporary_outputs(output_dir: Path) -> None:
 
 def validate_parquet_output(path: Path, *, allow_empty: bool) -> int:
     """校验单个 parquet 输出文件并返回行数."""
-    # 先检查文件存在性与基础大小，避免把明显损坏文件交给 pyarrow。
+    # 先检查文件存在性与基础大小,避免把明显损坏文件交给 pyarrow。
     if not path.exists():
         raise FileNotFoundError(f"Output file does not exist: {path}")
     if path.stat().st_size == 0:
         raise RuntimeError(f"Output file is empty: {path}")
 
-    # 使用 parquet metadata 校验 schema，不把完整数据读入内存。
+    # 使用 parquet metadata 校验 schema,不把完整数据读入内存。
     try:
         parquet_file = pq.ParquetFile(path)
     except Exception as exc:
@@ -431,8 +429,8 @@ def execute_query(
     output_path: Path,
     query_wall_timeout_seconds: int,
 ) -> None:
-    """执行单个“年份 + 大洲”查询，并导出到临时 parquet."""
-    # 每次尝试前清理同名临时文件，并重新生成 SQL。
+    """执行单个“年份 + 大洲”查询,并导出到临时 parquet."""
+    # 每次尝试前清理同名临时文件,并重新生成 SQL。
     remove_temporary_output(output_path)
     sql = build_query_sql(
         s3_glob_path=s3_glob_path,
@@ -469,7 +467,7 @@ def execute_query(
                 exc_info=True,
             )
 
-    # 用独立 timer 限制单次查询墙钟时间，超时后中断 DuckDB 查询。
+    # 用独立 timer 限制单次查询墙钟时间,超时后中断 DuckDB 查询。
     timer = threading.Timer(
         query_wall_timeout_seconds, _interrupt_query_if_needed
     )
@@ -487,11 +485,11 @@ def execute_query(
 
 def should_skip_existing_output(path: Path) -> bool:
     """Validate existing parquet metadata, deleting invalid files."""
-    # 不存在最终输出时，当前任务需要正常执行。
+    # 不存在最终输出时,当前任务需要正常执行。
     if not path.exists():
         return False
 
-    # 已有文件必须通过 schema 与行数校验，否则删除后重跑。
+    # 已有文件必须通过 schema 与行数校验,否则删除后重跑。
     try:
         row_count = validate_parquet_output(
             path, allow_empty=ALLOW_EMPTY_OUTPUT
@@ -535,7 +533,7 @@ def _configure_download_connection(
     """Configure S3 access and retries on the supplied connection."""
     con.execute("INSTALL httpfs;")
     con.execute("LOAD httpfs;")
-    # 设置 S3、并发与网络重试参数，提升远程读取稳定性。
+    # 设置 S3、并发与网络重试参数,提升远程读取稳定性。
     con.execute(f"SET s3_region='{REGION}';")
     con.execute("SET s3_use_ssl=true;")
     con.execute("SET s3_access_key_id='';")
@@ -568,7 +566,7 @@ def _export_task(
     """Validate and publish a download before updating counters."""
     remove_temporary_output(temp_output_path)
 
-    # 已有有效文件则跳过，空文件会在检查函数中被删除后重跑。
+    # 已有有效文件则跳过,空文件会在检查函数中被删除后重跑。
     if should_skip_existing_output(output_path):
         logger.info(
             "Task %s/%s skipped: output already exists (%s)",
@@ -598,7 +596,7 @@ def _export_task(
         query_wall_timeout_seconds=QUERY_WALL_TIMEOUT_SECONDS,
     )
 
-    # 验证临时输出并统计物种数，全部通过后才替换最终文件。
+    # 验证临时输出并统计物种数,全部通过后才替换最终文件。
     row_count = validate_parquet_output(
         temp_output_path,
         allow_empty=ALLOW_EMPTY_OUTPUT,
@@ -684,30 +682,12 @@ def main() -> None:
     """按年份和大洲执行 AWS GBIF 筛选下载流程."""
     configure_file_logging(LOG_FILE)
 
-    # 校验运行参数，避免无效配置进入主流程。
-    assert (
-        SNAPSHOT_DATE is None or DATE_PATTERN.match(SNAPSHOT_DATE) is not None
-    ), "SNAPSHOT_DATE must match YYYY-MM-DD"
-    assert YEAR_MIN <= YEAR_MAX, "YEAR_MIN must be <= YEAR_MAX"
-    assert MAX_COORDINATE_UNCERTAINTY >= 0, (
-        "MAX_COORDINATE_UNCERTAINTY must be >= 0"
-    )
-    assert THREADS >= 1, "THREADS must be >= 1"
-    assert HTTP_TIMEOUT_SECONDS >= 1, "HTTP_TIMEOUT_SECONDS must be >= 1"
-    assert QUERY_WALL_TIMEOUT_SECONDS >= 1, (
-        "QUERY_WALL_TIMEOUT_SECONDS must be >= 1"
-    )
-    assert QUERY_RETRY_ATTEMPTS >= 1, "QUERY_RETRY_ATTEMPTS must be >= 1"
-    assert 0 <= QUERY_RETRY_MIN_SECONDS <= QUERY_RETRY_MAX_SECONDS, (
-        "QUERY_RETRY_MAX_SECONDS must be >= QUERY_RETRY_MIN_SECONDS >= 0"
-    )
-
-    # 初始化全局代理设置，并启动任务计时。
+    # 初始化全局代理设置,并启动任务计时。
     active_proxy = initialize_global_proxy(PROXY_URL)
 
     start_monotonic = time.monotonic()
 
-    # 准备输出目录，并确定本次要读取的 GBIF 快照路径。
+    # 准备输出目录,并确定本次要读取的 GBIF 快照路径。
     OUTPUT_DIR.mkdir(parents=True, exist_ok=True)
     cleanup_stale_temporary_outputs(OUTPUT_DIR)
 
@@ -745,7 +725,7 @@ def main() -> None:
 
     logger.info("Using snapshot path: %s", s3_glob_path)
 
-    # 初始化 DuckDB 与 S3 访问参数，为后续筛选导出做准备。
+    # 初始化 DuckDB 与 S3 访问参数,为后续筛选导出做准备。
     con = duckdb.connect()
     try:
         _configure_download_connection(con, active_proxy)
@@ -757,10 +737,10 @@ def main() -> None:
             len(tasks),
         )
     finally:
-        # 无论成功或失败，都确保关闭 DuckDB 连接。
+        # 无论成功或失败,都确保关闭 DuckDB 连接。
         con.close()
 
-    # 记录输出位置与汇总信息，便于后续检查运行结果。
+    # 记录输出位置与汇总信息,便于后续检查运行结果。
     elapsed_seconds = round(time.monotonic() - start_monotonic, 3)
 
     logger.info("Output directory: %s", OUTPUT_DIR)
