@@ -26,6 +26,7 @@ import re
 import sys
 import time
 from types import ModuleType
+from typing import Any
 from urllib.parse import parse_qs
 from urllib.parse import urljoin
 from urllib.parse import urlsplit
@@ -33,14 +34,12 @@ from urllib.parse import urlsplit
 from bs4 import BeautifulSoup
 from bs4 import Tag
 from fake_useragent import UserAgent
+from pygbif import species
 import requests
 from tenacity import retry
 from tenacity import stop_after_attempt
 from tenacity import wait_exponential
 
-from pygbif import species
-
-BackboneResponse = dict[str, object]
 _Source = dict[str, str | list[str] | None]
 _Groups = dict[tuple[str, ...], list[dict[str, object]]]
 _FINISHED_ATTRIBUTE = "allergome_finished"
@@ -261,7 +260,7 @@ def fetch(session: requests.Session, url: str) -> bytes:
     before_sleep=_report,
     reraise=True,
 )
-def fetch_name(query_name: str) -> "species.BackboneResponse":
+def fetch_name(query_name: str) -> dict[str, Any]:
     """逐次请求 GBIF, 不缓存名称或追加谱系补查."""
     return species.name_backbone(
         scientificName=query_name,
@@ -270,10 +269,6 @@ def fetch_name(query_name: str) -> "species.BackboneResponse":
         checklistKey=CHECKLIST_KEY,
         timeout=TIMEOUT,
     )
-
-
-# Preserve the runtime hint that pygbif's stub cannot supply.
-fetch_name.__annotations__["return"] = BackboneResponse
 
 
 def _group_record(line: str, seen: set[str], groups: _Groups) -> None:

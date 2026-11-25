@@ -21,11 +21,11 @@ from types import SimpleNamespace
 from typing import IO, NoReturn
 from unittest.mock import Mock
 
+from pygbif import species
 import pytest
 import requests
 
 from datapreparation import step2_allergome_sources as crawl
-from pygbif import species
 
 InputRow = dict[str, Sequence[object]]
 

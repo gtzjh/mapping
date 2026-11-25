@@ -36,13 +36,12 @@ from pathlib import Path
 import threading
 
 import pandas as pd
+from pygbif import species
 from requests.exceptions import RequestException
 from tenacity import before_sleep_log
 from tenacity import retry
 from tenacity import stop_after_attempt
 from tenacity import wait_exponential
-
-from pygbif import species
 
 GBIFRetryOptions = dict[str, object]
 StringSeries = pd.Series

@@ -8,7 +8,7 @@
 优先使用 GIFT 描述。未匹配时回退到 WCVP 描述。两者均未匹配的行被过滤。
 按原行序和 OUTPUT_COLUMNS 写入 OUTPUT 指定的 Parquet 文件。
 默认输出为 sync/step1_3_combine_species/candidate_species.parquet。
-同目录的 step1_3_combine_species.log 记录运行过程。
+日志交由调用方配置。默认不显示 INFO。脚本不创建日志文件。
 """
 
 from collections.abc import Hashable
@@ -20,6 +20,8 @@ import time
 from types import TracebackType
 
 import pandas as pd
+
+logger = logging.getLogger(__name__)
 
 PROJECT_ROOT = Path(__file__).resolve().parent.parent
 # WCVP/GIFT 合并清单的输入路径。
@@ -37,11 +39,9 @@ POLL_INPUT = (
     / "step1_2_expand_species"
     / "expand_species.parquet"
 )
-# 候选物种文件及日志的默认目录。
+# 候选物种文件的默认目录。
 OUTPUT_DIR = PROJECT_ROOT / "sync" / "step1_3_combine_species"
-LOG_DIR = OUTPUT_DIR
 OUTPUT = OUTPUT_DIR / "candidate_species.parquet"
-LOG_FILE = LOG_DIR / "step1_3_combine_species.log"
 # 固定输出列顺序和 CSV 所需输入列。
 OUTPUT_COLUMNS = ["family", "genus", "species", "speciesKey", "lifeform"]
 WCVP_INPUT_COLUMNS = [
@@ -80,48 +80,6 @@ _TRAIT_GETTERS = (
 )
 
 
-def _configure_logging() -> None:
-    """Configure runtime logging without side effects at import time."""
-    OUTPUT_DIR.mkdir(parents=True, exist_ok=True)
-
-    root_logger = logging.getLogger()
-    formatter = logging.Formatter("%(asctime)s - %(levelname)s - %(message)s")
-    log_file_path = OUTPUT_DIR / LOG_FILE.name
-    file_handler_exists = False
-
-    for handler in root_logger.handlers:
-        if (
-            isinstance(handler, logging.FileHandler)
-            and Path(handler.baseFilename) == log_file_path
-        ):
-            file_handler_exists = True
-            break
-
-    if not file_handler_exists:
-        file_handler = logging.FileHandler(log_file_path, encoding="utf-8")
-        file_handler.setFormatter(formatter)
-        root_logger.addHandler(file_handler)
-
-    if not any(
-        isinstance(handler, logging.StreamHandler)
-        and not isinstance(handler, logging.FileHandler)
-        for handler in root_logger.handlers
-    ):
-        stream_handler = logging.StreamHandler()
-        stream_handler.setFormatter(formatter)
-        root_logger.addHandler(stream_handler)
-
-    root_logger.setLevel(logging.INFO)
-
-
-def _root_logger() -> logging.Logger:
-    """Use the root handlers and initialize defaults when needed."""
-    root_logger = logging.getLogger()
-    if not root_logger.handlers:
-        logging.basicConfig()
-    return root_logger
-
-
 def normalize_lifeform_value(value: object) -> str | None:
     """Map a WCVP/GIFT lifeform value to tree, shrub, or herb."""
     if value is None or pd.isna(value):
@@ -149,7 +107,7 @@ def derive_lifeform(row: pd.Series) -> str | None:
 
 def load_wcvp_data(wcvp_path: Path) -> pd.DataFrame:
     """Load and filter WCVP data."""
-    _root_logger().info("Loading WCVP data from: %s", wcvp_path)
+    logger.info("Loading WCVP data from: %s", wcvp_path)
     wcvp_df = pd.read_csv(
         wcvp_path,
         usecols=WCVP_INPUT_COLUMNS,
@@ -164,7 +122,7 @@ def load_wcvp_data(wcvp_path: Path) -> pd.DataFrame:
     wcvp_df = wcvp_df[wcvp_df["gbif_status"] == "ACCEPTED"]
     wcvp_after = len(wcvp_df)
     filtered_status = wcvp_before - wcvp_after
-    _root_logger().info(
+    logger.info(
         "Filtered WCVP by gbif_status == ACCEPTED: removed %s rows",
         filtered_status,
     )
@@ -173,7 +131,7 @@ def load_wcvp_data(wcvp_path: Path) -> pd.DataFrame:
     wcvp_df = wcvp_df.dropna(subset=["speciesKey"])
     wcvp_after = len(wcvp_df)
     filtered_null = wcvp_before - wcvp_after
-    _root_logger().info(
+    logger.info(
         "Dropped WCVP rows with null speciesKey: removed %s rows",
         filtered_null,
     )
@@ -187,7 +145,7 @@ def load_wcvp_data(wcvp_path: Path) -> pd.DataFrame:
     wcvp_before = len(wcvp_df)
     wcvp_df = wcvp_df.dropna(subset=["lifeform"])
     filtered_lifeform = wcvp_before - len(wcvp_df)
-    _root_logger().info(
+    logger.info(
         "Dropped WCVP/GIFT rows with unmapped lifeform: removed %s rows",
         filtered_lifeform,
     )
@@ -195,7 +153,7 @@ def load_wcvp_data(wcvp_path: Path) -> pd.DataFrame:
     wcvp_df = wcvp_df.rename(columns={"taxon_name": "species"})
     wcvp_df = wcvp_df[OUTPUT_COLUMNS]
 
-    _root_logger().info("WCVP final count: %s rows", len(wcvp_df))
+    logger.info("WCVP final count: %s rows", len(wcvp_df))
     return wcvp_df
 
 
@@ -206,7 +164,7 @@ def _exit_on_error(
 ) -> None:
     """Log the processing failure and exit with its context."""
     if exc is not None and issubclass(type(exc), Exception):
-        _root_logger().error(
+        logger.error(
             "Unexpected error: %s",
             exc,
             exc_info=(type(exc), exc, traceback),
@@ -219,11 +177,9 @@ def _exit_on_error(
 def _write_candidate_table(wcvp_df: pd.DataFrame, start_time: float) -> None:
     """Write and log the candidate species table."""
     wcvp_df[OUTPUT_COLUMNS].to_parquet(OUTPUT, index=False)
-    _root_logger().info(
-        "✓ Candidate species written to: %s", OUTPUT, stacklevel=2
-    )
-    _root_logger().info("Total rows in output: %s", len(wcvp_df), stacklevel=2)
-    _root_logger().info(
+    logger.info("✓ Candidate species written to: %s", OUTPUT, stacklevel=2)
+    logger.info("Total rows in output: %s", len(wcvp_df), stacklevel=2)
+    logger.info(
         "Total execution time: %.2f seconds",
         time.monotonic() - start_time,
         stacklevel=2,
@@ -232,12 +188,11 @@ def _write_candidate_table(wcvp_df: pd.DataFrame, start_time: float) -> None:
 
 def main() -> None:
     """Generate the candidate species table."""
-    _configure_logging()
     start_time = time.monotonic()
     completed = False
     try:
-        wcvp_df = load_wcvp_data(WCVP_INPUT)
-        _write_candidate_table(wcvp_df, start_time)
+        OUTPUT_DIR.mkdir(parents=True, exist_ok=True)
+        _write_candidate_table(load_wcvp_data(WCVP_INPUT), start_time)
         completed = True
     finally:
         # 仅在本次处理失败时读取异常, 避免误用调用者正在处理的异常。
