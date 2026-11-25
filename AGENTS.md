@@ -2,6 +2,7 @@
 
 - 本项目使用conda管理环境，环境名称为 `ag`，后续运行和测试使用 `conda run -n ag <command>`  或先显式激活的 `ag` 环境。
 - R 脚本和测试从项目根目录使用 `Rscript <file>` 运行，不需要 `conda`。
+- 执行 `article/` 目录下的写作任务前，读取并遵循 `article/AGENTS.md`。
 
 ## 项目全局环境变量
 
