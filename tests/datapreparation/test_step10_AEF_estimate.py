@@ -1,3 +1,5 @@
+"""Check AEF and LULC download manifest estimation."""
+
 from __future__ import annotations
 
 import logging
@@ -13,16 +15,22 @@ from datapreparation import step10_estimate_AEF_LULC as step10
 
 
 class FakeResponse:
-    def __init__(self, payload, status_error: Exception | None = None) -> None:
+    """Provide a response with a payload and optional error."""
+
+    def __init__(
+        self, payload: object, status_error: Exception | None = None
+    ) -> None:
         """Store the JSON payload and optional HTTP failure."""
         self.payload = payload
         self.status_error = status_error
 
     def raise_for_status(self) -> None:
+        """Raise the stored HTTP error, when present."""
         if self.status_error is not None:
             raise self.status_error
 
     def json(self) -> object:
+        """Return the stored response payload."""
         return self.payload
 
 
@@ -30,6 +38,7 @@ def lulc_feature(
     item_id: str = "30T-2024",
     href: str = "https://io-10m-annual-lulc.s3.us-west-2.amazonaws.com/30T_2024.tif",
 ) -> dict[str, object]:
+    """Build a LULC STAC feature with a single raster asset."""
     return {
         "type": "Feature",
         "id": item_id,
@@ -40,6 +49,7 @@ def lulc_feature(
 
 
 def test_aef_manifest_destinations_use_large_images(tmp_path: Path) -> None:
+    """Verify AEF manifest paths use the LargeImages directory."""
     commands_path = tmp_path / "aef_download.s5cmd"
     uri = step10.S3_ROOT + "v1/annual/2024/30N/tile-a.tiff"
 
@@ -57,6 +67,7 @@ def test_aef_manifest_destinations_use_large_images(tmp_path: Path) -> None:
 
 
 def test_lulc_feature_parsing_uses_asset_href_basename_not_item_id() -> None:
+    """Verify LULC filenames come from asset URLs, not item IDs."""
     parsed = step10.parse_lulc_stac_features(
         [
             lulc_feature(),
@@ -80,6 +91,7 @@ def test_lulc_feature_parsing_uses_asset_href_basename_not_item_id() -> None:
 
 
 def test_lulc_manifest_writes_flat_tif_commands(tmp_path: Path) -> None:
+    """Verify LULC manifest commands target flat TIFF paths."""
     commands_path = tmp_path / "lulc_download.s5cmd"
     uri = "s3://io-10m-annual-lulc/30T_2024.tif"
 
@@ -98,11 +110,13 @@ def test_lulc_manifest_writes_flat_tif_commands(tmp_path: Path) -> None:
 def test_fetch_lulc_items_follows_next_href_as_is_and_parser_deduplicates(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
+    """Follow the next STAC link and deduplicate returned features."""
     next_url = "https://example.test/stac/collections/lulc/items?page=2"
     calls = []
     feature = lulc_feature()
 
-    def fake_get(url, *, params=None, timeout=None):
+    def fake_get(url: str, *, params=None, timeout: float | None = None):
+        """Return paginated responses and record request arguments."""
         calls.append((url, params, timeout))
         if url == step10.LULC_STAC_ITEMS_URL:
             assert params["bbox"] == "-10.0,35.0,40.0,70.0"
@@ -140,6 +154,7 @@ def test_fetch_lulc_items_follows_next_href_as_is_and_parser_deduplicates(
 def test_fetch_lulc_items_empty_result_raises_with_year_and_bbox(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
+    """Verify an empty STAC result reports its year and bounds."""
     monkeypatch.setattr(
         step10.requests,
         "get",
@@ -154,6 +169,7 @@ def test_lulc_collection_metadata_failure_logs_warning_and_continues(
     monkeypatch: pytest.MonkeyPatch,
     caplog: pytest.LogCaptureFixture,
 ) -> None:
+    """Log a collection metadata request failure without raising."""
     monkeypatch.setattr(
         step10.requests,
         "get",
@@ -170,6 +186,7 @@ def test_lulc_collection_metadata_failure_logs_warning_and_continues(
 def test_lulc_collection_metadata_malformed_json_logs_without_raising(
     caplog: pytest.LogCaptureFixture,
 ) -> None:
+    """Log incomplete collection metadata without raising."""
     with caplog.at_level(logging.INFO, logger=step10.logger.name):
         step10.log_lulc_collection_metadata([])
         step10.log_lulc_collection_metadata({"extent": None})
@@ -181,6 +198,7 @@ def test_lulc_collection_metadata_malformed_json_logs_without_raising(
 def test_main_generates_aef_and_lulc_uri_sets_for_all_configured_years(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
+    """Verify AEF and LULC URIs are generated for each target year."""
     index = gpd.GeoDataFrame(
         {
             "path": [
@@ -208,10 +226,11 @@ def test_main_generates_aef_and_lulc_uri_sets_for_all_configured_years(
 
     def fake_write_download_commands(
         file_uris,
-        _out_dir,
-        commands_path,
+        _out_dir: Path,
+        commands_path: Path,
         _destination_path,
     ) -> None:
+        """Record the URIs for each commands path."""
         captured[commands_path] = list(file_uris)
 
     monkeypatch.setattr(step10, "YEARS", (2023, 2024))

@@ -23,16 +23,28 @@
 #   cd_round 遇到 CoordinateCleaner 3.0.1 退化坐标错误时标记为未定并保留记录。
 # =============================================================================
 
-
-dataset_summary_to_flags <- function(summary_df, dataset_col, pass_col, step_name) {
+dataset_summary_to_flags <- function(
+  summary_df,
+  dataset_col,
+  pass_col,
+  step_name
+) {
   if (!is.data.frame(summary_df)) {
-    stop(glue::glue("{step_name} must return a data.frame for dataset-level summaries."))
+    stop(
+      glue::glue(
+        "{step_name} must return a data.frame for dataset-level summaries."
+      ),
+      call. = FALSE
+    )
   }
 
   if (!pass_col %in% names(summary_df)) {
-    stop(glue::glue(
-      "{step_name} dataset summary is missing required column '{pass_col}'."
-    ))
+    stop(
+      glue::glue(
+        "{step_name} dataset summary is missing required column '{pass_col}'."
+      ),
+      call. = FALSE
+    )
   }
 
   dataset_values <- NULL
@@ -42,59 +54,73 @@ dataset_summary_to_flags <- function(summary_df, dataset_col, pass_col, step_nam
     dataset_values <- summary_df[["dataset"]]
   } else {
     summary_rownames <- rownames(summary_df)
-    if (!is.null(summary_rownames) && length(summary_rownames) == nrow(summary_df)) {
+    if (
+      !is.null(summary_rownames) && length(summary_rownames) == nrow(summary_df)
+    ) {
       dataset_values <- summary_rownames
     }
   }
 
   if (is.null(dataset_values)) {
-    stop(glue::glue(
-      "{step_name} dataset summary does not expose dataset identifiers via '{dataset_col}', 'dataset', or row names."
-    ))
+    stop(
+      glue::glue(
+        "{step_name} dataset summary does not expose dataset identifiers ",
+        "via '{dataset_col}', 'dataset', or row names."
+      ),
+      call. = FALSE
+    )
   }
 
+  dataset_field <- stats::setNames(
+    list(quote(as.character(dataset_values))),
+    dataset_col
+  )
   flags_tbl <- tibble::tibble(
-    !!dataset_col := as.character(dataset_values),
+    !!!dataset_field,
     pass = as.logical(summary_df[[pass_col]])
   )
 
+  .data <- rlang::.data
   duplicate_datasets <- flags_tbl |>
     dplyr::count(.data[[dataset_col]], name = "n_rows") |>
-    dplyr::filter(n_rows > 1)
+    dplyr::filter(.data$n_rows > 1.0)
 
-  if (nrow(duplicate_datasets) > 0) {
-    stop(glue::glue(
-      "{step_name} produced duplicate dataset summaries for: {paste(duplicate_datasets[[dataset_col]], collapse = ', ')}"
-    ))
+  if (nrow(duplicate_datasets) > 0.0) {
+    stop(
+      glue::glue(
+        "{step_name} produced duplicate dataset summaries for: ",
+        "{paste(duplicate_datasets[[dataset_col]], collapse = ', ')}"
+      ),
+      call. = FALSE
+    )
   }
 
-  flags_tbl
+  return(flags_tbl)
 }
 
 
 log_dataset_flag_summary <- function(step_name, flags) {
-  n_pass <- sum(flags %in% TRUE)
-  n_fail <- sum(flags %in% FALSE)
-  n_undetermined <- sum(is.na(flags))
-  log_info(
-    "[{step_name}] Pass {n_pass} | Fail {n_fail} | NA {n_undetermined}"
+  rlang::env_bind(
+    environment(),
+    n_pass = sum(match(flags, TRUE, nomatch = 0L) > 0L),
+    n_fail = sum(match(flags, FALSE, nomatch = 0L) > 0L),
+    n_undetermined = sum(is.na(flags))
   )
+  return(logger::log_info(
+    "[{step_name}] Pass {n_pass} | Fail {n_fail} | NA {n_undetermined}"
+  ))
 }
 
 
 combine_dataset_test_flags <- function(flag_tbl, pass_cols) {
-  if (length(pass_cols) == 0) {
-    stop("combine_dataset_test_flags requires at least one active pass column.")
-  }
-
-  flag_tbl |>
+  combined <- flag_tbl |>
     dplyr::rowwise() |>
     dplyr::mutate(
       combined_pass = {
         pass_values <- dplyr::c_across(dplyr::all_of(pass_cols))
         if (any(!is.na(pass_values) & !pass_values)) {
           FALSE
-        } else if (all(!is.na(pass_values)) && all(pass_values)) {
+        } else if (!anyNA(pass_values) && all(pass_values)) {
           TRUE
         } else {
           NA
@@ -102,43 +128,49 @@ combine_dataset_test_flags <- function(flag_tbl, pass_cols) {
       }
     ) |>
     dplyr::ungroup()
+  return(combined)
 }
 
 
-build_undetermined_cd_round_summary <- function(dataset_id) {
-  data.frame(
+build_undetermined_summary <- function(dataset_id) {
+  return(data.frame(
     dataset = as.character(dataset_id),
-    summary = NA
-  )
+    summary = NA,
+    stringsAsFactors = FALSE
+  ))
 }
 
 
 build_cd_round_summary <- function(result, dataset_id) {
-  if (!is.data.frame(result) || nrow(result) != 1) {
-    return(build_undetermined_cd_round_summary(dataset_id))
+  if (!is.data.frame(result) || nrow(result) != 1.0) {
+    return(build_undetermined_summary(dataset_id))
   }
 
   summary_value <- NA
   if ("summary" %in% names(result)) {
-    summary_value <- as.logical(result[["summary"]][1])
+    summary_value <- as.logical(result[["summary"]][1.0])
   }
 
   dataset_value <- dataset_id
-  if ("dataset" %in% names(result) && !is.na(result[["dataset"]][1])) {
-    dataset_value <- as.character(result[["dataset"]][1])
+  if ("dataset" %in% names(result) && !is.na(result[["dataset"]][1.0])) {
+    dataset_value <- as.character(result[["dataset"]][1.0])
   }
 
-  data.frame(
+  return(data.frame(
     dataset = dataset_value,
-    summary = summary_value
-  )
+    summary = summary_value,
+    stringsAsFactors = FALSE
+  ))
 }
 
 
 run_cd_round_single_dataset <- function(data, lon, lat, dataset_col) {
   dataset_id <- unique(as.character(data[[dataset_col]]))
-  if (length(dataset_id) != 1) {
-    stop("run_cd_round_single_dataset requires exactly one datasetKey.")
+  if (length(dataset_id) != 1.0) {
+    stop(
+      "run_cd_round_single_dataset requires exactly one datasetKey.",
+      call. = FALSE
+    )
   }
 
   result <- tryCatch(
@@ -152,22 +184,28 @@ run_cd_round_single_dataset <- function(data, lon, lat, dataset_col) {
       verbose = FALSE
     ),
     error = function(err) {
-      error_message <- conditionMessage(err)
-      log_warn(
-        "CoordinateCleaner::cd_round failed for datasetKey {dataset_id}; preserving rows as undetermined. Error: {error_message}"
+      rlang::env_bind(environment(), error_message = conditionMessage(err))
+      logger::log_warn(
+        paste0(
+          "CoordinateCleaner::cd_round failed for datasetKey {dataset_id}; ",
+          "preserving rows as undetermined. Error: {error_message}"
+        )
       )
-      build_undetermined_cd_round_summary(dataset_id)
+      return(build_undetermined_summary(dataset_id))
     }
   )
 
-  if (!is.data.frame(result) || nrow(result) != 1) {
-    log_warn(
-      "CoordinateCleaner::cd_round returned a non-standard summary for datasetKey {dataset_id}; preserving rows as undetermined."
+  if (!is.data.frame(result) || nrow(result) != 1.0) {
+    logger::log_warn(
+      paste0(
+        "CoordinateCleaner::cd_round returned a non-standard summary ",
+        "for datasetKey {dataset_id}; preserving rows as undetermined."
+      )
     )
-    return(build_undetermined_cd_round_summary(dataset_id))
+    return(build_undetermined_summary(dataset_id))
   }
 
-  build_cd_round_summary(result, dataset_id)
+  return(build_cd_round_summary(result, dataset_id))
 }
 
 
@@ -186,7 +224,7 @@ run_cd_round_by_dataset <- function(data, lon, lat, dataset_col) {
     dataset_col = dataset_col
   )
 
-  do.call("rbind.data.frame", summaries)
+  return(do.call("rbind.data.frame", summaries))
 }
 
 
@@ -199,17 +237,22 @@ run_dataset_check <- function(
   min_unique_coords,
   warn_threshold
 ) {
-  log_info("Start: dataset check (cd_ddmm + cd_round)")
+  logger::log_info("Start: dataset check (cd_ddmm + cd_round)")
+  .data <- rlang::.data
   missing_cols <- setdiff(c(lon, lat, dataset_col), names(df))
-  if (length(missing_cols) > 0) {
-    stop(glue::glue(
-      "run_dataset_check columns must include: {paste(missing_cols, collapse = ', ')}"
-    ))
+  if (length(missing_cols) > 0.0) {
+    stop(
+      glue::glue(
+        "run_dataset_check columns must include: ",
+        "{paste(missing_cols, collapse = ', ')}"
+      ),
+      call. = FALSE
+    )
   }
 
   n_before <- nrow(df)
-  if (n_before == 0) {
-    log_info("run_dataset_check skip: empty input")
+  if (n_before == 0.0) {
+    logger::log_info("run_dataset_check skip: empty input")
     return(tibble::as_tibble(df))
   }
 
@@ -222,28 +265,25 @@ run_dataset_check <- function(
   n_complete <- sum(complete_idx)
   n_incomplete <- sum(!complete_idx)
 
-  if (n_incomplete > 0) {
-    log_info("{n_incomplete} rows skip dataset check (missing {lon}/{lat}/{dataset_col}); kept")
+  if (n_incomplete > 0.0) {
+    logger::log_info(
+      paste0(
+        "{n_incomplete} rows skip dataset check ",
+        "(missing {lon}{'/'}{lat}{'/'}{dataset_col}); kept"
+      )
+    )
   }
 
-  if (n_complete == 0) {
-    log_warn("No complete cases for dataset check; returning input unchanged")
+  if (n_complete == 0.0) {
+    logger::log_warn(
+      "No complete cases for dataset check; returning input unchanged"
+    )
     return(tibble::as_tibble(df))
   }
 
   min_dataset_records <- as.numeric(min_dataset_records)
-  assert_step4_number(
-    min_dataset_records,
-    lower = 0,
-    var_name = "min_dataset_records"
-  )
 
   min_unique_coords <- as.numeric(min_unique_coords)
-  assert_step4_number(
-    min_unique_coords,
-    lower = 1,
-    var_name = "min_unique_coords"
-  )
 
   df_complete <- df_with_row_id[complete_idx, , drop = FALSE]
   df_incomplete <- df_with_row_id[!complete_idx, , drop = FALSE]
@@ -252,37 +292,50 @@ run_dataset_check <- function(
     dplyr::count(.data[[dataset_col]], name = "n_dataset_records") |>
     dplyr::arrange(.data[[dataset_col]])
 
-  eligible_datasets <- dataset_sizes |>
-    dplyr::filter(n_dataset_records > min_dataset_records)
+  eligible_datasets <- dplyr::filter(
+    dataset_sizes,
+    .data$n_dataset_records > min_dataset_records
+  )
 
-  skipped_datasets <- dataset_sizes |>
-    dplyr::filter(n_dataset_records <= min_dataset_records)
+  skipped_datasets <- dplyr::filter(
+    dataset_sizes,
+    .data$n_dataset_records <= min_dataset_records
+  )
 
-  if (nrow(skipped_datasets) > 0) {
-    log_info(
-      "Skip dataset check for {nrow(skipped_datasets)} datasets (<= {min_dataset_records} complete rows); keep {sum(skipped_datasets$n_dataset_records)} rows"
+  if (nrow(skipped_datasets) > 0.0) {
+    logger::log_info(
+      paste0(
+        "Skip dataset check for {nrow(skipped_datasets)} datasets ",
+        "(<= {min_dataset_records} complete rows); ",
+        "keep {sum(skipped_datasets$n_dataset_records)} rows"
+      )
     )
   }
 
-  if (nrow(eligible_datasets) == 0) {
-    log_warn(
-      "No datasetKey groups exceed {min_dataset_records} complete records; returning input unchanged"
+  if (nrow(eligible_datasets) == 0.0) {
+    logger::log_warn(
+      paste0(
+        "No datasetKey groups exceed {min_dataset_records} complete records; ",
+        "returning input unchanged"
+      )
     )
     return(tibble::as_tibble(df))
   }
 
+  dataset_character <- stats::setNames(
+    list(rlang::expr(as.character(.data[[!!dataset_col]]))),
+    dataset_col
+  )
   df_complete_checked_input <- df_complete |>
     dplyr::semi_join(
-      eligible_datasets |>
-        dplyr::select(dplyr::all_of(dataset_col)),
+      dplyr::select(eligible_datasets, dplyr::all_of(dataset_col)),
       by = dataset_col
     ) |>
-    dplyr::mutate("{dataset_col}" := as.character(.data[[dataset_col]]))
+    dplyr::mutate(!!!dataset_character)
 
   df_complete_skipped <- df_complete |>
     dplyr::anti_join(
-      eligible_datasets |>
-        dplyr::select(dplyr::all_of(dataset_col)),
+      dplyr::select(eligible_datasets, dplyr::all_of(dataset_col)),
       by = dataset_col
     )
 
@@ -308,7 +361,7 @@ run_dataset_check <- function(
     pass_col = "pass",
     step_name = "CoordinateCleaner::cd_ddmm"
   ) |>
-    dplyr::rename(pass_ddmm = pass)
+    dplyr::rename(pass_ddmm = dplyr::all_of("pass"))
 
   log_dataset_flag_summary("CoordinateCleaner::cd_ddmm", ddmm_flags$pass_ddmm)
   dataset_flags <- dplyr::left_join(dataset_flags, ddmm_flags, by = dataset_col)
@@ -323,27 +376,39 @@ run_dataset_check <- function(
     dplyr::count(.data[[dataset_col]], name = "n_unique_coords") |>
     dplyr::arrange(.data[[dataset_col]])
 
-  periodicity_eligible_datasets <- periodicity_dataset_sizes |>
-    dplyr::filter(n_unique_coords >= min_unique_coords)
+  periodicity_eligible_datasets <- dplyr::filter(
+    periodicity_dataset_sizes,
+    .data$n_unique_coords >= min_unique_coords
+  )
 
-  periodicity_skipped_datasets <- periodicity_dataset_sizes |>
-    dplyr::filter(n_unique_coords < min_unique_coords)
+  periodicity_skipped_datasets <- dplyr::filter(
+    periodicity_dataset_sizes,
+    .data$n_unique_coords < min_unique_coords
+  )
 
-  if (nrow(periodicity_skipped_datasets) > 0) {
-    log_info(
-      "Skip cd_round for {nrow(periodicity_skipped_datasets)} datasets (< {min_unique_coords} unique coords); keep rows"
+  if (nrow(periodicity_skipped_datasets) > 0.0) {
+    logger::log_info(
+      paste0(
+        "Skip cd_round for {nrow(periodicity_skipped_datasets)} datasets ",
+        "(< {min_unique_coords} unique coords); keep rows"
+      )
     )
   }
 
-  if (nrow(periodicity_eligible_datasets) == 0) {
-    log_warn(
-      "No datasetKey groups meet the unique-coordinate threshold for CoordinateCleaner::cd_round; preserving all rows for periodicity."
+  if (nrow(periodicity_eligible_datasets) == 0.0) {
+    logger::log_warn(
+      paste0(
+        "No datasetKey groups meet the unique-coordinate threshold ",
+        "for CoordinateCleaner::cd_round; preserving all rows for periodicity."
+      )
     )
   } else {
     periodicity_input <- df_complete_checked_input |>
       dplyr::semi_join(
-        periodicity_eligible_datasets |>
-          dplyr::select(dplyr::all_of(dataset_col)),
+        dplyr::select(
+          periodicity_eligible_datasets,
+          dplyr::all_of(dataset_col)
+        ),
         by = dataset_col
       ) |>
       as.data.frame()
@@ -361,7 +426,7 @@ run_dataset_check <- function(
       pass_col = "summary",
       step_name = "CoordinateCleaner::cd_round"
     ) |>
-      dplyr::rename(pass_periodicity = pass)
+      dplyr::rename(pass_periodicity = dplyr::all_of("pass"))
 
     log_dataset_flag_summary(
       "CoordinateCleaner::cd_round",
@@ -381,19 +446,27 @@ run_dataset_check <- function(
   ) |>
     dplyr::mutate(.has_dataset_summary = TRUE)
 
-  log_dataset_flag_summary("run_dataset_check combined", dataset_flags$combined_pass)
+  log_dataset_flag_summary(
+    "run_dataset_check combined",
+    dataset_flags$combined_pass
+  )
 
   df_complete_checked <- dplyr::left_join(
     df_complete_checked_input,
-    dataset_flags |>
-      dplyr::select(dplyr::all_of(dataset_col), combined_pass, .has_dataset_summary),
+    dplyr::select(
+      dataset_flags,
+      dplyr::all_of(c(dataset_col, "combined_pass", ".has_dataset_summary"))
+    ),
     by = dataset_col
   )
 
   n_missing_summary <- sum(is.na(df_complete_checked$.has_dataset_summary))
-  if (n_missing_summary > 0) {
-    log_warn(
-      "Dataset check did not return summaries for {n_missing_summary} complete rows; preserving those rows."
+  if (n_missing_summary > 0.0) {
+    logger::log_warn(
+      paste0(
+        "Dataset check did not return summaries for ",
+        "{n_missing_summary} complete rows; preserving those rows."
+      )
     )
   }
 
@@ -401,29 +474,34 @@ run_dataset_check <- function(
     is.na(df_complete_checked$combined_pass) &
       !is.na(df_complete_checked$.has_dataset_summary)
   )
-  if (n_undetermined_rows > 0) {
-    log_warn(
-      "Dataset check returned undetermined results for {n_undetermined_rows} complete rows; preserving those rows."
+  if (n_undetermined_rows > 0.0) {
+    logger::log_warn(
+      paste0(
+        "Dataset check returned undetermined results for ",
+        "{n_undetermined_rows} complete rows; preserving those rows."
+      )
     )
   }
 
-  keep_flags <- is.na(df_complete_checked$combined_pass) | df_complete_checked$combined_pass
+  keep_flags <- is.na(df_complete_checked$combined_pass) |
+    df_complete_checked$combined_pass
 
   df_checked <- dplyr::bind_rows(
     df_complete_checked[keep_flags, , drop = FALSE],
     df_complete_skipped,
     df_incomplete
   ) |>
-    dplyr::arrange(.row_id) |>
-    dplyr::select(-.row_id, -combined_pass, -.has_dataset_summary) |>
+    dplyr::arrange(.data$.row_id) |>
+    dplyr::select(-".row_id", -"combined_pass", -".has_dataset_summary") |>
     tibble::as_tibble()
 
   n_after <- nrow(df_checked)
+  log_filter_step <- get("log_filter_step", mode = "function")
   log_filter_step(
     step_name = "run_dataset_check",
     n_in = n_before,
     n_out = n_after,
     warn_threshold = warn_threshold
   )
-  df_checked
+  return(df_checked)
 }

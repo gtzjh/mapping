@@ -1,27 +1,27 @@
 """按 Ecoregions2017 为 Step4 年度点位数据标注生态区.
 
-用途：
-  按 ECO_NAME 分组，为 Step4 最终清洗年度点位数据标注生态区名称。
-流程：
-  1. 每年重建 .tmp/<year> 临时目录，仅读取 id、decimalLongitude、
+用途:
+  按 ECO_NAME 分组,为 Step4 最终清洗年度点位数据标注生态区名称。
+流程:
+  1. 每年重建 .tmp/<year> 临时目录,仅读取 id、decimalLongitude、
      decimalLatitude 三列。
-  2. 使用 GeoPandas 读取生态区数据，并按 ECO_NAME 合并原始几何。
-  3. 逐个 ECO_NAME，用生态区 bbox 过滤 Parquet，读取候选点。
-  4. 过滤缺失或越界坐标，再用 Shapely within 判断点是否位于生态区内。
-  5. 有命中的生态区写入临时 <safe_ECO_NAME>.parquet，空结果不保留文件。
-  6. 临时文件全部完成后，用 pandas 汇总去重并关联 BIOME_NAME、REALM。
-输入目录与命名：
-  sync/step4_clean/global_<year>.parquet，年份由 TARGET_YEARS 指定。
-输出目录与命名：
-  临时文件位于 sync/step9_tag_ecoregion/.tmp/<year>/，
-  文件名为 <safe_ECO_NAME>.parquet；
+  2. 使用 GeoPandas 读取生态区数据,并按 ECO_NAME 合并原始几何。
+  3. 逐个 ECO_NAME,用生态区 bbox 过滤 Parquet,读取候选点。
+  4. 过滤缺失或越界坐标,再用 Shapely within 判断点是否位于生态区内。
+  5. 有命中的生态区写入临时 <safe_ECO_NAME>.parquet,空结果不保留文件。
+  6. 临时文件全部完成后,用 pandas 汇总去重并关联 BIOME_NAME、REALM。
+输入目录与命名:
+  sync/step4_clean/global_<year>.parquet,年份由 TARGET_YEARS 指定。
+输出目录与命名:
+  临时文件位于 sync/step9_tag_ecoregion/.tmp/<year>/,
+  文件名为 <safe_ECO_NAME>.parquet;
   最终文件 sync/step9_tag_ecoregion/global_<year>.parquet。
-可配置参数：
-  输入/输出路径、生态区文件路径、TARGET_YEARS；
+可配置参数:
+  输入/输出路径、生态区文件路径、TARGET_YEARS;
   年度输入和最终输出文件名模板。
-重要说明：
-  年度汇总使用 pandas 读取临时 parquet，按 id+ECO_NAME 去重并关联属性；
-  空间标注不全量读取年度 Parquet；边界点按 within 语义不标注；
+重要说明:
+  年度汇总使用 pandas 读取临时 parquet,按 id+ECO_NAME 去重并关联属性;
+  空间标注不全量读取年度 Parquet;边界点按 within 语义不标注;
   最终列为 id、decimalLongitude、decimalLatitude、ECO_NAME、
   BIOME_NAME、REALM。
 """

@@ -1,47 +1,46 @@
 """Extract annual point embeddings and LULC classes from masked TIFFs.
 
-用途：
-  从 Step11 生成的 masked 65 波段 TIFF 中，为年度样点抽取 64 个 AEF 波段
+用途:
+  从 Step11 生成的 masked 65 波段 TIFF 中,为年度样点抽取 64 个 AEF 波段
   和 LULC 类别。
-核心流程：
-  1. 按 YEARS 读取年度点位：
+核心流程:
+  1. 按 YEARS 读取年度点位:
      sync/step4_clean/global_<year>.parquet。
-  2. 遍历 LargeImages/masked/<year>/**/*.tif；
+  2. 遍历 LargeImages/masked/<year>/**/*.tif;
      检查 65 波段、CRS 和有效几何元数据。
-  3. 用栅格 WGS84 bbox 粗筛样点，再投影到栅格 CRS；
+  3. 用栅格 WGS84 bbox 粗筛样点,再投影到栅格 CRS;
      按像元行列号筛选有效点。
-  4. 对有效点读取最小包围 window，抽取 A00-A63 和 LULC，移除 nodata 行后
+  4. 对有效点读取最小包围 window,抽取 A00-A63 和 LULC,移除 nodata 行后
      原子发布 part parquet。
-  5. 运行前清除旧年度输出和临时产物；无技术失败时合并、
+  5. 运行前清除旧年度输出和临时产物;无技术失败时合并、
      去重、归一化并原子发布有效年度 parquet。
-  6. 单年失败后继续后续配置年份，全部处理完成后汇总并抛出失败年份。
-参考文档：
+  6. 单年失败后继续后续配置年份,全部处理完成后汇总并抛出失败年份。
+参考文档:
   docs/superpowers/specs/2026-07-11-step12-reliable-output-design.md。
-输入目录与命名：
-  sync/step4_clean/global_<year>.parquet；
+输入目录与命名:
+  sync/step4_clean/global_<year>.parquet;
   LargeImages/masked/<year>/**/*.tif。
-输出目录与命名：
-  sync/step12_extract/global_<year>.parquet；
+输出目录与命名:
+  sync/step12_extract/global_<year>.parquet;
   sync/step12_extract/_tmp_<year>/parts/part_<index>.parquet。
-可配置参数：
+可配置参数:
   YEARS、INPUT_DIR、MASKED_TIF_DIR、OUTPUT_DIR、LOG_FILE、字段常量、
   nodata、反量化缩放和 bbox 缓冲。
-重要说明：
-  不使用 dataset.sample()；忽略 masked 目录中的 *.tmp.tif；LULC 保留整数
-  类别；缺少年样点或正式 masked TIFF 属于年度技术失败。
-  单个 TIFF 正常无结果时记录稳定原因码并返回空表；
-  栅格元数据、打开、坐标转换或读取等技术失败，
+重要说明:
+  不使用 dataset.sample();忽略 masked 目录中的 *.tmp.tif;LULC 保留整数
+  类别;缺少年样点或正式 masked TIFF 属于年度技术失败。
+  单个 TIFF 正常无结果时记录稳定原因码并返回空表;
+  栅格元数据、打开、坐标转换或读取等技术失败,
   抛出带路径和原因码的异常。
-  任一抽取、part 写入、合并或清理失败均阻止年度发布；仍检查同年后续
-  TIFF，并无条件清理 _tmp_<year> 和年度临时输出。
-  全部 TIFF 正常无有效行或无可归一化行时返回 no_valid_rows，不写空年度
-  parquet；part 和年度输出均同目录原子替换。
+  任一抽取、part 写入、合并或清理失败均阻止年度发布;仍检查同年后续
+  TIFF,并无条件清理 _tmp_<year> 和年度临时输出。
+  全部 TIFF 正常无有效行或无可归一化行时返回 no_valid_rows,不写空年度
+  parquet;part 和年度输出均同目录原子替换。
 """
 
 from __future__ import annotations
 
 import logging
-import os
 from pathlib import Path
 import shutil
 
@@ -55,43 +54,43 @@ from rasterio.warp import transform as transform_coordinates
 from rasterio.warp import transform_bounds
 from rasterio.windows import Window
 
-# 项目根目录；用于拼接默认同步目录。
+# 项目根目录;用于拼接默认同步目录。
 PROJECT_ROOT = Path(__file__).resolve().parents[1]
-# 需要处理的年份；默认处理 2017-2024 年。
+# 需要处理的年份;默认处理 2017-2024 年。
 YEARS = (2017, 2018, 2019, 2020, 2021, 2022, 2023, 2024)
-# 年度样点输入目录，文件名为 global_<year>.parquet。
+# 年度样点输入目录,文件名为 global_<year>.parquet。
 INPUT_DIR = PROJECT_ROOT / "sync" / "step4_clean"
-# masked 65 波段 TIFF 根目录，年份位于该目录下一级。
+# masked 65 波段 TIFF 根目录,年份位于该目录下一级。
 MASKED_TIF_DIR = Path("LargeImages/masked")
 # Step12 年度 parquet 输出目录。
 OUTPUT_DIR = PROJECT_ROOT / "sync" / "step12_extract"
-# Step12 日志文件路径；直接运行脚本时追加写入。
+# Step12 日志文件路径;直接运行脚本时追加写入。
 LOG_FILE = OUTPUT_DIR / "step12.log"
 
 # 输入样点唯一标识字段。
 ID_COLUMN = "id"
 # 输入样点年份字段。
 YEAR_COLUMN = "year"
-# 输入样点纬度字段，坐标系为 WGS84。
+# 输入样点纬度字段,坐标系为 WGS84。
 LAT_COLUMN = "decimalLatitude"
-# 输入样点经度字段，坐标系为 WGS84。
+# 输入样点经度字段,坐标系为 WGS84。
 LON_COLUMN = "decimalLongitude"
-# AEF 输出波段字段，来自 TIFF 第 1-64 波段。
+# AEF 输出波段字段,来自 TIFF 第 1-64 波段。
 BAND_COLUMNS = tuple(f"A{i:02d}" for i in range(64))
-# LULC 输出字段，来自 TIFF 第 65 波段。
+# LULC 输出字段,来自 TIFF 第 65 波段。
 LULC_COLUMN = "LULC"
 # 从 Step4 输入中读取的点位字段。
 POINT_COLUMNS = (ID_COLUMN, YEAR_COLUMN, LAT_COLUMN, LON_COLUMN)
 # Step12 固定输出字段顺序。
 OUTPUT_COLUMNS = POINT_COLUMNS + BAND_COLUMNS + (LULC_COLUMN,)
 
-# AEF 波段 nodata 值；任一 AEF 波段命中即删除整行。
+# AEF 波段 nodata 值;任一 AEF 波段命中即删除整行。
 AEF_NODATA = -128
-# LULC 波段 nodata 值；命中即删除整行。
+# LULC 波段 nodata 值;命中即删除整行。
 LULC_NODATA = -128
 # AEF 原始整数值反量化缩放常数。
 AEF_DEQUANTIZATION_SCALE = 127.5
-# WGS84 bbox 粗筛缓冲（度）；最终仍以投影后像元筛选为准。
+# WGS84 bbox 粗筛缓冲(度);最终仍以投影后像元筛选为准。
 RASTER_WGS84_BOUNDS_BUFFER = 1e-9
 
 
@@ -177,7 +176,7 @@ def year_paths(year: int) -> dict[str, Path]:
 
 
 def find_year_masked_tifs(year: int) -> list[Path]:
-    """返回指定年份正式 masked TIFF，忽略并记录 Step11 临时 TIFF."""
+    """返回指定年份正式 masked TIFF,忽略并记录 Step11 临时 TIFF."""
     year_dir = MASKED_TIF_DIR / str(year)
     if not year_dir.is_dir():
         return []
@@ -194,7 +193,7 @@ def find_year_masked_tifs(year: int) -> list[Path]:
 
 
 def read_year_points(input_path: Path, year: int) -> pd.DataFrame:
-    """读取指定年份样点，只保留点位字段."""
+    """读取指定年份样点,只保留点位字段."""
     schema_columns = set(pq.read_schema(input_path).names)
     missing_columns = set(POINT_COLUMNS) - schema_columns
     if missing_columns:
@@ -225,7 +224,7 @@ def empty_output_frame() -> pd.DataFrame:
 
 
 def drop_all_empty_band_rows(df: pd.DataFrame) -> pd.DataFrame:
-    """移除所有 AEF 波段均缺失的记录，并保持输出字段顺序."""
+    """移除所有 AEF 波段均缺失的记录,并保持输出字段顺序."""
     has_any_band_value = df.loc[:, BAND_COLUMNS].notna().any(axis=1)
     return df.loc[has_any_band_value, OUTPUT_COLUMNS].copy()
 
@@ -290,7 +289,7 @@ def reset_year_run(year: int, tmp_dir: Path, output_path: Path) -> None:
 def cleanup_year_artifacts(
     year: int, tmp_dir: Path, output_path: Path
 ) -> None:
-    """清理本次运行临时文件；无法清理时抛出错误."""
+    """清理本次运行临时文件;无法清理时抛出错误."""
     failures: list[str] = []
     temporary_path = temporary_output_path(output_path)
     try:
@@ -326,7 +325,7 @@ def write_part(
     temporary_path.unlink(missing_ok=True)
     try:
         part_df.loc[:, OUTPUT_COLUMNS].to_parquet(temporary_path, index=False)
-        os.replace(temporary_path, part_path)
+        Path(temporary_path).replace(part_path)
     finally:
         temporary_path.unlink(missing_ok=True)
     return part_path
@@ -382,7 +381,7 @@ def raster_geometry_is_valid(dataset: rasterio.io.DatasetReader) -> bool:
 def raster_wgs84_bounds(
     dataset: rasterio.io.DatasetReader,
 ) -> tuple[float, float, float, float]:
-    """返回栅格 WGS84 bbox：lon_min, lat_min, lon_max, lat_max."""
+    """返回栅格 WGS84 bbox:lon_min, lat_min, lon_max, lat_max."""
     bounds = dataset.bounds
     x_min = min(bounds.left, bounds.right)
     x_max = max(bounds.left, bounds.right)
@@ -569,7 +568,7 @@ def extract_raster_points(
     *,
     year: int | None = None,
 ) -> pd.DataFrame:
-    """按样点抽取 AEF 和 LULC；正常无结果返回空表，技术失败抛异常."""
+    """按样点抽取 AEF 和 LULC;正常无结果返回空表,技术失败抛异常."""
     try:
         dataset_context = rasterio.open(raster_path)
     except (RasterioIOError, ValueError, RuntimeError) as exc:
@@ -626,7 +625,7 @@ def finalize_year(
     year: int,
     output_path: Path,
 ) -> dict[str, int | str]:
-    """合并 parts；仅原子发布包含有效行的年度 parquet."""
+    """合并 parts;仅原子发布包含有效行的年度 parquet."""
     output_path.parent.mkdir(parents=True, exist_ok=True)
     part_paths = (
         sorted(parts_dir.glob("part_*.parquet")) if parts_dir.is_dir() else []
@@ -672,7 +671,7 @@ def finalize_year(
         final_rows = validate_year_output(temporary_path)
         shutil.rmtree(tmp_dir, ignore_errors=False)
         logger.info("CLEANUP_COMPLETE year=%s path=%s", year, tmp_dir)
-        os.replace(temporary_path, output_path)
+        Path(temporary_path).replace(output_path)
     finally:
         temporary_path.unlink(missing_ok=True)
 
@@ -793,7 +792,7 @@ def _process_year_rasters(
 
 
 def process_year(year: int) -> dict[str, int | str]:
-    """处理单年；技术失败不发布结果，正常无结果不写空 parquet."""
+    """处理单年;技术失败不发布结果,正常无结果不写空 parquet."""
     paths = year_paths(year)
     tmp_dir = paths["tmp_dir"]
     output_path = paths["output_path"]
@@ -859,7 +858,7 @@ def process_year(year: int) -> dict[str, int | str]:
 
 
 def main() -> None:
-    """处理全部配置年份，并在末尾汇总技术失败."""
+    """处理全部配置年份,并在末尾汇总技术失败."""
     configure_file_logging(LOG_FILE)
     logger.info(
         "Starting Step12 masked TIFF point extraction for years=%s", YEARS

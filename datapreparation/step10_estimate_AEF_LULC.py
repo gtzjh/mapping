@@ -1,37 +1,37 @@
 """Generate AEF/LULC download manifests and estimate their sizes.
 
-用途：
-  根据年份和经纬度范围，生成 AEF/LULC 下载清单并估算大小。
-核心流程：
-  1. 确保本地存在 AEF index parquet，必要时用 s5cmd 从公开 S3 下载。
-  2. 读取 Natural Earth 陆地边界，裁剪到目标 bbox；
+用途:
+  根据年份和经纬度范围,生成 AEF/LULC 下载清单并估算大小。
+核心流程:
+  1. 确保本地存在 AEF index parquet,必要时用 s5cmd 从公开 S3 下载。
+  2. 读取 Natural Earth 陆地边界,裁剪到目标 bbox;
      用等面积投影计算陆地占比。
-  3. 按 YEARS、bbox 与 AEF_MIN_LAND_FRACTION 筛选 AEF 瓦片；
+  3. 按 YEARS、bbox 与 AEF_MIN_LAND_FRACTION 筛选 AEF 瓦片;
      生成 TIFF/VRT 下载命令。
-  4. 逐年通过 Impact Observatory STAC 查询 LULC supercell，按
+  4. 逐年通过 Impact Observatory STAC 查询 LULC supercell,按
      LULC_MIN_LAND_FRACTION 筛选并生成 TIFF 下载命令。
-  5. 分别批量执行 s5cmd ls，汇总 AEF 与 LULC 的对象数量和估算下载大小。
-参考文档：
+  5. 分别批量执行 s5cmd ls,汇总 AEF 与 LULC 的对象数量和估算下载大小。
+参考文档:
   AEF public S3: s3://us-west-2.opendata.source.coop/tge-labs/aef/
   LULC STAC:
   https://api.impactobservatory.com/stac-aws/collections/io-10m-annual-lulc
   LULC public bucket: s3://io-10m-annual-lulc/
-输入目录与命名：
-  sync/step10_estimate_AEF_LULC/AEF_index.parquet；缺失时自动创建目录并
+输入目录与命名:
+  sync/step10_estimate_AEF_LULC/AEF_index.parquet;缺失时自动创建目录并
   从 INDEX_S3 下载。
   LULC 输入来自 Impact Observatory STAC items。
-输出目录与命名：
-  sync/step10_estimate_AEF_LULC/download_AEF.s5cmd；
-  sync/step10_estimate_AEF_LULC/download_LULC.s5cmd；
-  AEF 下载目标根目录为 LargeImages/AEF，LULC 下载目标根目录为
+输出目录与命名:
+  sync/step10_estimate_AEF_LULC/download_AEF.s5cmd;
+  sync/step10_estimate_AEF_LULC/download_LULC.s5cmd;
+  AEF 下载目标根目录为 LargeImages/AEF,LULC 下载目标根目录为
   LargeImages/LULC。
-可配置参数：
-  YEARS、目标 bbox、AEF/LULC 陆地占比阈值、PATH_COLUMN；
+可配置参数:
+  YEARS、目标 bbox、AEF/LULC 陆地占比阈值、PATH_COLUMN;
   S3/本地索引路径、输出目录与命令文件。
-  s5cmd 并发 worker 数；
+  s5cmd 并发 worker 数;
   LULC STAC URL、asset key、分页 limit、请求超时和 datetime 模板。
-重要说明：
-  需要本机可执行 s5cmd；面积计算使用 EPSG:6933；命令文件只生成下载命令，
+重要说明:
+  需要本机可执行 s5cmd;面积计算使用 EPSG:6933;命令文件只生成下载命令,
   不直接下载影像。
   直接运行脚本时日志默认输出到 stderr。
 """
@@ -53,7 +53,7 @@ from shapely.geometry import box
 from shapely.geometry import shape
 from shapely.geometry.base import BaseGeometry
 
-# 需要处理的年份；可配置为 tuple 或 list，默认处理 2017-2024 年。
+# 需要处理的年份;可配置为 tuple 或 list,默认处理 2017-2024 年。
 YEARS = (2017, 2018, 2019, 2020, 2021, 2022, 2023, 2024)
 
 
@@ -68,7 +68,7 @@ LARGE_IMAGES_DIR = Path("LargeImages")
 OUT_DIR = LARGE_IMAGES_DIR / "AEF"
 LULC_OUT_DIR = LARGE_IMAGES_DIR / "LULC"
 
-# 如果瓦片在 bbox 内的部分超过 95% 都是海，则剔除
+# 如果瓦片在 bbox 内的部分超过 95% 都是海,则剔除
 AEF_MIN_LAND_FRACTION = 0.05
 LULC_MIN_LAND_FRACTION = 0.05
 
@@ -79,7 +79,7 @@ INDEX_LOCAL = Path("sync/step10_estimate_AEF_LULC/AEF_index.parquet")
 # AEF index 中存放完整 S3 TIFF URI 的字段名
 PATH_COLUMN = "path"
 
-# s5cmd 批量命令的并发 worker 数；默认使用 100。
+# s5cmd 批量命令的并发 worker 数;默认使用 100。
 S5CMD_NUM_WORKERS = 100
 
 LAND_URL = (
@@ -108,7 +108,7 @@ logging.basicConfig(
 )
 
 
-def human_size(num_bytes: int | float) -> str:
+def human_size(num_bytes: float) -> str:
     """Format a byte count in binary units."""
     num = float(num_bytes)
     for unit in ["B", "KiB", "MiB", "GiB", "TiB", "PiB"]:
@@ -422,7 +422,7 @@ def estimate_size_with_s5cmd(file_uris: Iterable[str]) -> tuple[int, int]:
         if len(parts) < 4:
             continue
 
-        # s5cmd ls 输出大致为：
+        # s5cmd ls 输出大致为:
         # 2025/11/05 03:36:21 65465634 filename.tiff
         try:
             size = int(parts[2])

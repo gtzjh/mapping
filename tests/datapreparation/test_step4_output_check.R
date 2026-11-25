@@ -1,116 +1,101 @@
-with_env <- function(values, code) {
-  names <- names(values)
-  old_values <- Sys.getenv(names, unset = NA_character_)
-
-  on.exit({
-    for (i in seq_along(names)) {
-      if (is.na(old_values[[i]])) {
-        Sys.unsetenv(names[[i]])
-      } else {
-        do.call(Sys.setenv, structure(list(old_values[[i]]), names = names[[i]]))
-      }
-    }
-  }, add = TRUE)
-
-  for (name in names) {
-    value <- values[[name]]
-    if (is.na(value)) {
-      Sys.unsetenv(name)
-    } else {
-      do.call(Sys.setenv, structure(list(as.character(value)), names = name))
-    }
-  }
-
-  force(code)
-}
-
 assert_identical <- function(actual, expected, label) {
   if (!identical(actual, expected)) {
-    stop(sprintf("%s mismatch: expected %s, got %s", label, expected, actual))
+    stop(
+      sprintf("%s mismatch: expected %s, got %s", label, expected, actual),
+      call. = FALSE
+    )
   }
+  return(invisible(NULL))
 }
 
-source("datapreparation/step4_clean.R")
+source(file.path("datapreparation", "step4_clean.R"))
 
-tmp_log_dir <- tempfile("step4-log-check-")
-tmp_log_file <- file.path(tmp_log_dir, "step4.log")
-old_require_namespace <- if (exists("requireNamespace", envir = .GlobalEnv, inherits = FALSE)) {
-  get("requireNamespace", envir = .GlobalEnv, inherits = FALSE)
-} else {
-  NULL
-}
-assign(
-  "requireNamespace",
-  function(package, ..., quietly = FALSE) {
-    if (identical(package, "logger")) {
-      return(FALSE)
-    }
-    base::requireNamespace(package, ..., quietly = quietly)
-  },
-  envir = .GlobalEnv
-)
-on.exit({
-  if (is.null(old_require_namespace)) {
-    rm("requireNamespace", envir = .GlobalEnv)
-  } else {
-    assign("requireNamespace", old_require_namespace, envir = .GlobalEnv)
+check_step4_logging <- function(configure_logging, log_filter) {
+  tmp_log_dir <- tempfile("step4-log-check-")
+  log_file <- file.path(tmp_log_dir, "step4.log")
+  on.exit(unlink(tmp_log_dir, recursive = TRUE), add = TRUE)
+
+  current_appender <- function(lines) {
+    return(invisible(lines))
   }
-}, add = TRUE)
+  original_appender <- logger::log_appender(current_appender)
+  on.exit(logger::log_appender(original_appender), add = TRUE)
+  original_threshold <- logger::log_threshold(logger::INFO)
+  on.exit(logger::log_threshold(original_threshold), add = TRUE)
 
-configure_step4_logging(tmp_log_file)
-log_step4_message("info", "fallback info message")
-log_step4_message("warn", "fallback warn message")
-if (!file.exists(tmp_log_file)) {
-  stop("configure_step4_logging() should create a fallback log file when logger is unavailable")
-}
-tmp_log_text <- paste(readLines(tmp_log_file, warn = FALSE), collapse = "\n")
-if (!grepl("fallback info message", tmp_log_text, fixed = TRUE)) {
-  stop("fallback log file should contain info messages")
-}
-if (!grepl("fallback warn message", tmp_log_text, fixed = TRUE)) {
-  stop("fallback log file should contain warn messages")
+  assert_identical(
+    configure_logging(log_file),
+    current_appender,
+    "configure_step4_logging returns the previous appender"
+  )
+
+  console_log <- utils::capture.output(
+    {
+      logger::log_debug("hidden debug message")
+      log_filter("no rows", 0L, 0L, warn_threshold = 0.5)
+      log_filter("at threshold", 10L, 5L, warn_threshold = 0.5)
+      warn_result <- withVisible(
+        log_filter("above threshold", 20001L, 10000L, warn_threshold = 0.5)
+      )
+    },
+    type = "message"
+  )
+  log_lines <- readLines(log_file)
+  assert_identical(console_log, log_lines, "tee console")
+
+  expected_messages <- c(
+    "[no rows] In 0 | Out 0 | Removed 0 (0%)",
+    "[at threshold] In 10 | Out 5 | Removed 5 (50%)",
+    "[above threshold] In 20001 | Out 10000 | Removed 10001 (50%)",
+    "[above threshold] Removal ratio 50% exceeds warning threshold 50%"
+  )
+  assert_identical(
+    length(log_lines),
+    length(expected_messages),
+    "log entry count"
+  )
+  assert_identical(
+    startsWith(log_lines, c("INFO", "INFO", "INFO", "WARN")),
+    rep(TRUE, length(log_lines)),
+    "log levels"
+  )
+  assert_identical(
+    endsWith(log_lines, expected_messages),
+    rep(TRUE, length(log_lines)),
+    "log messages"
+  )
+  warn_template <- paste0(
+    "[{step_name}] Removal ratio {pct_removed}% ",
+    "exceeds warning threshold {round(100 * warn_threshold, 2)}%"
+  )
+  assert_identical(warn_result$visible, FALSE, "WARN return visibility")
+  assert_identical(
+    warn_result$value$default$params,
+    list(warn_template),
+    "WARN raw logger parameters"
+  )
+  assert_identical(
+    warn_result$value$default$message,
+    glue::as_glue(expected_messages[[4L]]),
+    "WARN formatted logger message"
+  )
+  return(invisible(NULL))
 }
 
-check_output_body <- paste(deparse(body(check_output_file)), collapse = "\n")
+check_step4_logging(configure_step4_logging, log_filter_step)
+
+check_output_body <- toString(deparse(body(check_output_file)))
 if (grepl("read_parquet", check_output_body, fixed = TRUE)) {
-  stop("check_output_file() must inspect parquet metadata/lazily without read_parquet()")
+  stop(
+    "check_output_file() must inspect parquet metadata ",
+    "without read_parquet()",
+    call. = FALSE
+  )
 }
 
-defaults <- list(
-  input_dir = "sync/step3_download_aws",
-  output_dir = "sync/step4_clean",
-  candidate_species_file = "sync/step1_3_combine_species/candidate_species.parquet",
-  region_shapefile = "sync/GISData/regions/ISO3166A2_4326.shp",
-  log_file = "sync/step4_clean/step4_clean.log",
-  min_year = 2016L,
-  max_year = 2025L,
-  expected_continents = c("africa", "asia", "europe", "north_america", "oceania", "south_america"),
-  input_file_regex = "^(.+)_([0-9]{4})\\.parquet$",
-  output_file_prefix = "global",
-  max_deletion_ratio = 0.5,
-  max_uncertainty = 10,
-  lon = "decimalLongitude",
-  lat = "decimalLatitude",
-  species_col = "species",
-  dataset_col = "datasetKey",
-  uncertainty_col = "coordinateUncertaintyInMeters",
-  year_col = "year",
-  dataset_check_min_records = 10,
-  dataset_check_min_unique_coords = 4,
-  aohi_taxa = c("Aves", "Insecta", "Mammalia", "Plantae"),
-  aohi_buffer = 10000,
-  centroids_buffer = 1000,
-  centroids_test = "both",
-  gbif_buffer = 1000,
-  institutions_buffer = 100,
-  institutions_geod = FALSE,
-  institutions_verify_mltpl = 10,
-  zero_buffer = 0.5
-)
-
-config <- with_env(
+config <- withr::with_envvar(
   c(STEP4_MIN_YEAR = NA_character_, STEP4_MAX_YEAR = NA_character_),
-  build_step4_config(defaults)
+  build_step4_config()
 )
 
 empty_cleaned <- data.frame(
@@ -129,7 +114,8 @@ empty_cleaned <- data.frame(
   lifeform = character(),
   scientificName = character(),
   year = integer(),
-  id = character()
+  id = character(),
+  stringsAsFactors = FALSE
 )
 
 validate_module_input_columns(
@@ -148,7 +134,10 @@ empty_error <- tryCatch(
   error = function(err) err
 )
 if (!inherits(empty_error, "error")) {
-  stop("validate_module_input_columns() should reject empty data by default")
+  stop(
+    "validate_module_input_columns() should reject empty data by default",
+    call. = FALSE
+  )
 }
 
 tmp_dir <- tempfile("step4-output-check-")
@@ -172,14 +161,21 @@ old_schema_data <- data.frame(
   scientificName = "Rosa test",
   year = 2020L,
   month = 6L,
-  day = 12L
+  day = 12L,
+  stringsAsFactors = FALSE
 )
 arrow::write_parquet(old_schema_data, old_schema_path)
 
-old_status <- check_output_file(old_schema_path, expected_schema = config$data_schema)
+old_status <- check_output_file(
+  old_schema_path,
+  expected_schema = config$data_schema
+)
 assert_identical(old_status, "reprocess", "old schema status")
 if (file.exists(old_schema_path)) {
-  stop("check_output_file() should remove old-schema parquet files")
+  stop(
+    "check_output_file() should remove old-schema parquet files",
+    call. = FALSE
+  )
 }
 
 wrong_type_path <- file.path(tmp_dir, "wrong-type.parquet")
@@ -199,14 +195,21 @@ wrong_type_data <- data.frame(
   lifeform = "tree",
   scientificName = "Rosa test",
   year = "2020",
-  id = "stable-id"
+  id = "stable-id",
+  stringsAsFactors = FALSE
 )
 arrow::write_parquet(wrong_type_data, wrong_type_path)
 
-wrong_type_status <- check_output_file(wrong_type_path, expected_schema = config$data_schema)
+wrong_type_status <- check_output_file(
+  wrong_type_path,
+  expected_schema = config$data_schema
+)
 assert_identical(wrong_type_status, "reprocess", "wrong type schema status")
 if (file.exists(wrong_type_path)) {
-  stop("check_output_file() should remove wrong-type parquet files")
+  stop(
+    "check_output_file() should remove wrong-type parquet files",
+    call. = FALSE
+  )
 }
 
 final_schema_path <- file.path(tmp_dir, "final-schema.parquet")
@@ -226,15 +229,22 @@ final_schema_data <- data.frame(
   lifeform = "tree",
   scientificName = "Rosa test",
   year = 2020L,
-  id = "stable-id"
+  id = "stable-id",
+  stringsAsFactors = FALSE
 )
 arrow::write_parquet(final_schema_data, final_schema_path)
 
-final_status <- check_output_file(final_schema_path, expected_schema = config$data_schema)
+final_status <- check_output_file(
+  final_schema_path,
+  expected_schema = config$data_schema
+)
 assert_identical(final_status, "skip", "final schema status")
 if (!file.exists(final_schema_path)) {
-  stop("check_output_file() should keep final-schema parquet files")
+  stop(
+    "check_output_file() should keep final-schema parquet files",
+    call. = FALSE
+  )
 }
 
 roundtrip <- arrow::read_parquet(final_schema_path)
-assert_identical(roundtrip$countryCode[[1]], "NA", "countryCode")
+assert_identical(roundtrip$countryCode[[1L]], "NA", "countryCode")

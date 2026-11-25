@@ -19,10 +19,12 @@ BUSINESS_COLUMNS = [
 
 
 def _write_csv(path: Path, rows: list[dict[str, object]]) -> None:
+    """Write input rows to a CSV file."""
     pd.DataFrame(rows).to_csv(path, index=False)
 
 
 def _expected_hash(row: pd.Series) -> str:
+    """Compute the expected hash from business columns."""
     payload = "|".join(
         f"{column}={'' if pd.isna(row.get(column)) else str(row.get(column))}"
         for column in BUSINESS_COLUMNS
