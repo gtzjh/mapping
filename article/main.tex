@@ -86,7 +86,7 @@
 
 Google Satellite Embedding由AlphaEarth Foundations生成，以64维向量描述每个10~m像元。该年度产品综合光学、雷达等多源观测，表征像元及邻近地表在一个日历年内的状态和时间变化。各年份共享一致的嵌入空间，因而可为多年分类提供共同表征\cite{GoogleEarthEngineNoDateSatelliteEmbeddingV1}。
 
-我们以2017--2024年年度嵌入的64维向量作为模型的唯一预测输入。在每条植物观测的位置提取同年向量，合并多年匹配样本进行训练，再将分类关系应用于各年度嵌入。预训练嵌入承担遥感特征表征，减少手工构建特征的需求。影像准备和观测特征提取分别见补充材料“Satellite embedding and auxiliary data processing”和“Feature extraction”。
+我们以2017--2024年年度嵌入的64维向量作为模型的唯一预测输入。在每条植物观测的位置提取同年向量，合并多年匹配样本进行训练，再将分类关系应用于各年度嵌入。预训练嵌入承担遥感特征表征，减少手工构建特征的需求。影像准备见补充材料“Google Satellite Embedding”“10m Annual Land Use Land Cover”和“Natural Earth Land”，观测特征提取见“Feature extraction”。
 
 \subsubsection{Auxiliary Data}
 
@@ -99,7 +99,7 @@ Google Satellite Embedding由AlphaEarth Foundations生成，以64维向量描述
 
 Impact Observatory、Microsoft和Esri共同提供的2017--2024年年度10~m土地覆盖产品用于约束样本与制图范围。影像准备保留树木覆盖和草灌覆盖中的有效输入，最终训练观测同时满足乔木生活型与树木覆盖条件，年度推理限定在树木覆盖内。
 
-生态区资料为观测关联生态区、生物群系和生物地理界属性，并为按生态区划分空间样本提供边界。辅助资料用于筛选和空间划分，模型预测仍只使用64维嵌入。土地覆盖对齐及生态区处理见补充材料“Satellite embedding and auxiliary data processing”。
+生态区资料为观测关联生态区、生物群系和生物地理界属性，并为按生态区划分空间样本提供边界。辅助资料用于筛选和空间划分，模型预测仍只使用64维嵌入。土地覆盖对齐及生态区处理分别见补充材料“10m Annual Land Use Land Cover”和“Ecoregion association and boundary preparation”。
 
 \subsubsection{Data Integration and Processing}
 

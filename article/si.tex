@@ -84,16 +84,21 @@ WCVP同时提供生活型信息，全球植物区系与性状数据库（GIFT）
 
 保留属须位于预设排除名单之外，并在全部研究年份合并后具有至少3条记录。预设目标类为\emph{Fagus}、\emph{Populus}、\emph{Alnus}和\emph{Betula}四属，背景类由其他保留属合并构成。实际模型类别由空间划分中的跨折支持检查确定。
 
+\subsection{Google Satellite Embedding}
 
-\section{Satellite embedding and auxiliary data processing}
+% TODO：核实嵌入的实际获取完成情况、年度覆盖、空间元数据及最终研究边界。
 
-\subsection{Image preparation and land-cover alignment}
+Google Satellite Embedding年度产品提供遥感输入的64维表征\footnote{Google官方产品说明：https://developers.google.com/earth-engine/datasets/catalog/GOOGLE\_SATELLITE\_EMBEDDING\_V1\_ANNUAL。}\cite{GoogleEarthEngineNoDateSatelliteEmbeddingV1}，其数据由Taylor Geospatial在Source Cooperative分发\footnote{实际数据分发：https://source.coop/tge-labs/aef。}\cite{TaylorGeospatialNoDateAlphaEarthFoundationsSatelliteEmbeddingDataset}。该产品在当地通用横轴墨卡托投影（UTM）下具有10~m像元分辨率。影像按年份、研究窗口及窗口内瓦片部分的陆地比例筛选，陆地比例阈值为0.05。
 
-% TODO：核实嵌入和土地覆盖的实际获取完成情况、年度覆盖、空间元数据及最终研究边界。
+\subsection{10m Annual Land Use Land Cover}
 
-Google Satellite Embedding年度产品提供遥感输入的64维表征\footnote{Google官方产品说明：https://developers.google.com/earth-engine/datasets/catalog/GOOGLE\_SATELLITE\_EMBEDDING\_V1\_ANNUAL。}\cite{GoogleEarthEngineNoDateSatelliteEmbeddingV1}，其数据由Taylor Geospatial在Source Cooperative分发\footnote{实际数据分发：https://source.coop/tge-labs/aef。}\cite{TaylorGeospatialNoDateAlphaEarthFoundationsSatelliteEmbeddingDataset}。该产品在当地通用横轴墨卡托投影（UTM）下具有10~m像元分辨率。影像按年份、研究窗口及窗口内瓦片部分的陆地比例筛选，陆地比例阈值为0.05。计算陆地比例使用Natural Earth的1:110 million陆地资料\footnote{Natural Earth陆地资料：https://www.naturalearthdata.com/downloads/110m-physical-vectors/110m-land/。}。
+% TODO：核实土地覆盖的实际获取完成情况、年度覆盖及空间元数据。
 
 土地覆盖条件依据Impact Observatory、Microsoft和Esri生产的年度10~m产品\footnote{生产方说明：https://www.impactobservatory.com/maps-for-good/；数据分发：https://registry.opendata.aws/io-lulc/。}。土地覆盖与嵌入按同年对应，使用最近邻重采样对齐到嵌入原始网格。影像准备阶段保留树木及草灌覆盖中的有效嵌入，最终训练和年度推理均限定在树木覆盖内。
+
+\subsection{Natural Earth Land}
+
+计算陆地比例使用Natural Earth的1:110 million陆地资料\footnote{Natural Earth陆地资料：https://www.naturalearthdata.com/downloads/110m-physical-vectors/110m-land/。}。
 
 \subsection{Feature extraction}
 
@@ -236,7 +241,7 @@ TabM以共享主要权重、成员独立缩放及偏置实现参数高效的内�
 
 % TODO：核实年度输入准备、模型支持年份和年度推理的实际完成情况。
 
-2017--2024年的年度推理分别将当年64维卫星嵌入输入学生模型，覆盖研究区域内当年的可用影像。树木覆盖依据“Image preparation and land-cover alignment”确定，同年土地覆盖以最近邻重采样对齐至嵌入网格。
+2017--2024年的年度推理分别将当年64维卫星嵌入输入学生模型，覆盖研究区域内当年的可用影像。树木覆盖依据“10m Annual Land Use Land Cover”确定，同年土地覆盖以最近邻重采样对齐至嵌入网格。
 
 只有树木覆盖内具有有效嵌入的像元参与推理，全零向量和包含非有限分量的向量排除。学生为各有效像元预测保留类别的概率，作为类别赋值的依据。
 

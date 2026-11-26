@@ -2,7 +2,7 @@
 
 更新日期：2026-11-26。
 
-本清单已将原 35 条讨论记录整理为 25 个可执行 TODO。相关修改合并为同一交付项，旧编号对应关系见末尾。所有已确认决定继续有效。当前 T01–T14 已完成修改并通过独立验收；T15–T25 待执行。
+本清单已将原 35 条讨论记录整理为 25 个可执行 TODO。相关修改合并为同一交付项，旧编号对应关系见末尾。所有已确认决定继续有效。当前 T01–T15 已完成修改并通过独立验收；T16–T25 待执行。
 
 ## 1. 执行范围与顺序
 
@@ -194,11 +194,13 @@
 
 ### T15 — 分开卫星嵌入与辅助数据（原 22）
 
-- [ ] 完成并验收。
+- [x] 完成并验收。
 - **问题：**嵌入与土地覆盖等数据混在一个处理标题和段落中。
 - **处理：**移除合并的 Satellite embedding and auxiliary data processing 容器，拟将 Google Satellite Embedding 与各具体辅助数据分别设为 Supporting Information 下的平级 subsection，用数据名称命名，分别说明获取和处理。例如嵌入、土地覆盖产品、Natural Earth 陆地数据各成一部分，正式数据名称按来源核实。土地覆盖对齐用途保持清楚。临时保留原 Feature extraction、Ecoregion association and boundary preparation 内容块供 T16/T17 逐项删除，可暂设为平级 subsection 以保持中间版本层级清楚，不提前删其内容。
 - **文件：**`article/si.tex`；必要时 `article/bib.bib`。
 - **验收：**数据来源不再混写；标题使用名称而非长流程短语；T16/T17 待删除块仍能明确定位；不将后来应删除的细节另写一份保留下来。
+
+- **执行记录：**按来源将原句迁入三个平级数据小节，拆分对应 TODO，保留特征提取与生态区处理块；同步 Main 两处与 SI 一处直接引用。名称经 [Google 官方目录](https://developers.google.com/earth-engine/datasets/catalog/GOOGLE_SATELLITE_EMBEDDING_V1_ANNUAL)、[土地覆盖官方登记](https://registry.opendata.aws/io-lulc/)及 [Natural Earth 产品页](https://www.naturalearthdata.com/downloads/110m-physical-vectors/110m-land/)核对，无新书目。调度和独立验收确认参数、用途、引用与格式通过，`git diff --check` 通过。获取状态、年度覆盖、空间元数据和研究边界仍待核实。
 
 ### T16 — 删除 Feature Extraction（原 23）
 
@@ -314,6 +316,6 @@
 
 ## 9. 当前状态
 
-- 执行进度：T01–T14 已完成并通过独立验收；T15–T25 待执行。
+- 执行进度：T01–T15 已完成并通过独立验收；T16–T25 待执行。
 - Git：main 基线为 `fda4ad7`；修订分支为 `codex/article-todo-revision`，worktree 为主工作区下 `.worktree/article-todo-revision/`。main 停留于基线，不承接修订。
-- 下一步：提交 T14 后开始 T15，继续逐项串行执行、独立验收和提交。
+- 下一步：提交 T15 后开始 T16，继续逐项串行执行、独立验收和提交。
