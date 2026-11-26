@@ -40,11 +40,17 @@
 
 初步筛选以具有地理坐标、出现状态明确的维管植物人类观测为对象。保留记录的坐标不确定性须为0--10~m，缺失或无法解析为数值的记录排除。分类、观测时间、地理位置及来源资料共同支持后续质量控制和研究样本筛选。
 
-\subsubsection{Taxonomic information and life-form classification}
+\subsubsection{Taxonomic Standardization}
 
-% TODO：补充分类资料的实际快照、名称匹配日期、所依据的分类体系及候选物种组成。
+% TODO：补充分类资料的实际快照、名称匹配日期、所依据的分类体系及候选物种组成，并核实名称匹配的实际完成情况。
 
-候选物种的接受名与生活型以世界维管植物名录（WCVP）为依据\footnote{WCVP官方说明：https://powo.science.kew.org/about-wcvp。}，生活型信息同时由全球植物区系与性状数据库（GIFT）补充\footnote{GIFT官方说明：https://gift.uni-goettingen.de/about。}。通过GBIF接受名匹配，将候选物种与观测中的分类信息对应。生活型归并为乔木、灌木和草本；分类归属及生活型明确的物种用于筛选观测，最终训练样本限定为乔木。
+候选物种的接受名以世界维管植物名录（WCVP）为依据\footnote{WCVP官方说明：https://powo.science.kew.org/about-wcvp。}。通过GBIF接受名匹配，将候选物种与观测中的分类信息对应。
+
+\subsubsection{Life Form Classification}
+
+% TODO：核实生活型资料补充与分类的实际完成情况，以及候选物种的生活型组成。
+
+WCVP同时提供生活型信息，全球植物区系与性状数据库（GIFT）补充生活型信息\footnote{GIFT官方说明：https://gift.uni-goettingen.de/about。}。生活型归并为乔木、灌木和草本；分类归属及生活型明确的物种用于筛选观测，最终训练样本限定为乔木。
 
 \subsubsection{Quality control of occurrence records}
 
