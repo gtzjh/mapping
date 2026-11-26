@@ -89,12 +89,11 @@ repos:
         files: '\.py$'
         language: unsupported
         require_serial: true
-      - id: badness-format
-        name: Badness format check
-        entry: badness format --check .
-        files: '(\.(tex|bib|sty|cls|dtx|ins)$|(^|/)badness\.toml$)'
+      - id: tex-fmt-check
+        name: tex-fmt format check
+        entry: tex-fmt --check --config tex-fmt.toml
+        files: '\.(tex|bib|sty|cls)$'
         language: unsupported
-        pass_filenames: false
         require_serial: true
       - id: badness-lint
         name: Badness lint
