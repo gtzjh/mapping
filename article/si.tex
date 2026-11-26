@@ -100,14 +100,6 @@ Google Satellite Embedding年度产品提供遥感输入的64维表征\footnote{
 
 计算陆地比例使用Natural Earth的1:110 million陆地资料\footnote{Natural Earth陆地资料：https://www.naturalearthdata.com/downloads/110m-physical-vectors/110m-land/。}。
 
-\subsection{Ecoregion association and boundary preparation}
-
-% TODO：分别核实观测属性关联所用生态区资料和网格分层所用生态区边界的来源、实际快照、覆盖、空间参考及边界一致性。
-
-生态区多边形用于确定观测的生态区、生物群系和生物地理界属性。在统一坐标参考下，严格位于多边形内部的观测与该区域匹配，并取得相应属性；没有生态区匹配的记录排除。
-
-网格分层采用空间划分所用的生态区边界，将其转换至欧洲等积投影EPSG:3035后计算与网格的相交面积，据此赋予网格生态区归属。观测的生态地理属性描述样本组成，网格生态区归属支持分层划分；模型输入仍为64维年度嵌入。
-
 
 \section{Spatial partitioning and cross-validation}
 
