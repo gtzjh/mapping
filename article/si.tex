@@ -196,36 +196,9 @@ TabM以共享主要权重、成员独立缩放及偏置实现参数高效的内�
 我们使用预留学生空间折验证学生模型，独立测试集不参与蒸馏训练或验证。学生训练的随机种子设为42，资源预算为15个CPU核心和至多1张GPU；训练不使用数据增强，不进行额外超参数搜索，不设置总时限，蒸馏结束后不进行全量重新拟合。学生模型用于年度制图，教师与学生的分类表现及推理效率在共同的独立测试观测上比较。分类评价沿用“Classification metrics and reporting”定义的固定类别宏平均$F_1$及其他指标。
 
 
-\section{Annual mapping}
-
-\subsection{Annual inputs and pixel inference}
-
-% TODO：核实年度输入准备、模型支持年份和年度推理的实际完成情况。
-
-2017--2024年的年度推理分别将当年64维卫星嵌入输入学生模型，覆盖研究区域内当年的可用影像。树木覆盖依据“10m Annual Land Use Land Cover”确定，同年土地覆盖以最近邻重采样对齐至嵌入网格。
-
-只有树木覆盖内具有有效嵌入的像元参与推理，全零向量和包含非有限分量的向量排除。学生为各有效像元预测保留类别的概率，作为类别赋值的依据。
-
-\subsection{Class assignment and valid coverage}
-
-% TODO：核实实际部署类别、模型支持年份、年度有效覆盖、空间分辨率和制图完成状态。
-
-记年份$t$中有效像元的64维输入为$x$，模型保留类别集合为$\mathcal{C}$，学生给出的类别$c$概率为$p_{t,c}(x)$。该像元按最大预测概率赋值：
-
-\begin{equation}
-  \widehat{c}_{t}(x)=\mathop{\mathrm{arg\,max}}\limits_{c\in\mathcal{C}}p_{t,c}(x).
-\end{equation}
-
-类别赋值不设最低概率阈值；若最大概率并列，采用模型类别顺序中的首类。目标类分别表示相应植物属，背景类表示训练时合并的其他保留属。树木覆盖外以及嵌入缺失或无效的位置记为无数据。
-
-年度地图采用嵌入原始空间网格及10~m分辨率，各年的有效覆盖取决于当年影像可用范围、树木覆盖及嵌入有效性。
-
-\subsection{Prediction confidence specification}
+\section{Evaluation and comparison protocols}
 
 % TODO：确定置信度指标、计算方法、统计单位、与类别概率及赋值的关系，以及对应的空间分析用途。
-
-
-\section{Evaluation and comparison protocols}
 
 \subsection{Reference observations and evaluation groups}
 
