@@ -195,3 +195,12 @@ rules:
           (?m)^[ \t]*%[ \t]*#{1,6}(?:[ \t]+|$)
       - pattern-not-regex: |-
           (?ms)^[ \t]*\\begin[ \t]*\{(verbatim\*?|Verbatim\*?|lstlisting\*?|minted\*?|comment)\}.*?^[ \t]*\\end[ \t]*\{\1\}
+
+  - id: bibtex-no-misc
+    languages: [regex]
+    severity: ERROR
+    message: "Do not use @misc. Use the BibTeX entry type matching the publication status."
+    paths:
+      include: ["**/*.bib"]
+    pattern-regex: |-
+      (?i)@\s*misc\s*[{(]

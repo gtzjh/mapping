@@ -106,6 +106,6 @@ repos:
       - id: semgrep
         name: Semgrep scan
         entry: semgrep scan --config .semgrep.yml --error --strict
-        files: '\.(py|tex)$'
+        files: '\.(py|tex|bib)$'
         language: unsupported
         require_serial: true

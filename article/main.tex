@@ -80,7 +80,7 @@
 % 界定出现记录如何提供分类标签及年度遥感匹配依据。
 % TODO：核实输入观测的实际地域和年份覆盖，以及公民科学来源组成。
 
-全球生物多样性信息网络（Global Biodiversity Information Facility，GBIF）汇集的植物出现记录提供分类参考。我们从维管植物的人类观测记录中选择样本，以植物分类信息确定标签，以观测位置和年份匹配年度遥感像元。来源信息与位置精度用于筛选观测，使标签与像元表征具有相应的空间对应。观测获取及质量控制概述见补充材料“Data Collecting and Processing”。
+全球生物多样性信息网络（Global Biodiversity Information Facility）汇集的植物出现记录提供分类参考\cite{GBIFNoDateGlobalBiodiversityInformationFacility}。我们从维管植物的人类观测记录中选择样本，以植物分类信息确定标签，以观测位置和年份匹配年度遥感像元。来源信息与位置精度用于筛选观测，使标签与像元表征具有相应的空间对应。观测获取及质量控制概述见补充材料“Data Collecting and Processing”。
 
 \subsubsection{Google Satellite Embedding}
 
@@ -89,27 +89,27 @@
 
 Google Satellite Embedding由AlphaEarth Foundations生成，以64维向量描述每个10~m像元。该年度产品综合光学、雷达等多源观测，表征像元及邻近地表在一个日历年内的状态和时间变化。各年份共享一致的嵌入空间，因而可为多年分类提供共同表征\cite{ChristopherFBrown2025arXiv}。
 
-我们以2017--2024年年度嵌入的64维向量作为模型的唯一预测输入。在每条植物观测的位置提取同年向量，合并多年匹配样本进行训练，再将分类关系应用于各年度嵌入。预训练嵌入承担遥感特征表征，减少手工构建特征的需求。影像准备见补充材料“Google Satellite Embedding”“10m Annual Land Use Land Cover”和“Natural Earth Land”。
+我们以2017--2024年年度嵌入的64维向量作为模型的唯一预测输入。在每条植物观测的位置提取同年向量，合并多年匹配样本进行训练，再将分类关系应用于各年度嵌入。预训练嵌入承担遥感特征表征，减少手工构建特征的需求。影像准备见补充材料“Google Satellite Embedding”和“Land Cover Data”。
 
 \subsubsection{Auxiliary Data}
 
 % 区分分类与生活型、土地覆盖和生态区的用途；生态区包括观测属性关联与空间划分两种用途。
 % TODO：核实辅助资料的获取和处理完成情况；分别确认观测属性关联与空间划分使用的生态区来源，并核对边界一致性。
 
-植物名称与生活型资料用于确定候选植物和筛选乔木观测。世界维管植物名录（World Checklist of Vascular Plants，WCVP）提供名称与生活型信息。
+植物名称与生活型资料用于确定候选植物和筛选乔木观测。世界维管植物名录（World Checklist of Vascular Plants）提供植物名称规范化依据\cite{RoyalBotanicGardensKewNoDateWorldChecklistOfVascularPlants,RafaelGovaerts2021ScientificData}。
 
-全球植物区系与性状数据库（Global Inventory of Floras and Traits，GIFT）补充生活型信息。与GBIF分类对应后，生活型归并为乔木、灌木和草本，训练观测保留乔木。相关整理原则见补充材料“Data Collecting and Processing”。
+生活型信息以全球植物区系与性状数据库（Global Inventory of Floras and Traits）为主\cite{PatrickWeigelt2020JournalOfBiogeography,PierreDenelle2023MethodsInEcologyAndEvolution}，以世界维管植物名录为补充\cite{RoyalBotanicGardensKewNoDateWorldChecklistOfVascularPlants,RafaelGovaerts2021ScientificData}。与全球生物多样性信息网络分类对应后，生活型归并为乔木、灌木和草本，训练观测保留乔木。相关整理原则见补充材料“Data Collecting and Processing”。
 
-Impact Observatory、Microsoft和Esri共同提供的2017--2024年年度10~m土地覆盖产品用于约束样本与制图范围。影像准备保留树木覆盖和草灌覆盖中的有效输入，最终训练观测同时满足乔木生活型与树木覆盖条件，年度推理限定在树木覆盖内。
+Impact Observatory、Microsoft和Esri共同提供的2017--2024年年度10~m土地覆盖产品用于约束样本与制图范围\cite{ImpactObservatoryNoDate10mAnnualLandUseLandCover}。该产品的土地覆盖分类方法见Karra等\cite{KrishnaKarra2021IEEEInternationalGeoscienceAndRemoteSensingSymposium}。影像准备保留树木覆盖和草灌覆盖中的有效输入，最终训练观测同时满足乔木生活型与树木覆盖条件，年度推理限定在树木覆盖内。
 
-生态区资料为观测关联生态区、生物群系和生物地理界属性，并为按生态区划分空间样本提供边界。辅助资料用于筛选和空间划分，模型预测仍只使用64维嵌入。土地覆盖对齐见补充材料“10m Annual Land Use Land Cover”。
+生态区资料为观测关联生态区、生物群系和生物地理界属性，并为按生态区划分空间样本提供边界。辅助资料用于筛选和空间划分，模型预测仍只使用64维嵌入。土地覆盖对齐见补充材料“Land Cover Data”。
 
 \subsubsection{Data Integration and Processing}
 
 % 以样本筛选与标签、空间分离与测试留出、教师和学生分折三个段落说明数据整合，质量控制细节指向补充材料。
 % TODO：核实各筛选环节的完成情况、保留样本数量和最终类别组成；核实空间划分结果、各子集的类别组成与逐类样本支持量。
 
-样本质量控制涵盖分类与位置资料核查、重复观测处理及空间聚集控制，详见SI Text Sx（对应补充材料“Data Collecting and Processing”）。我们按研究时空范围、观测质量、乔木生活型、树木覆盖、属级排除规则和最低属记录量要求筛选观测，保留具有可用分类标签、同年卫星嵌入及生态区属性的记录。样本按前述四个目标属与背景类赋予标签，2017--2024年的记录合并后进行空间划分；完整筛选条件见补充材料“Training sample integration and final selection”。
+样本质量控制涵盖分类与位置资料核查、重复观测处理及空间聚集控制，详见补充材料“Data Collecting and Processing”。我们按研究时空范围、观测质量、乔木生活型、树木覆盖、属级排除规则和最低属记录量要求筛选观测，保留具有可用分类标签、同年卫星嵌入及生态区属性的记录。样本按前述四个目标属与背景类赋予标签，2017--2024年的记录合并后进行空间划分。
 
 训练与验证观测之间的空间依赖可能使分类精度估计偏高\cite{NicolasKarasiak2019RemoteSensing}，因此我们在空间上分隔用于训练和验证的观测，以降低这种依赖对评价的影响。空间划分采用边长10~km的网格，同一网格内2017--2024年的观测归入同一子集。剔除距网格边界小于500~m的记录后，相邻网格内保留观测的投影平面距离至少为1~km。在此基础上，从各生态区具有有效观测的网格中抽取20\%作为测试网格；取整方式及特殊生态区的处理规则见补充材料“Data Partitioning”。
 
@@ -120,9 +120,9 @@ Impact Observatory、Microsoft和Esri共同提供的2017--2024年年度10~m土�
 % 正文分为两段：第一段说明集成动机、候选组合与教师选择，第二段说明蒸馏动机、软目标及验证评价分工；方法动机与实测改善分开表述。
 % TODO：核实候选训练、模型选择、教师处理和蒸馏的完成情况，以及最终保留类别；确认选择用宏平均F1的验证汇总方式和类别范围。
 
-为减轻单模型预测偏差并提高分类稳健性，我们采用集成学习组合不同模型的类别概率预测。TabPFN-3、TabICL、TabDPT-Turbo和TabM构成基础候选，共用前述年度嵌入、类别定义及教师空间折。空间袋装汇合每个基础候选在不同训练折组合下的预测，跨候选加权集成则进一步组合各候选的预测。我们以空间验证宏平均$F_1$为选择依据，在袋装基础候选和加权集成之间确定教师，再根据所选模型的类型重新拟合或保留模型，具体规则见补充材料“Model Training”和“Model Distillation”。
+为减轻单模型预测偏差并提高分类稳健性，我们采用集成学习组合不同模型的类别概率预测。TabPFN-3、TabICL、TabDPT-Turbo和TabM构成基础候选，共用前述年度嵌入、类别定义及教师空间折。各基础候选通过相同的空间折生成折外预测，跨候选加权集成进一步组合各候选的类别概率。基础候选训练完成后，我们构建跨候选加权集成，以10个教师空间折汇合的折外预测计算宏平均$F_1$，比较袋装基础候选与加权集成并选择最终模型，再按拟合状态和模型类型复制沿用全量拟合模型、重新拟合或复制折模型以确定教师，具体规则见补充材料“Model Training”。
 
-为降低集成模型的体量和推理开销，支持大陆尺度年度制图的快速推理，我们通过知识蒸馏训练单个表格神经网络学生。已有研究采用基于验证表现的集成选择和基于软目标的知识蒸馏，分别用于组合模型预测和将预测知识转移至紧凑模型\cite{RichCaruana2004InternationalConferenceOnMachineLearning,GeoffreyHinton2015arXiv}。蒸馏以所选教师在教师训练样本上的类别概率为软目标，使学生学习64维嵌入与教师预测概率之间的关系；学生验证使用从教师拟合中预留的空间折。学生模型用于年度制图，教师与学生的分类表现和推理效率则在共同的独立测试观测上比较，以评价蒸馏后的精度与计算开销。蒸馏协议见补充材料“Model Distillation”，模型比较条件见“Accuracy Assessment and Comparison”。
+为降低集成模型的体量和推理开销，支持大陆尺度年度制图的快速推理，我们通过知识蒸馏训练单个表格神经网络学生。已有研究采用基于验证表现的集成选择和基于软目标的知识蒸馏，分别用于组合模型预测和将预测知识转移至紧凑模型\cite{RichCaruana2004InternationalConferenceOnMachineLearning,GeoffreyHinton2015NIPSDeepLearningAndRepresentationLearningWorkshop}。蒸馏以所选教师在教师训练样本上的类别概率为软目标，使学生学习64维嵌入与教师预测概率之间的关系；学生验证使用从教师拟合中预留的空间折。学生模型用于年度制图，教师与学生的分类表现和推理效率则在共同的独立测试观测上比较，以评价蒸馏后的精度与计算开销。蒸馏协议见补充材料“Model Distillation”，模型比较条件见“Accuracy Assessment and Comparison”。
 
 \subsection{Accuracy Assessment and Comparison}
 
@@ -132,7 +132,7 @@ Impact Observatory、Microsoft和Esri共同提供的2017--2024年年度10~m土�
 % TODO：确定参考分布产品，并落实产品规格、空间一致性与分类精度的比较协议。
 % TODO：落实完整模型对照清单并核实评价结果；确定模型体积、峰值主机内存与显存消耗的统一测量方法并补充测量结果。
 
-最终制图学生使用“Data Integration and Processing”定义的空间留出测试集评价。每条观测的同年64维嵌入产生类别概率，最大概率类别与其属级参考标签比较。总体准确率（OA）表示测试记录中正确分类的比例；逐类精确率表示预测为该类的记录中正确分类的比例，召回率表示该类参考记录中被正确识别的比例；$F_1$为精确率与召回率的调和平均，平均精确率（AP）评价按类别概率排序的精确率与召回率表现。精确率、召回率、$F_1$和AP均在模型实际保留的固定类别集合上等权宏平均，保留的背景类也纳入平均。平衡准确率（BA）是具有参考样本支持的类别的平均召回率。完整公式、非插值AP及零支持量等边界处理见补充材料“Classification Metrics”。
+最终制图学生使用“Data Integration and Processing”定义的空间留出测试集评价。每条观测的同年64维嵌入产生类别概率，最大概率类别与其属级参考标签比较。总体准确率（OA）表示测试记录中正确分类的比例；逐类精确率表示预测为该类的记录中正确分类的比例，召回率表示该类参考记录中被正确识别的比例；$F_1$为精确率与召回率的调和平均，平均精确率（AP）评价按类别概率排序的精确率与召回率表现。精确率、召回率、$F_1$和AP均在模型实际保留的固定类别集合上等权宏平均，保留的背景类也纳入平均。平衡准确率（BA）是具有参考样本支持的类别的平均召回率。完整公式、非插值AP及零支持量等边界处理见补充材料“Model Evaluation”。
 
 总体评价合并全部测试观测，年度评价按观测年份分组，以考察同一模型在不同年度的分类表现。各组总记录数与逐类参考数量说明样本支持，整体混淆矩阵呈现类别之间的误分关系。
 
@@ -186,7 +186,7 @@ Impact Observatory、Microsoft和Esri共同提供的2017--2024年年度10~m土�
 
 \subsection{Integrating complementary data for scalable plant mapping}
 
-% 首先结合样本分布、清洗与评价结果，讨论GBIF公民科学观测在大尺度植物标签获取中的潜力。
+% 首先结合样本分布、清洗与评价结果，讨论全球生物多样性信息网络公民科学观测在大尺度植物标签获取中的潜力。
 % 随后讨论Google Satellite Embedding的多模态表征，以及植物观测标签与年度遥感信息整合对大尺度植物制图的作用。
 % 最后简要讨论集成深度学习与蒸馏的结合，依据实际模型对照解释集成在不同属和区域对制图可靠性的作用，并结合精度与效率结果讨论蒸馏的部署取舍。
 % TODO：补充支持公民科学标签获取价值的样本来源、空间与类别覆盖证据，支持卫星嵌入表征与信息整合作用的分析证据，以及基础候选、集成、教师与学生的实际分类和效率对照结果。
