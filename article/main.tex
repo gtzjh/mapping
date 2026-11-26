@@ -112,16 +112,14 @@ Impact Observatory、Microsoft和Esri共同提供的2017--2024年年度10~m土�
 
 测试网格留出后，其余网格划分为11个空间折，其中10折用于教师候选的空间交叉验证、袋装训练和模型选择，另1折用于学生蒸馏验证，并从教师拟合中排除。教师与学生共用独立测试集开展最终评价，测试记录不参与模型选择、重新拟合或蒸馏。空间折分配及类别支持要求见补充材料“Spatial partitioning and cross-validation”，各子集与空间折的样本支持说明见补充材料“Sample support”。
 
-\subsection{Classification models and knowledge distillation}
+\subsection{Model Training and Distillation}
 
-% 将整体集成深度学习模型、基础候选、空间袋装、跨候选加权集成、胜出教师与单个学生分别说明。
+% 正文分为两段：第一段说明集成动机、候选组合与教师选择，第二段说明蒸馏动机、软目标及验证评价分工；方法动机与实测改善分开表述。
 % TODO：核实候选训练、模型选择、教师处理和蒸馏的完成情况，以及最终保留类别；确认选择用宏平均F1的验证汇总方式和类别范围。
 
-集成深度学习模型利用合并的2017--2024年观测，学习64维年度嵌入与植物类别概率之间的关系。标签预设为\emph{Fagus}、\emph{Populus}、\emph{Alnus}、\emph{Betula}和背景类，其中背景类由其他保留乔木属组成。各基础候选使用共同的输入、标签定义及教师空间折。
+为减轻单模型预测偏差并提高分类稳健性，我们采用集成学习组合不同模型的类别概率预测。TabPFN-3、TabICL、TabDPT-Turbo和TabM构成基础候选，共用前述年度嵌入、类别定义及教师空间折。空间袋装汇合每个基础候选在不同训练折组合下的预测，跨候选加权集成则进一步组合各候选的预测。我们以空间验证宏平均$F_1$为选择依据，在袋装基础候选和加权集成之间确定教师，再根据所选模型的类型重新拟合或保留模型，具体规则见补充材料“Model training and distillation”。
 
-基础候选包括TabPFN-3、TabICL、TabDPT-Turbo和TabM。同一候选在不同空间训练折组合下的预测通过空间袋装汇合，不同候选的输出进一步用于跨候选加权集成。我们按空间验证宏平均$F_1$从袋装基础候选与加权集成中选择教师。胜出模型经过与候选类型相应的重新拟合或保留处理后，提供蒸馏所需的概率预测；具体选择和处理规则见补充材料“Model training and distillation”。
-
-知识蒸馏以教师在教师训练样本上的类别概率为软目标，训练单个表格神经网络学生，使其根据64维嵌入预测相同类别的概率，并使用预留空间折验证。年度制图采用该学生模型，以控制逐年大范围推理的开销。蒸馏的分类表现与效率由教师和学生在共同测试观测上的比较评价，详细训练协议见补充材料“Model training and distillation”，比较条件见“Comparison of model performance and inference efficiency”。
+为降低集成模型的体量和推理开销，支持大陆尺度年度制图的快速推理，我们通过知识蒸馏训练单个表格神经网络学生。已有研究采用基于验证表现的集成选择和基于软目标的知识蒸馏，分别用于组合模型预测和将预测知识转移至紧凑模型\cite{RichCaruana2004InternationalConferenceOnMachineLearning,GeoffreyHinton2015arXiv}。蒸馏以所选教师在教师训练样本上的类别概率为软目标，使学生学习64维嵌入与教师预测概率之间的关系；学生验证使用从教师拟合中预留的空间折。学生模型用于年度制图，教师与学生的分类表现和推理效率则在共同的独立测试观测上比较，以评价蒸馏后的精度与计算开销。蒸馏协议见补充材料“Model training and distillation”，模型比较条件见“Comparison of model performance and inference efficiency”。
 
 \subsection{Annual mapping and prediction confidence}
 
@@ -161,7 +159,7 @@ Impact Observatory、Microsoft和Esri共同提供的2017--2024年年度10~m土�
 
 % TODO：落实完整模型对照清单并核实评价结果；确定模型体积、峰值主机内存与显存消耗的统一测量方法并补充测量结果。
 
-模型对照分为基础候选与加权集成、教师与学生两组，分别考察候选组合和知识蒸馏对分类表现的影响，后一组同时比较推理效率。比较模型共用64维嵌入、类别定义和空间测试观测。模型选择及教师处理遵循“Classification models and knowledge distillation”，分类指标遵循“Mapping accuracy and group-wise assessment”。
+模型对照分为基础候选与加权集成、教师与学生两组，分别考察候选组合和知识蒸馏对分类表现的影响，后一组同时比较推理效率。比较模型共用64维嵌入、类别定义和空间测试观测。模型选择及教师处理遵循“Model Training and Distillation”，分类指标遵循“Mapping accuracy and group-wise assessment”。
 
 效率测量分别记录模型载入时间及完整测试集的概率预测时间，年度影像读取和地图生成不计入推理计时。各模型在相同软硬件条件下按相同输入顺序预测，吞吐量为单位时间完成概率预测的测试记录数。前置预测、计时边界及资源测量要求见补充材料“Inference timing and resource reporting”。
 
