@@ -118,17 +118,13 @@ Google Satellite Embedding年度产品提供遥感输入的64维表征\footnote{
 
 样本支持统计分别报告训练、学生验证与测试观测的数量，并给出教师各空间折的逐类和逐年观测量。各子集与折的样本组成用于解释模型比较及其数据支持。
 
+\subsection{Model Training}
 
-\section{Model training and distillation}
+\subsubsection{Candidate Models}
 
-\subsection{Candidate models and training settings}
+% TODO：核实实际候选数量、参数组合及TabICL所用变体。
 
-% TODO：核实实际候选数量、参数组合、TabICL所用变体、成功训练的候选及各候选样本覆盖。
-% TODO：补充实际融合成员、权重及用于学习权重的验证数据和选择规则。
-
-集成深度学习模型从2017--2024年合并观测的64维年度嵌入预测保留类别，目标属及背景类均须通过空间支持检查。记单个输入向量为$x$，保留类别集合为$\mathcal{C}$，类别数为$K$，其中任一类别为$c$。基础候选包括TabPFN-3、TabICL、TabDPT-Turbo和TabM，其中TabM采用默认参数及预设参数组合。候选共享输入与10个教师空间折，分别进行一轮空间袋装，袋装输出用于跨候选加权集成。协议不采用额外超参数搜索或堆叠层。
-
-该集成深度学习模型使用AutoGluon包实现。
+基础候选包括TabPFN-3、TabICL、TabDPT-Turbo和TabM。记单个输入向量为$x$，保留类别集合为$\mathcal{C}$，类别数为$K$，其中任一类别为$c$。
 
 1) TabPFN-3
 
@@ -173,32 +169,29 @@ TabM以共享主要权重、成员独立缩放及偏置实现参数高效的内�
   p_{\mathrm{TabM},c}(x)=\frac{p_{1c}(x)+\ldots+p_{Bc}(x)}{B}.
 \end{equation}
 
-5) 空间袋装与跨候选加权集成
+\subsubsection{Training}
 
-空间袋装在10个教师空间折中轮流留出一折验证，使用另外9折拟合。候选$j$留出第$f$折时所得模型，对输入$x$的类别$c$概率记为$p_{jfc}(x)$。每条验证记录由留出其所属折的模型预测，新查询记录则使用10个模型的平均概率：
+% TODO：核实成功训练的候选及各候选样本覆盖。
+% TODO：补充实际融合成员、权重及用于学习权重的验证数据和选择规则。
 
-\begin{equation}
-  p_{jc}(x)=\frac{p_{j1c}(x)+\ldots+p_{j10c}(x)}{10}.
-\end{equation}
+教师训练以2017--2024年合并观测的64维年度嵌入为输入，预测通过空间支持检查后保留的目标属及背景类别。各候选共用10个教师空间折，并分别进行一轮空间袋装。TabM采用默认参数及预设参数组合，训练不进行额外超参数搜索，不设置堆叠层。
 
-跨候选加权集成组合各袋装候选的预测概率，并依据验证表现逐步选择成员\cite{RichCaruana2004InternationalConferenceOnMachineLearning}。以$M$表示入选候选数量，$w_j$表示候选$j$的非负权重，组合后的类别概率$p_{Ec}(x)$为：
+空间袋装依次将10个教师空间折中的一折留作验证，使用其余9折拟合模型，得到每个候选的10个折模型。每条验证记录的折外预测由未使用其所属折拟合的模型提供。对于新查询记录，取同一候选10个折模型所输出类别概率的均值，作为该候选的袋装预测。
 
-\begin{equation}
-  p_{Ec}(x)=w_1p_{1c}(x)+\ldots+w_Mp_{Mc}(x),\qquad w_1+\ldots+w_M=1.
-\end{equation}
+跨候选加权集成依据验证表现逐步选取成员，并以非负且总和为1的权重融合各袋装候选的类别概率\cite{RichCaruana2004InternationalConferenceOnMachineLearning}。这一过程在不同候选之间融合预测；空间袋装在同一候选的折模型之间组合预测，TabM内部集成则组合共享主要参数的神经网络成员。
 
-这三种集成分别作用于TabM内部的共享参数成员、同一候选的空间袋装模型和不同候选的概率输出。
+教师训练的随机种子设为42，各折允许使用不同种子。总资源预算设为15个CPU核心、1张GPU及200~GB内存，其中单个候选最多使用1张GPU。TabICL的训练样本数上限为500000条，教师训练不设置总时限。
 
-教师训练使用随机种子42，并允许各折采用不同种子。总资源预算包括15个CPU核心、1张GPU与200~GB内存，各候选最多使用1张GPU。TabICL最多使用500000条训练样本，教师训练不设置总时限。
+\subsection{Model Distillation}
 
-\subsection{Model selection, retention and teacher construction}
+\subsubsection{Model selection, retention and teacher construction}
 
 % TODO：核实内部验证宏平均F1的折外预测汇总或折级平均方式、类别集合、背景处理及缺类处理，并补充实际胜出模型和各模型重新拟合处理结果。
 % TODO：落实完整基础候选与加权集成对照的比较对象；现有保留规则在集成胜出时提供配对比较对象。
 
 模型选择以内部验证宏平均$F_1$为依据。胜出者为基础候选时保留自身，为加权集成时保留该集成及验证得分最高的基础候选。保留模型分别按相应策略重新拟合或保留，其中TabM采用第一折模型的复制；处理后的胜出模型用作蒸馏教师。独立测试的模型比较采用“Classification metrics and reporting”定义的固定类别宏平均$F_1$和其他指标。
 
-\subsection{Student distillation and deployment}
+\subsubsection{Student distillation and deployment}
 
 % TODO：补充实际教师与学生、学生网络结构、优化器、学习率、批量大小、训练轮数、停止规则、软目标损失及验证标签处理。
 % TODO：核实训练、蒸馏和部署的完成情况，以及保留类别、各类样本支持量和模型支持年份。
