@@ -28,12 +28,11 @@
 
 \section*{Supporting Information}
 
-
-\section{Data Collecting and Processing}
+\subsection{Data Collecting and Processing}
 
 % TODO：核实观测获取、分类匹配、清洗和空间稀疏化的实际完成情况及各阶段样本数量。
 
-\subsection{Observation data acquisition and preliminary screening}
+\subsubsection{Observation data acquisition and preliminary screening}
 
 % TODO：补充GBIF实际快照、获取日期和逐年覆盖，核实人类观测中公民科学数据的来源组成及出现状态筛选的一致性。
 
@@ -41,13 +40,13 @@
 
 初步筛选以具有地理坐标、出现状态明确的维管植物人类观测为对象。保留记录的坐标不确定性须为0--10~m，缺失或无法解析为数值的记录排除。分类、观测时间、地理位置及来源资料共同支持后续质量控制和研究样本筛选。
 
-\subsection{Taxonomic information and life-form classification}
+\subsubsection{Taxonomic information and life-form classification}
 
 % TODO：补充分类资料的实际快照、名称匹配日期、所依据的分类体系及候选物种组成。
 
 候选物种的接受名与生活型以世界维管植物名录（WCVP）为依据\footnote{WCVP官方说明：https://powo.science.kew.org/about-wcvp。}，生活型信息同时由全球植物区系与性状数据库（GIFT）补充\footnote{GIFT官方说明：https://gift.uni-goettingen.de/about。}。通过GBIF接受名匹配，将候选物种与观测中的分类信息对应。生活型归并为乔木、灌木和草本；分类归属及生活型明确的物种用于筛选观测，最终训练样本限定为乔木。
 
-\subsection{Quality control of occurrence records}
+\subsubsection{Quality control of occurrence records}
 
 % TODO：核实异常位置参考清单的来源、国家或地区边界的发布来源与空间定义、逐年质量控制参数，以及各类检查的保留和排除数量；明确零坐标附近筛查缓冲的实际单位与作用范围。
 
@@ -55,13 +54,13 @@
 
 来源数据集的异常检查针对度分转换错误和规则化坐标模式，仅筛除经检查明确识别为异常的记录。重复检查按年、按种识别位置重复及近重复的观测。记录与来源数据集两个层面的检查共同限定候选样本的分类和地理质量。
 
-\subsection{Spatial deduplication and thinning}
+\subsubsection{Spatial deduplication and thinning}
 
 % TODO：核实逐年去重与稀疏化的物种选择比例、经纬度网格大小、距离阈值、重复次数、随机设置及处理前后记录数。
 
 空间重复和局部密集采样分别通过去重与距离稀疏化控制。去重按年、按种去除位置重复和近重复观测，高记录量物种采用基于观测间距离的空间稀疏化方法\cite{MatthewAielloLammens2015Ecography}。高记录量物种按年从全球候选观测中选取，各物种在各经纬度网格内独立稀疏化；10~m的距离要求限定于同年、同种且位于同一网格的入选记录。
 
-\subsection{Training sample integration and final selection}
+\subsubsection{Training sample integration and final selection}
 
 % TODO：核实研究边界定义、预设属排除名单及其依据、各项筛选后的样本数量、实际逐年支持量和最终类别组成。
 
