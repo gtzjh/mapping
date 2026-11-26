@@ -2,7 +2,7 @@
 
 更新日期：2026-11-26。
 
-本清单已将原 35 条讨论记录整理为 25 个可执行 TODO。相关修改合并为同一交付项，旧编号对应关系见末尾。所有已确认决定继续有效。当前 T01–T12 已完成修改并通过独立验收；T13–T25 待执行。
+本清单已将原 35 条讨论记录整理为 25 个可执行 TODO。相关修改合并为同一交付项，旧编号对应关系见末尾。所有已确认决定继续有效。当前 T01–T13 已完成修改并通过独立验收；T14–T25 待执行。
 
 ## 1. 执行范围与顺序
 
@@ -174,11 +174,13 @@
 
 ### T13 — Data Cleaning（原 20）
 
-- [ ] 完成并验收。
+- [x] 完成并验收。
 - **问题：**清洗描述笼统，未简洁列明实际项目。
 - **处理：**安排研究 subagent 只读定位实际 R 包与调用，再核查该包官方文档。改名为 `Data Cleaning`，用普通正文 `1)`、`2)` 等简洁列出实际启用的检查，比 Main 稍详细；不列包的所有功能，不堆砌实现参数。
 - **文件：**`article/si.tex`；必要时 `article/bib.bib`。R/Python 代码只读。
 - **验收：**各清洗条目都有实际调用与官方含义依据；区分配置意图和已执行证据；不能确认的执行状态保留 TODO；不改代码、不运行数据处理。
+
+- **执行记录：**研究只读核对 `datapreparation/step4_clean.R` 及 `step4/coordinate_checks.R`、`dataset_checks.R`、`format.R`，并对照 [CoordinateCleaner 官方函数文档](https://ropensci.github.io/CoordinateCleaner/reference/index.html)与[热点检查文档](https://docs.ropensci.org/CoordinateCleaner/reference/cc_aohi.html)。三轮指定模型将 Data Cleaning 写为六项实际检查，纠正精确重复、地理质心和来源组整体剔除表述，限定未定记录保留的环节。调度与独立验收确认事实、范围及格式通过，`git diff --check` 通过；无新增引文、未运行清洗。参考清单和边界来源、年度执行、保留剔除量及缓冲单位作用范围仍待核实。
 
 ### T14 — Spatial Thinning of Occurrence Data（原 21）
 
@@ -310,6 +312,6 @@
 
 ## 9. 当前状态
 
-- 执行进度：T01–T12 已完成并通过独立验收；T13–T25 待执行。
+- 执行进度：T01–T13 已完成并通过独立验收；T14–T25 待执行。
 - Git：main 基线为 `fda4ad7`；修订分支为 `codex/article-todo-revision`，worktree 为主工作区下 `.worktree/article-todo-revision/`。main 停留于基线，不承接修订。
-- 下一步：提交 T12 后开始 T13，继续逐项串行执行、独立验收和提交。
+- 下一步：提交 T13 后开始 T14，继续逐项串行执行、独立验收和提交。
