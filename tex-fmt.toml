@@ -1,5 +1,5 @@
 wrap = true
-wraplen = 60
-wrap-chars = [" ", "，", "。", "；", "！", "？"]
+wraplen = 50
+wrap-chars = [" ", "。", "；", "！", "？"]
 tabsize = 2
 verbatims = ["equation"]
