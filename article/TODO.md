@@ -2,7 +2,7 @@
 
 更新日期：2026-11-26。
 
-本清单已将原 35 条讨论记录整理为 25 个可执行 TODO。相关修改合并为同一交付项，旧编号对应关系见末尾。所有已确认决定继续有效。当前 T01–T02 已完成修改并通过独立验收；T03–T25 待执行。
+本清单已将原 35 条讨论记录整理为 25 个可执行 TODO。相关修改合并为同一交付项，旧编号对应关系见末尾。所有已确认决定继续有效。当前 T01–T03 已完成修改并通过独立验收；T04–T25 待执行。
 
 ## 1. 执行范围与顺序
 
@@ -70,11 +70,13 @@
 
 ### T03 — Data Integration and Processing（原 5、6）
 
-- [ ] 完成并验收。
+- [x] 完成并验收。
 - **问题：**样本整合与空间划分分散，正文质量控制偏细，空间划分动机不足。
 - **处理：**合并 Sample preparation and integration 与 Spatial partitioning and validation design，置于 Data Sources and Preprocessing 下，作为 `subsubsection{Data Integration and Processing}`。质量控制用一句话概括，以 `SI Text Sx` 指向 SI。空间策略沿用现稿，重点补充降低空间依赖影响的理由；安排检索 subagent 使用 `journal-filter` 筛选证据，不将空间划分描述为保证完全消除空间自相关。
 - **文件：**`article/main.tex`；必要时 `article/bib.bib`。
 - **验收：**合并后只有一个对应小节，层级正确；网格、缓冲、测试留出及教师/学生分折含义保留；新增动机与实际设计一致，文献符合筛选要求。
+
+- **执行记录：**经三轮指定模型写作和调度审阅，合并样本整合与空间划分为指定 subsubsection，质量控制压缩为一句并说明 SI Text Sx 去向，保留全部空间参数与折分工，同步评价段旧标题引用。journal-filter 硬白名单接受既有 Karasiak 等文献（Remote Sensing，ISSN 2072-4292；26 种期刊中该刊接受 1 篇，其余均 0；无未确认归属），定向核查[出版方全文](https://www.mdpi.com/2072-4292/11/21/2512)第3.3及4.1节；[Crossref 查询](https://api.crossref.org/works/10.3390/rs11212512)尝试返回工具错误，书目信息通过出版方核对，未新增书目。不宣称广泛检索或本项目参数充分消除空间依赖。独立验收确认范围、事实、引用及格式通过，`git diff --check` 通过。筛选和划分执行情况、样本量、类别及各子集支持量仍待核实。
 
 ### T04 — Main 模型训练与蒸馏（原 7、8）
 
@@ -290,6 +292,6 @@
 
 ## 9. 当前状态
 
-- 执行进度：T01–T02 已完成并通过独立验收；T03–T25 待执行。
+- 执行进度：T01–T03 已完成并通过独立验收；T04–T25 待执行。
 - Git：main 基线为 `fda4ad7`；修订分支为 `codex/article-todo-revision`，worktree 为主工作区下 `.worktree/article-todo-revision/`。main 停留于基线，不承接修订。
-- 下一步：提交 T02 后开始 T03，继续逐项串行执行、独立验收和提交。
+- 下一步：提交 T03 后开始 T04，继续逐项串行执行、独立验收和提交。
