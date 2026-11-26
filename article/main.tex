@@ -68,7 +68,7 @@
 
 我们选择山毛榉属（\emph{Fagus}）、杨属（\emph{Populus}）、桤木属（\emph{Alnus}）和桦木属（\emph{Betula}）作为目标类群，这四个属均包含能够产生致敏花粉的树种\cite{RafAerts2021LandscapeAndUrbanPlanning,MikhailSofiev2024ScientificData}。预设制图类别以属为单位，四个目标属分别构成一个类别，其余经筛选保留的乔木属共同构成背景类。
 
-\subsection{Data sources and sample preparation}
+\subsection{Data Sources and Preprocessing}
 
 % 分别说明植物观测、年度嵌入和辅助资料的科学作用，再概括质量控制与训练样本筛选。
 
@@ -79,7 +79,7 @@
 
 全球生物多样性信息网络（Global Biodiversity Information Facility，GBIF）汇集的植物出现记录提供分类参考。我们从维管植物的人类观测记录中选择样本，以植物分类信息确定标签，以观测位置和年份匹配年度遥感像元。来源信息与位置精度用于筛选观测，使标签与像元表征具有相应的空间对应。观测获取及质量控制概述见补充材料“Data Collecting and Processing”。
 
-\subsubsection{Satellite embedding data}
+\subsubsection{Google Satellite Embedding}
 
 % 界定年度嵌入、64维唯一预测输入及观测与影像的同年匹配。
 % TODO：核实2017--2024年欧洲年度嵌入的获取完成情况和实际覆盖。
@@ -88,14 +88,18 @@ Google Satellite Embedding由AlphaEarth Foundations生成，以64维向量描述
 
 我们以2017--2024年年度嵌入的64维向量作为模型的唯一预测输入。在每条植物观测的位置提取同年向量，合并多年匹配样本进行训练，再将分类关系应用于各年度嵌入。预训练嵌入承担遥感特征表征，减少手工构建特征的需求。影像准备和观测特征提取分别见补充材料“Satellite embedding and auxiliary data processing”和“Feature extraction”。
 
-\subsubsection{Auxiliary data}
+\subsubsection{Auxiliary Data}
 
 % 区分分类与生活型、土地覆盖和生态区的用途；生态区包括观测属性关联与空间划分两种用途。
 % TODO：核实辅助资料的获取和处理完成情况；分别确认观测属性关联与空间划分使用的生态区来源，并核对边界一致性。
 
-植物名称与生活型资料用于确定候选植物和筛选乔木观测。世界维管植物名录（World Checklist of Vascular Plants，WCVP）提供名称与生活型信息，全球植物区系与性状数据库（Global Inventory of Floras and Traits，GIFT）补充生活型信息。与GBIF分类对应后，生活型归并为乔木、灌木和草本，训练观测保留乔木。相关整理原则见补充材料“Data Collecting and Processing”。
+植物名称与生活型资料用于确定候选植物和筛选乔木观测。世界维管植物名录（World Checklist of Vascular Plants，WCVP）提供名称与生活型信息。
 
-Impact Observatory、Microsoft和Esri共同提供的2017--2024年年度10~m土地覆盖产品用于约束样本与制图范围。影像准备保留树木覆盖和草灌覆盖中的有效输入，最终训练观测同时满足乔木生活型与树木覆盖条件，年度推理限定在树木覆盖内。生态区资料为观测关联生态区、生物群系和生物地理界属性，并为按生态区划分空间样本提供边界。辅助资料用于筛选和空间划分，模型预测仍只使用64维嵌入。土地覆盖对齐及生态区处理见补充材料“Satellite embedding and auxiliary data processing”。
+全球植物区系与性状数据库（Global Inventory of Floras and Traits，GIFT）补充生活型信息。与GBIF分类对应后，生活型归并为乔木、灌木和草本，训练观测保留乔木。相关整理原则见补充材料“Data Collecting and Processing”。
+
+Impact Observatory、Microsoft和Esri共同提供的2017--2024年年度10~m土地覆盖产品用于约束样本与制图范围。影像准备保留树木覆盖和草灌覆盖中的有效输入，最终训练观测同时满足乔木生活型与树木覆盖条件，年度推理限定在树木覆盖内。
+
+生态区资料为观测关联生态区、生物群系和生物地理界属性，并为按生态区划分空间样本提供边界。辅助资料用于筛选和空间划分，模型预测仍只使用64维嵌入。土地覆盖对齐及生态区处理见补充材料“Satellite embedding and auxiliary data processing”。
 
 \subsubsection{Sample preparation and integration}
 
