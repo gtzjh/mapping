@@ -58,7 +58,7 @@
 
 \section{Materials and methods}
 
-% 按研究范围、数据与样本、空间划分、分类与蒸馏、年度制图和评价解释研究方法。正文保留科学定义与关键参数，补充材料给出详细协议；尚缺执行或结果依据的事项归入相应标题下的TODO。
+% 按研究范围、数据与样本、空间划分、分类与蒸馏和评价解释研究方法。正文保留科学定义与关键参数，补充材料给出详细协议；尚缺执行或结果依据的事项归入相应标题下的TODO。
 
 \subsection{Study Area}
 
@@ -119,47 +119,23 @@ Impact Observatory、Microsoft和Esri共同提供的2017--2024年年度10~m土�
 
 为减轻单模型预测偏差并提高分类稳健性，我们采用集成学习组合不同模型的类别概率预测。TabPFN-3、TabICL、TabDPT-Turbo和TabM构成基础候选，共用前述年度嵌入、类别定义及教师空间折。空间袋装汇合每个基础候选在不同训练折组合下的预测，跨候选加权集成则进一步组合各候选的预测。我们以空间验证宏平均$F_1$为选择依据，在袋装基础候选和加权集成之间确定教师，再根据所选模型的类型重新拟合或保留模型，具体规则见补充材料“Model training and distillation”。
 
-为降低集成模型的体量和推理开销，支持大陆尺度年度制图的快速推理，我们通过知识蒸馏训练单个表格神经网络学生。已有研究采用基于验证表现的集成选择和基于软目标的知识蒸馏，分别用于组合模型预测和将预测知识转移至紧凑模型\cite{RichCaruana2004InternationalConferenceOnMachineLearning,GeoffreyHinton2015arXiv}。蒸馏以所选教师在教师训练样本上的类别概率为软目标，使学生学习64维嵌入与教师预测概率之间的关系；学生验证使用从教师拟合中预留的空间折。学生模型用于年度制图，教师与学生的分类表现和推理效率则在共同的独立测试观测上比较，以评价蒸馏后的精度与计算开销。蒸馏协议见补充材料“Model training and distillation”，模型比较条件见“Comparison of model performance and inference efficiency”。
+为降低集成模型的体量和推理开销，支持大陆尺度年度制图的快速推理，我们通过知识蒸馏训练单个表格神经网络学生。已有研究采用基于验证表现的集成选择和基于软目标的知识蒸馏，分别用于组合模型预测和将预测知识转移至紧凑模型\cite{RichCaruana2004InternationalConferenceOnMachineLearning,GeoffreyHinton2015arXiv}。蒸馏以所选教师在教师训练样本上的类别概率为软目标，使学生学习64维嵌入与教师预测概率之间的关系；学生验证使用从教师拟合中预留的空间折。学生模型用于年度制图，教师与学生的分类表现和推理效率则在共同的独立测试观测上比较，以评价蒸馏后的精度与计算开销。蒸馏协议见补充材料“Model training and distillation”，模型比较条件见“Accuracy Assessment and Comparison”。
 
-\subsection{Annual mapping and prediction confidence}
+\subsection{Accuracy Assessment and Comparison}
 
-% 说明年度输入、学生推理、类别赋值和有效覆盖；置信度定义保留待补。
-
-\subsubsection{Generation of annual spatial distribution maps}
-
-% TODO：核实年度制图的完成情况、实际年份与分辨率、有效覆盖及部署模型保留类别。
-
-年度制图以2017--2024年各年的卫星嵌入为输入，在欧洲研究区应用同一个学生模型，目标为逐年10~m类别地图。具有当年树木覆盖且64维嵌入有效的像元进入推理，以最大预测概率对应的类别赋值。类别地图是主要产品，概率预测同时用于类别赋值及辅助分析。
-
-地图沿用模型实际保留的类别，预设为四个目标属及由其他保留乔木属组成的背景类。年度有效覆盖由当年树木覆盖与有效嵌入共同确定；树木覆盖外、嵌入缺失或无效的位置记为无数据。年度输入与推理见补充材料“Annual mapping”，类别赋值和覆盖定义见补充材料“Class assignment and valid coverage”。
-
-\subsubsection{Prediction confidence}
-
+% 以最终制图学生的空间测试评价为基础，说明产品比较、模型比较、效率测量与预测置信度。
 % TODO：确定预测置信度的指标、统计含义、计算方法和空间分析用途；补充材料对应小节为“Prediction confidence specification”。
-
-\subsection{Accuracy assessment and comparison}
-
-% 以最终制图学生的空间测试评价为基础，分别说明产品比较、模型比较和效率测量。
-
-\subsubsection{Mapping accuracy and group-wise assessment}
-
 % TODO：核实总体与年度评价结果及实际保留类别；确定分区评价单元、边界与观测归属规则；确认是否采用平衡准确率作总体补充诊断。
+% TODO：确定参考分布产品，并落实产品规格、空间一致性与分类精度的比较协议。
+% TODO：落实完整模型对照清单并核实评价结果；确定模型体积、峰值主机内存与显存消耗的统一测量方法并补充测量结果。
 
 最终制图学生使用“Data Integration and Processing”定义的空间留出测试集评价。每条观测的同年64维嵌入产生类别概率，最大概率类别与其属级参考标签比较。总体准确率（OA）表示测试记录中正确分类的比例；逐类精确率表示预测为该类的记录中正确分类的比例，召回率表示该类参考记录中被正确识别的比例；$F_1$为精确率与召回率的调和平均，平均精确率（AP）评价按类别概率排序的精确率与召回率表现。精确率、召回率、$F_1$和AP均在模型实际保留的固定类别集合上等权宏平均，保留的背景类也纳入平均。平衡准确率（BA）是具有参考样本支持的类别的平均召回率。完整公式、非插值AP及零支持量等边界处理见补充材料“Classification metrics and reporting”。
 
 总体评价合并全部测试观测，年度评价按观测年份分组，以考察同一模型在不同年度的分类表现。各组总记录数与逐类参考数量说明样本支持，整体混淆矩阵呈现类别之间的误分关系。分组条件见补充材料“Reference observations and evaluation groups”。
 
-\subsubsection{Comparison with similar distribution datasets}
-
-% TODO：确定参考分布产品，并落实产品规格、空间一致性与分类精度的比较协议。
-
 同类分布产品的比较包括产品规格、空间一致性和分类精度。产品规格比较分类层级、地域及年份覆盖；空间一致性比较共同覆盖区域的分布对应；分类精度比较依据共同参考标签评价识别表现。参考产品的选择和分类、时间及空间匹配要求见补充材料“Comparison with other distribution products”。
 
-\subsubsection{Comparison of model performance and inference efficiency}
-
-% TODO：落实完整模型对照清单并核实评价结果；确定模型体积、峰值主机内存与显存消耗的统一测量方法并补充测量结果。
-
-模型对照分为基础候选与加权集成、教师与学生两组，分别考察候选组合和知识蒸馏对分类表现的影响，后一组同时比较推理效率。比较模型共用64维嵌入、类别定义和空间测试观测。模型选择及教师处理遵循“Model Training and Distillation”，分类指标遵循“Mapping accuracy and group-wise assessment”。
+模型对照分为基础候选与加权集成、教师与学生两组，分别考察候选组合和知识蒸馏对分类表现的影响，后一组同时比较推理效率。比较模型共用64维嵌入、类别定义和空间测试观测。模型选择及教师处理遵循“Model Training and Distillation”，分类指标采用本节前述定义。
 
 效率测量分别记录模型载入时间及完整测试集的概率预测时间，年度影像读取和地图生成不计入推理计时。各模型在相同软硬件条件下按相同输入顺序预测，吞吐量为单位时间完成概率预测的测试记录数。前置预测、计时边界及资源测量要求见补充材料“Inference timing and resource reporting”。
 
