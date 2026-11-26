@@ -93,3 +93,105 @@ rules:
           - pattern: "lambda $...BEFORE, *$ARG, $...AFTER: ..."
           - pattern: "lambda $...BEFORE, **$ARG: ..."
       - focus-metavariable: $ARG
+
+  - id: latex-no-texttt
+    languages: [regex]
+    severity: ERROR
+    message: "Do not use \\texttt; describe the method in natural language."
+    paths:
+      include: ["**/*.tex"]
+    patterns:
+      - pattern-regex: |-
+          (?<!\\)(?:\\\\)*\K\\texttt(?![A-Za-z@])
+      - pattern-not-regex: |-
+          (?m)(?<!\\)(?:\\\\)*%[^\r\n]*
+      - pattern-not-regex: |-
+          (?ms)^[ \t]*\\begin[ \t]*\{(verbatim\*?|Verbatim\*?|lstlisting\*?|minted\*?|comment)\}.*?^[ \t]*\\end[ \t]*\{\1\}
+      - pattern-not-regex: |-
+          (?<!\\)\\(?:verb\*?|lstinline)(?:\[[^\]\r\n]*\])?([^\w\s])[^\r\n]*?\1
+      - pattern-not-regex: |-
+          (?<!\\)\\mintinline(?:\[[^\]\r\n]*\])?\{[^{}\r\n]*\}(?:(\{(?:[^{}]++|(?1))*\})|([^\w\s{])[^\r\n]*?\2)
+
+  - id: latex-no-citation-variants
+    languages: [regex]
+    severity: ERROR
+    message: "Use \\cite for citations."
+    paths:
+      include: ["**/*.tex"]
+    patterns:
+      - pattern-regex: |-
+          (?<!\\)(?:\\\\)*\K\\(?:[Cc]ite(?:p|t|alt|alp|author|fullauthor|yearpar|year|num|online|title|date|url)|Cite|cites|[Pp]arencites?|[Tt]extcites?|[Aa]utocites?|[Ff]oot(?:full)?cites?|[Ff]ootcitetext|[Ss]martcites?|[Ff]ullcites?|supercites?)(?![A-Za-z@])
+      - pattern-not-regex: |-
+          (?m)(?<!\\)(?:\\\\)*%[^\r\n]*
+      - pattern-not-regex: |-
+          (?ms)^[ \t]*\\begin[ \t]*\{(verbatim\*?|Verbatim\*?|lstlisting\*?|minted\*?|comment)\}.*?^[ \t]*\\end[ \t]*\{\1\}
+      - pattern-not-regex: |-
+          (?<!\\)\\(?:verb\*?|lstinline)(?:\[[^\]\r\n]*\])?([^\w\s])[^\r\n]*?\1
+      - pattern-not-regex: |-
+          (?<!\\)\\mintinline(?:\[[^\]\r\n]*\])?\{[^{}\r\n]*\}(?:(\{(?:[^{}]++|(?1))*\})|([^\w\s{])[^\r\n]*?\2)
+
+  - id: latex-no-display-math-alternatives
+    languages: [regex]
+    severity: ERROR
+    message: "Use the equation environment for display mathematics."
+    paths:
+      include: ["**/*.tex"]
+    patterns:
+      - pattern-regex: |-
+          (?<!\\)(?:\\\\)*\K(?:\$\$|\\\[|\\begin[ \t\r\n]*\{(?:align\*?|alignat\*?|flalign\*?|xalignat\*?|xxalignat|gather\*?|multline\*?|eqnarray\*?|displaymath|equation\*)\})
+      - pattern-not-regex: |-
+          (?m)(?<!\\)(?:\\\\)*%[^\r\n]*
+      - pattern-not-regex: |-
+          (?ms)^[ \t]*\\begin[ \t]*\{(verbatim\*?|Verbatim\*?|lstlisting\*?|minted\*?|comment)\}.*?^[ \t]*\\end[ \t]*\{\1\}
+      - pattern-not-regex: |-
+          (?<!\\)\\(?:verb\*?|lstinline)(?:\[[^\]\r\n]*\])?([^\w\s])[^\r\n]*?\1
+      - pattern-not-regex: |-
+          (?<!\\)\\mintinline(?:\[[^\]\r\n]*\])?\{[^{}\r\n]*\}(?:(\{(?:[^{}]++|(?1))*\})|([^\w\s{])[^\r\n]*?\2)
+
+  - id: latex-no-command-definitions
+    languages: [regex]
+    severity: ERROR
+    message: "Do not define or redefine LaTeX commands."
+    paths:
+      include: ["**/*.tex"]
+    patterns:
+      - pattern-regex: |-
+          (?<!\\)(?:\\\\)*\K\\(?:newcommand|renewcommand|providecommand|DeclareRobustCommand|NewDocumentCommand|RenewDocumentCommand|ProvideDocumentCommand|DeclareDocumentCommand|DeclareMathOperator|DeclarePairedDelimiter|def|gdef|edef|xdef)(?![A-Za-z@])
+      - pattern-not-regex: |-
+          (?m)(?<!\\)(?:\\\\)*%[^\r\n]*
+      - pattern-not-regex: |-
+          (?ms)^[ \t]*\\begin[ \t]*\{(verbatim\*?|Verbatim\*?|lstlisting\*?|minted\*?|comment)\}.*?^[ \t]*\\end[ \t]*\{\1\}
+      - pattern-not-regex: |-
+          (?<!\\)\\(?:verb\*?|lstinline)(?:\[[^\]\r\n]*\])?([^\w\s])[^\r\n]*?\1
+      - pattern-not-regex: |-
+          (?<!\\)\\mintinline(?:\[[^\]\r\n]*\])?\{[^{}\r\n]*\}(?:(\{(?:[^{}]++|(?1))*\})|([^\w\s{])[^\r\n]*?\2)
+
+  - id: latex-no-forced-line-breaks
+    languages: [regex]
+    severity: ERROR
+    message: "Do not force line breaks in LaTeX text."
+    paths:
+      include: ["**/*.tex"]
+    patterns:
+      - pattern-regex: |-
+          (?<!\\)(?:\\\\)*\K\\(?:newline(?![A-Za-z@])|linebreak(?![A-Za-z@])(?:[ \t]*\[4\]|(?![ \t]*\[)))
+      - pattern-not-regex: |-
+          (?m)(?<!\\)(?:\\\\)*%[^\r\n]*
+      - pattern-not-regex: |-
+          (?ms)^[ \t]*\\begin[ \t]*\{(verbatim\*?|Verbatim\*?|lstlisting\*?|minted\*?|comment)\}.*?^[ \t]*\\end[ \t]*\{\1\}
+      - pattern-not-regex: |-
+          (?<!\\)\\(?:verb\*?|lstinline)(?:\[[^\]\r\n]*\])?([^\w\s])[^\r\n]*?\1
+      - pattern-not-regex: |-
+          (?<!\\)\\mintinline(?:\[[^\]\r\n]*\])?\{[^{}\r\n]*\}(?:(\{(?:[^{}]++|(?1))*\})|([^\w\s{])[^\r\n]*?\2)
+
+  - id: latex-no-markdown-comment-headings
+    languages: [regex]
+    severity: ERROR
+    message: "Do not use Markdown headings in LaTeX comments."
+    paths:
+      include: ["**/*.tex"]
+    patterns:
+      - pattern-regex: |-
+          (?m)^[ \t]*%[ \t]*#{1,6}(?:[ \t]+|$)
+      - pattern-not-regex: |-
+          (?ms)^[ \t]*\\begin[ \t]*\{(verbatim\*?|Verbatim\*?|lstlisting\*?|minted\*?|comment)\}.*?^[ \t]*\\end[ \t]*\{\1\}

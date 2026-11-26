@@ -89,9 +89,23 @@ repos:
         files: '\.py$'
         language: unsupported
         require_serial: true
+      - id: badness-format
+        name: Badness format check
+        entry: badness format --check .
+        files: '(\.(tex|bib|sty|cls|dtx|ins)$|(^|/)badness\.toml$)'
+        language: unsupported
+        pass_filenames: false
+        require_serial: true
+      - id: badness-lint
+        name: Badness lint
+        entry: badness lint .
+        files: '(\.(tex|bib|sty|cls|dtx|ins)$|(^|/)badness\.toml$)'
+        language: unsupported
+        pass_filenames: false
+        require_serial: true
       - id: semgrep
         name: Semgrep scan
         entry: semgrep scan --config .semgrep.yml --error --strict
-        files: '\.py$'
+        files: '\.(py|tex)$'
         language: unsupported
         require_serial: true

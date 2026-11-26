@@ -5,7 +5,13 @@
 % 论文定位与范围：目标期刊为 Remote Sensing of Environment（RSE）。以数据集贡献为核心，同时阐明方法贡献；研究欧洲大陆 \emph{Fagus}、\emph{Populus}、\emph{Alnus}、\emph{Betula} 四属在2017--2024年的逐年10 m空间分布，为花粉排放清单和致敏源管理提供植物源空间底图。主产品为类别地图，类别概率用于类别赋值及辅助分析。
 
 \documentclass[10pt,letterpaper]{article}
-\usepackage[letterpaper,left=3.18cm,right=3.18cm,top=2.54cm,bottom=2.54cm]{geometry}
+\usepackage[
+  letterpaper,
+  left=3.18cm,
+  right=3.18cm,
+  top=2.54cm,
+  bottom=2.54cm
+]{geometry}
 \usepackage{amsmath,graphicx}
 \usepackage{float}
 \usepackage{booktabs}
@@ -24,7 +30,6 @@
 
 \begin{document}
 % \maketitle
-
 
 \section*{Supporting Information}
 
@@ -80,7 +85,7 @@ WCVP同时提供生活型信息，全球植物区系与性状数据库（GIFT）
 
 % TODO：核实研究边界定义、预设属排除名单及其依据、各项筛选后的样本数量、实际逐年支持量和最终类别组成。
 
-每条训练样本包含有效的属级标签、同年同位置的64维卫星嵌入和生态区归属。样本选取要求观测年份为2017--2024年，位置处于欧洲经度$[-10^{\circ},40^{\circ}]$、纬度$[35^{\circ},70^{\circ}]$的研究窗口内。观测须同时满足乔木生活型、0--10~m坐标不确定性及所在位置当年的树木覆盖条件。
+每条训练样本包含有效的属级标签、同年同位置的64维卫星嵌入和生态区归属。样本选取要求观测年份为2017--2024年，位置处于欧洲经度$[-10^\circ,40^\circ]$、纬度$[35^\circ,70^\circ]$的研究窗口内。观测须同时满足乔木生活型、0--10~m坐标不确定性及所在位置当年的树木覆盖条件。
 
 保留属须位于预设排除名单之外，并在全部研究年份合并后具有至少3条记录。预设目标类为\emph{Fagus}、\emph{Populus}、\emph{Alnus}和\emph{Betula}四属，背景类由其他保留属合并构成。实际模型类别由空间划分中的跨折支持检查确定。
 
@@ -88,7 +93,7 @@ WCVP同时提供生活型信息，全球植物区系与性状数据库（GIFT）
 
 % TODO：核实嵌入的实际获取完成情况、年度覆盖、空间元数据及最终研究边界。
 
-Google Satellite Embedding年度产品提供遥感输入的64维表征\footnote{Google官方产品说明：https://developers.google.com/earth-engine/datasets/catalog/GOOGLE\_SATELLITE\_EMBEDDING\_V1\_ANNUAL。}\cite{GoogleEarthEngineNoDateSatelliteEmbeddingV1}，其数据由Taylor Geospatial在Source Cooperative分发\footnote{实际数据分发：https://source.coop/tge-labs/aef。}\cite{TaylorGeospatialNoDateAlphaEarthFoundationsSatelliteEmbeddingDataset}。该产品在当地通用横轴墨卡托投影（UTM）下具有10~m像元分辨率。影像按年份、研究窗口及窗口内瓦片部分的陆地比例筛选，陆地比例阈值为0.05。
+Google Satellite Embedding年度产品提供遥感输入的64维表征\cite{ChristopherFBrown2025arXiv}，其数据由Taylor Geospatial在Source Cooperative分发。该产品在当地通用横轴墨卡托投影（UTM）下具有10~m像元分辨率。影像按年份、研究窗口及窗口内瓦片部分的陆地比例筛选，陆地比例阈值为0.05。
 
 \subsection{10m Annual Land Use Land Cover}
 
@@ -128,11 +133,11 @@ Google Satellite Embedding年度产品提供遥感输入的64维表征\footnote{
 
 1) TabPFN-3
 
-TabPFN-3利用合成表格任务预训练，以列嵌入和行聚合形成样本表示，带标签训练记录为查询预测提供上下文\cite{LeoGrinsztajn2026arXiv}。分类预测通过多头注意力对上下文标签加权。上下文包含$n$条训练记录，以$b_{ic}$指示第$i$条记录是否属于类别$c$，属于时为1，其余为0。查询记录$m$在第$h$个注意力头中分配给记录$i$的权重为$a_{mi}^{h}$，每个头的权重非负且满足$a_{m1}^{h}+\ldots+a_{mn}^{h}=1$。第$h$个头的类别概率为$p_{mc}^{h}$，$H$个头的平均输出为$p_{mc}$：
+TabPFN-3利用合成表格任务预训练，以列嵌入和行聚合形成样本表示，带标签训练记录为查询预测提供上下文\cite{LeoGrinsztajn2026arXiv}。分类预测通过多头注意力对上下文标签加权。上下文包含$n$条训练记录，以$b_{ic}$指示第$i$条记录是否属于类别$c$，属于时为1，其余为0。查询记录$m$在第$h$个注意力头中分配给记录$i$的权重为$a_{mi}^h$，每个头的权重非负且满足$a_{m1}^h + \ldots + a_{mn}^h = 1$。第$h$个头的类别概率为$p_{mc}^h$，$H$个头的平均输出为$p_{mc}$：
 
 \begin{equation}
-  p_{mc}^{h}=a_{m1}^{h}b_{1c}+\ldots+a_{mn}^{h}b_{nc},\qquad
-  p_{mc}=\frac{p_{mc}^{1}+\ldots+p_{mc}^{H}}{H}.
+  p_{mc}^h = a_{m1}^{h}b_{1c} + \ldots + a_{mn}^{h}b_{nc},\qquad
+  p_{mc} = \frac{p_{mc}^1 + \ldots + p_{mc}^H}{H}.
 \end{equation}
 
 2) TabICL
@@ -140,7 +145,7 @@ TabPFN-3利用合成表格任务预训练，以列嵌入和行聚合形成样本
 TabICL的预测流程包括列级嵌入、行级交互及数据集级上下文学习。TabICLv2结合这一流程中的特征分组与注意力调整，支持不同规模的表格上下文\cite{JingangQu2026InternationalConferenceOnMachineLearning}。将上下文训练记录数记为$n$，第$i$条记录的行表示和标签记为$h_i$与$y_i$，查询记录的行表示记为$h_*$，可用以下函数概括上下文预测：
 
 \begin{equation}
-  p_*=f_{\mathrm{ICL}}((h_1,y_1),\ldots,(h_n,y_n),h_*).
+  p_* = f_{\mathrm{ICL}}((h_1,y_1),\ldots,(h_n,y_n),h_*).
 \end{equation}
 
 函数$f_{\mathrm{ICL}}$根据带标签的行表示开展上下文预测，$p_*$给出查询记录对$K$个保留类别的概率。
@@ -150,7 +155,7 @@ TabICL的预测流程包括列级嵌入、行级交互及数据集级上下文�
 TabDPT-Turbo在真实表格数据上以自监督任务预训练，利用行向量表示记录，通过行级Transformer处理长上下文，并在各层注意力运算中利用训练标签信息\cite{RasaHosseinzadeh2026arXiv}。对于查询输入，类别$c$的分类得分记为$z_c$，$z_1,\ldots,z_K$依次对应全部$K$个保留类别。softmax将这些得分映射为类别概率$p_c$：
 
 \begin{equation}
-  p_c=\frac{\mathrm{exp}(z_c)}{\mathrm{exp}(z_1)+\ldots+\mathrm{exp}(z_K)}.
+  p_c = \frac{\mathrm{exp}(z_c)}{\mathrm{exp}(z_1) + \ldots + \mathrm{exp}(z_K)}.
 \end{equation}
 
 该式描述分类输出的概率转换；输入的上下文表征由行级Transformer及其注意力运算提供。
@@ -160,13 +165,13 @@ TabDPT-Turbo在真实表格数据上以自监督任务预训练，利用行向�
 TabM以共享主要权重、成员独立缩放及偏置实现参数高效的内部神经网络集成\cite{YuryGorishniy2025InternationalConferenceOnLearningRepresentations}。设共享权重矩阵为$W$，内部成员为$m$，其输入表示的第$i$个分量为$h_{mi}$。成员的输入缩放为$r_{mi}$，输出缩放为$s_{mj}$，偏置为$b_{mj}$；对于$d$维输入，第$j$个输出分量的线性变换为：
 
 \begin{equation}
-  g_{mj}(h_m)=s_{mj}(W_{j1}r_{m1}h_{m1}+\ldots+W_{jd}r_{md}h_{md})+b_{mj}.
+  g_{mj}(h_m) = s_{mj}(W_{j1}r_{m1}h_{m1} + \ldots + W_{jd}r_{md}h_{md}) + b_{mj}.
 \end{equation}
 
 线性变换经后续网络层产生各成员的类别概率。记内部成员数为$B$，成员$m$对输入$x$预测为类别$c$的概率为$p_{mc}(x)$，TabM以成员概率均值作为输出：
 
 \begin{equation}
-  p_{\mathrm{TabM},c}(x)=\frac{p_{1c}(x)+\ldots+p_{Bc}(x)}{B}.
+  p_{\mathrm{TabM},c}(x) = \frac{p_{1c}(x) + \ldots + p_{Bc}(x)}{B}.
 \end{equation}
 
 \subsubsection{Training}
@@ -206,43 +211,40 @@ TabM以共享主要权重、成员独立缩放及偏置实现参数高效的内�
 固定评价集合$\mathcal{C}$由模型实际保留的$K$个类别组成，保留的背景类与目标类一样参与逐类指标和宏平均。设非空评价组包含$N$条观测，固定类别依次为$c_1,\ldots,c_K$。对于类别$c$，$TP_c$为参考和预测均属于该类的真阳性数，$FP_c$为其他参考类别被预测为该类的假阳性数，$FN_c$为该类参考记录被预测为其他类别的假阴性数。该类参考记录总数记为$n_c$，总体准确率（OA）为全部观测中预测正确的比例：
 
 \begin{equation}
-  n_c=TP_c+FN_c,\qquad OA=\frac{TP_{c_1}+\ldots+TP_{c_K}}{N}.
+  n_c = TP_c + FN_c,\qquad OA = \frac{TP_{c_1} + \ldots + TP_{c_K}}{N}.
 \end{equation}
 
 逐类精确率$P_c$是预测为$c$的观测中分类正确的比例，召回率$R_c$是参考类别为$c$的观测中正确识别的比例。$F_{1,c}$为这两个比例的调和平均：
 
 \begin{equation}
-  P_c=\frac{TP_c}{TP_c+FP_c},\qquad R_c=\frac{TP_c}{TP_c+FN_c},\qquad F_{1,c}=\frac{2TP_c}{2TP_c+FP_c+FN_c}.
+  P_c = \frac{TP_c}{TP_c + FP_c},\qquad R_c = \frac{TP_c}{TP_c + FN_c},\qquad F_{1,c} = \frac{2TP_c}{2TP_c + FP_c + FN_c}.
 \end{equation}
 
-平均精确率（AP）评价类别概率排序的识别表现。计算时对每个类别$c$采用一对其余的比较，概率阈值从高到低移动，相同概率的记录一并纳入。以$J_c$表示不同阈值的数量，第$j$个阈值对应精确率$P_{c,j}$和召回率$R_{c,j}$，并设初始召回率$R_{c,0}=0$。非插值AP按召回率增量加权各阈值的精确率：
+平均精确率（AP）评价类别概率排序的识别表现。计算时对每个类别$c$采用一对其余的比较，概率阈值从高到低移动，相同概率的记录一并纳入。以$J_c$表示不同阈值的数量，第$j$个阈值对应精确率$P_{c,j}$和召回率$R_{c,j}$，并设初始召回率$R_{c,0} = 0$。非插值AP按召回率增量加权各阈值的精确率：
 
 \begin{equation}
-  AP_c=(R_{c,1}-R_{c,0})P_{c,1}+\ldots+(R_{c,J_c}-R_{c,J_c-1})P_{c,J_c}.
+  AP_c = (R_{c,1} - R_{c,0})P_{c,1} + \ldots + (R_{c,J_c} - R_{c,J_c-1})P_{c,J_c}.
 \end{equation}
 
 精确率、召回率、$F_1$与AP的宏平均均覆盖固定类别集合，赋予各类相同权重。用$M_c$表示任一上述逐类指标，其宏平均为：
 
 \begin{equation}
-  M_{\mathrm{macro}}=\frac{M_{c_1}+\ldots+M_{c_K}}{K}.
+  M_{\mathrm{macro}} = \frac{M_{c_1} + \ldots + M_{c_K}}{K}.
 \end{equation}
 
 宏平均$F_1$由各类别的$F_1$直接平均得到。在非空评价组中，精确率、召回率和$F_1$遇到零分母均记为0；没有参考记录的类别，其AP记为0，且仍参与宏平均。对于测试记录为空的年份，总体和逐类支持量均报告为0，所有分类指标记为缺失。
 
-平衡准确率（BA）在总体测试观测上计算所有具有参考支持类别的平均召回率。以$\mathcal{C}_+$表示满足$n_c>0$的全部类别，所含$L$个类别记为$d_1,\ldots,d_L$，定义为：
+平衡准确率（BA）在总体测试观测上计算所有具有参考支持类别的平均召回率。以$\mathcal{C}_+$表示满足$n_c > 0$的全部类别，所含$L$个类别记为$d_1,\ldots,d_L$，定义为：
 
 \begin{equation}
-  BA=\frac{R_{d_1}+\ldots+R_{d_L}}{L}.
+  BA = \frac{R_{d_1} + \ldots + R_{d_L}}{L}.
 \end{equation}
 
 BA的等权平均范围为具有参考支持的类别，而固定类别宏平均召回率包含全部$K$个保留类别，其中零参考支持类别的召回率按前述规则取0。混淆矩阵按参考类别排列行、预测类别排列列，记录正确分类和误分数量。
 
-
 \section*{Supporting Information Figures}
 
-
 \section*{Supporting Information Tables}
-
 
 \section*{References}
 

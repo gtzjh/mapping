@@ -1,0 +1,12 @@
+[format]
+wrap = "sentence"
+math-wrap = "preserve"
+
+[lint]
+extend-select = [
+  "expl3-braced-n-argument",
+  "hard-coded-reference",
+  "unexplained-suppression",
+  "dash-length",
+  "encoding-hints",
+]

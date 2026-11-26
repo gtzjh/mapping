@@ -5,7 +5,13 @@
 % 论文定位与范围：目标期刊为 Remote Sensing of Environment（RSE）。以数据集贡献为核心，同时阐明方法贡献；研究欧洲大陆 \emph{Fagus}、\emph{Populus}、\emph{Alnus}、\emph{Betula} 四属在2017--2024年的逐年10 m空间分布，为花粉排放清单和致敏源管理提供植物源空间底图。主产品为类别地图，类别概率用于类别赋值及辅助分析。
 
 \documentclass[10pt,letterpaper]{article}
-\usepackage[letterpaper,left=3.18cm,right=3.18cm,top=2.54cm,bottom=2.54cm]{geometry}
+\usepackage[
+  letterpaper,
+  left=3.18cm,
+  right=3.18cm,
+  top=2.54cm,
+  bottom=2.54cm
+]{geometry}
 \usepackage{graphicx}
 \usepackage{float}
 \usepackage{booktabs}
@@ -28,11 +34,9 @@
 
 \begin{document}
 
-
 \section*{Abstract}
 
 % 用一个紧凑段落交代研究需求、数据与方法、数据集范围、关键验证结果和应用意义。突出数据集贡献，以实际结果概括分类表现与方法增量，保留必要的方法信息。
-
 
 \section{Introduction}
 
@@ -54,7 +58,6 @@
 利用观测标签生成空间连续的属级分布图，还需要遥感特征能够区分目标类群，并使分类关系在不同地区保持有效。多时相光谱与环境特征为树木分类提供了可用信息：波兰喀尔巴阡地区的研究结合 Sentinel-2 季节合成、光谱时序统计量和地形变量比较多种分类器，并利用集成结果的分歧定位分类不稳定区域，但该研究的集成总体精度略低于最佳单模型\cite{EwaGrabska2020RemoteSensingOfEnvironment}。深度学习进一步扩展了时序信息的建模方式；法国中部的十类树木分类中，全连接、卷积和注意力网络较随机森林改善了少数类识别，但独立地面验证仍显示，训练覆盖不足地区对所有模型均构成困难\cite{FlorianMouret2025RemoteSensing}。预训练卫星嵌入则为复用遥感表征提供了另一条路径：广西三个城市的桉树人工林研究将 AlphaEarth Foundations、Tessera 年度嵌入与常规特征结合，在留一城市评价中优于该研究的常规特征基线\cite{TianqiZhang2026RemoteSensing}。同时，法国温带林研究表明，普通留一验证与空间留一验证可能给出明显不同的精度估计，训练和验证样本间的空间依赖会掩盖制图误差\cite{NicolasKarasiak2019RemoteSensing}。因此，仍需在空间留出条件下检验卫星嵌入对大尺度属级识别的适用性，以及集成深度学习模型相对单模型的增量。
 
 我们以欧洲大陆\emph{Fagus}、\emph{Populus}、\emph{Alnus}和\emph{Betula}四属为对象，研究利用公民科学观测构建2017--2024年逐年10~m植物分布图的方法。经过质量控制的观测与同年卫星嵌入匹配，为集成深度学习模型提供属级标签与遥感输入；空间留出评价用于检验总体、逐属及年度分类表现，并比较基础候选与加权集成。知识蒸馏将教师的概率预测传递给单个学生模型，用于大陆尺度年度制图并评价相应的推理开销。年度属级地图的应用目标是为花粉排放清单和致敏源管理提供精细的植物源空间底图。
-
 
 \section{Materials and methods}
 
@@ -84,7 +87,7 @@
 % 界定年度嵌入、64维唯一预测输入及观测与影像的同年匹配。
 % TODO：核实2017--2024年欧洲年度嵌入的获取完成情况和实际覆盖。
 
-Google Satellite Embedding由AlphaEarth Foundations生成，以64维向量描述每个10~m像元。该年度产品综合光学、雷达等多源观测，表征像元及邻近地表在一个日历年内的状态和时间变化。各年份共享一致的嵌入空间，因而可为多年分类提供共同表征\cite{GoogleEarthEngineNoDateSatelliteEmbeddingV1}。
+Google Satellite Embedding由AlphaEarth Foundations生成，以64维向量描述每个10~m像元。该年度产品综合光学、雷达等多源观测，表征像元及邻近地表在一个日历年内的状态和时间变化。各年份共享一致的嵌入空间，因而可为多年分类提供共同表征\cite{ChristopherFBrown2025arXiv}。
 
 我们以2017--2024年年度嵌入的64维向量作为模型的唯一预测输入。在每条植物观测的位置提取同年向量，合并多年匹配样本进行训练，再将分类关系应用于各年度嵌入。预训练嵌入承担遥感特征表征，减少手工构建特征的需求。影像准备见补充材料“Google Satellite Embedding”“10m Annual Land Use Land Cover”和“Natural Earth Land”。
 
@@ -139,7 +142,6 @@ Impact Observatory、Microsoft和Esri共同提供的2017--2024年年度10~m土�
 
 效率测量分别记录模型载入时间及完整测试集的概率预测时间，年度影像读取和地图生成不计入推理计时。各模型在相同软硬件条件下按相同输入顺序预测，吞吐量为单位时间完成概率预测的测试记录数。
 
-
 \section{Results}
 
 % 先展示数据产品，再报告精度、同类数据比较、模型比较和置信度分布。结果以实际观察与评价为依据，原因解释和应用意义在讨论中展开。
@@ -173,7 +175,6 @@ Impact Observatory、Microsoft和Esri共同提供的2017--2024年年度10~m土�
 
 % 独立呈现不同属、年份与区域的置信度分布，描述低置信度集中区域和统计口径。使用方法部分定义的指标，保持置信度与实际误差之间的解释边界。
 
-
 \section{Discussion}
 
 % 围绕数据集价值、公民科学观测、集成方法及研究局限解释结果，并与既有工作联系。突出结果的含义、适用条件和研究增量。
@@ -196,28 +197,23 @@ Impact Observatory、Microsoft和Esri共同提供的2017--2024年年度10~m土�
 % 每项展望对应已识别的限制及其影响，围绕观测质量、代表性、覆盖或产品使用条件提出改进方向，并区分待检验建议与已有证据支持的结论。
 % TODO：补充标签与像元对应误差、样本空间与类别组成、清洗前后记录质量、观测与年度产品有效覆盖的核查结果；结合分属、分区和年度评价确认各限制的影响，并据此明确对应改进方向及其待验证事项。
 
-
 \section{Conclusions}
 
 % 用一至两段概括数据集贡献和验证支持的方法表现，回应主科学问题，再说明植物源空间底图的用途。围绕一条整合贡献收束，不引入新的结果或推断。
-
 
 \section*{Data Availability}
 
 % TODO：根据实际完成并可供获取的产物，说明年度地图、评价支持数据与生产代码的公开范围、获取方式及使用条件。
 
-
 \section*{Acknowledgements}
 
 % 依据真实贡献说明资助、数据提供与其他研究支持，准确列明相关人员、机构和项目。区分正式数据引用、作者贡献与致谢内容。
-
 
 \section*{References}
 
 % 收录实际支撑研究背景、数据来源、方法选择和结果讨论的已核实文献，确保论断与引文对应。以具体研究支持花粉致敏背景、四属选择依据和现有数据与方法的比较。
 
 \printbibliography[heading=none]
-
 
 \section*{Figures and Tables}
 
