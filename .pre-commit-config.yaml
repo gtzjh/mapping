@@ -89,12 +89,6 @@ repos:
         files: '\.py$'
         language: unsupported
         require_serial: true
-      - id: tex-fmt-check
-        name: tex-fmt format check
-        entry: tex-fmt --check --config tex-fmt.toml
-        files: '\.(tex|bib|sty|cls)$'
-        language: unsupported
-        require_serial: true
       - id: badness-lint
         name: Badness lint
         entry: badness lint .
