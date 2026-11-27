@@ -204,3 +204,23 @@ rules:
       include: ["**/*.bib"]
     pattern-regex: |-
       (?i)@\s*misc\s*[{(]
+
+  - id: bibtex-citation-key-max-length
+    languages: [regex]
+    severity: ERROR
+    message: "BibTeX citation keys must not exceed 40 characters."
+    paths:
+      include: ["**/*.bib"]
+    patterns:
+      - pattern-regex: |-
+          (?i)@[ \t\r\n]*(?!(?:comment|string|preamble)\b)[a-z][a-z0-9_-]*[ \t\r\n]*[{(][ \t\r\n]*[^,\s{}]{41,}[ \t\r\n]*,
+      - pattern-not-regex: |-
+          (?is)@\s*comment\s*(\{(?:[^{}]++|(?1))*\})
+      - pattern-not-regex: |-
+          (?is)@\s*comment\s*(\((?:[^()]++|(?1))*\))
+      - pattern-not-regex: |-
+          (?s)=[ \t\r\n]*(\{(?:[^{}]++|(?1))*\})
+      - pattern-not-regex: |-
+          (?s)=[ \t\r\n]*"(?:[^"\\]|\\.)*"
+      - pattern-not-regex: |-
+          (?m)^[ \t]*%[^\r\n]*
