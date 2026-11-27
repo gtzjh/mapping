@@ -95,9 +95,9 @@ AlphaEarth Foundations、Tessera 年度嵌入与常规特征结合，
 训练和验证样本间的空间依赖会掩盖制图误差\cite{NicolasKarasiak2019RemoteSensing}。
 因此，仍需在空间留出条件下检验卫星嵌入对大尺度属级识别的适用性，以及集成深度学习模型相对单模型的增量。
 
-我们以欧洲大陆\emph{Fagus}、\emph{Populus}、\emph{Alnus}和\emph{Betula}四属为对象，
-研究利用公民科学观测构建2017--2024年逐年10~m植物分布图的方法。
-经过质量控制的观测与同年卫星嵌入匹配，为集成深度学习模型提供属级标签与遥感输入；空间留出评价用于检验总体、逐属及年度分类表现，并比较基础候选与加权集成。
+本研究利用公民科学观测构建2017--2024年逐年10~m植物分布图的方法。
+经过质量控制的观测与同年卫星嵌入匹配，为集成深度学习模型提供属级标签与遥感输入；
+空间留出评价用于检验总体、逐属及年度分类表现，并比较基础候选与加权集成。
 知识蒸馏将教师的概率预测传递给单个学生模型，用于大陆尺度年度制图并评价相应的推理开销。
 年度属级地图的应用目标是为花粉排放清单和致敏源管理提供精细的植物源空间底图。
 
@@ -105,14 +105,15 @@ AlphaEarth Foundations、Tessera 年度嵌入与常规特征结合，
 
 \subsection{Study Area}
 
-欧洲花粉再分析研究指出，其涉及的桤木、桦木与油橄榄缺乏覆盖欧洲的统一分布数据集，
-且桤木与桦木分布图因构建困难和不确定性而在1980--2022年的再分析期间保持固定，
-凸显了大陆尺度植物源信息整合与更新的需求\cite{MikhailSofiev2024ScientificData}。
-我们选择欧洲大陆为研究区域，研究2017--2024年逐年10~m属级植物分布制图，目标是为花粉排放清单与致敏源管理提供精细的植物源空间底图。
-
-我们选择山毛榉属（\emph{Fagus}）、杨属（\emph{Populus}）、桤木属（\emph{Alnus}）和桦木属（\emph{Betula}）作为目标类群，
-这四个属均包含能够产生致敏花粉的树种\cite{RafAerts2021LandscapeAndUrbanPlanning,MikhailSofiev2024ScientificData}。
-预设制图类别以属为单位，四个目标属分别构成一个类别，其余经筛选保留的乔木属共同构成背景类。
+我们以欧洲大陆作为研究区域，欧洲地区的花粉过敏问题较为突出，在每年的花粉季，
+过敏性鼻炎、过敏性鼻结膜炎和支气管哮喘等过敏性疾病的患病率平均达到40\%\cite{KimRvanDaalen2024LancetPublicHealth}。
+我们以欧洲四种典型的花粉源植物，
+桦木属（\emph{Betula}）、杨属（\emph{Populus}）、桤木属（\emph{Alnus}）和山毛榉属（\emph{Fagus}）作为制图对象。
+其中，桦木属是北欧最主要的乔木花粉源之一\cite{TiloBiedermann2019Allergy}。
+杨属和桤木属则在中欧等地区分布较为广泛，
+并在人群中具有广泛的致敏性\cite{SzymonTomczyk2025IntJBiometeorol,MikhailSofiev2024ScientificData}。
+山毛榉属虽然花粉致敏性相对较低，但是花粉量较大\cite{AnkeSimoleit2016Aerobiologia}。
+制图范围覆盖2017--2024年，逐年开展，空间分辨率为10~m。
 
 \subsection{Data Sources and Preprocessing}
 
@@ -192,9 +193,9 @@ TabPFN-3、TabICL、TabDPT-Turbo和TabM构成基础候选，共用前述年度�
 分别用于组合模型预测和将预测知识转移至紧凑模型\cite{RichCaruana2004ICML,GeoffreyHinton2015NIPSDeepLearning}。
 蒸馏以所选教师在教师训练样本上的类别概率为软目标，使学生学习64维嵌入与教师预测概率之间的关系；学生验证使用从教师拟合中预留的空间折。学生模型用于年度制图，
 教师与学生的分类表现和推理效率则在共同的独立测试观测上比较，以评价蒸馏后的精度与计算开销。
-蒸馏协议见补充材料“Model Distillation”，模型比较条件见“Accuracy Assessment and Comparison”。
+蒸馏协议见补充材料“Model Distillation”，模型比较条件见“Assessment of Accuracy and Uncertainty”。
 
-\subsection{Accuracy Assessment and Comparison}
+\subsection{Assessment of Accuracy and Uncertainty}
 
 % 以最终制图学生的空间测试评价为基础，说明产品比较、模型比较、效率测量与预测置信度。
 % TODO：确定预测置信度的指标、统计含义、计算方法和空间分析用途；
