@@ -2,9 +2,10 @@
 # 使用 source ./init.sh：激活 Conda，配置运行库、项目资源、模型缓存和下载镜像。
 # 模型库复用已有缓存，缺失时允许下载；缓存命中时仍可能联网检查版本。
 
-# Conda 环境目录和模型缓存根目录。
-CONDA_ENV=/cpfs01/projects-HDD/cfff-ef56444dc2d8_HDD/zjh_25110740047/.conda/envs/ag161
-HF_CACHE_ROOT=/cpfs01/projects-HDD/cfff-ef56444dc2d8_HDD/zjh_25110740047/.cache/huggingface
+# Conda 环境名或目录；默认 ag，可在 source 前通过 CONDA_ENV 覆盖。
+CONDA_ENV="${CONDA_ENV:-ag}"
+# 缓存默认采用 HF_HOME 或用户缓存目录，可用 HF_CACHE_ROOT 覆盖。
+HF_CACHE_ROOT="${HF_CACHE_ROOT:-${HF_HOME:-${XDG_CACHE_HOME:-$HOME/.cache}/huggingface}}"
 
 eval "$(conda shell.bash hook)"
 conda activate "$CONDA_ENV"

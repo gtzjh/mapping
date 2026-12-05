@@ -1,8 +1,7 @@
 # AGENT
 
-- 本项目使用conda管理环境，环境名称为 `ag`，后续运行和测试使用 `conda run -n ag <command>`  或先显式激活的 `ag` 环境。
-- R 脚本和测试从项目根目录使用 `Rscript <file>` 运行，不需要 `conda`。
-- 执行 `article/` 目录下的写作任务前，读取并遵循 `article/AGENTS.md`。
+- 本项目使用conda管理环境，环境名称为 `mapping`，后续运行和测试使用 `conda run -n mapping <command>`  或先显式激活的 `mapping` 环境。
+- R 脚本使用 `renv` 管理环境并运行。
 
 ## 项目全局环境变量
 
@@ -33,5 +32,4 @@
 - 远程训练在具名 `tmux` 会话的窗口内以前台方式启动。启动前检查已有会话和训练进程，避免重复启动；启动后提供 `tmux attach -t <会话名>` 连接命令。
 - 从项目根目录运行 `bash train.sh`；脚本负责加载环境、分类单元配置和训练参数。
 - `train.sh` 训练结束后直接退出，不自动启动保活任务。
-- `sync` 目录由用户手动同步。
-- 不要在本地运行空间切分测试；本地选择 pytest 测试范围时须排除相关测试。
+- `sync` 目录由用户使用`FreeFileSync`手动同步。

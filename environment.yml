@@ -1,8 +1,7 @@
 channels:
   - conda-forge
-  - defaults
 dependencies:
-  - python=3.10.20
+  - python=3.12
   - pyarrow=24.0
   - geopandas
   - pyogrio
@@ -13,18 +12,17 @@ dependencies:
   - tenacity=9.1
   - boto3=1.43
   - pytest
-  - pre-commit>=4.4.0
   - ruff
   - mypy
   - pylint
   - s5cmd
   - pygbif
-  - mamba
-  - autogluon.tabular
+  - autogluon==1.6.1
+  - tabpfn>=8.0,<8.3
+  - tabicl>=2.0,<2.2
   - requests
   - beautifulsoup4
   - fake-useragent
   - pip
   - pip:
-      - pandas-stubs==2.3.3.251201
-      - semgrep
+      - tabdpt>=1.2,<1.3
