@@ -1,5 +1,0 @@
-wrap = true
-wraplen = 80
-wrap-chars = [" ", "，", "。", "；", "！", "？"]
-tabsize = 2
-verbatims = ["equation"]
