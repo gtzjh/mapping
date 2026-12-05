@@ -35,8 +35,7 @@ repos:
       - id: lintr
         name: lintr check
         entry: >-
-          Rscript -e 'renv::load(project = ".");
-          failed <- FALSE;
+          Rscript -e 'failed <- FALSE;
           for (file in commandArgs(trailingOnly = TRUE)) {
             lints <- lintr::lint(file);
             print(lints);

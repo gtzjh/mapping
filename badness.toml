@@ -1,5 +1,4 @@
 [format]
-# 逐句折行；该模式下正文不按行宽拆句。
 wrap = "sentence"
 line-width = 60
 indent-width = 2
@@ -8,7 +7,6 @@ math-wrap = "break"
 line-ending = "lf"
 lang = "en"
 
-# 防止常见缩写被误判为句末。
 [format.no-break-abbreviations]
 default = ["No.", "al."]
 

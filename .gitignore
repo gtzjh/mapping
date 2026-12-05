@@ -14,6 +14,17 @@ tests/test_data
 /.worktree/
 /.worktrees/
 
+# 文档目录
+!docs/
+!doc/
+
+# 其他
+!.agents/
+!.codex/
+!.pi/
+!.claude/
+.superpowers/
+
 # 环境变量与缓存
 .env
 .cache
@@ -33,15 +44,6 @@ tests/test_data
 *.lock
 !uv.lock
 !renv.lock
-
-################################################################################
-# 开发助手
-################################################################################
-.agents
-.codex
-.claude
-.superpowers
-.pi
 
 ################################################################################
 # Visual Studio Code
@@ -471,7 +473,6 @@ vignettes/*.pdf
 .Renviron
 
 # pkgdown site
-docs/
 
 # translation temp files
 po/*~
