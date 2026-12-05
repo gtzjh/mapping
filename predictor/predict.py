@@ -1,12 +1,13 @@
-"""按年份处理 HDD 栅格：身份恢复、窗口推理、原子发布和阶段计时."""
+"""按年份处理 HDD 栅格, 身份恢复、窗口推理、原子发布和阶段计时."""
 
 import argparse
+from collections.abc import Callable
+from concurrent.futures import Future
 from concurrent.futures import ThreadPoolExecutor
-import contextlib
 import datetime as dt
 from functools import partial
+from hashlib import file_digest
 from hashlib import sha256
-from importlib import import_module
 from importlib.metadata import version
 import json
 import logging
@@ -18,124 +19,141 @@ import shutil
 import sys
 from threading import Event
 import time
-from typing import Any
+from typing import TypeVar
 
 import numpy as np
 import rasterio
+from rasterio.io import DatasetReaderBase
+from rasterio.io import DatasetWriterBase
+from rasterio.windows import Window
+import torch
 
 from predictor import close_logging
 from predictor import configure_logging
 from predictor import diagnostic_stage
+from predictor import logger as stage_log
 from predictor import processor
-from predictor import put
 from predictor import reader
 from predictor import take
 from predictor import writer
 from predictor.processor import is_unrecoverable_cuda_error as fatal_cuda
-from predictor.processor import log_cuda_memory as log_cuda_memory
 from predictor.processor import prepare_prediction
-from predictor.processor import process_window as process_window
 from predictor.reader import read_windows
 from predictor.reader import validate_source
 from predictor.writer import build_dataset_tags
-from predictor.writer import build_output_profile as build_output_profile
 
-logger = logging.getLogger("predictor.predict")
+log_cuda_memory = processor.log_cuda_memory
+process_window = processor.process_window
+build_output_profile = writer.build_output_profile
+logger = logging.getLogger(__name__)
 RAW_GPU = POST_GPU = PIPELINE = PINNED = True
 REUSE_BUFFERS, TORCH_THREADS, QUEUE_CAPACITY = False, 4, 2
 DECODE_THREADS, WRITE_THREADS, ZSTD_LEVEL = 2, 1, 1
+T = TypeVar("T")
 FIRST_PUBLISHED = "first_published_monotonic"
+_WINDOW_BEGIN = "Window begin: index=%s geometry=%s"
+_WINDOW_SUMMARY = "Window summary: index=%s wall_s=%.6f metrics=%s"
+LOCAL_TIMEZONE = dt.timezone(dt.timedelta(hours=8))
+MAX_RECORDED_WINDOWS = 1024
+RUN_CLOCK_ORIGIN = "pipeline_run_entry_excludes_python_imports"
+_TRANSFER_COMPLETE = (
+    "GPU transfer complete: source_relative=%s window_index=%s "
+    "stage=%s clock=cuda_event device_ms=%.6f"
+)
 
-INPUT_ROOT, OUTPUT_ROOT = (
-    Path("LargeImages/masked"),
-    Path("LargeImages/predictions"),
-)
+INPUT_ROOT = Path("LargeImages/masked")
+OUTPUT_ROOT = Path("LargeImages/predictions")
 TARGET_LEVEL, MODEL_GROUP, UTM_ZONES = "genus", "tree", ()
-READ_WINDOW_SIZE, PREDICTION_BATCH_SIZE, PERSIST_MAX_MEMORY, BASE_SEED = (
-    1024,
-    262144,
-    0.4,
-    42,
-)
+READ_WINDOW_SIZE = 1024
+PREDICTION_BATCH_SIZE = 262144
+PERSIST_MAX_MEMORY = 0.4
+BASE_SEED = 42
 
 
 def default_config() -> dict:
     """返回不包含模型路径的模块级推理配置."""
-    names = (
-        "INPUT_ROOT OUTPUT_ROOT TARGET_LEVEL "
-        "MODEL_GROUP UTM_ZONES READ_WINDOW_SIZE PREDICTION_BATCH_SIZE "
-        "PERSIST_MAX_MEMORY BASE_SEED"
-    ).split()
-    return {name: globals()[name] for name in names}
+    return {
+        "INPUT_ROOT": INPUT_ROOT,
+        "OUTPUT_ROOT": OUTPUT_ROOT,
+        "TARGET_LEVEL": TARGET_LEVEL,
+        "MODEL_GROUP": MODEL_GROUP,
+        "UTM_ZONES": UTM_ZONES,
+        "READ_WINDOW_SIZE": READ_WINDOW_SIZE,
+        "PREDICTION_BATCH_SIZE": PREDICTION_BATCH_SIZE,
+        "PERSIST_MAX_MEMORY": PERSIST_MAX_MEMORY,
+        "BASE_SEED": BASE_SEED,
+    }
 
 
 def _hash_file(path: Path) -> str:
-    digest = sha256()
     with path.open("rb") as stream:
-        while block := stream.read(1024 * 1024):
-            digest.update(block)
-    return digest.hexdigest()
+        return file_digest(stream, "sha256").hexdigest()
 
 
-def _package_digest(path: Path) -> tuple:
-    files = {
-        item.relative_to(path).as_posix(): _hash_file(item)
-        for item in sorted(path.rglob("*"))
-        if item.is_file()
-    }
-    payload = json.dumps(files, sort_keys=True, separators=(",", ":"))
-    return sha256(payload.encode()).hexdigest(), files
+def _json_digest(value: dict) -> str:
+    payload = json.dumps(value, sort_keys=True, separators=(",", ":"))
+    return sha256(payload.encode()).hexdigest()
 
 
 def build_model_identity(model_path: Path, context: dict) -> dict:
     """按部署内容及影响数值的配置形成互相隔离的输出身份."""
-    package, files = _package_digest(model_path)
-    torch = import_module("torch")
-    keys = (
-        "source_contract target_lulc window_size batch_size "
-        "base_seed seed_protocol class_codes"
-    ).split()
-    settings = {key: context.get(key) for key in keys}
+    files = {
+        item.relative_to(model_path).as_posix(): _hash_file(item)
+        for item in sorted(model_path.rglob("*"))
+        if item.is_file()
+    }
+    package = _json_digest(files)
+    keys = [
+        "source_contract",
+        "target_lulc",
+        "window_size",
+        "batch_size",
+        "base_seed",
+        "seed_protocol",
+        "class_codes",
+    ]
+    settings: dict = {key: context.get(key) for key in keys}
     settings["labels"] = list(context["class_codes"])
-    settings["encoding"] = dict(dtype="int16", nodata=-32768, scale=10000)
+    settings["encoding"] = {"dtype": "int16", "nodata": -32768, "scale": 10000}
     options = context.get("options") or {}
     settings["backend"] = {
         key: options.get(key, False) for key in ("raw_gpu", "post_gpu")
     }
-    settings["torch"] = dict(
-        threads=torch.get_num_threads(),
-        tf32=torch.backends.cuda.matmul.allow_tf32,
-        cudnn_tf32=torch.backends.cudnn.allow_tf32,
-        deterministic=torch.are_deterministic_algorithms_enabled(),
-        matmul_precision=torch.get_float32_matmul_precision(),
-    )
-    settings["versions"] = dict(python=python_version())
+    settings["torch"] = {
+        "threads": torch.get_num_threads(),
+        "tf32": torch.backends.cuda.matmul.allow_tf32,
+        "cudnn_tf32": torch.backends.cudnn.allow_tf32,
+        "deterministic": torch.are_deterministic_algorithms_enabled(),
+        "matmul_precision": torch.get_float32_matmul_precision(),
+    }
+    versions = {"python": python_version()}
+    settings["versions"] = versions
+
+    def add_version(name: str) -> None:
+        versions[name] = version(name)
+
+    def add_gpu() -> None:
+        settings["gpu"] = {
+            "name": torch.cuda.get_device_name(),
+            "cuda": torch.version.cuda,
+            "capability": torch.cuda.get_device_capability(),
+        }
+
     for name in ("autogluon.tabular", "torch", "numpy", "pandas", "rasterio"):
-        with contextlib.suppress(Exception):
-            settings["versions"][name] = version(name)
+        _optional_operation(partial(add_version, name), stop_on_cuda=False)
     if torch.cuda.is_available():
-        with contextlib.suppress(Exception):
-            settings["gpu"] = dict(
-                name=torch.cuda.get_device_name(),
-                cuda=torch.version.cuda,
-                capability=torch.cuda.get_device_capability(),
-            )
+        _optional_operation(add_gpu, stop_on_cuda=False)
     settings["implementation"] = {
         item.name: _hash_file(item)
         for item in sorted(Path(__file__).parent.glob("*.py"))
     }
-    payload = json.dumps(
-        dict(package_id=package, settings=settings),
-        sort_keys=True,
-        separators=(",", ":"),
-    )
-    result = dict(
-        package_id=package,
-        inference_id=sha256(payload.encode()).hexdigest(),
-        source_files_sha256=files,
-        settings=settings,
-    )
-    return json.loads(json.dumps(result))
+    inference_id = _json_digest({"package_id": package, "settings": settings})
+    return {
+        "package_id": package,
+        "inference_id": inference_id,
+        "source_files_sha256": files,
+        "settings": json.loads(json.dumps(settings)),
+    }
 
 
 def completion_matches(
@@ -162,14 +180,8 @@ def _drain_pipeline_events(workers: dict) -> None:
         if end.query():
             seconds = begin.elapsed_time(end) / 1000
             totals[stage] = totals.get(stage, 0.0) + seconds
-            logger.info(
-                "GPU transfer complete: source_relative=%s window_index=%s "
-                "stage=%s clock=cuda_event device_ms=%.6f",
-                workers.get("source_relative"),
-                index,
-                stage,
-                seconds * 1000,
-            )
+            source, ms = workers.get("source_relative"), seconds * 1000
+            logger.info(_TRANSFER_COMPLETE, source, index, stage, ms)
         else:
             pending.append((stage, index, begin, end))
     workers["cuda_events"][:] = pending
@@ -181,186 +193,208 @@ def source_identity(tile: Path, input_root: Path) -> dict:
     return {"path": path, "size": st.st_size, "mtime_ns": st.st_mtime_ns}
 
 
-def save_state(path: Path, value: Any, task_dir: Path) -> None:
+def _quiet(action: Callable[[], object]) -> bool:
+    handling_failure = sys.exc_info()[1] is not None
+    try:
+        action()
+    except BaseException as error:
+        if isinstance(error, Exception) or handling_failure:
+            return False
+        raise
+    return True
+
+
+def _attempt(
+    action: Callable[[], object], errors: list[BaseException] | None
+) -> None:
+    """执行必要动作并按调用方策略传播或收集清理错误."""
+    try:
+        action()
+    except BaseException as error:
+        if errors is not None:
+            errors.append(error)
+            _quiet(partial(logger.exception, "Cleanup failed: %s", action))
+            return
+        raise
+
+
+def _unlink_temporary(path: Path) -> None:
+    try:
+        path.unlink(missing_ok=True)
+    except OSError:
+        _quiet(partial(logger.exception, "Cleanup failed: unlink(%s)", path))
+
+
+def save_state(path: Path, value: object, task_dir: Path) -> None:
     """通过任务目录中的临时文件原子保存状态."""
     for folder in (path.parent, task_dir):
         folder.mkdir(parents=True, exist_ok=True)
     tmp = task_dir / f"{path.parent.name}-{path.name}.tmp"
     try:
-        tmp.write_text(
-            json.dumps(value, ensure_ascii=False, indent=2) + "\n",
-            encoding="utf-8",
-        )
+        snapshot = json.dumps(value, ensure_ascii=False, indent=2) + "\n"
+        tmp.write_text(snapshot, encoding="utf-8")
         tmp.replace(path)
     finally:
-        _cleanup(tmp.unlink, missing_ok=True, catch=OSError)
+        _unlink_temporary(tmp)
 
 
-def _quiet(action: Any, *args: Any, **kwargs: Any):
-    with contextlib.suppress(Exception):
-        action(*args, **kwargs)
-        return True
+def _save_record(
+    path: Path, value: dict, task: Path, primary: BaseException | None
+) -> None:
+    errors: list[BaseException] = []
+    write = partial(save_state, path, value, task)
+    _attempt(write, None if primary is None else errors)
+    selected = processor.select_failure(primary, errors)
+    if selected is not None and selected is not primary:
+        raise selected
 
 
-def _cleanup(action: Any, *args: Any, catch: Any = Exception, **kwargs: Any):
+def _annual(
+    report: dict,
+    c: dict,
+    path: Path,
+    clock: str,
+    work: Callable[[float], None],
+) -> dict:
+    started, failure = time.monotonic(), None
     try:
-        action(*args, **kwargs)
-    except catch as exc:
-        logger.exception("Cleanup failed: %s(%s)", action, args)
-        return exc
-
-
-@contextlib.contextmanager
-def _summary(r: dict, ctx: dict, path: Path, seconds: str):
-    started = time.monotonic()
-    try:
-        yield started
-        r["status"] = "完成但有错误" if r["errors"] else "完成"
-    except BaseException as e:
-        r.update(status="中断", **({"error": str(e)} if "year" in r else {}))
+        work(started)
+        report["status"] = "完成但有错误" if report["errors"] else "完成"
+    except BaseException as error:
+        failure = error
+        report["status"] = "中断"
+        if "year" in report:
+            report["error"] = str(error)
         raise
     finally:
-        r[seconds] = time.monotonic() - started
-        caught = Exception if sys.exc_info()[1] is not None else ()
-        _cleanup(save_state, path, r, ctx["task_dir"], catch=caught)
+        report[clock] = time.monotonic() - started
+        _save_record(path, report, c["task_dir"], failure)
+    return report
 
 
 def run_year(
     year: int, tiles: list[Path], context: dict, state_dir: Path
 ) -> dict:
-    """恢复并处理一个年度，保存完成记录和年度运行摘要."""
-    c, path = context, state_dir / "completion.json"
-    r = dict(
-        year=year,
-        status="运行中",
-        files=[],
-        errors=[],
-        counts=dict.fromkeys("written empty resumed failed".split(), 0),
-    )
-    c["active_year_summary"] = r
-    with _summary(r, c, state_dir / "summary.json", "year_total_seconds") as t:
-        records = json.loads(path.read_text("utf-8")) if path.exists() else {}
-        queued = r["queue_enqueued_monotonic"] = time.monotonic()
+    """按年度恢复并处理瓦片并保存年度摘要."""
+    r: dict = {"year": year, "status": "运行中", "files": [], "errors": []}
+    r["counts"] = dict.fromkeys(("written", "empty", "resumed", "failed"), 0)
+    context["active_year_summary"] = r
+
+    def process(start: float) -> None:
+        path = state_dir / "completion.json"
+        saved = json.loads(path.read_text("utf-8")) if path.exists() else {}
+        r["queue_enqueued_monotonic"] = time.monotonic()
         for tile in sorted(tiles):
-            began = time.monotonic()
-            fatal = None
-            rec = dict(
-                source=str(tile),
-                input_identity=None,
-                processing_started_monotonic=began,
-                valid_pixels=0,
-                model_identity=c["model_identity"],
-                queue_enqueued_monotonic=r["queue_enqueued_monotonic"],
-            )
-            rec["output"] = str(
-                relative_output_path(
-                    tile, c["input_root"], c["output_root"], c["run_timestamp"]
-                )
-            )
-            rec["queue_wait_seconds"] = began - queued
-            try:
-                if _run_year_tile(tile, c, records, rec):
-                    r["counts"]["resumed"] += 1
-                    r["files"].append(dict(source=str(tile), status="resumed"))
-                    continue
-            except BaseException as error:
-                with contextlib.suppress(Exception):
-                    logger.exception("Tile failed: %s", tile)
-                rec.update(status="failed", error=str(error))
-                fatal = (
-                    error
-                    if (not isinstance(error, Exception) or fatal_cuda(error))
-                    else None
-                )
-            rec["processing_until_return_seconds"] = time.monotonic() - began
-            r["counts"][rec["status"]] += 1
-            records[str(tile)] = rec
-            r["files"].append(rec)
-            if rec["status"] == "failed":
-                r["errors"].append(dict(source=str(tile), error=rec["error"]))
-            if rec["status"] == "written" and FIRST_PUBLISHED not in c:
-                c[FIRST_PUBLISHED] = rec["published_monotonic"]
-                c["first_process_to_publication_seconds"] = c[
-                    FIRST_PUBLISHED
-                ] - c.get("process_started_monotonic", t)
-            _cleanup(
-                save_state,
-                path,
-                records,
-                c["task_dir"],
-                catch=Exception if fatal is not None else (),
-            )
-            if fatal is not None:
-                raise fatal
-    return r
+            _record_tile(tile, context, saved, path, r, start)
 
-
-def _run_year_tile(tile: Path, context: dict, records: dict, record: dict):
-    record["input_identity"] = source_identity(tile, context["input_root"])
-    if completion_matches(
-        records.get(str(tile)),
-        record["input_identity"],
-        context["model_identity"],
-        Path(record["output"]),
-    ):
-        return True
-    record["status"], record["error"] = process_tile(
-        tile,
-        Path(record["output"]),
-        dict(context, overwrite=True),
-        record=record,
+    return _annual(
+        r, context, state_dir / "summary.json", "year_total_seconds", process
     )
-    if (
-        record["status"] == "skipped"
-        and record["error"] == "no valid target pixels"
-    ):
-        record["status"] = "empty"
-    return False
+
+
+def _record_tile(
+    tile: Path, c: dict, saved: dict, path: Path, report: dict, start: float
+) -> None:
+    began, queued = time.monotonic(), report["queue_enqueued_monotonic"]
+    output = relative_output_path(
+        tile, c["input_root"], c["output_root"], c["run_timestamp"]
+    )
+    source = str(tile)
+    rec: dict = {
+        "source": source,
+        "output": str(output),
+        "input_identity": None,
+        "processing_started_monotonic": began,
+        "valid_pixels": 0,
+        "model_identity": c["model_identity"],
+        "queue_enqueued_monotonic": queued,
+        "queue_wait_seconds": began - queued,
+    }
+
+    def outcome() -> tuple[str, str | None]:
+        identity = rec["input_identity"] = source_identity(
+            tile, c["input_root"]
+        )
+        previous = saved.get(source) or {}
+        if completion_matches(previous, identity, c["model_identity"], output):
+            return "resumed", None
+        settings = dict(c, overwrite=True)
+        result = process_tile_with_record(tile, output, settings, record=rec)
+        if result == ("skipped", "no valid target pixels"):
+            return "empty", result[1]
+        return result
+
+    def publish(failure: BaseException | None) -> None:
+        status = rec["status"]
+        if status == "resumed":
+            report["counts"][status] += 1
+            report["files"].append({"source": source, "status": status})
+            return
+        rec["processing_until_return_seconds"] = time.monotonic() - began
+        report["counts"][status] += 1
+        saved[source] = rec
+        report["files"].append(rec)
+        if status == "failed":
+            report["errors"].append({"source": source, "error": rec["error"]})
+        if status == "written" and FIRST_PUBLISHED not in c:
+            c[FIRST_PUBLISHED] = published = rec["published_monotonic"]
+            c["first_process_to_publication_seconds"] = published - c.get(
+                "process_started_monotonic", start
+            )
+        _save_record(path, saved, c["task_dir"], failure)
+
+    failure = None
+    try:
+        rec["status"], rec["error"] = outcome()
+    except BaseException as error:
+        _quiet(partial(logger.exception, "Tile failed: %s", tile))
+        rec.update(status="failed", error=str(error))
+        if not processor.stops_inference(error):
+            return
+        failure = error
+        raise
+    finally:
+        publish(failure)
 
 
 def run_years(tiles: list[Path], context: dict, state_dir: Path) -> dict:
     """按年份处理影像并汇总可恢复错误."""
-    c, sd = context, state_dir
-    r = c.get("run_report", {"years": [], "errors": []})
+    r = context.get("run_report", {"years": [], "errors": []})
     r["status"] = "运行中"
-    with _summary(r, c, sd / "run_summary.json", "years_total_seconds"):
-        groups = {}
+
+    def process(_start: float) -> None:
+        groups: dict[int, list[Path]] = {}
         for tile in tiles:
-            year = int(tile.relative_to(c["input_root"]).parts[0])
+            year = int(tile.relative_to(context["input_root"]).parts[0])
             groups.setdefault(year, []).append(tile)
-        for year in sorted(groups):
-            try:
-                result = run_year(year, groups[year], c, sd / str(year))
-                r["years"].append(result)
-                if errors := result["errors"]:
-                    r["errors"].append({"year": year, "errors": errors})
-            except BaseException as error:
-                partial = c.get("active_year_summary")
-                if partial and partial["year"] == year:
-                    r["years"].append(partial)
-                r["errors"].append({"year": year, "error": str(error)})
-                if not isinstance(error, Exception) or fatal_cuda(error):
-                    raise
-    return r
+        for year, paths in sorted(groups.items()):
+            _record_year(year, paths, context, state_dir / str(year), r)
+
+    return _annual(
+        r,
+        context,
+        state_dir / "run_summary.json",
+        "years_total_seconds",
+        process,
+    )
 
 
-def _parse_args(argv: list[str] | None = None):
-    description = "按模型支持年份执行单 GPU 多分类影像推理。"
-    p = argparse.ArgumentParser(description=description, allow_abbrev=False)
-    names = (
-        "MODEL_DIR INPUT_ROOT OUTPUT_ROOT UTM_ZONES TARGET_LEVEL "
-        "MODEL_GROUP READ_WINDOW_SIZE PREDICTION_BATCH_SIZE PERSIST_MAX_MEMORY"
-    ).split()
-    types = str, Path, Path, str, str, str, int, int, float
-    for name, typ in zip(names, types):
-        p.add_argument(
-            "--" + name.lower().replace("_", "-"),
-            dest=name,
-            type=typ,
-            required=True,
-            nargs="*" if name == "UTM_ZONES" else None,
-        )
-    return vars(p.parse_args(argv))
+def _record_year(
+    year: int, tiles: list[Path], c: dict, path: Path, r: dict
+) -> None:
+    try:
+        result = run_year(year, tiles, c, path)
+    except BaseException as error:
+        active = c.get("active_year_summary")
+        if active and active["year"] == year:
+            r["years"].append(active)
+        r["errors"].append({"year": year, "error": str(error)})
+        if not processor.stops_inference(error):
+            return
+        raise
+    r["years"].append(result)
+    if result["errors"]:
+        r["errors"].append({"year": year, "errors": result["errors"]})
 
 
 def _runtime_args() -> dict:
@@ -383,16 +417,6 @@ def relative_output_path(
     return output_root / run_timestamp / tile_path.relative_to(input_root)
 
 
-def _mark(w: dict, stream: Any, *, force: bool = False, pair: Any = None):
-    timed = not (force and pair is None)
-    if stream is not None and (timed or force):
-        event = import_module("torch").cuda.Event(enable_timing=timed)
-        event.record(stream)
-        if pair is not None and pair[-1] is not None:
-            w["cuda_events"].append((*pair, event))
-        return event
-
-
 def stage_pipeline_output(
     processed: dict, item: dict, workers: dict
 ) -> dict | None:
@@ -408,8 +432,8 @@ def stage_pipeline_output(
     on_gpu = getattr(data, "is_cuda", False)
     if not on_gpu or w.get("output_pool") is None:
         return dict(payload, array=np.asarray(data.cpu() if on_gpu else data))
-    torch = import_module("torch")
-    complete = _mark(w, w["compute_stream"], force=True)
+    compute = w["compute_stream"]
+    complete = compute.record_event() if compute is not None else None
     slot = w["held_output_slot"] = take(w["output_pool"], w["stop"])
     if slot is None or w["stop"].is_set():
         return None
@@ -417,33 +441,38 @@ def stage_pipeline_output(
     stream = w["d2h_stream"]
     with torch.cuda.stream(stream):
         stream.wait_event(complete)
-        begin = _mark(w, stream)
+        begin = stream.record_event(torch.cuda.Event(enable_timing=True))
         data.record_stream(stream)
         target.copy_(data, non_blocking=True)
-        ready = _mark(w, stream, force=True, pair=("d2h", idx, begin))
+        ready = stream.record_event(torch.cuda.Event(enable_timing=True))
+        w["cuda_events"].append(("d2h", idx, begin, ready))
     return dict(payload, array=target.numpy(), slot=slot, ready_event=ready)
 
 
-def _pipeline_workers(src: Any, c: dict, r: dict):
-    opts, k = dict(c.get("options") or {}), c["window_size"]
-    n = c.get("queue_capacity", opts.get("queue_capacity", QUEUE_CAPACITY))
+def _pipeline_workers(
+    src: DatasetReaderBase, c: dict, r: dict
+) -> tuple[dict, dict]:
+    opts: dict = c.get("options") or {}
+    default_capacity: int = opts.get("queue_capacity", QUEUE_CAPACITY)
+    n = c.get("queue_capacity", default_capacity)
     w = dict(c, cuda_events=[], held_output_slot=None, held_input_slot=None)
     w["queue_capacity"] = n
     w.update({key: Queue(n) for key in ("read_queue", "write_queue")})
     w.update({key: Event() for key in ("stop", "read_done", "write_done")})
     w.update({key: c.get(key) for key in ("input_pool", "output_pool")})
-    w.update(count=0, valid=0, seconds=0.0, expected=_window_count(src, k))
+    size = c["window_size"]
+    expected = -(-src.width // size) * -(-src.height // size)
+    w.update(count=0, valid=0, seconds=0.0, expected=expected)
     w["record_windows"] = bool(
-        opts.get("record_windows") and w["expected"] <= 1024
+        opts.get("record_windows") and expected <= MAX_RECORDED_WINDOWS
     )
     st, compute, h2d, d2h = c.get("gpu_state"), None, None, None
     if st is not None and (opts.get("raw_gpu") or opts.get("post_gpu")):
-        th = import_module("torch")
-        d = w["device"] = th.device(st["device"])
-        compute = th.cuda.current_stream(d) if d.type == "cuda" else None
+        d = w["device"] = torch.device(st["device"])
+        compute = torch.cuda.current_stream(d) if d.type == "cuda" else None
     if pinned := bool(compute is not None and opts.get("pinned")):
-        h2d = th.cuda.Stream(device=d) if opts.get("raw_gpu") else None
-        d2h = th.cuda.Stream(device=d) if opts.get("post_gpu") else None
+        h2d = torch.cuda.Stream(device=d) if opts.get("raw_gpu") else None
+        d2h = torch.cuda.Stream(device=d) if opts.get("post_gpu") else None
     w.update(h2d_stream=h2d, compute_stream=compute, d2h_stream=d2h)
     if pinned:
         _pinned_buffers(src, w)
@@ -452,132 +481,173 @@ def _pipeline_workers(src: Any, c: dict, r: dict):
     return w, dict(c, options=dict(opts, return_device=d2h is not None))
 
 
-def _pinned_buffers(source: Any, workers: dict):
-    torch = import_module("torch")
+def _pinned_buffers(source: DatasetReaderBase, workers: dict) -> None:
     size = workers["window_size"]
     pixels = min(source.width, size) * min(source.height, size)
-    counts = (
-        len(workers["source_contract"]["feature_names"]) + 1,
-        len(workers["class_codes"]) + 1,
+    source_format = workers["source_contract"]
+    input_bands = source_format["feature_names"]
+    output_type = workers["encoding_contract"]["dtype"]
+    specs = (
+        ("input_pool", input_bands, source_format["dtype"]),
+        ("output_pool", workers["class_codes"], output_type),
     )
-    types = (
-        workers["source_contract"]["dtype"],
-        workers["encoding_contract"]["dtype"],
-    )
-    for key, bands, dtype in zip(("input_pool", "output_pool"), counts, types):
+    for key, labels, dtype_name in specs:
         if workers[key] is not None or (
             key == "output_pool" and workers["d2h_stream"] is None
         ):
             continue
         capacity = workers.get("queue_capacity", QUEUE_CAPACITY)
         workers[key] = Queue(capacity)
+        elements = (len(labels) + 1) * pixels
+        dtype = getattr(torch, dtype_name)
         for index in range(capacity):
-            tensor = torch.empty(
-                bands * pixels, dtype=getattr(torch, dtype), pin_memory=True
-            )
+            tensor = torch.empty(elements, dtype=dtype, pin_memory=True)
             workers[key].put_nowait(
-                dict(slot=index, tensor=tensor, array=tensor.numpy())
+                {"slot": index, "tensor": tensor, "array": tensor.numpy()}
             )
 
 
-def _pipeline_compute(item: dict, w: dict, ctx: dict, r: dict):
+def _pipeline_compute(item: dict, w: dict, ctx: dict, r: dict) -> dict:
     values = item["array"]
     h2d, compute = w["h2d_stream"], w["compute_stream"]
     start = time.monotonic()
     if h2d is not None:
-        torch = import_module("torch")
         with torch.cuda.stream(h2d):
-            begin = _mark(w, h2d)
+            begin = h2d.record_event(torch.cuda.Event(enable_timing=True))
             values = torch.as_tensor(values).to(w["device"], non_blocking=True)
-            uploaded = _mark(
-                w, h2d, force=True, pair=("h2d", item["index"], begin)
-            )
+            uploaded = h2d.record_event(torch.cuda.Event(enable_timing=True))
+            w["cuda_events"].append(("h2d", item["index"], begin, uploaded))
         compute.wait_event(uploaded)
         values.record_stream(compute)
     with diagnostic_stage("process_window"):
-        call = dict(
-            ctx,
-            window_index=item["index"],
-            window_geometry=tuple(item["window"].flatten()),
-        )
+        call = dict(ctx, window_index=item["index"])
+        call["window_geometry"] = tuple(item["window"].flatten())
         result = processor.run_window(values, call)
     w["seconds"] += (end := time.monotonic()) - start
     w["count"] += 1
     w["valid"] += int(result["valid_pixels"])
     if w["record_windows"]:
         r["compute_timeline"].append(
-            dict(
-                index=item["index"],
-                window=list(item["window"].flatten()),
-                compute_call_started_monotonic=start,
-                compute_call_returned_monotonic=end,
-                compute_call_seconds=end - start,
-            )
+            {
+                "index": item["index"],
+                "window": list(item["window"].flatten()),
+                "compute_call_started_monotonic": start,
+                "compute_call_returned_monotonic": end,
+                "compute_call_seconds": end - start,
+            }
         )
     if h2d is not None:
         uploaded.synchronize()
-    if (slot := w["held_input_slot"]) is not None:
+    if (slot := w.pop("held_input_slot", None)) is not None:
         w["input_pool"].put_nowait(slot)
-        w["held_input_slot"] = None
     _drain_pipeline_events(w)
     return result
 
 
-def _pipeline_cleanup(w: dict, r: dict, completed: bool):
-    streams = (w[k] for k in ("h2d_stream", "d2h_stream", "compute_stream"))
-    feature = (w.get("gpu_state") or {}).get("feature_stream")
-    if feature is not None:
-        streams = (*streams, feature)
-    sync = [_cleanup(s.synchronize) for s in streams if s is not None]
-    cleanup = next((err for err in sync if err is not None), None)
-    for side, queue in (("input", "read_queue"), ("output", "write_queue")):
-        pool, held = w[f"{side}_pool"], w[f"held_{side}_slot"]
-        if held is not None:
-            pool.put_nowait(held)
-        while not w[queue].empty():
-            item = w[queue].get_nowait()
-            if item and item.get("slot") is not None:
-                pool.put_nowait(item["slot"])
-    r["valid_pixels"] = w["valid"]
-    r["pipeline_compute_windows"] = w["count"]
-    r["pipeline_compute_call_seconds"] = w["seconds"]
-    r["pipeline_timing_note"] = "含CPU时间；阶段可重叠，总和非发布耗时。"
-    keys = "read_windows write_windows read_seconds write_seconds".split()
+def _return_slots(
+    w: dict, side: str, queue: Queue, errors: list[BaseException]
+) -> None:
+    pool = w[f"{side}_pool"]
+    if (held := w.pop(f"held_{side}_slot", None)) is not None:
+        _attempt(lambda: pool.put_nowait(held), errors)
+    while not queue.empty():
+        item = queue.get_nowait()
+        if item is not None and (slot := item.get("slot")) is not None:
+            _attempt(lambda: pool.put_nowait(slot), errors)
+
+
+def _pipeline_cleanup(w: dict, r: dict, errors: list[BaseException]) -> None:
+    streams = [w[k] for k in ("h2d_stream", "d2h_stream", "compute_stream")]
+    device = w.get("gpu_state")
+    if device is not None:
+        streams.append(device.get("feature_stream"))
+    previous_errors = len(errors)
+    for stream in streams:
+        if stream is not None:
+            _attempt(stream.synchronize, errors)
+    synchronized = len(errors) == previous_errors
+    _return_slots(w, "input", w["read_queue"], errors)
+    _return_slots(w, "output", w["write_queue"], errors)
+    r.update(
+        valid_pixels=w["valid"],
+        pipeline_compute_windows=w["count"],
+        pipeline_compute_call_seconds=w["seconds"],
+        pipeline_timing_note="含CPU时间;阶段可重叠,总和非发布耗时。",
+    )
+    keys = ("read_windows", "write_windows", "read_seconds", "write_seconds")
     r.update({f"pipeline_{k}": w.get(k, 0) for k in keys})
-    if cleanup is None:
-        _drain_pipeline_events(w)
+    if synchronized:
+        _attempt(partial(_drain_pipeline_events, w), errors)
+        if device is not None and device.get("events"):
+            _attempt(partial(processor.drain_device_events, device), errors)
     r["stage_metrics"] = w.get("stage_metrics", {})
     r["cuda_timing_summary"] = w.get("cuda_timing_summary", {})
-    if cleanup is not None:
-        if completed:
-            raise cleanup
-        logger.error("Could not finish owned CUDA pipeline work: %s", cleanup)
 
 
 def run_window_pipeline(
-    source: Any, output: Any, context: dict, record: dict
+    source: DatasetReaderBase,
+    output: DatasetWriterBase,
+    context: dict,
+    record: dict,
 ) -> dict:
     """流水执行读取、计算和写出并回收缓冲区."""
     w, ctx = _pipeline_workers(source, context, record)
-    completed = False
-    pool = ThreadPoolExecutor(2, thread_name_prefix="predictor-window")
-    reading = pool.submit(reader.feed_windows, source, w)
-    writing = pool.submit(writer.consume_windows, output, w)
-    try:
-        _compute_windows(w, ctx, record, writing)
-        reading.result()
-        completed = True
-    finally:
+    tasks: list[Future[None]] = []
+
+    def finish(primary: BaseException | None) -> BaseException | None:
         w["stop"].set()
-        pool.shutdown(wait=True, cancel_futures=True)
-        _pipeline_cleanup(w, record, completed)
+        cleanup: list[BaseException] = []
+        _attempt(
+            partial(pool.shutdown, wait=True, cancel_futures=True), cleanup
+        )
+        results: list[BaseException] = []
+        for task in tasks:
+            if not task.cancelled():
+                _attempt(task.result, results)
+        error_keys = ("reader_error", "write_error")
+        workers = [w[k] for k in error_keys if w.get(k) is not None]
+        _pipeline_cleanup(w, record, cleanup)
+        reported = workers + results
+        first = primary
+        if primary is None or any(primary is error for error in results):
+            first = next(iter(reported), None)
+        chosen = processor.select_failure(first, reported + cleanup)
+        if chosen is not None and (
+            processor.stops_inference(chosen)
+            or all(chosen is not e for e in workers)
+        ):
+            if chosen is not primary:
+                raise chosen
+            return chosen
+        return None
+
+    pool = ThreadPoolExecutor(2, thread_name_prefix="predictor-window")
+    try:
+        for work, dataset in (
+            (reader.feed_windows, source),
+            (writer.consume_windows, output),
+        ):
+            tasks.append(pool.submit(work, dataset, w))
+        _compute_windows(w, ctx, record, tasks[-1])
+    except BaseException as exc:
+        if finish(exc) is None:
+            return _pipeline_result(w)
+        raise
+    finish(None)
     return _pipeline_result(w)
 
 
-def _compute_windows(w: dict, context: dict, record: dict, writing: Any):
+def _compute_windows(
+    w: dict, context: dict, record: dict, writing: Future[None]
+) -> None:
     stop = w["stop"]
-    enqueue = partial(put, w["write_queue"], stop=stop, future=writing)
-    while (item := take(w["read_queue"], stop, w["read_done"])) is not None:
+    enqueue = partial(
+        processor.put_with_future, w["write_queue"], stop=stop, future=writing
+    )
+    queue, done = w["read_queue"], w["read_done"]
+    while (
+        item := processor.take_until_drained(queue, stop, done)
+    ) is not None:
         w["held_input_slot"] = item.get("slot")
         if stop.is_set():
             break
@@ -586,109 +656,133 @@ def _compute_windows(w: dict, context: dict, record: dict, writing: Any):
         if payload is None or not enqueue(payload):
             break
         w["held_output_slot"] = None
-    if not stop.is_set():
-        enqueue(None)
-        writing.result()
+    if not stop.is_set() and enqueue(None) and not writing.cancelled():
+        writing.exception()
 
 
-def _pipeline_result(w: dict):
-    errors = []
-    for stage, key in (("read", "reader_error"), ("write", "write_error")):
-        if (error := w.get(key)) is not None:
-            if fatal_cuda(error):
-                raise error
-            errors.append((stage, error))
+def _pipeline_result(w: dict) -> dict:
+    stage, error = "read", w.get("reader_error")
+    if error is None:
+        stage, error = "write", w.get("write_error")
     counts = (w["count"], w.get("read_windows"), w.get("write_windows"))
-    if not errors and any(n != w["expected"] for n in counts):
-        errors.append(("write", RuntimeError("窗口读取、计算、写出数不一致")))
-    stage, error = errors[0] if errors else (None, None)
-    return dict(valid_pixels=w["valid"], error=error, failed_stage=stage)
+    if error is None and any(n != w["expected"] for n in counts):
+        error = RuntimeError("窗口读取、计算、写出数不一致")
+    failed = stage if error is not None else None
+    return {"valid_pixels": w["valid"], "error": error, "failed_stage": failed}
 
 
-def _window_count(source: Any, size: int):
-    return -(-source.width // size) * -(-source.height // size)
+def _file_operation(
+    stage: str, path: object, resource: str | None, operation: Callable[[], T]
+) -> tuple[T, float]:
+    key = "model_path" if stage == "load" else "path"
+    started = time.perf_counter()
+    logged = _quiet(
+        lambda: stage_log.info(
+            "Stage begin: %s %s",
+            stage,
+            {key: path}
+            if resource is None
+            else {"resource": resource, "path": path},
+        )
+    )
+    owned = processor.begin_diagnostic_timer(logged)
+    status = "failed"
+    try:
+        result = operation()
+        status = "end"
+    finally:
+        seconds = processor.finish_diagnostic_timer(owned, started)
+        _quiet(
+            lambda: stage_log.info(
+                "Stage %s: %s elapsed=%.6fs %s",
+                status,
+                stage,
+                seconds,
+                {key: path}
+                if resource is None
+                else {"resource": resource, "path": path},
+            )
+        )
+    return result, seconds
 
 
-def _close(resource: str, dataset: Any):
-    with diagnostic_stage(
-        "close", resource=resource, path=getattr(dataset, "name", resource)
-    ) as elapsed:
+def _close(
+    resource: str, dataset: DatasetReaderBase | DatasetWriterBase
+) -> float:
+    path = getattr(dataset, "name", resource)
+
+    def close_resource() -> None:
         dataset.close()
-    return elapsed["seconds"]
+
+    return _file_operation("close", path, resource, close_resource)[1]
 
 
-def _merge_metrics(target: dict, metrics: dict) -> None:
-    for clock, stages in metrics.items():
-        group = target.setdefault(clock, {})
-        for name, value in stages.items():
-            group[name] = group.get(name, 0.0) + value
-
-
-def _serial_window(src: Any, out: Any, c: dict, r: dict, *, item: tuple):
+def _serial_window(
+    src: DatasetReaderBase,
+    out: DatasetWriterBase,
+    c: dict,
+    r: dict,
+    *,
+    item: tuple[int, Window],
+) -> None:
     index, window = item
     tick = time.perf_counter()
-    _quiet(
-        logger.info,
-        "Window begin: index=%s geometry=%s",
-        index,
-        tuple(window.flatten()),
-    )
-    c.update(window_index=index, window_geometry=tuple(window.flatten()))
+    geometry = tuple(window.flatten())
+    _quiet(partial(logger.info, _WINDOW_BEGIN, index, geometry))
+    c.update(window_index=index, window_geometry=geometry)
     c["stage"] = "read"
     with diagnostic_stage("read") as read:
         values = reader.read_window(src, window)
     with diagnostic_stage("lulc_validation") as lulc:
-        reader.validate_lulc(
-            values[len(c["source_contract"]["feature_names"])]
-        )
+        bands = len(c["source_contract"]["feature_names"])
+        reader.validate_lulc(values[bands])
     c["stage"], begin = None, time.perf_counter()
     with diagnostic_stage("process_window"):
-        values = processor.run_window(values, c)
+        result = processor.run_window(values, c)
     duration = time.perf_counter() - begin
-    r["valid_pixels"] += int(values["valid_pixels"])
-    _merge_metrics(
-        r.setdefault("stage_metrics", {}), values.get("metrics", {})
-    )
+    r["valid_pixels"] += int(result["valid_pixels"])
+    metrics = result.get("metrics", {})
+    processor.merge_stage_metrics(r.setdefault("stage_metrics", {}), metrics)
     c["stage"] = "write"
     with diagnostic_stage("write") as write:
-        writer.write_window(out, values["encoded"], window)
+        writer.write_window(out, result["encoded"], window)
     c["stage"] = None
-    _quiet(
-        logger.info,
-        "Window summary: index=%s wall_s=%.6f metrics=%s",
-        index,
-        time.perf_counter() - tick,
-        dict(
-            read=read["seconds"],
-            lulc=lulc["seconds"],
-            compute=duration,
-            write=write["seconds"],
-            stages=values.get("metrics", {}),
-        ),
-    )
+    elapsed = time.perf_counter() - tick
+    summary = {
+        "read": read["seconds"],
+        "lulc": lulc["seconds"],
+        "compute": duration,
+        "write": write["seconds"],
+        "stages": metrics,
+    }
+    _quiet(partial(logger.info, _WINDOW_SUMMARY, index, elapsed, summary))
 
 
-def _execute_tile(tile: Path, dest: Path, c: dict, handles: list, *, r: dict):
-    if r.get("input_identity") is None:
-        r["input_identity"] = source_identity(tile, c["input_root"])
+def _execute_tile(
+    tile: Path, dest: Path, c: dict, handles: list, *, r: dict
+) -> tuple[str, str | BaseException | None]:
     c["source_relative"] = tile.relative_to(c["input_root"]).as_posix()
     opts, tmp = c["options"] or {}, dest.with_suffix(".tmp.tif")
     kw = {}
     if "decode_threads" in opts:
         kw["NUM_THREADS"] = str(opts["decode_threads"])
-    with diagnostic_stage("open", path=tile):
-        handles.append(("source", src := rasterio.open(tile, **kw)))
-    _quiet(logger.info, "Tile profile: %s", src.profile)
+
+    def open_source() -> DatasetReaderBase:
+        source = rasterio.open(tile, **kw)
+        handles.append(("source", source))
+        return source
+
+    src, _ = _file_operation("open", tile, None, open_source)
+    _quiet(partial(logger.info, "Tile profile: %s", src.profile))
     validate_source(src)
     dest.parent.mkdir(parents=True, exist_ok=True)
-    out = _open_output(tile, tmp, src, c, handles=handles)
+    out = _open_output(tmp, src, c, handles)
     c["stage"] = None
     if opts.get("pipeline"):
         result = run_window_pipeline(src, out, c, r)
         r["valid_pixels"] = result["valid_pixels"]
-        if result["error"] is not None:
-            r.update(status="failed", error=str(result["error"]))
-            return "failed", r["error"]
+        if (failure := result["error"]) is not None:
+            return "failed", failure
     else:
         windows = read_windows(src.width, src.height, c["window_size"])
         for item in enumerate(windows, 1):
@@ -704,85 +798,112 @@ def _execute_tile(tile: Path, dest: Path, c: dict, handles: list, *, r: dict):
             status="empty", error=None, completed_monotonic=time.monotonic()
         )
         return "skipped", "no valid target pixels"
-    with diagnostic_stage("publish", path=dest) as published:
+
+    def publish() -> None:
         tmp.replace(dest)
-        r["published_monotonic"] = time.monotonic()
+        published = r["published_monotonic"] = time.monotonic()
         r.update(status="written", error=None)
         r["processing_to_publication_seconds"] = (
-            r["published_monotonic"] - r["processing_started_monotonic"]
+            published - r["processing_started_monotonic"]
         )
-    r["publish_seconds"] = published["seconds"]
+
+    _, r["publish_seconds"] = _file_operation("publish", dest, None, publish)
     return "written", None
 
 
 def _open_output(
-    tile: Path, path: Path, source: Any, c: dict, *, handles: list
-):
+    path: Path, source: DatasetReaderBase, c: dict, handles: list
+) -> DatasetWriterBase:
     metadata = {"dataset_tags": c["dataset_tags"]}
-    with diagnostic_stage("output_open", path=path):
-        plan = writer.prepare_output(
-            source.profile, c["class_codes"], metadata, c["options"] or {}
-        )
+
+    def create() -> tuple[DatasetWriterBase, dict]:
+        codes = c["class_codes"]
+        plan = writer.prepare_output(source.profile, codes, metadata)
+        if options := c["options"]:
+            writer.set_output_write_options(
+                plan["profile"],
+                zstd_level=options.get("zstd_level", 9),
+                write_threads=options.get("write_threads", 1),
+            )
         c["encoding_contract"] = dict(plan["encoding_contract"])
         output = rasterio.open(path, "w", **plan["profile"])
         handles.append(("output", output))
+        return output, plan
+
+    (output, plan), _ = _file_operation("output_open", path, None, create)
     writer.configure_output(
-        output,
-        c["class_codes"],
-        plan["dataset_tags"],
-        tile.relative_to(c["input_root"]).as_posix(),
+        output, c["class_codes"], plan["dataset_tags"], c["source_relative"]
     )
     return output
 
 
-def _process_tile(tile: Path, dest: Path, c: dict, r: dict):
-    r.update(source=str(tile), output=str(dest), valid_pixels=0)
-    r.setdefault("processing_started_monotonic", time.monotonic())
-    _quiet(logger.info, "Tile begin: input=%s output=%s", tile, dest)
-    if not c["overwrite"] and dest.exists():
-        r.update(status="skipped", error="output already exists")
-        return "skipped", r["error"]
-    handles, c["stage"] = [], "initialize"
-    try:
-        return _execute_tile(tile, dest, c, handles, r=r)
-    except BaseException as error:
-        r.update(status="failed", error=str(error))
-        if not c["stage"] or not isinstance(error, Exception):
-            raise
-        logger.exception("Could not %s tile %s", c["stage"], tile)
-        return "failed", str(error)
-    finally:
-        elapsed = time.monotonic() - r["processing_started_monotonic"]
-        r.update(
-            wall_total_seconds=elapsed,
-            rows_per_second=r["valid_pixels"] / elapsed if elapsed else 0.0,
-        )
-        _quiet(
-            logger.info,
-            "Tile summary: overlapping stages are not additive; %s",
-            r,
-        )
-        for _, dataset in reversed(handles):
-            _cleanup(_close, "cleanup", dataset)
-        _cleanup(
-            dest.with_suffix(".tmp.tif").unlink, missing_ok=True, catch=OSError
-        )
+def _finish_tile(
+    dest: Path, handles: list, record: dict, primary: BaseException | None
+) -> None:
+    elapsed = time.monotonic() - record["processing_started_monotonic"]
+    record.update(
+        wall_total_seconds=elapsed,
+        rows_per_second=record["valid_pixels"] / elapsed if elapsed else 0.0,
+    )
+    message = "Tile summary: overlapping stages are not additive; %s"
+    summary = partial(logger.info, message, record)
+    errors: list[BaseException] = []
+    _attempt(partial(_quiet, summary), errors)
+    if primary is not None:
+        errors.clear()
+    for _, dataset in reversed(handles):
+        _attempt(partial(_close, "cleanup", dataset), errors)
+    _attempt(partial(_unlink_temporary, dest.with_suffix(".tmp.tif")), errors)
+    selected = processor.select_failure(primary, errors)
+    if selected is not None and selected is not primary:
+        record.update(status="failed", error=str(selected))
+        raise selected
 
 
 def process_tile(
-    tile_path: Path,
-    output_path: Path,
-    context: dict,
-    *,
-    record: dict | None = None,
+    tile_path: Path, output_path: Path, context: dict
 ) -> tuple[str, str | None]:
-    """按独立配置副本处理影像，关闭文件后原子发布并记录状态."""
-    return _process_tile(
-        tile_path,
-        output_path,
-        dict(predict_proba_fn=None, gpu_state=None, options=None) | context,
-        {} if record is None else record,
-    )
+    """处理一幅影像并返回状态和原因."""
+    return process_tile_with_record(tile_path, output_path, context, record={})
+
+
+def process_tile_with_record(
+    tile_path: Path, output_path: Path, context: dict, *, record: dict
+) -> tuple[str, str | None]:
+    """在调用者的记录中保存读取、发布和失败信息."""
+    tile, dest, r = tile_path, output_path, record
+    c = dict.fromkeys(("predict_proba_fn", "gpu_state", "options")) | context
+    r.update(source=str(tile), output=str(dest), valid_pixels=0)
+    r.setdefault("processing_started_monotonic", time.monotonic())
+    _quiet(lambda: logger.info("Tile begin: input=%s output=%s", tile, dest))
+    if not c["overwrite"] and dest.exists():
+        r.update(status="skipped", error="output already exists")
+        return "skipped", r["error"]
+    handles: list[tuple[str, DatasetReaderBase | DatasetWriterBase]] = []
+    c["stage"] = "initialize"
+    primary = None
+    try:
+        if r.get("input_identity") is None:
+            r["input_identity"] = source_identity(tile, c["input_root"])
+        status, detail = _execute_tile(tile, dest, c, handles, r=r)
+    except BaseException as error:
+        primary = error
+        r.update(status="failed", error=str(error))
+        if c["stage"] and not processor.stops_inference(error):
+            message = "Could not %s tile %s"
+            _quiet(partial(logger.exception, message, c["stage"], tile))
+            return "failed", str(error)
+        raise
+    else:
+        if isinstance(detail, BaseException):
+            primary = detail
+            r.update(status=status, error=str(detail))
+            if processor.stops_inference(detail):
+                raise detail
+            return status, str(detail)
+        return status, detail
+    finally:
+        _finish_tile(dest, handles, r, primary)
 
 
 def cleanup_task_directory(task_dir: Path, project_root: Path) -> None:
@@ -792,15 +913,17 @@ def cleanup_task_directory(task_dir: Path, project_root: Path) -> None:
         r"\d{8}-\d{6}-predictor-\d{6}(?:-\d+)?", target.name
     )
     if target.parent != root or not owned:
-        raise RuntimeError(f"拒绝清理不属于本次任务的目录：{target}")
+        message = f"拒绝清理不属于本次任务的目录:{target}"
+        raise RuntimeError(message)
     shutil.rmtree(target)
     if target.exists():
-        raise OSError(f"任务临时目录仍存在：{target}")
+        message = f"任务临时目录仍存在:{target}"
+        raise OSError(message)
     logger.info("Removed owned temporary directory: %s", target)
 
 
 def _task_directory() -> Path:
-    stamp = dt.datetime.now(dt.timezone(dt.timedelta(hours=8)))
+    stamp = dt.datetime.now(LOCAL_TIMEZONE)
     name = stamp.strftime("%Y%m%d-%H%M%S-predictor-%f")
     base = Path.cwd().resolve() / ".tmp" / name
     task, serial = base, 2
@@ -811,12 +934,12 @@ def _task_directory() -> Path:
     return task
 
 
-def _start_run(c: dict, ctx: dict, r: dict, started: float):
-    """准备本次运行，并协调输入、模型和年度任务."""
+def _start_run(c: dict, ctx: dict, r: dict, started: float) -> None:
+    """准备本次运行及其输入、模型和年度任务."""
     task = _task_directory()
     ctx["task_dir"], r["temporary_directory"] = task, str(task)
     path, inputs, ctx["predictor"], codes = _prepare_startup(
-        c, ctx.get("diagnostics")
+        c, log_config=True
     )
     tiles = inputs["tiles"]
     if not tiles:
@@ -824,17 +947,15 @@ def _start_run(c: dict, ctx: dict, r: dict, started: float):
         logger.info("Prediction completed successfully; no input tiles")
         return
     ctx["run_report"] = r
-    opts = _setup_model(c, ctx, path, inputs, codes=codes)
+    _setup_model(c, ctx, path, inputs, codes)
     ctx["stage"], tick = "model_identity", time.monotonic()
     identity = build_model_identity(path, ctx)
     r["model_identity"] = ctx["model_identity"] = identity
-    ctx["dataset_tags"].update(
-        package_id=identity["package_id"],
-        inference_id=identity["inference_id"],
-    )
+    tags = {key: identity[key] for key in ("package_id", "inference_id")}
+    ctx["dataset_tags"].update(tags)
     r.update(
         model_identity_seconds=time.monotonic() - tick,
-        options=opts.copy(),
+        options=ctx["options"].copy(),
         initialization_seconds=time.monotonic() - started,
     )
     ctx["stage"] = "year_loop"
@@ -842,21 +963,24 @@ def _start_run(c: dict, ctx: dict, r: dict, started: float):
         run_years(tiles, ctx, c["OUTPUT_ROOT"] / ".state")
     ctx["stage"] = "complete"
     if r["errors"]:
-        raise RuntimeError(f"年度处理存在错误：{r['errors']}")
+        message = f"年度处理存在错误:{r['errors']}"
+        raise RuntimeError(message)
     logger.info("Prediction completed successfully")
 
 
-def _setup_model(c: dict, ctx: dict, path: Path, inputs: dict, *, codes: dict):
+def _setup_model(
+    c: dict, ctx: dict, path: Path, inputs: dict, codes: dict
+) -> None:
     tags = build_dataset_tags(codes, path, c["TARGET_LEVEL"], c["MODEL_GROUP"])
     ctx["stage"] = "model_preparation"
     source = inputs["source_contract"]
-    ctx.update(
-        prepare_prediction(
-            ctx["predictor"], c, tags, codes, source_contract=source
-        )
+    model = ctx["predictor"]
+    residency = prepare_prediction(
+        model, c, tags, codes, source_contract=source
     )
-    opts = _run_options(ctx.get("runtime_options"))
-    import_module("torch").set_num_threads(opts["torch_threads"])
+    ctx.update(residency)
+    opts = _run_options(c)
+    torch.set_num_threads(opts["torch_threads"])
     ctx.update(
         class_codes=codes,
         dataset_tags=tags,
@@ -877,148 +1001,168 @@ def _setup_model(c: dict, ctx: dict, path: Path, inputs: dict, *, codes: dict):
         queue_capacity=opts["queue_capacity"],
     )
     ctx["gpu_state"] = processor.prepare_runtime(source, opts)
-    return opts
 
 
-def _run_options(options: dict | None) -> dict:
-    defaults = dict(
-        raw_gpu=RAW_GPU,
-        post_gpu=POST_GPU,
-        reuse_buffers=REUSE_BUFFERS,
-        pipeline=PIPELINE,
-        pinned=PINNED,
-        decode_threads=DECODE_THREADS,
-        write_threads=WRITE_THREADS,
-        zstd_level=ZSTD_LEVEL,
-        torch_threads=TORCH_THREADS,
-        queue_capacity=QUEUE_CAPACITY,
-    )
-    return defaults | (options or {})
+def _run_options(config: dict) -> dict:
+    options = {
+        "raw_gpu": config.get("RAW_GPU", RAW_GPU),
+        "post_gpu": config.get("POST_GPU", POST_GPU),
+        "reuse_buffers": config.get("REUSE_BUFFERS", REUSE_BUFFERS),
+        "pipeline": config.get("PIPELINE", PIPELINE),
+        "pinned": config.get("PINNED", PINNED),
+        "decode_threads": config.get("DECODE_THREADS", DECODE_THREADS),
+        "write_threads": config.get("WRITE_THREADS", WRITE_THREADS),
+        "zstd_level": config.get("ZSTD_LEVEL", ZSTD_LEVEL),
+        "torch_threads": config.get("TORCH_THREADS", TORCH_THREADS),
+        "queue_capacity": config.get("QUEUE_CAPACITY", QUEUE_CAPACITY),
+    }
+    for key in ("DEVICE", "RECORD_WINDOWS", "RETURN_DEVICE"):
+        if key in config:
+            options[key.lower()] = config[key]
+    return options
 
 
-def _prepare_startup(config: dict, diagnostics: dict | None) -> tuple:
+def _load_for_startup(
+    model_path: Path, source_contract: dict
+) -> tuple[processor.TabularPredictor, dict[str, int]]:
+    return _file_operation(
+        "load",
+        model_path,
+        None,
+        lambda: processor.load_model(model_path, source_contract),
+    )[0]
+
+
+def _prepare_startup(config: dict, *, log_config: bool) -> tuple:
     path = Path(config["MODEL_PATH"])
+    settings = config if log_config else {}
     configure_logging(
         config["OUTPUT_ROOT"] / "log",
-        options=diagnostics,
+        log_level=settings.get("LOG_LEVEL", processor.LOG_LEVEL),
+        cuda_synchronize=settings.get(
+            "CUDA_SYNCHRONIZE", processor.CUDA_SYNCHRONIZE
+        ),
+        traceback_delay_seconds=settings.get(
+            "TRACEBACK_DELAY_SECONDS", processor.TRACEBACK_DELAY_SECONDS
+        ),
     )
     logger.info("Execution start; config=%s", config)
+    runtime = python_version()
     logger.info(
-        "Runtime: python=%s gdal=%s",
-        python_version(),
-        rasterio.__gdal_version__,
+        "Runtime: python=%s gdal=%s", runtime, rasterio.__gdal_version__
     )
-    inputs = reader.prepare_inputs(
-        path, config["INPUT_ROOT"], config["UTM_ZONES"], config["MODEL_GROUP"]
-    )
-    if config.get("YEARS") is not None:
+    root = config["INPUT_ROOT"]
+    zones, group = config["UTM_ZONES"], config["MODEL_GROUP"]
+    inputs = reader.prepare_inputs(path, root, zones, group)
+    if (years := config.get("YEARS")) is not None:
         inputs["tiles"] = [
             tile
             for tile in inputs["tiles"]
-            if int(tile.relative_to(config["INPUT_ROOT"]).parts[0])
-            in config["YEARS"]
+            if int(tile.relative_to(root).parts[0]) in years
         ]
     logger.info(
         "Range: supported years=%s requested years=%s UTM=%s group=%s",
         inputs["supported_years"],
-        config.get("YEARS"),
-        config["UTM_ZONES"],
-        config["MODEL_GROUP"],
+        years,
+        zones,
+        group,
     )
     if not inputs["tiles"]:
         logger.warning("No input tiles found for supported years")
         return path, inputs, None, {}
-    with diagnostic_stage("load", model_path=path):
-        predictor, codes = processor.load_model(
-            path, inputs["source_contract"]
-        )
-    return path, inputs, predictor, codes
+    return path, inputs, *_load_for_startup(path, inputs["source_contract"])
 
 
 def validate_startup(config: dict) -> tuple:
-    """准备输入和模型，保留公开启动接口."""
-    path, inputs, predictor, codes = _prepare_startup(config, None)
+    """通过公开启动接口准备输入和模型."""
+    path, inputs, predictor, codes = _prepare_startup(config, log_config=False)
     return path, inputs["tiles"], predictor, codes
 
 
-def run(
-    config: dict,
-    *,
-    options: dict | None = None,
-    diagnostics: dict | None = None,
-) -> dict:
-    """从本函数入口计时并执行推理；不包含 Python 导入耗时."""
+def run(config: dict) -> dict:
+    """从本函数入口开始计时并执行推理."""
     started, c = time.monotonic(), dict(config)
-    c["TASK_ID"] = dt.datetime.now(
-        dt.timezone(dt.timedelta(hours=8))
-    ).strftime("%Y%m%d-%H%M%S-%f")
+    c["TASK_ID"] = dt.datetime.now(LOCAL_TIMEZONE).strftime("%Y%m%d-%H%M%S-%f")
     c["OUTPUT_ROOT"] = Path(
         c.get("OUTPUT_DIR") or Path(c["OUTPUT_ROOT"]) / c["TASK_ID"]
     )
     c["OUTPUT_ROOT"].mkdir(parents=True, exist_ok=False)
-    report = dict(
-        task_id=c["TASK_ID"],
-        output_directory=str(c["OUTPUT_ROOT"]),
-        cold_clock_origin="pipeline_run_entry_excludes_python_imports",
-        process_started_monotonic=started,
-        status="初始化",
-        years=[],
-        errors=[],
-    )
-    ctx = dict(
-        report,
-        task_dir=None,
-        predictor=None,
-        stage="startup",
-        runtime_options=dict(options or {}),
-        diagnostics=dict(diagnostics or {}),
-    )
+    report: dict = {
+        "task_id": c["TASK_ID"],
+        "output_directory": str(c["OUTPUT_ROOT"]),
+        "cold_clock_origin": RUN_CLOCK_ORIGIN,
+        "process_started_monotonic": started,
+        "status": "初始化",
+        "years": [],
+        "errors": [],
+    }
+    ctx = dict(report, task_dir=None, predictor=None, stage="startup")
+    failure = None
     try:
         _start_run(c, ctx, report, started)
     except BaseException as exc:
+        failure = exc
         if ctx["stage"] != "complete":
             report["status"] = "中断"
-            report["errors"].append(dict(stage=ctx["stage"], error=str(exc)))
-        logger.exception("Prediction failed")
+            report["errors"].append({"stage": ctx["stage"], "error": str(exc)})
+        _quiet(lambda: logger.exception("Prediction failed"))
         raise
     finally:
-        _finish_run(c, ctx, report, started, primary=sys.exc_info()[1])
+        _finish_run(c, ctx, report, started, primary=failure)
     return report
 
 
+def _empty_cuda_cache() -> None:
+    loaded = sys.modules.get("torch")
+    if loaded and loaded.cuda.is_initialized():
+        loaded.cuda.empty_cache()
+
+
+def _optional_operation(
+    action: Callable[[], object], *, stop_on_cuda: bool
+) -> None:
+    try:
+        action()
+    except Exception as error:
+        if not stop_on_cuda or not fatal_cuda(error):
+            return
+        raise
+
+
 def _finish_run(
-    c: dict, ctx: dict, report: dict, started: float, *, primary: Any
-):
+    c: dict,
+    ctx: dict,
+    report: dict,
+    started: float,
+    *,
+    primary: BaseException | None,
+) -> None:
     task = ctx["task_dir"]
     key = "first_process_to_publication_seconds"
-    report.update({key: ctx[key]} if key in ctx else {})
-    with contextlib.suppress(Exception):
-        ctx["predictor"].unpersist()
+    if key in ctx:
+        report[key] = ctx[key]
+    errors: list[BaseException] = []
+
+    def unpersist() -> None:
+        if ctx["predictor"] is not None:
+            ctx["predictor"].unpersist()
+
+    release = partial(_optional_operation, stop_on_cuda=True)
+    _attempt(partial(release, unpersist), errors)
     ctx.clear()
-    with contextlib.suppress(Exception):
-        torch = sys.modules.get("torch")
-        if torch and torch.cuda.is_initialized():
-            torch.cuda.empty_cache()
-    report["total_process_clock_origin"] = (
-        "pipeline_run_entry_excludes_python_imports"
-    )
+    _attempt(partial(release, _empty_cuda_cache), errors)
+    report["total_process_clock_origin"] = RUN_CLOCK_ORIGIN
     report["total_process_seconds"] = time.monotonic() - started
     state = c["OUTPUT_ROOT"] / ".state/run_summary.json"
-    actions = (
-        [
-            (save_state, (state, report, task)),
-            (cleanup_task_directory, (task, task.parent.parent)),
-        ]
-        if task
-        else []
-    )
-    errors = [
-        _cleanup(action, *args, catch=BaseException)
-        for action, args in [*actions, (close_logging, ())]
-    ]
-    for error in errors:
-        if primary is None and error is not None:
-            raise error
+    if task:
+        _attempt(partial(save_state, state, report, task), errors)
+        _attempt(
+            partial(cleanup_task_directory, task, task.parent.parent), errors
+        )
+    _attempt(close_logging, errors)
+    selected = processor.select_failure(primary, errors)
+    if selected is not None and selected is not primary:
+        raise selected
 
 
 def main() -> None:

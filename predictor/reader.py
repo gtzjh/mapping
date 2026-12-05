@@ -1,19 +1,24 @@
-"""读取合法年度和栅格窗口，并管理流水线输入队列."""
+"""读取合法年度和栅格窗口并管理流水线输入队列."""
 
-from collections.abc import Iterable, Iterator
+from collections.abc import Iterable, Iterator, Sequence
 import json
 import logging
 from pathlib import Path
 import time
-from typing import Any
+from typing import TypeAlias, TypeVar
 
 import numpy as np
+from numpy.typing import NDArray
+from rasterio.io import DatasetReaderBase
 from rasterio.windows import Window
 
 from predictor import put
 from predictor import take
+from predictor import window_timing
 from predictor import worker_lifecycle
 
+Win: TypeAlias = Window | Sequence[slice | Sequence[int | float | None]]
+Buf = TypeVar("Buf", bound=NDArray[np.generic])
 AEF_BAND_COUNT, SOURCE_NODATA = 64, -128
 AEF_BAND_NAMES = tuple(f"A{i:02d}" for i in range(AEF_BAND_COUNT))
 MODEL_GROUP_TARGET_LULC = {"tree": 2, "shrub_herb": 11}
@@ -27,11 +32,13 @@ def load_supported_years(model_dir: Path) -> tuple[int, ...]:
     try:
         years = json.loads(path.read_text(encoding="utf-8"))
     except ValueError as exc:
-        raise ValueError(f"Invalid supported years JSON: {path}") from exc
+        message = f"Invalid supported years JSON: {path}"
+        raise ValueError(message) from exc
     valid = isinstance(years, list) and years
     if not valid or any(type(y) is not int or y <= 0 for y in years):
         reason = "Supported years must be a nonempty list of positive integers"
-        raise ValueError(f"{reason}: {path}")
+        message = f"{reason}: {path}"
+        raise ValueError(message)
     return tuple(sorted(set(years)))
 
 
@@ -62,26 +69,33 @@ def discover_input_tiles(
     ]
 
 
-def validate_source(dataset: Any) -> None:
+def validate_source(dataset: DatasetReaderBase) -> None:
     """检查输入波段、缺失值、空间参考和块布局."""
     d, n = dataset, AEF_BAND_COUNT + 1
     if d.count != n or any(t != "int8" for t in d.dtypes):
-        raise ValueError("source must contain 65 int8 bands")
+        message = "source must contain 65 int8 bands"
+        raise ValueError(message)
     if any(v != SOURCE_NODATA for v in d.nodatavals):
-        raise ValueError("source nodata must be -128 for every band")
+        message = "source nodata must be -128 for every band"
+        raise ValueError(message)
     if d.descriptions != (*AEF_BAND_NAMES, "LULC"):
-        raise ValueError("source band descriptions must be A00-A63/LULC")
+        message = "source band descriptions must be A00-A63/LULC"
+        raise ValueError(message)
     t, b = d.transform, d.bounds
     bad = d.crs is None or min(d.width, d.height) <= 0
     bad = bad or not np.isfinite(t).all() or t.a * t.e - t.b * t.d == 0
     if bad or b.left >= b.right or b.bottom >= b.top:
-        raise ValueError("invalid source CRS, dimensions, transform or bounds")
+        message = "invalid source CRS, dimensions, transform or bounds"
+        raise ValueError(message)
     if len(set(d.block_shapes)) != 1:
-        raise ValueError("source bands must share block layout")
+        message = "source bands must share block layout"
+        raise ValueError(message)
 
 
-def read_windows(width: int, height: int, window_size: int) -> Iterator:
-    """按行生成指定大小的窗口，并裁剪边缘."""
+def read_windows(
+    width: int, height: int, window_size: int
+) -> Iterator[Window]:
+    """按行生成指定大小的窗口并裁剪边缘."""
     for y in range(0, height, window_size):
         for x in range(0, width, window_size):
             yield Window(x, y, window_size, window_size).crop(height, width)
@@ -91,9 +105,8 @@ def validate_lulc(lulc: np.ndarray) -> None:
     """检查土地覆盖值是否属于允许类别或缺失值."""
     valid = np.isin(lulc, (SOURCE_NODATA, *MODEL_GROUP_TARGET_LULC.values()))
     if not valid.all():
-        raise ValueError(
-            f"invalid LULC values: {np.unique(lulc[~valid]).tolist()}"
-        )
+        message = f"invalid LULC values: {np.unique(lulc[~valid]).tolist()}"
+        raise ValueError(message)
 
 
 def prepare_inputs(
@@ -117,15 +130,20 @@ def prepare_inputs(
     }
 
 
-def read_window(dataset: Any, window: Any, *, out: Any = None) -> np.ndarray:
-    """读取指定窗口，可写入调用方提供的缓冲区."""
-    if out is None:
-        return np.ascontiguousarray(dataset.read(window=window))
+def read_window(
+    dataset: DatasetReaderBase, window: Win
+) -> NDArray[np.generic]:
+    """读取指定窗口并返回保留源类型的连续数组."""
+    return np.ascontiguousarray(dataset.read(window=window))
+
+
+def read_window_into(dataset: DatasetReaderBase, window: Win, out: Buf) -> Buf:
+    """将窗口写入调用方持有的缓冲区."""
     dataset.read(window=window, out=out)
     return out
 
 
-def feed_windows(source: Any, context: dict) -> None:
+def feed_windows(source: DatasetReaderBase, context: dict) -> None:
     """在线程中按窗口读取输入."""
     c = context
     stop, pool = c["stop"], c.get("input_pool")
@@ -141,7 +159,7 @@ def feed_windows(source: Any, context: dict) -> None:
             slot = owned["slot"] = (
                 take(pool, stop) if pool is not None else None
             )
-            if stop.is_set() or pool is not None and slot is None:
+            if stop.is_set() or (pool is not None and slot is None):
                 break
             t0 = time.monotonic()
             logger.info(
@@ -152,11 +170,11 @@ def feed_windows(source: Any, context: dict) -> None:
                 tuple(w.flatten()),
             )
             if slot is None:
-                values = np.ascontiguousarray(read_window(source, w), np.int8)
+                values = read_window(source, w)
             else:
                 shape = (AEF_BAND_COUNT + 1, int(w.height), int(w.width))
                 values = slot["array"][: np.prod(shape)].reshape(shape)
-                read_window(source, w, out=values)
+                read_window_into(source, w, values)
             validate_lulc(values[AEF_BAND_COUNT])
             c["read_seconds"] += (t1 := time.monotonic()) - t0
             c["read_windows"] = i
@@ -170,22 +188,16 @@ def feed_windows(source: Any, context: dict) -> None:
             )
             if c.get("record_windows"):
                 c["read_timeline"].append(
-                    {
-                        "index": i,
-                        "window": list(w.flatten()),
-                        "read_started_monotonic": t0,
-                        "read_finished_monotonic": t1,
-                        "read_seconds": t1 - t0,
-                    }
+                    window_timing("read", i, w, t0, finished=t1)
                 )
-            item = dict(
-                index=i,
-                window=w,
-                array=values,
-                slot=slot,
-                read_started_monotonic=t0,
-                read_seconds=t1 - t0,
-            )
+            item = {
+                "index": i,
+                "window": w,
+                "array": values,
+                "slot": slot,
+                "read_started_monotonic": t0,
+                "read_seconds": t1 - t0,
+            }
             if not put(c["read_queue"], item, stop):
                 break
             owned["slot"] = None
