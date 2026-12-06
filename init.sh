@@ -1,6 +1,19 @@
 #!/usr/bin/env bash
-# 执行 source ./init.sh，配置项目资源和模型缓存。
+# 执行 source ./init.sh，加载云端 PPU 环境，配置项目资源和模型缓存。
 # 模型库复用已有缓存，缺失时允许下载；缓存命中时仍可能联网检查版本。
+
+# 云端使用预装的 mapping-ppu，本地沿用调用方的环境。
+activate_mapping_ppu() {
+    local conda_root="/root/miniconda3"
+    local prefix="$conda_root/envs/mapping-ppu"
+    if [[ -d "$prefix" && ${CONDA_PREFIX:-} != "$prefix" ]]; then
+        local -  # 只在 Conda 激活期间允许其脚本读取未设置的变量。
+        set +u
+        source "$conda_root/etc/profile.d/conda.sh"
+        conda activate "$prefix"
+    fi
+}
+activate_mapping_ppu
 
 # 项目缓存根目录：空值表示各模块采用自身默认位置；可指定绝对路径。
 export MAPPING_CACHE_ROOT="${MAPPING_CACHE_ROOT:-}"

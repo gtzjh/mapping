@@ -38,7 +38,7 @@ TASK_ARGUMENTS = [
     "--num-gpus",
     "1",
     "--memory-limit",
-    "200",
+    "150",
     "--time-limit",
     "null",
     "--eval-metric",
@@ -138,7 +138,11 @@ def _launch_fake_python(
             "TARGET_LEVEL=genus", f"TARGET_LEVEL={target_level}"
         ),
     )
-    shutil.copyfile(LAUNCHER_PATH.parent / "init.sh", repo / "init.sh")
+    init = (LAUNCHER_PATH.parent / "init.sh").read_text(encoding="utf-8")
+    _write_shell(
+        repo / "init.sh",
+        init.replace("/root/miniconda3", (tmp_path / "miniconda3").as_posix()),
+    )
     (repo / "model0").mkdir()
     for name, source in (
         TAXON_SHELL if shell_sources is None else shell_sources
@@ -271,6 +275,24 @@ def test_launcher_uses_current_environment_and_executes_python(
     }
 
 
+def test_launcher_activates_installed_ppu_environment(tmp_path: Path) -> None:
+    conda_root = tmp_path / "miniconda3"
+    prefix = conda_root / "envs" / "mapping-ppu"
+    prefix.mkdir(parents=True)
+    hook = conda_root / "etc" / "profile.d" / "conda.sh"
+    hook.parent.mkdir(parents=True)
+    _write_shell(
+        hook,
+        'conda() {\n'
+        '    [[ "$1" == activate ]] || return 1\n'
+        '    printf "%s\\n" "$2" > "$CAPTURE_ACTIVATION"\n'
+        '    export CONDA_PREFIX="$2"\n'
+        '}\n',
+    )
+    paths = _launch_fake_python(tmp_path, 0, [])
+    assert paths["CAPTURE_ACTIVATION"].read_text().strip() == prefix.as_posix()
+
+
 def test_launcher_passes_quoted_overrides_after_defaults(
     tmp_path: Path,
 ) -> None:
@@ -279,6 +301,8 @@ def test_launcher_passes_quoted_overrides_after_defaults(
         "[[2024]]",
         "--num-cpus",
         "32",
+        "--memory-limit",
+        "120",
         "--model-root",
         "model output with spaces",
     ]
