@@ -18,6 +18,7 @@ dependencies:
   - s5cmd
   - pygbif
   - autogluon==1.6.1
+  - datasets==5.2.0
   - tabpfn>=8.0,<8.3
   - tabicl>=2.0,<2.2
   - requests
