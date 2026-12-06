@@ -20,10 +20,10 @@ export MAPPING_CACHE_ROOT="${MAPPING_CACHE_ROOT:-}"
 # 项目 CPU 并行度：-1 使用全部可用逻辑 CPU；保留外部已设置的值。
 export MAPPING_NUM_CPUS="${MAPPING_NUM_CPUS:--1}"
 
-# Hugging Face 缓存默认采用 HF_HOME 或用户缓存目录，可用 HF_CACHE_ROOT 覆盖。
-HF_CACHE_ROOT="${HF_CACHE_ROOT:-${HF_HOME:-${XDG_CACHE_HOME:-$HOME/.cache}/huggingface}}"
+# 每次加载时统一使用云端共享的 Hugging Face Hub 缓存目录。
+HF_CACHE_ROOT="/inspire/store/project/fdu-zjh-zhangjiang/public/.cache/huggingface/hub"
 export HF_ENDPOINT=https://hf-mirror.com
-export HF_HOME="$HF_CACHE_ROOT" HF_HUB_CACHE="$HF_CACHE_ROOT/hub"
+export HF_HOME="$HF_CACHE_ROOT" HF_HUB_CACHE="$HF_CACHE_ROOT"
 export HF_ASSETS_CACHE="$HF_CACHE_ROOT/assets"
 export HF_HUB_DOWNLOAD_TIMEOUT=120 HF_HUB_ETAG_TIMEOUT=30 HF_HUB_VERBOSITY=info
 export HF_HUB_DISABLE_TELEMETRY=1 DO_NOT_TRACK=1
