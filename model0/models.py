@@ -8,7 +8,7 @@
 部署先普通克隆，在副本中选定默认模型后裁剪，避免触发 refit 重选错误。
 清理与重载均只操作副本，不修改源预测器的默认模型。
 内部 refit_folds 沿用官方默认；样本、类别和内存限制可能跳过候选。
-下列常量配置官方参数来源、基础模型清单、GPU 预算和 TabICL 行数上限。
+下列常量配置官方参数来源、基础模型清单、GPU 预算、TabICL 行数上限和 TabPFN-3 预处理设备。
 """
 
 from __future__ import annotations
@@ -34,6 +34,8 @@ GPU_PORTFOLIO = "zeroshot_2025_12_18_gpu"
 # TabICL 最多接受 50 万行。
 MODEL_NUM_GPUS = 1
 TABICL_MAX_ROWS = 500_000
+# False 使用 CPU 预处理，避开 PPU 上的 QR 分解崩溃；模型推理仍可使用 PPU。
+TABPFN3_ENABLE_GPU_PREPROCESSING = False
 
 # 只选取各基础模型最新版本的官方配置，不从其他模型或旧版本迁移超参数。
 FOUNDATION_MODELS = ("TABPFN-3", "TABICL", "TABDPT-TURBO")
@@ -68,6 +70,10 @@ def build_hyperparameters(num_gpus: int) -> dict[str, list[dict[str, Any]]]:
             candidate.pop("ag.min_rows", None)
             if family == "TABICL":
                 candidate["ag.max_rows"] = TABICL_MAX_ROWS
+            elif family == "TABPFN-3":
+                candidate["inference_config/ENABLE_GPU_PREPROCESSING"] = (
+                    TABPFN3_ENABLE_GPU_PREPROCESSING
+                )
             candidate.setdefault("ag_args_fit", {})["num_gpus"] = min(
                 num_gpus, MODEL_NUM_GPUS
             )

@@ -204,6 +204,8 @@ def assert_candidate(candidate, baseline, settings):
     baseline.pop("ag.min_rows", None)
     if settings["family"] == "TABICL":
         baseline["ag.max_rows"] = 500_000
+    elif settings["family"] == "TABPFN-3":
+        baseline["inference_config/ENABLE_GPU_PREPROCESSING"] = False
     actual = deepcopy(candidate)
     ag_args = actual.pop("ag_args")
     original_args = baseline.pop("ag_args", {})
