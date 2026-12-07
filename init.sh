@@ -1,19 +1,7 @@
 #!/usr/bin/env bash
-# 执行 source ./init.sh，加载云端 PPU 环境，配置项目资源和模型缓存。
+# 运行 train.sh 或 predict.sh 前，请在当前终端手工激活对应的 Conda 环境。
+# 两个入口通过 source ./init.sh 配置 CPU 并行度和模型缓存。
 # 模型库复用已有缓存，缺失时允许下载；缓存命中时仍可能联网检查版本。
-
-# 云端使用预装的 mapping-ppu，本地沿用调用方的环境。
-activate_mapping_ppu() {
-    local conda_root="/root/miniconda3"
-    local prefix="$conda_root/envs/mapping-ppu"
-    if [[ -d "$prefix" && ${CONDA_PREFIX:-} != "$prefix" ]]; then
-        local -  # 只在 Conda 激活期间允许其脚本读取未设置的变量。
-        set +u
-        source "$conda_root/etc/profile.d/conda.sh"
-        conda activate "$prefix"
-    fi
-}
-activate_mapping_ppu
 
 # 项目 CPU 并行度：-1 使用全部可用逻辑 CPU；保留外部已设置的值。
 export MAPPING_NUM_CPUS="${MAPPING_NUM_CPUS:--1}"
