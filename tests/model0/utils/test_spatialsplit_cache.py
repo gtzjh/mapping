@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from collections.abc import Sequence
 from concurrent.futures import ThreadPoolExecutor
 import errno
 from functools import partial
@@ -11,7 +12,8 @@ import json
 import os
 from pathlib import Path
 import sys
-from typing import NoReturn, TYPE_CHECKING
+from types import ModuleType
+from typing import NoReturn
 
 import geopandas
 import numpy as np
@@ -22,22 +24,16 @@ from pyproj import CRS
 from pyproj.exceptions import CRSError
 import pytest
 import shapely
+from shapely.geometry.base import BaseGeometry
 from test_spatialsplit import folds_with
 from test_spatialsplit import grid_ids_with
 from test_spatialsplit import prepare_with
 from test_spatialsplit import settings
 from test_spatialsplit import split_by_region
 from test_spatialsplit import split_with
+from test_spatialsplit import SplitSettings
 
-if TYPE_CHECKING:
-    from collections.abc import Sequence
-    from types import ModuleType
-
-    from shapely.geometry.base import BaseGeometry
-    from test_spatialsplit import SplitSettings
-    from utils import spatialsplit as spatial
-else:
-    spatial = import_module("model0.utils.spatialsplit")
+spatial = import_module("model0.utils.spatialsplit")
 
 _build_grid_polygon_table: partial[pd.DataFrame] = partial(
     vars(spatial)["_build_grid_polygon_table"]
@@ -791,7 +787,7 @@ def load_spatial_module(tmp_path: Path) -> ModuleType:
     ("entry", "available_cpus", "expected_workers"),
     [("script", 120, 120), ("interactive", 3, 3), ("stdin", 1, 1)],
 )
-def test_defaults_follow_module_directory(
+def test_defaults_follow_working_directory(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
     *,
@@ -799,7 +795,7 @@ def test_defaults_follow_module_directory(
     available_cpus: int,
     expected_workers: int,
 ) -> None:
-    """Anchor the cache to the module regardless of entry point."""
+    """Use the launch directory with each entry point."""
     monkeypatch.delenv("MAPPING_CACHE_ROOT", raising=False)
     monkeypatch.delenv("MAPPING_NUM_CPUS", raising=False)
     monkeypatch.setattr("joblib.cpu_count", lambda: available_cpus)
@@ -810,6 +806,7 @@ def test_defaults_follow_module_directory(
     if entry == "script":
         script = tmp_path / "app" / "main.py"
         script.parent.mkdir()
+        script.touch()
         monkeypatch.setattr(
             entry_module, "__file__", str(script), raising=False
         )
@@ -819,18 +816,10 @@ def test_defaults_follow_module_directory(
         monkeypatch.setattr(entry_module, "__file__", "<stdin>", raising=False)
     module = load_spatial_module(tmp_path)
     np.testing.assert_equal(
-        _module_file(module).parent / ".cache-spatial-split",
+        launch_dir / ".spatialsplit_cache",
         module.REGION_CACHE_DIR,
     )
     np.testing.assert_equal(expected_workers, module.INTERSECTION_WORKERS)
-    np.testing.assert_equal(bool(not module.REGION_CACHE_DIR.exists()), True)
-    splitter = settings(
-        1, region_path=source(tmp_path), region_col="region", module=module
-    )
-    assign(splitter)
-    np.testing.assert_equal(
-        len(list(module.REGION_CACHE_DIR.glob("*.parquet"))), 1
-    )
 
 
 @pytest.mark.parametrize(
@@ -844,7 +833,7 @@ def test_defaults_follow_module_directory(
         ("shared", "4", 4),
     ],
 )
-def test_environment_config_controls_cache_and_workers(
+def test_environment_only_configures_workers(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
     *,
@@ -852,7 +841,8 @@ def test_environment_config_controls_cache_and_workers(
     cpu_setting: str | None,
     expected_workers: int,
 ) -> None:
-    """Check explicit, empty and default cache and CPU settings."""
+    """Honor CPU settings and reuse the launch directory's cache."""
+    monkeypatch.chdir(tmp_path)
     monkeypatch.delenv("MAPPING_CACHE_ROOT", raising=False)
     monkeypatch.delenv("MAPPING_NUM_CPUS", raising=False)
     monkeypatch.setattr("joblib.cpu_count", lambda: 8)
@@ -864,27 +854,22 @@ def test_environment_config_controls_cache_and_workers(
     if cpu_setting is not None:
         monkeypatch.setenv("MAPPING_NUM_CPUS", cpu_setting)
     module = load_spatial_module(tmp_path)
-    expected_cache = (
-        tmp_path / cache_root / ".cache-spatial-split"
-        if cache_root
-        else _module_file(module).parent / ".cache-spatial-split"
-    )
+    expected_cache = tmp_path / ".spatialsplit_cache"
     np.testing.assert_equal(expected_cache, module.REGION_CACHE_DIR)
     np.testing.assert_equal(expected_workers, module.INTERSECTION_WORKERS)
     np.testing.assert_equal(bool(not expected_cache.exists()), True)
-    path = source(tmp_path)
-    expected = assign(
-        settings(1, region_path=path, region_col="region", module=module)
+    monkeypatch.chdir(_module_file(module).parent)
+    splitter = settings(
+        1, region_path=source(tmp_path), region_col="region", module=module
     )
+    expected = assign(splitter)
     np.testing.assert_equal(len(list(expected_cache.glob("*.parquet"))), 1)
 
     def fail_source_read(
         _path: Path, _target: CRS, _column: str | None
     ) -> NoReturn:
-        pytest.fail("Configured disk cache was not reused")
+        pytest.fail("Disk cache was not reused")
 
     monkeypatch.setattr(module, "_read_source", fail_source_read)
-    actual = assign(
-        settings(1, region_path=path, region_col="region", module=module)
-    )
+    actual = assign(splitter)
     pd.testing.assert_frame_equal(actual, expected)

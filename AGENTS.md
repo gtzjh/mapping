@@ -3,19 +3,22 @@
 - 本项目使用conda管理环境，环境名称为 `mapping`，后续运行和测试使用 `conda run -n mapping <command>`  或先显式激活的 `mapping` 环境。
 - R 脚本使用 `renv` 管理环境并运行。
 
+
 ## 项目全局环境变量
 
-- `MAPPING_CACHE_ROOT`：缓存根目录；默认空，使用各模块默认位置。空间切分缓存为指定根目录下的 `.cache-spatial-split/`，未指定时为 `model0/utils/.cache-spatial-split/`。
 - `MAPPING_NUM_CPUS`：CPU 并行核心数上限；默认 `-1` 使用全部可用逻辑核心，正整数指定上限。目前用于空间切分的交集并行；在导入模块前设置，`init.sh` 会保留外部设置值。
+
 
 ## 国家和地区代码
 
 - 处理国家或地区代码列时，必须显式设置缺失值策略。`"NA"` 是 Namibia 合法的 ISO 3166-1 alpha-2 代码，不是缺失值。pandas 使用 `keep_default_na=False`；R 显式设置 `na.strings`，并确保合法的 `"NA"` 不被识别为缺失。
 - 过滤这些列的缺失值前，确认合法的 `"NA"` 已被保留。
 
+
 ## 测试目录组织
 
 `tests/` 下的目录结构须与被测业务模块的目录结构一致。
+
 
 ## `datapreparation/` 规则
 
@@ -40,3 +43,23 @@
 - `mapping` 项目已经在github设为公开，因为我实在不想每次都设置key
 - 使用 `until git pull; do :; done` 在远端拉取
 - 绝对不能直接从本地上传代码到服务端
+
+
+## worktree
+
+- 需要调用 `worktree` skill来创建新的branch，并把worktree设置在 `.worktrees/` 目录下
+- 需要把项目根目录的 `sync/` 、 `LargeImages/` 和 `.tmp/` 目录都软连接到对应的worktree里面
+
+```text
+mapping/
+├── sync/                         # 共享目录
+├── LargeImages/                  # 共享目录
+├── .tmp/                         # 共享目录
+└── .worktrees/
+    └── <worktree名称>/
+        ├── sync/        -> ../../sync/
+        ├── LargeImages/ -> ../../LargeImages/
+        └── .tmp/        -> ../../.tmp/
+```
+
+*箭头表示软链接，指向项目根目录中的对应共享目录*

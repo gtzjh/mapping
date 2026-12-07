@@ -13,11 +13,11 @@ import os
 from pathlib import Path
 import platform
 import tempfile
-from typing import TYPE_CHECKING
 
 import geopandas
 from joblib import cpu_count
 import numpy as np
+from numpy.typing import NDArray
 import pandas as pd
 import pyarrow as pa
 from pyarrow import ArrowException
@@ -25,9 +25,6 @@ import pyarrow.parquet as pq
 import pyproj
 import shapely
 from sklearn.model_selection import GroupShuffleSplit
-
-if TYPE_CHECKING:
-    from numpy.typing import NDArray
 
 logger = logging.getLogger(__name__)
 _CACHE_ERRORS = (
@@ -44,13 +41,8 @@ _READ_CACHE_ERRORS = (
 )
 _WGS84 = pyproj.CRS.from_epsg(4326)
 
-# 项目缓存根目录。未设置或为空时使用模块自身的默认缓存目录。
-_CACHE_ROOT = os.getenv("MAPPING_CACHE_ROOT")
-REGION_CACHE_DIR = (
-    Path(_CACHE_ROOT).expanduser().resolve() / ".cache-spatial-split"
-    if _CACHE_ROOT
-    else Path(__file__).resolve().parent / ".cache-spatial-split"
-)
+# 空间切分的区域几何缓存放在导入模块时的工作目录下。
+REGION_CACHE_DIR = Path.cwd() / ".spatialsplit_cache"
 
 # -1 使用全部可用逻辑 CPU。正整数指定并行度。
 _NUM_CPUS = int(os.getenv("MAPPING_NUM_CPUS") or "-1")
@@ -98,8 +90,9 @@ def spatialsplit(
     rows. Split and fold selection each seed their random generator
     with random_state.
 
-    Region geometry caches follow MAPPING_CACHE_ROOT. Intersection
-    parallelism follows MAPPING_NUM_CPUS.
+    Region geometries are cached in .spatialsplit_cache under the
+    working directory at module import. MAPPING_NUM_CPUS controls
+    intersection parallelism.
 
     Args:
         df: Sample table with a unique index and numeric coordinates.

@@ -3,13 +3,14 @@
 from __future__ import annotations
 
 import ast
+from collections.abc import Hashable
 from functools import partial
 from importlib import import_module
 import inspect
 import math
 from pathlib import Path
 from types import ModuleType
-from typing import Literal, NoReturn, TYPE_CHECKING
+from typing import Literal, NoReturn
 
 import duckdb
 import geopandas
@@ -20,12 +21,7 @@ from pyproj import Transformer
 import pytest
 from shapely.geometry import shape
 
-if TYPE_CHECKING:
-    from collections.abc import Hashable
-
-    from utils import spatialsplit as split_module
-else:
-    split_module = import_module("model0.utils.spatialsplit")
+split_module = import_module("model0.utils.spatialsplit")
 
 SplitSettings = tuple[
     ModuleType, float, int | str | None, Path | None, str | None
@@ -1911,6 +1907,8 @@ def test_different_random_state_can_change_split(
 
 def test_function_contract_and_no_custom_classes() -> None:
     """Check the named parameters and the function-only module."""
+    if split_module.__file__ is None:
+        pytest.fail("Spatial split module has no source file")
     tree = ast.parse(Path(split_module.__file__).read_text(encoding="utf-8"))
     np.testing.assert_equal(
         bool(

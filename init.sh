@@ -15,8 +15,6 @@ activate_mapping_ppu() {
 }
 activate_mapping_ppu
 
-# 项目缓存根目录：空值表示各模块采用自身默认位置；可指定绝对路径。
-export MAPPING_CACHE_ROOT="${MAPPING_CACHE_ROOT:-}"
 # 项目 CPU 并行度：-1 使用全部可用逻辑 CPU；保留外部已设置的值。
 export MAPPING_NUM_CPUS="${MAPPING_NUM_CPUS:--1}"
 
