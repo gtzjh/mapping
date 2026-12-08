@@ -32,9 +32,6 @@
 
 \section{Introduction}
 
-
-%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%
-
 % Title: A fine-resolution annual map of typical allergenic plants at continental scale
 
 花粉过敏是一种常见的季节性疾病，约影响全球五分之一的人口，患者的症状可随每年的花粉季反复发作 \cite{WMO2025AirQualityClimateBulletin}。
@@ -81,7 +78,13 @@
 我们的研究思路
 我们的研究的创新点和意义
 
-%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%
+基于这些分析，我们提出本研究的科学问题：在大尺度、高分辨率场景下如何才能高效实现对典型致敏植物的年度制图？
+为了回答这一问题，我们构建了融合海量数据的深度学习工作框架，主要包括以下研究目标：
+(1) 融合海量公民科学数据，多模态地球嵌入数据和集成深度学习模型，构建大尺度、高分辨率场景下的致敏植物年度制图高效方法。
+(2) 揭示大尺度下典型致敏植物的空间特征及年度变化趋势。
+(3) 评估该方法的精度、效率、稳健性及跨区域推广能力。
+本研究提出的
+
 
 
 \section{Materials and methods}
@@ -144,8 +147,6 @@ Impact Observatory、Microsoft和Esri共同提供的2017--2024年年度10~m土�
 
 模型对照分为基础候选与加权集成、教师与学生两组，分别考察候选组合和知识蒸馏对分类表现的影响， 后一组同时比较推理效率。比较模型共用64维嵌入、类别定义和空间测试观测。 模型选择及教师处理遵循“Model Training and Distillation”，分类指标采用本节前述定义。
 
-效率测量分别记录模型载入时间及完整测试集的概率预测时间，年度影像读取和地图生成不计入推理计时。 各模型在相同软硬件条件下按相同输入顺序预测，吞吐量为单位时间完成概率预测的测试记录数。
-
 
 \section{Results}
 
@@ -158,6 +159,51 @@ Impact Observatory、Microsoft和Esri共同提供的2017--2024年年度10~m土�
 \subsubsection{Interannual variation}
 
 % 面积的时间变化情况
+
+\subsection{Accuracy assessment}
+
+% sync/predictors/20261206_210812_400061/results/teacher_l2/test_metrics.csv
+% sync/predictors/20261206_210812_400061/results/student_nn_torch/test_metrics.csv
+\begin{tabular}{lr*{8}{p{1.45cm}@{}}}
+  Year & $N$ & OA (\%) & OA (\%) & Macro recall (\%) & Macro recall (\%)
+    & Macro precision (\%) & Macro precision (\%) & Macro $F_1$ (\%) & Macro $F_1$ (\%) \\
+  & & Teacher model & Student model & Teacher model & Student model
+    & Teacher model & Student model & Teacher model & Student model \\
+  \hline
+  2017 & 2,015 & 60.15 & 59.26 & 55.75 & 54.12 & 60.28 & 58.82 & 56.80 & 55.31 \\
+  2018 & 2,568 & 63.20 & 62.69 & 58.25 & 57.66 & 62.30 & 61.45 & 59.69 & 59.05 \\
+  2019 & 2,532 & 63.35 & 62.36 & 61.28 & 60.16 & 62.86 & 61.73 & 61.55 & 60.35 \\
+  2020 & 3,583 & 64.42 & 63.75 & 62.12 & 60.97 & 62.33 & 62.05 & 61.73 & 60.64 \\
+  2021 & 3,830 & 69.58 & 68.36 & 67.91 & 66.49 & 68.20 & 66.95 & 67.82 & 66.34 \\
+  2022 & 4,891 & 69.21 & 68.27 & 58.07 & 57.05 & 59.95 & 58.28 & 58.55 & 57.20 \\
+  2023 & 3,631 & 68.58 & 68.03 & 62.94 & 62.05 & 63.81 & 63.38 & 63.05 & 62.26 \\
+  2024 & 3,814 & 61.33 & 59.78 & 61.00 & 59.29 & 60.23 & 58.48 & 60.21 & 58.39 \\
+  \hline
+  Overall & 26,864 & 65.61 & 64.67 & 62.22 & 61.04 & 63.47 & 62.42 & 62.49 & 61.28 \\
+\end{tabular}
+
+
+\subsection{Robustness assessment}
+
+% 从总体去看不确定性主要集中在哪些地方，哪些年份
+% 图：一张地图，各年份的不确定性汇总（如求均值或者中位数），看看主要四种植物的不确定性主要集中在哪里
+% 图：一张柱状图，各年份的不确定性的
+
+
+\subsection{Mapping efficiency advantages from model distillation}
+
+% 这里主要体现模型蒸馏带来的制图上的效率（主要讲推理时间缩短）
+% 推理速度的优势
+% 也可以把其他机器学习模型的结果一起放进来对比但是这个后面可能需要做补充实验，就先暂时搁置
+% 还可以补充教师模型与学生模型的参数量对比
+
+% 柱状图，一个教师模型的单张tile推理用时，另一个学生模型的单张tile推理用时，柱状图上要加上误差棒
+% 纵轴就是时间
+% 这个结果可以直接从国产卡上的推理记录来获得
+
+\begin{figure}[H]
+  \includegraphics[width=90mm]{figures/tile_mapping_time.pdf}
+\end{figure}
 
 
 \subsection{Comparison with similar remotely sensed data}
@@ -176,40 +222,20 @@ Impact Observatory、Microsoft和Esri共同提供的2017--2024年年度10~m土�
 但是我们的图是 10m的，所以两期的变化会更加明显，更能看出来差别，而另外一张图，假设是 1km，或者更粗，那可能就看不出来差别
 这样就能体现出我们高空间分辨率的优势
 四种植物可能要各自选择数据来对比
-
-\subsection{Accuracy and robustness assessment}
-
-\subsubsection{Accuracy assessment}
-
-表：正文给出各年份的：OA RECALL PRECISION macro-F1
-补充表：补充材料再给出各年份、各类别的 Recall Precision F1（或者不给也行）
-
-\subsubsection{Robustness assessment}
-
-从总体去看不确定性主要集中在哪些地方，哪些年份
-图：一张地图，各年份的不确定性汇总（如求均值或者中位数），看看主要四种植物的不确定性主要集中在哪里
-图：一张柱状图，各年份的不确定性的
-
-
-\subsection{Mapping efficiency advantages from model distillation}
-
-% 这里就不用拆开两个subsubsection，直接两个自然段就行
-% 这里主要体现模型蒸馏带来的制图上的效率优势（推理速度 + 计算资源占用）
-% 推理速度的优势
-% 推理过程对计算资源占用的优势
-% 也可以把其他机器学习模型的结果一起放进来对比但是这个后面可能需要做补充实验，就先暂时搁置
-% 还可以补充教师模型与学生模型的参数量对比
-
+ 
 \section{Discussion}
 
-\subsection{Potential application of the annual fine-spatial allergenic plants map}
+\subsection{Potential application of the annual fine-resolution allergenic plants map}
 
 % 讨论植物源空间底图对花粉排放清单、资源管理及致敏源管理的用途意义
 % 以及支持花粉排放清单和资源管理用途的具体证据。
 
-\subsection{Advantatges and future outlooks}
+\subsection{Advantatges and contributions}
 
 % 再次重申本研究所提出的方法的优势（1-2个自然段）
+
+\subsection{Limitations and future outlooks}
+
 % 存在什么问题，以后如何改进（1个自然段）
 
 \section{Conclusions}
