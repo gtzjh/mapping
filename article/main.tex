@@ -35,12 +35,7 @@
 
 %%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%
 
-% 题目：大尺度典型致敏植物高空间分辨率年度分布制图
-
-% 第一自然段（约300 字，150 英文单词）
-% 大背景：花粉过敏问题很严重
-% 小背景：大尺度、高分辨率的逐年制图对花粉模拟预警、健康风险评估及源头管控非常重要
-
+% Title: A fine-resolution annual map of typical allergenic plants at continental scale
 
 花粉过敏是一种常见的季节性疾病，约影响全球五分之一的人口，患者的症状可随每年的花粉季反复发作 \cite{WMO2025AirQualityClimateBulletin}。
 这一健康负担在欧洲尤为突出，仅豚草花粉过敏就曾影响约 1350 万名居民，每年造成约 74 亿欧元的经济损失 \cite{UrsSchaffner2020NatureCommunications}。
@@ -88,21 +83,12 @@
 
 %%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%
 
-公民科学 + AEF + 
-
-
-利用观测标签生成空间连续的属级分布图，还需要遥感特征能够区分目标类群，并使分类关系在不同地区保持有效。
-多时相光谱与环境特征为树木分类提供了可用信息；
-深度学习进一步扩展了时序信息的建模方式
-预训练卫星嵌入则为复用遥感表征提供了另一条路径：
-因此，仍需在空间留出条件下检验卫星嵌入对大尺度属级识别的适用性，以及集成深度学习模型相对单模型的增量。
-
 
 \section{Materials and methods}
 
 \subsection{Study Area}
 
-我们以欧洲大陆作为研究区域，欧洲地区的花粉过敏问题较为突出，在每年的花粉季， 过敏性鼻炎、过敏性鼻结膜炎和支气管哮喘等过敏性疾病的患病率平均达到40\%\cite{KimRvanDaalen2024LancetPublicHealth}。 我们以欧洲四种典型的花粉源植物， 桦木属（\emph{Betula}）、杨属（\emph{Populus}）、桤木属（\emph{Alnus}）和山毛榉属（\emph{Fagus}）作为制图对象。 其中，桦木属是北欧最主要的乔木花粉源之一\cite{TiloBiedermann2019Allergy}。 杨属和桤木属则在中欧等地区分布较为广泛， 并在人群中具有广泛的致敏性\cite{SzymonTomczyk2025IntJBiometeorol,MikhailSofiev2024ScientificData}。 山毛榉属虽然花粉致敏性相对较低，但是花粉量较大\cite{AnkeSimoleit2016Aerobiologia}。 制图范围覆盖2017--2024年，逐年开展，空间分辨率为10~m。
+我们以欧洲大陆作为研究区域，欧洲地区的花粉过敏问题较为突出，在每年的花粉季，过敏性鼻炎、过敏性鼻结膜炎和支气管哮喘等过敏性疾病的患病率平均达到40\%\cite{KimRvanDaalen2024LancetPublicHealth}。 我们以欧洲四种典型的花粉源植物， 桦木属（\emph{Betula}）、杨属（\emph{Populus}）、桤木属（\emph{Alnus}）和山毛榉属（\emph{Fagus}）作为制图对象。 其中，桦木属是北欧最主要的乔木花粉源之一\cite{TiloBiedermann2019Allergy}。 杨属和桤木属则在中欧等地区分布较为广泛， 并在人群中具有广泛的致敏性\cite{SzymonTomczyk2025IntJBiometeorol,MikhailSofiev2024ScientificData}。 山毛榉属虽然花粉致敏性相对较低，但是花粉量较大\cite{AnkeSimoleit2016Aerobiologia}。制图范围覆盖2017--2024年，逐年开展。
 
 \subsection{Data Sources and Preprocessing}
 
@@ -150,14 +136,6 @@ Impact Observatory、Microsoft和Esri共同提供的2017--2024年年度10~m土�
 
 \subsection{Assessment of accuracy and uncertainty}
 
-% 以最终制图学生的空间测试评价为基础，说明产品比较、模型比较、效率测量与预测置信度。
-% TODO：确定预测置信度的指标、统计含义、计算方法和空间分析用途；
-% 补充材料对应部分为“Model Evaluation”。
-% TODO：核实总体与年度评价结果及实际保留类别；确定分区评价单元、边界与观测归属规则；
-% 确认是否采用平衡准确率作总体补充诊断。
-% TODO：确定参考分布产品，并落实产品规格、空间一致性与分类精度的比较协议。
-% TODO：落实完整模型对照清单并核实评价结果；确定模型体积、峰值主机内存与显存消耗的统一测量方法并补充测量结果。
-
 最终制图学生使用“Data Integration and Processing”定义的空间留出测试集评价。每条观测的同年64维嵌入产生类别概率， 最大概率类别与其属级参考标签比较。总体准确率（OA）表示测试记录中正确分类的比例； 逐类精确率表示预测为该类的记录中正确分类的比例，召回率表示该类参考记录中被正确识别的比例； $F_1$为精确率与召回率的调和平均，平均精确率（AP）评价按类别概率排序的精确率与召回率表现。 精确率、召回率、$F_1$和AP均在模型实际保留的固定类别集合上等权宏平均，保留的背景类也纳入平均。 平衡准确率（BA）是具有参考样本支持的类别的平均召回率。 完整公式、非插值AP及零支持量等边界处理见补充材料“Model Evaluation”。
 
 总体评价合并全部测试观测，年度评价按观测年份分组，以考察同一模型在不同年度的分类表现。 各组总记录数与逐类参考数量说明样本支持，整体混淆矩阵呈现类别之间的误分关系。
@@ -168,29 +146,29 @@ Impact Observatory、Microsoft和Esri共同提供的2017--2024年年度10~m土�
 
 效率测量分别记录模型载入时间及完整测试集的概率预测时间，年度影像读取和地图生成不计入推理计时。 各模型在相同软硬件条件下按相同输入顺序预测，吞吐量为单位时间完成概率预测的测试记录数。
 
+
 \section{Results}
 
-\subsection{Spatial and temporal distribution of allergenic plants across continental scale}
+\subsection{Continental-scale distribution and dynamics trend of typical allergenic pollen sources}
 
-四种致敏植物的分布情况 + 面积的时间变化情况
+\subsubsection{Geographic patterns}
 
-越来越多？越来越少？还是保持不变？
-时间上是怎么动态变化
+% 四种致敏植物的分布情况
 
-\subsection{Accuracy and robustness assessment}
+\subsubsection{Interannual variation}
 
-这里首先讲精度，包括教师模型 + 学生模型
+% 面积的时间变化情况
 
-表：正文给出各年份的：OA RECALL PRECISION macro-F1
-补充表：补充材料再给出各年份、各类别的 Recall Precision F1（或者不给也行）
 
-然后讲不确定性
+\subsection{Comparison with similar remotely sensed data}
 
-从总体去看不确定性主要集中在哪些地方，哪些年份
-图：一张地图，各年份的不确定性汇总（如求均值或者中位数），看看主要四种植物的不确定性主要集中在哪里
-图：一张柱状图，各年份的不确定性的
+\subsubsection{Spatial detail in pollen source maps}
 
-\subsection{Comparison with other remotely sensed products}
+% 我们的数据可以识别出比别的数据更加详细的空间细节
+
+\subsubsection{Detection of local distribution changes}
+
+% 我们的数据可以识别出更加精细的时间上的分布格局变化情况
 
 与其他的同类产品进行对比，这里主要是为了突出本数据在空间分辨率上的优势
 重点进行局部细节对照，并且 2017 vs 2024 年的对照
@@ -199,35 +177,40 @@ Impact Observatory、Microsoft和Esri共同提供的2017--2024年年度10~m土�
 这样就能体现出我们高空间分辨率的优势
 四种植物可能要各自选择数据来对比
 
-\subsection{Advantage inference efficiency}
+\subsection{Accuracy and robustness assessment}
 
-% 这里主要体现模型蒸馏的优势
+\subsubsection{Accuracy assessment}
 
+表：正文给出各年份的：OA RECALL PRECISION macro-F1
+补充表：补充材料再给出各年份、各类别的 Recall Precision F1（或者不给也行）
+
+\subsubsection{Robustness assessment}
+
+从总体去看不确定性主要集中在哪些地方，哪些年份
+图：一张地图，各年份的不确定性汇总（如求均值或者中位数），看看主要四种植物的不确定性主要集中在哪里
+图：一张柱状图，各年份的不确定性的
+
+
+\subsection{Mapping efficiency advantages from model distillation}
+
+% 这里就不用拆开两个subsubsection，直接两个自然段就行
+% 这里主要体现模型蒸馏带来的制图上的效率优势（推理速度 + 计算资源占用）
+% 推理速度的优势
+% 推理过程对计算资源占用的优势
+% 也可以把其他机器学习模型的结果一起放进来对比但是这个后面可能需要做补充实验，就先暂时搁置
+% 还可以补充教师模型与学生模型的参数量对比
 
 \section{Discussion}
 
-\subsection{Fine spatial detail for continental pollen source assessment}
+\subsection{Potential application of the annual fine-spatial allergenic plants map}
 
-% 结合产品展示与同类数据比较，围绕大陆尺度覆盖、高空间分辨率、属级信息和年度覆盖，
-% 讨论植物源空间底图对花粉排放清单、资源管理及致敏源管理的用途。将具体用途与实际空间细节、覆盖和验证证据联系起来。
-% TODO：补充产品的实际地域与年度覆盖、能够展示精细空间信息的局部图例、同类分布产品比较结果，
+% 讨论植物源空间底图对花粉排放清单、资源管理及致敏源管理的用途意义
 % 以及支持花粉排放清单和资源管理用途的具体证据。
 
-\subsection{Integrating complementary data for scalable plant mapping}
+\subsection{Advantatges and future outlooks}
 
-% 首先结合样本分布、清洗与评价结果，讨论全球生物多样性信息网络公民科学观测在大尺度植物标签获取中的潜力。
-% 随后讨论Google Satellite Embedding的多模态表征，
-% 以及植物观测标签与年度遥感信息整合对大尺度植物制图的作用。
-% 最后简要讨论集成深度学习与蒸馏的结合，依据实际模型对照解释集成在不同属和区域对制图可靠性的作用，
-% 并结合精度与效率结果讨论蒸馏的部署取舍。
-% TODO：补充支持公民科学标签获取价值的样本来源、空间与类别覆盖证据，
-% 支持卫星嵌入表征与信息整合作用的分析证据，以及基础候选、集成、教师与学生的实际分类和效率对照结果。
-
-\subsection{Limitations and Outlook}
-
-youshenm
-
-
+% 再次重申本研究所提出的方法的优势（1-2个自然段）
+% 存在什么问题，以后如何改进（1个自然段）
 
 \section{Conclusions}
 
@@ -238,7 +221,5 @@ youshenm
 \section*{References}
 
 \printbibliography[heading=none]
-
-\section*{Figures and Tables}
 
 \end{document}
