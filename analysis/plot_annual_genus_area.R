@@ -1,10 +1,15 @@
 # 从项目根目录运行 Rscript analysis/plot_annual_genus_area.R。
 # 读取年度瓦片面积表（km²），绘制四属的分组柱状图和线性趋势图。
+# 趋势线图例显示线性回归斜率，数值按 10⁵ km²/年换算。
 # 将 190 × 130 mm 的合图导出为同名的 PNG 和 PDF。
 
-# 输出路径包含目录和文件名，不带扩展名，例如 "analysis/figures/genus_area"。
-# 相对路径以项目根目录为基准。同一路径下的同名文件会被覆盖。
-output_path <- file.path("article", "figures", "annual_trend")
+# 输出路径相对于项目根目录，默认使用带运行时间的临时目录。
+run_time <- format(Sys.time(), "%Y%m%d-%H%M%S")
+output_path <- file.path(
+  ".tmp",
+  glue::glue("{run_time}-AnnualGenusSlope"),
+  "annual_trend"
+)
 
 input_dir <- file.path("LargeImages", "analysis")
 years <- 2017L:2024L
@@ -16,7 +21,8 @@ genus_colors <- c(
 )
 area_columns <- toupper(names(genus_colors))
 area_axis_label <- "Area (10\u2075 km\u00b2)"
-area_labels <- scales::label_number(scale = 1e-5)
+area_scale <- 1e-5
+area_labels <- scales::label_number(scale = area_scale)
 font_family <- "Times New Roman"
 
 annual_areas <- purrr::map(years, function(year) {
@@ -61,10 +67,6 @@ annual_areas <- purrr::map(years, function(year) {
       levels = area_columns,
       labels = names(genus_colors)
     )
-  ) |>
-  dplyr::mutate(
-    fitted_area = stats::fitted(stats::lm(area ~ year)),
-    .by = genus
   )
 
 genus_gradients <- purrr::map(genus_colors, function(color) {
@@ -142,14 +144,22 @@ grouped_area <- ggplot2::ggplot(
 
 trend_plots <- purrr::imap(genus_colors, function(color, genus) {
   annual <- dplyr::filter(annual_areas, .data$genus == .env$genus)
+  fit <- stats::lm(area ~ year, data = annual)
+  annual$fitted_area <- stats::fitted(fit)
+  slope <- scales::number(
+    stats::coef(fit)[["year"]],
+    accuracy = 0.001,
+    scale = area_scale,
+    style_negative = "minus"
+  )
+  slope_label <- glue::glue("Slope = {slope}")
   genus_position <- match(genus, names(genus_colors))
   tag <- glue::glue("({letters[[genus_position + 1L]]})")
 
   figure <- ggplot2::ggplot(annual, ggplot2::aes(x = .data$year)) +
     ggplot2::geom_line(
-      ggplot2::aes(y = .data$fitted_area),
-      color = color,
-      linewidth = 0.48
+      ggplot2::aes(y = .data$fitted_area, color = "trend"),
+      linewidth = 0.62
     ) +
     ggplot2::geom_point(
       ggplot2::aes(y = .data$area),
@@ -163,14 +173,29 @@ trend_plots <- purrr::imap(genus_colors, function(color, genus) {
     ggplot2::scale_y_continuous(
       breaks = scales::breaks_extended(n = 4L),
       labels = area_labels,
-      expand = ggplot2::expansion(mult = 0.10)
+      expand = ggplot2::expansion(mult = c(0.10, 0.16))
+    ) +
+    ggplot2::scale_color_manual(
+      values = color,
+      breaks = "trend",
+      labels = slope_label,
+      name = NULL
     ) +
     ggplot2::labs(
       x = NULL,
       y = if (genus_position == 2L) area_axis_label else NULL,
       tag = tag
     ) +
-    plot_theme
+    plot_theme +
+    ggplot2::theme(
+      legend.position = "inside",
+      legend.position.inside = c(0.02, 0.98),
+      legend.justification.inside = c(0.0, 1.0),
+      legend.margin = ggplot2::margin(0L, 0L, 0L, 0L),
+      legend.key.width = grid::unit(4L, "mm"),
+      legend.key.height = grid::unit(3.5, "mm"),
+      legend.text = ggplot2::element_text(size = 9L)
+    )
   return(figure)
 })
 
