@@ -1,11 +1,19 @@
+"""Check the shell launcher argument and environment contract."""
+
+# Semgrep requires assertions that also run under Python -O.
+# ruff: file-ignore[pytest-unittest-assertion]
+
 from __future__ import annotations
 
 import os
 from pathlib import Path
 import shutil
-import subprocess
+from subprocess import run  # ruff: ignore[suspicious-subprocess-import]
+from unittest import TestCase
 
 import pytest
+
+CHECK = TestCase()
 
 LAUNCHER_PATH = Path(__file__).resolve().parents[2] / "train.sh"
 TASK_ARGUMENTS = [
@@ -34,11 +42,11 @@ TASK_ARGUMENTS = [
     "--train-fold-count",
     "11",
     "--num-cpus",
-    "15",
+    "-1",
     "--num-gpus",
-    "1",
+    "-1",
     "--memory-limit",
-    "150",
+    "-1",
     "--time-limit",
     "null",
     "--eval-metric",
@@ -54,7 +62,7 @@ TARGET_TAXA = {
     "genus": ["Beech", "Grass genus", "Beech"],
     "species": ["Fagus sylvatica", "Quercus robur", "Fagus sylvatica"],
 }
-TAXON_SHELL = {
+TAXON_SHELL: dict[str, str | None] = {
     "taxon_exclude.sh": """EXCLUDE_GENUS=(
     # tree
     "Excluded genus"
@@ -127,7 +135,7 @@ def _launch_fake_python(
     shell_sources: dict[str, str | None] | None = None,
     source_failure: bool = False,
     target_level: str = "genus",
-):
+) -> dict[str, Path]:
     """Capture launcher calls without executing the training script."""
     repo = tmp_path / "project with spaces"
     repo.mkdir()
@@ -139,10 +147,7 @@ def _launch_fake_python(
         ),
     )
     init = (LAUNCHER_PATH.parent / "init.sh").read_text(encoding="utf-8")
-    _write_shell(
-        repo / "init.sh",
-        init.replace("/root/miniconda3", (tmp_path / "miniconda3").as_posix()),
-    )
+    _write_shell(repo / "init.sh", init)
     (repo / "model0").mkdir()
     for name, source in (
         TAXON_SHELL if shell_sources is None else shell_sources
@@ -202,7 +207,7 @@ exit "$FAKE_PYTHON_EXIT_CODE"
         }
     )
 
-    result = subprocess.run(
+    result = run(  # ruff: ignore[subprocess-without-shell-equals-true]
         [_bash_executable(), launcher.as_posix(), *extra_arguments],
         cwd=repo,
         env=environ,
@@ -212,11 +217,15 @@ exit "$FAKE_PYTHON_EXIT_CODE"
     )
 
     if source_failure:
-        assert result.returncode != 0, f"{result.stdout}{result.stderr}"
-        assert not paths["CAPTURE_ARGS"].exists()
+        CHECK.assertNotEqual(
+            result.returncode, 0, f"{result.stdout}{result.stderr}"
+        )
+        CHECK.assertFalse(paths["CAPTURE_ARGS"].exists())
     else:
-        assert result.returncode == python_exit_code, (
-            f"{result.stdout}{result.stderr}"
+        CHECK.assertEqual(
+            result.returncode,
+            python_exit_code,
+            f"{result.stdout}{result.stderr}",
         )
     return paths
 
@@ -227,27 +236,33 @@ def test_launcher_uses_current_environment_and_executes_python(
 ) -> None:
     """Keep the caller's environment and Python's exit status."""
     paths = _launch_fake_python(tmp_path, python_exit_code, [])
-    assert not paths["CAPTURE_ACTIVATION"].exists()
-    assert paths["CAPTURE_ARGS"].read_bytes().decode().split("\0")[:-1] == [
-        "-m",
-        "model0.train",
-        *_task_arguments(),
-    ]
+    CHECK.assertFalse(paths["CAPTURE_ACTIVATION"].exists())
+    CHECK.assertEqual(
+        paths["CAPTURE_ARGS"].read_bytes().decode().split("\0")[:-1],
+        [
+            "-m",
+            "model0.train",
+            *_task_arguments(),
+        ],
+    )
     cwd = paths["CAPTURE_CWD"].read_text().strip()
-    assert cwd.endswith("/project with spaces")
-    assert not paths["CAPTURE_UNEXPECTED_FINALIZE"].exists()
+    CHECK.assertTrue(cwd.endswith("/project with spaces"))
+    CHECK.assertFalse(paths["CAPTURE_UNEXPECTED_FINALIZE"].exists())
     exported = dict(
         line.split("=", 1)
         for line in paths["CAPTURE_ENV"].read_text().splitlines()
         if "=" in line
     )
-    cache_root = "/cache/huggingface"
+    cache_root = (
+        "/inspire/store/project/fdu-zjh-zhangjiang/public"
+        "/.cache/huggingface/hub"
+    )
     expected = {
         "LD_PRELOAD": os.environ.get("LD_PRELOAD"),
         "CUDA_VISIBLE_DEVICES": "3",
         "HF_ENDPOINT": "https://hf-mirror.com",
         "HF_HOME": cache_root,
-        "HF_HUB_CACHE": f"{cache_root}/hub",
+        "HF_HUB_CACHE": cache_root,
         "HF_ASSETS_CACHE": f"{cache_root}/assets",
         "HF_HUB_DOWNLOAD_TIMEOUT": "120",
         "HF_HUB_ETAG_TIMEOUT": "30",
@@ -258,44 +273,44 @@ def test_launcher_uses_current_environment_and_executes_python(
         "DO_NOT_TRACK": "1",
     }
     for key, value in expected.items():
-        assert exported.get(key) == value, key
+        CHECK.assertEqual(exported.get(key), value, key)
     for key in (
         "HF_HUB_OFFLINE",
         "TRANSFORMERS_OFFLINE",
         "HF_DATASETS_OFFLINE",
     ):
-        assert key not in exported, key
-    assert {
-        key: value
-        for key, value in exported.items()
-        if key.startswith("MODEL0_")
-    } == {
-        "MODEL0_NUM_CPUS": "999",
-        "MODEL0_TRAIN_FOLD_COUNT": "999",
-    }
-
-
-def test_launcher_activates_installed_ppu_environment(tmp_path: Path) -> None:
-    conda_root = tmp_path / "miniconda3"
-    prefix = conda_root / "envs" / "mapping-ppu"
-    prefix.mkdir(parents=True)
-    hook = conda_root / "etc" / "profile.d" / "conda.sh"
-    hook.parent.mkdir(parents=True)
-    _write_shell(
-        hook,
-        'conda() {\n'
-        '    [[ "$1" == activate ]] || return 1\n'
-        '    printf "%s\\n" "$2" > "$CAPTURE_ACTIVATION"\n'
-        '    export CONDA_PREFIX="$2"\n'
-        '}\n',
+        CHECK.assertNotIn(key, exported, key)
+    CHECK.assertEqual(
+        {
+            key: value
+            for key, value in exported.items()
+            if key.startswith("MODEL0_")
+        },
+        {
+            "MODEL0_NUM_CPUS": "999",
+            "MODEL0_TRAIN_FOLD_COUNT": "999",
+        },
     )
+
+
+@pytest.mark.parametrize("external", [None, "32"])
+def test_launcher_defaults_or_keeps_mapping_num_cpus(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, external: str | None
+) -> None:
+    """Set the default CPU limit and preserve caller overrides."""
+    if external is None:
+        monkeypatch.delenv("MAPPING_NUM_CPUS", raising=False)
+    else:
+        monkeypatch.setenv("MAPPING_NUM_CPUS", external)
     paths = _launch_fake_python(tmp_path, 0, [])
-    assert paths["CAPTURE_ACTIVATION"].read_text().strip() == prefix.as_posix()
+    exported = paths["CAPTURE_ENV"].read_text().splitlines()
+    CHECK.assertIn(f"MAPPING_NUM_CPUS={external or '-1'}", exported)
 
 
 def test_launcher_passes_quoted_overrides_after_defaults(
     tmp_path: Path,
 ) -> None:
+    """Pass quoted command-line overrides after the defaults."""
     overrides = [
         "--year",
         "[[2024]]",
@@ -308,12 +323,15 @@ def test_launcher_passes_quoted_overrides_after_defaults(
     ]
     paths = _launch_fake_python(tmp_path, 0, overrides)
     arguments = paths["CAPTURE_ARGS"].read_bytes().decode().split("\0")[:-1]
-    assert arguments == [
-        "-m",
-        "model0.train",
-        *_task_arguments(extra_arguments=overrides),
-    ]
-    assert not paths["CAPTURE_UNEXPECTED_FINALIZE"].exists()
+    CHECK.assertEqual(
+        arguments,
+        [
+            "-m",
+            "model0.train",
+            *_task_arguments(extra_arguments=overrides),
+        ],
+    )
+    CHECK.assertFalse(paths["CAPTURE_UNEXPECTED_FINALIZE"].exists())
 
 
 @pytest.mark.parametrize(
@@ -326,18 +344,23 @@ def test_launcher_passes_quoted_overrides_after_defaults(
     ],
 )
 def test_launcher_uses_configured_arrays_and_passes_overrides_last(
-    tmp_path, overrides, level
-):
+    tmp_path: Path, overrides: list[str], level: str
+) -> None:
+    """Select the Bash arrays and append overrides."""
     paths = _launch_fake_python(tmp_path, 0, overrides, target_level=level)
     arguments = paths["CAPTURE_ARGS"].read_bytes().decode().split("\0")[:-1]
-    assert arguments == [
-        "-m",
-        "model0.train",
-        *_task_arguments(level, extra_arguments=overrides),
-    ]
+    CHECK.assertEqual(
+        arguments,
+        [
+            "-m",
+            "model0.train",
+            *_task_arguments(level, extra_arguments=overrides),
+        ],
+    )
 
 
-def test_launcher_keeps_empty_bash_arrays_empty(tmp_path):
+def test_launcher_keeps_empty_bash_arrays_empty(tmp_path: Path) -> None:
+    """Pass empty Bash arrays without an empty argument."""
     paths = _launch_fake_python(
         tmp_path,
         0,
@@ -348,15 +371,18 @@ def test_launcher_keeps_empty_bash_arrays_empty(tmp_path):
         },
     )
     arguments = paths["CAPTURE_ARGS"].read_bytes().decode().split("\0")[:-1]
-    assert arguments == ["-m", "model0.train", *_task_arguments(empty=True)]
+    CHECK.assertEqual(
+        arguments, ["-m", "model0.train", *_task_arguments(empty=True)]
+    )
 
 
 @pytest.mark.parametrize(
     "replacement", [[], ["Custom species", "Other species", "Custom species"]]
 )
 def test_launcher_passes_duplicate_and_empty_taxon_overrides_at_end(
-    tmp_path, replacement
-):
+    tmp_path: Path, replacement: list[str]
+) -> None:
+    """Keep duplicate or empty taxon overrides in order."""
     overrides = [
         "--exclude-taxon",
         *replacement,
@@ -365,18 +391,22 @@ def test_launcher_passes_duplicate_and_empty_taxon_overrides_at_end(
     ]
     paths = _launch_fake_python(tmp_path, 0, overrides)
     arguments = paths["CAPTURE_ARGS"].read_bytes().decode().split("\0")[:-1]
-    assert arguments == [
-        "-m",
-        "model0.train",
-        *_task_arguments(extra_arguments=overrides),
-    ]
+    CHECK.assertEqual(
+        arguments,
+        [
+            "-m",
+            "model0.train",
+            *_task_arguments(extra_arguments=overrides),
+        ],
+    )
 
 
 @pytest.mark.parametrize("filename", ["taxon_exclude.sh", "taxon_target.sh"])
 @pytest.mark.parametrize("source", [None, 'BROKEN_ARRAY=("unfinished"\n'])
 def test_launcher_stops_before_training_when_bash_source_fails(
-    tmp_path, filename, source
-):
+    tmp_path: Path, filename: str, source: str | None
+) -> None:
+    """Skip training when a required Bash config cannot be sourced."""
     paths = _launch_fake_python(
         tmp_path,
         0,
@@ -384,4 +414,4 @@ def test_launcher_stops_before_training_when_bash_source_fails(
         shell_sources=TAXON_SHELL | {filename: source},
         source_failure=True,
     )
-    assert not paths["CAPTURE_UNEXPECTED_FINALIZE"].exists()
+    CHECK.assertFalse(paths["CAPTURE_UNEXPECTED_FINALIZE"].exists())

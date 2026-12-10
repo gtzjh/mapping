@@ -42,10 +42,10 @@ training_args=(
     # 总空间折数：固定留出最后一折作学生验证，其余十折训练教师
     # 空间折是按照网格划分而不是样本，确保每一折之间都是空间隔离的
     --train-fold-count 11
-    # 训练资源：AutoGluon 内存软上限单位为 GiB，时限单位为秒；null 表示不限时。
-    --num-cpus 15
-    --num-gpus 1
-    --memory-limit 150
+    # 训练资源：-1 自动探测可见 GPU 与容器/物理配额；内存软上限单位为 GiB，时限单位为秒，null 表示不限时。
+    --num-cpus -1
+    --num-gpus -1
+    --memory-limit -1
     --time-limit null
     --eval-metric f1_macro
     --model-root sync/predictors
