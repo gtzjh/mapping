@@ -106,56 +106,35 @@ def parse_args(argv: list[str] | None = None) -> dict[str, Any]:
         description="按年份任务和生活型训练、评估多分类 GPU 模型。",
         allow_abbrev=False,
     )
-    parameters = (
-        ("RANDOM_STATE", int),
-        ("TARGET_LEVEL", str),
-        ("YEAR", json.loads),
-        ("MODEL_GROUPS", json.loads),
-        ("BOUNDING_BOX", json.loads),
-        ("MAX_COORDINATE_UNCERTAINTY_IN_METERS", float),
-        ("MINIMUM_CLASS_RECORDS", int),
-        ("STRICT_LIFEFORM_FILTER", json.loads),
-        ("SPATIAL_GRID_SIZE", float),
-        ("SPATIAL_CRS", int),
-        ("SPATIAL_BUFFER_DISTANCE", float),
-        ("TRAIN_FOLD_COUNT", int),
-        ("NUM_CPUS", int),
-        ("NUM_GPUS", int),
-        ("MEMORY_LIMIT", float),
-        ("TIME_LIMIT", json.loads),
-        ("EVAL_METRIC", str),
-        ("MODEL_ROOT", Path),
-        ("EXCLUDE_TAXON", str),
-        ("KEEP_RATIO", float),
-        ("TARGET_TAXON", str),
-    )
-    for name, converter in parameters:
+    parameters: dict[str, dict[str, Any]] = {
+        "RANDOM_STATE": {"type": int},
+        "TARGET_LEVEL": {"type": str},
+        "YEAR": {"type": json.loads},
+        "MODEL_GROUPS": {"type": json.loads},
+        "BOUNDING_BOX": {"type": json.loads},
+        "MAX_COORDINATE_UNCERTAINTY_IN_METERS": {"type": float},
+        "MINIMUM_CLASS_RECORDS": {"type": int},
+        "STRICT_LIFEFORM_FILTER": {"type": json.loads},
+        "SPATIAL_GRID_SIZE": {"type": float},
+        "SPATIAL_CRS": {"type": int},
+        "SPATIAL_BUFFER_DISTANCE": {"type": float},
+        "TRAIN_FOLD_COUNT": {"type": int},
+        "NUM_CPUS": {"type": int},
+        "NUM_GPUS": {"type": int},
+        "MEMORY_LIMIT": {"type": float},
+        "TIME_LIMIT": {"type": json.loads},
+        "EVAL_METRIC": {"type": str},
+        "MODEL_ROOT": {"type": Path},
+        "EXCLUDE_TAXON": {"type": str, "nargs": "*"},
+        "KEEP_RATIO": {"type": float},
+        "TARGET_TAXON": {"type": str, "nargs": "*"},
+        "TEST_SIZE": {"type": float},
+    }
+    for name, options in parameters.items():
         parser.add_argument(
-            f"--{name.lower().replace('_', '-')}",
-            dest=name,
-            type=converter,
-            nargs="*" if name in {"EXCLUDE_TAXON", "TARGET_TAXON"} else None,
-            required=name != "KEEP_RATIO",
-            default=0.0 if name == "KEEP_RATIO" else None,
-            help=(
-                "Retained share of excluded taxa in [0, 1] (default: 0.0)."
-                if name == "KEEP_RATIO"
-                else None
-            ),
+            f"--{name.lower().replace('_', '-')}", dest=name, **options
         )
-    parser.add_argument(
-        "--test-size",
-        dest="TEST_SIZE",
-        type=float,
-        default=0.2,
-        help="Independent test grid fraction (default: 0.2).",
-    )
-    config = vars(parser.parse_args(argv))
-    if not 0.0 <= config["KEEP_RATIO"] <= 1.0:
-        parser.error("--keep-ratio must be finite and between 0.0 and 1.0.")
-    if not 0.0 < config["TEST_SIZE"] < 1.0:
-        parser.error("--test-size must be finite and in (0, 1).")
-    return config
+    return vars(parser.parse_args(argv))
 
 
 def write_supported_years(model_dir: Path, years: Sequence[int]) -> None:

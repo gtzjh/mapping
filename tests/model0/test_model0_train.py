@@ -82,6 +82,7 @@ def arguments(
         "RANDOM_STATE": "42",
         "TARGET_LEVEL": "genus",
         "EXCLUDE_TAXON": ["Excluded"],
+        "KEEP_RATIO": "0.0",
         "TARGET_TAXON": ["a", "b"],
         "YEAR": "[[2020,2021]]",
         "MODEL_GROUPS": '["tree"]',
@@ -92,6 +93,7 @@ def arguments(
         "SPATIAL_GRID_SIZE": "10000",
         "SPATIAL_CRS": "3035",
         "SPATIAL_BUFFER_DISTANCE": "100",
+        "TEST_SIZE": "0.2",
         "TRAIN_FOLD_COUNT": "6",
         "NUM_CPUS": "15",
         "NUM_GPUS": "1",
@@ -223,18 +225,6 @@ def test_parser_preserves_literal_values_and_does_not_mutate(
     )
 
 
-def test_parser_keep_ratio_is_optional_and_ignores_environment(
-    train_module: ModuleType, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    """Keep the ratio default despite environment overrides."""
-    monkeypatch.setenv("MODEL0_KEEP_RATIO", "0.9")
-    check(
-        train_module.parse_args(arguments())["KEEP_RATIO"]
-        == pytest.approx(0.0, rel=0, abs=0),
-        "train_module.parse_args(arguments())['KEEP_RATIO'] == 0.0",
-    )
-
-
 @pytest.mark.parametrize("keep_ratio", ["0.0", "0.1", "0.5", "1.0"])
 def test_parser_keep_ratio_uses_a_float_and_the_last_override(
     train_module: ModuleType, keep_ratio: str
@@ -252,48 +242,16 @@ def test_parser_keep_ratio_uses_a_float_and_the_last_override(
     )
 
 
-@pytest.mark.parametrize("keep_ratio", ["-0.1", "1.1", "nan", "inf", "-inf"])
-def test_parser_rejects_invalid_keep_ratio_before_starting_tasks(
+def test_parser_test_size_uses_last_override(
     train_module: ModuleType,
-    keep_ratio: str,
-    capsys: pytest.CaptureFixture[str],
 ) -> None:
-    """Identify the ratio flag when rejecting invalid values."""
-    with pytest.raises(SystemExit) as caught:
-        train_module.parse_args([*arguments(), f"--keep-ratio={keep_ratio}"])
-    check(caught.value.code == 2, "caught.value.code == 2")
+    """Use the last explicit test ratio."""
+    supplied = [*arguments(), "--test-size", "0.25"]
+    parsed = train_module.parse_args(supplied)
     check(
-        "--keep-ratio" in capsys.readouterr().err,
-        "'--keep-ratio' in capsys.readouterr().err",
+        parsed["TEST_SIZE"] == pytest.approx(0.25, rel=0, abs=0),
+        "parsed['TEST_SIZE'] == 0.25",
     )
-
-
-@pytest.mark.parametrize(
-    ("overrides", "expected"),
-    [([], 0.2), (["--test-size", "0.2", "--test-size", "0.25"], 0.25)],
-)
-def test_parser_test_size_defaults_and_uses_last_override(
-    train_module: ModuleType, overrides: list[str], expected: float
-) -> None:
-    """Use the default ratio or the last explicit ratio."""
-    parsed = train_module.parse_args([*arguments(), *overrides])
-    check(parsed["TEST_SIZE"] == expected, f"Expected test size {expected}")
-
-
-@pytest.mark.parametrize(
-    "test_size", ["0", "1", "-0.1", "1.1", "nan", "inf", "-inf", "20%"]
-)
-def test_parser_rejects_invalid_test_size(
-    train_module: ModuleType,
-    test_size: str,
-    capsys: pytest.CaptureFixture[str],
-) -> None:
-    """Reject out-of-range ratios and invalid float inputs."""
-    with pytest.raises(SystemExit) as caught:
-        train_module.parse_args([*arguments(), f"--test-size={test_size}"])
-    check(caught.value.code == 2, "caught.value.code == 2")
-    error = capsys.readouterr().err.splitlines()[-1]
-    check("--test-size" in error, error)
 
 
 def test_parser_keeps_native_parsing_without_range_checks(
@@ -308,6 +266,8 @@ def test_parser_keeps_native_parsing_without_range_checks(
                 "TRAIN_FOLD_COUNT": "1",
                 "RANDOM_STATE": "-1",
                 "SPATIAL_GRID_SIZE": "-1",
+                "KEEP_RATIO": "1.1",
+                "TEST_SIZE": "0",
                 "TIME_LIMIT": "0.5",
                 "TARGET_LEVEL": "arbitrary",
             }
@@ -324,24 +284,29 @@ def test_parser_keeps_native_parsing_without_range_checks(
         parsed["SPATIAL_GRID_SIZE"] == -1, "parsed['SPATIAL_GRID_SIZE'] == -1"
     )
     check(
+        parsed["KEEP_RATIO"] == pytest.approx(1.1, rel=0, abs=0),
+        "parsed['KEEP_RATIO'] == 1.1",
+    )
+    check(
+        parsed["TEST_SIZE"] == pytest.approx(0.0, rel=0, abs=0),
+        "parsed['TEST_SIZE'] == 0.0",
+    )
+    check(
         parsed["TIME_LIMIT"] == pytest.approx(0.5, rel=0, abs=0),
         "parsed['TIME_LIMIT'] == 0.5",
     )
 
 
-def test_parser_requires_every_flag_and_ignores_environment(
+def test_parser_omitted_flags_are_none_and_ignore_environment(
     train_module: ModuleType, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    """Test parser requires every flag and ignores environment."""
-    supplied = arguments()
-    starts = [i for i, token in enumerate(supplied) if token.startswith("--")]
-    for start, stop in zip(starts, [*starts[1:], len(supplied)], strict=True):
-        monkeypatch.setenv(
-            f"MODEL0_{supplied[start][2:].upper().replace('-', '_')}", "999"
-        )
-        with pytest.raises(SystemExit) as caught:
-            train_module.parse_args(supplied[:start] + supplied[stop:])
-        check(caught.value.code == 2, "caught.value.code == 2")
+    """Leave omitted flags unset even if an environment value exists."""
+    monkeypatch.setenv("MODEL0_KEEP_RATIO", "0.9")
+    parsed = train_module.parse_args([])
+    check(
+        len(parsed) == 22 and all(value is None for value in parsed.values()),
+        "Expected all 22 omitted arguments to be None",
+    )
 
 
 @pytest.mark.parametrize(
@@ -355,6 +320,7 @@ def test_parser_requires_every_flag_and_ignores_environment(
         ["--time-limit", "None"],
         ["--keep-ratio", "bad"],
         ["--keep-ratio"],
+        ["--test-size", "20%"],
     ],
 )
 def test_parser_rejects_native_syntax_errors(
@@ -381,11 +347,9 @@ def test_parser_last_flag_wins_and_can_read_argv(
 def test_run_task_forwards_keep_ratio_to_clean_data(
     train_module: ModuleType, tmp_path: Path, keep_ratio: float
 ) -> None:
-    """Pass either the default or user ratio directly into cleaning."""
+    """Pass the configured ratio directly into cleaning."""
     _, cleaned, _, _ = setup_run(train_module)
-    supplied = arguments()
-    if keep_ratio:
-        supplied += ["--keep-ratio", str(keep_ratio)]
+    supplied = arguments({"KEEP_RATIO": str(keep_ratio)})
     train_module.run_task(
         train_module.parse_args(supplied), [2020, 2021], "tree", tmp_path
     )
