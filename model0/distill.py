@@ -1,32 +1,53 @@
 """Distill students from a separate teacher predictor directory.
 
 输入为保留训练缓存的 AutoGluon 目录、学生训练表和验证表。
-目录中已保存的默认模型就是教师；学生写入同一副本目录。
-本模块自行加载预测器，不依赖项目内其他模块，不接收测试集。
-独立配置资源、随机种子和 NN_TORCH 学生；软标签、无增强、无 HPO，
-学生不 refit。蒸馏整体异常向上传播，缺失学生单独记录为失败。
-结束或异常时恢复副本默认教师；源教师目录由调用方隔离保存。
+目录中的默认模型为教师。学生写入同一副本目录。
+本模块自行加载预测器。测试集由调用方独立评估。
+NN_TORCH、GBM、CAT 默认各用一组基线和两组内置搜索空间抽样配置。
+所有候选共享一次软标签蒸馏。每个家族按验证分数选优。
+学生保留蒸馏参数。蒸馏整体异常向上传播。缺失学生记录为失败。
+结束或异常时恢复副本默认教师。源教师目录由调用方隔离保存。
 """
 
 from __future__ import annotations
 
 from copy import deepcopy
 import logging
+from math import isfinite
 from pathlib import Path
 from typing import Any
 
+from autogluon.common.space import Space
+from autogluon.core.constants import MULTICLASS
+from autogluon.core.constants import SOFTCLASS
+from autogluon.core.searcher.exceptions import ExhaustedSearchSpaceError
+from autogluon.core.searcher.local_random_searcher import LocalRandomSearcher
 from autogluon.tabular import TabularPredictor
+from autogluon.tabular.models.catboost.hyperparameters import (
+    searchspaces as cat_spaces,
+)
+from autogluon.tabular.models.lgb.hyperparameters import (
+    searchspaces as gbm_spaces,
+)
+from autogluon.tabular.models.tabular_nn.hyperparameters import (
+    searchspaces as nn_spaces,
+)
 import pandas as pd
 
-# 学生独立资源和随机种子，不跟随教师管线配置。
+# 学生使用独立的资源上限和随机种子。
 NUM_CPUS = 15
 NUM_GPUS = 1
 RANDOM_STATE = 42
-STUDENT_NUM_GPUS = 1  # NN 最多使用一张 GPU；GBM、CAT 使用 CPU。
-DISTILL_TIME_LIMIT = None  # 总时限，单位秒；None 表示不限时。
+STUDENT_NUM_GPUS = 1  # NN 最多一张 GPU。GBM 与 CAT 使用 CPU。
+DISTILL_TIME_LIMIT = None  # 总时限以秒计。None 表示不限时。
 
-# 当前仅蒸馏 NN_TORCH，使用默认配置，不启用自动 HPO。
-STUDENT_HYPERPARAMETERS = {"NN_TORCH": {}}
+STUDENT_TRIALS_PER_FAMILY = 3  # 包含一组基线的候选数量上限。
+# 键为启用的家族。字典可固定该家族候选的超参数。
+STUDENT_HYPERPARAMETERS: dict[str, dict[str, Any]] = {
+    "NN_TORCH": {},
+    "GBM": {},
+    "CAT": {},
+}
 STUDENT_TYPES = {
     "NN_TORCH": "TabularNeuralNetTorchModel",
     "GBM": "LGBModel",
@@ -67,26 +88,37 @@ def distill_students(
         )
     finally:
         predictor.set_model_best(teacher, save_trainer=True)
-    information = {name: predictor.model_info(name) for name in names}
+    scores = _validation_scores(predictor, names)
+    logger.info(
+        "Student validation %s: %s", predictor.eval_metric.name, scores
+    )
+    information = {
+        name: predictor.model_info(name) for name in names if name in scores
+    }
     failures = predictor.model_failures().to_string(index=False)
     return [
         {
-            **_student_record(family, information, teacher, failures),
+            **_student_record(family, information, scores, teacher, failures),
             "source_dir": source_dir,
         }
         for family in STUDENT_HYPERPARAMETERS
     ]
 
 
-def _student_parameters() -> dict[str, dict[str, Any]]:
-    """Apply independent student resource caps and seeds."""
-    parameters = deepcopy(STUDENT_HYPERPARAMETERS)
+def _student_parameters() -> dict[str, list[dict[str, Any]]]:
+    """Build deterministic fixed candidates with family resources."""
+    if STUDENT_TRIALS_PER_FAMILY < 1:
+        msg = "STUDENT_TRIALS_PER_FAMILY must be at least 1."
+        raise ValueError(msg)
+
     seed_parameters = {
         "NN_TORCH": "seed_value",
         "GBM": "seed",
         "CAT": "random_seed",
     }
-    for family, options in parameters.items():
+    parameters = {}
+    for family, fixed in STUDENT_HYPERPARAMETERS.items():
+        options = deepcopy(fixed)
         options[seed_parameters[family]] = RANDOM_STATE
         options["ag_args_fit"] = {
             "num_cpus": NUM_CPUS,
@@ -94,22 +126,95 @@ def _student_parameters() -> dict[str, dict[str, Any]]:
                 min(NUM_GPUS, STUDENT_NUM_GPUS) if family == "NN_TORCH" else 0
             ),
         }
+        parameters[family] = _student_candidates(family, options)
     return parameters
+
+
+def _student_searchspace(family: str) -> dict[str, Space]:
+    """Read AutoGluon's default search space for a student family."""
+    if family == "NN_TORCH":
+        # The 1.6.1 NN search-space builder has no SOFTCLASS branch.
+        return nn_spaces.get_default_searchspace(
+            MULTICLASS, framework="pytorch"
+        )
+    builders = {
+        "GBM": gbm_spaces.get_default_searchspace,
+        "CAT": cat_spaces.get_default_searchspace,
+    }
+    return builders[family](SOFTCLASS)
+
+
+def _student_candidates(
+    family: str, baseline: dict[str, Any]
+) -> list[dict[str, Any]]:
+    """Keep the baseline and draw candidates from unfixed dimensions."""
+    candidates = [baseline]
+    if STUDENT_TRIALS_PER_FAMILY == 1:
+        return candidates
+
+    search_space = {
+        name: value
+        for name, value in _student_searchspace(family).items()
+        if name not in baseline
+    }
+    if not search_space:
+        return candidates
+
+    searcher = LocalRandomSearcher(
+        search_space=search_space,
+        first_is_default=False,
+        random_seed=RANDOM_STATE,
+    )
+    for trial in range(1, STUDENT_TRIALS_PER_FAMILY):
+        try:
+            sampled = searcher.get_config()
+        except ExhaustedSearchSpaceError:
+            logger.info(
+                "%s search space exhausted after %d total candidates.",
+                family,
+                len(candidates),
+            )
+            break
+        candidate = deepcopy(baseline)
+        candidate.update(sampled)
+        ag_args = candidate.setdefault("ag_args", {})
+        prefix = ag_args.get("name_suffix", "")
+        ag_args["name_suffix"] = f"{prefix}_T{trial:02d}"
+        candidates.append(candidate)
+    return candidates
+
+
+def _validation_scores(
+    predictor: TabularPredictor, names: list[str]
+) -> dict[str, float]:
+    """Read usable validation scores for this distillation only."""
+    leaderboard = predictor.leaderboard(silent=True)
+    candidates = leaderboard.loc[
+        leaderboard["model"].isin(names) & leaderboard["can_infer"],
+        ["model", "score_val"],
+    ].dropna(subset=["score_val"])
+    return {
+        name: score
+        for name, score in candidates.itertuples(index=False, name=None)
+        if isfinite(score)
+    }
 
 
 def _student_record(
     family: str,
     information: dict[str, dict[str, Any]],
+    scores: dict[str, float],
     teacher: str,
     failure: str,
 ) -> dict[str, Any]:
-    """Select a requested student, excluding auxiliary ensembles."""
-    names = [
+    """Select the highest-scoring student of the requested family."""
+    names = (
         name
         for name, info in information.items()
         if info.get("model_type") == STUDENT_TYPES[family]
-    ]
-    model_name = names[0] if names else None
+    )
+    model_name = max(names, key=scores.__getitem__, default=None)
+    logger.info("Selected %s student: %s", family, model_name)
     return {
         "role": f"student_{family.lower()}",
         "family": family,
@@ -119,6 +224,6 @@ def _student_record(
         "status": "ready" if model_name else "failed",
         "error": ""
         if model_name
-        else f"No fitted {family} student. {failure}",
+        else f"No fitted {family} student has a usable score. {failure}",
         "refit_action": "not_requested",
     }
