@@ -30,7 +30,7 @@ TASK_ARGUMENTS = [
     "--max-coordinate-uncertainty-in-meters",
     "10",
     "--minimum-class-records",
-    "3",
+    "0",
     "--strict-lifeform-filter",
     "true",
     "--spatial-grid-size",
@@ -39,8 +39,10 @@ TASK_ARGUMENTS = [
     "3035",
     "--spatial-buffer-distance",
     "500",
+    "--test-size",
+    "0.2",
     "--train-fold-count",
-    "11",
+    "9",
     "--num-cpus",
     "-1",
     "--num-gpus",
@@ -324,6 +326,8 @@ def test_launcher_passes_quoted_overrides_after_defaults(
         "model output with spaces",
         "--keep-ratio",
         "0.1",
+        "--test-size",
+        "0.25",
     ]
     paths = _launch_fake_python(tmp_path, 0, overrides)
     arguments = paths["CAPTURE_ARGS"].read_bytes().decode().split("\0")[:-1]

@@ -215,7 +215,7 @@ def test_parser_preserves_literal_values_and_does_not_mutate(
     )
     check(parsed["TIME_LIMIT"] is None, "parsed['TIME_LIMIT'] is None")
     check(parsed["TRAIN_FOLD_COUNT"] == 6, "parsed['TRAIN_FOLD_COUNT'] == 6")
-    check(len(parsed) == 21, "len(parsed) == 21")
+    check(len(parsed) == 22, "len(parsed) == 22")
     check(supplied == before, "supplied == before")
     check(
         parsed["KEEP_RATIO"] == pytest.approx(0.0, rel=0, abs=0),
@@ -266,6 +266,34 @@ def test_parser_rejects_invalid_keep_ratio_before_starting_tasks(
         "--keep-ratio" in capsys.readouterr().err,
         "'--keep-ratio' in capsys.readouterr().err",
     )
+
+
+@pytest.mark.parametrize(
+    ("overrides", "expected"),
+    [([], 0.2), (["--test-size", "0.2", "--test-size", "0.25"], 0.25)],
+)
+def test_parser_test_size_defaults_and_uses_last_override(
+    train_module: ModuleType, overrides: list[str], expected: float
+) -> None:
+    """Use the default ratio or the last explicit ratio."""
+    parsed = train_module.parse_args([*arguments(), *overrides])
+    check(parsed["TEST_SIZE"] == expected, f"Expected test size {expected}")
+
+
+@pytest.mark.parametrize(
+    "test_size", ["0", "1", "-0.1", "1.1", "nan", "inf", "-inf", "20%"]
+)
+def test_parser_rejects_invalid_test_size(
+    train_module: ModuleType,
+    test_size: str,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    """Reject out-of-range ratios and invalid float inputs."""
+    with pytest.raises(SystemExit) as caught:
+        train_module.parse_args([*arguments(), f"--test-size={test_size}"])
+    check(caught.value.code == 2, "caught.value.code == 2")
+    error = capsys.readouterr().err.splitlines()[-1]
+    check("--test-size" in error, error)
 
 
 def test_parser_keeps_native_parsing_without_range_checks(
@@ -382,6 +410,28 @@ def test_run_task_forwards_keep_ratio_to_clean_data(
             "minimum_records": 3,
             "strict_lifeform_filter": True,
         },
+    )
+
+
+@pytest.mark.parametrize(
+    ("overrides", "expected_test_size"),
+    [([], 0.2), (["--test-size", "0.25"], 0.25)],
+)
+def test_run_task_forwards_test_size_to_loader(
+    train_module: ModuleType,
+    tmp_path: Path,
+    overrides: list[str],
+    expected_test_size: float,
+) -> None:
+    """Forward the effective test ratio to the data loader."""
+    setup_run(train_module)
+    config = train_module.parse_args([*arguments(), *overrides])
+    train_module.run_task(config, [2020, 2021], "tree", tmp_path)
+    train_module.load.assert_called_once()
+    actual = train_module.load.call_args.kwargs.get("test_size")
+    check(
+        actual == expected_test_size,
+        f"Expected {expected_test_size}, got {actual}",
     )
 
 

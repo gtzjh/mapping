@@ -36,15 +36,17 @@ training_args=(
     --model-groups '["tree"]'
     --bounding-box '{"lon_min":-10.0,"lon_max":40.0,"lat_min":35.0,"lat_max":70.0}'
     --max-coordinate-uncertainty-in-meters 10
-    --minimum-class-records 3
+    --minimum-class-records 0
     --strict-lifeform-filter true
-    # 空间切分：距离单位为米，坐标系使用 EPSG 编号。
+    # 空间切分：距离单位为米，坐标系使用 EPSG 编号 本实验要求每个网格为10公里
     --spatial-grid-size 10000
     --spatial-crs 3035
     --spatial-buffer-distance 500
-    # 总空间折数：固定留出最后一折作学生验证，其余十折训练教师
-    # 空间折是按照网格划分而不是样本，确保每一折之间都是空间隔离的
-    --train-fold-count 11
+    # 按生态区留出的独立测试集网格比例，0.2 表示 20%。
+    --test-size 0.2
+    # 总空间折数：固定留出最后1折作学生验证，其余8折训练教师
+    # 空间折是按照网格划分而不是样本，确保每一折之间都是空间隔离超过1km
+    --train-fold-count 9
     # 训练资源：-1 自动探测可见 GPU 与容器/物理配额；内存软上限单位为 GiB，时限单位为秒，null 表示不限时。
     --num-cpus -1
     --num-gpus -1

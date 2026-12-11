@@ -143,9 +143,18 @@ def parse_args(argv: list[str] | None = None) -> dict[str, Any]:
                 else None
             ),
         )
+    parser.add_argument(
+        "--test-size",
+        dest="TEST_SIZE",
+        type=float,
+        default=0.2,
+        help="Independent test grid fraction (default: 0.2).",
+    )
     config = vars(parser.parse_args(argv))
     if not 0.0 <= config["KEEP_RATIO"] <= 1.0:
         parser.error("--keep-ratio must be finite and between 0.0 and 1.0.")
+    if not 0.0 < config["TEST_SIZE"] < 1.0:
+        parser.error("--test-size must be finite and in (0, 1).")
     return config
 
 
@@ -307,6 +316,7 @@ def _prepare_data(
         spatial_grid_size=config["SPATIAL_GRID_SIZE"],
         spatial_crs=config["SPATIAL_CRS"],
         spatial_buffer_distance=config["SPATIAL_BUFFER_DISTANCE"],
+        test_size=config["TEST_SIZE"],
         train_fold_count=config["TRAIN_FOLD_COUNT"],
         train_group_col=TRAIN_GROUP_COL,
         random_state=config["RANDOM_STATE"],
