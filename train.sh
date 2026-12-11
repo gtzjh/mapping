@@ -30,7 +30,7 @@ training_args=(
     --target-level "$TARGET_LEVEL"
     --exclude-taxon "${EXCLUDE_TAXON[@]}"
     # 排除名单保留比例：默认 0.0，全部删除。
-    --keep-ratio 0.0
+    --keep-ratio 0.001
     --target-taxon "${TARGET_TAXON[@]}"
     --year '[[2017, 2018, 2019, 2020, 2021, 2022, 2023, 2024]]'
     --model-groups '["tree"]'
