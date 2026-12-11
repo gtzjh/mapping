@@ -3,7 +3,8 @@
 输入为保留训练缓存的 AutoGluon 目录、学生训练表、验证表及 CPU/GPU 配额。
 目录中的默认模型为教师。学生写入同一副本目录。
 本模块自行加载预测器。测试集由调用方独立评估。
-NN_TORCH、GBM、CAT 默认各用一组基线和两组内置搜索空间抽样配置。
+因软标签蒸馏中的多线程利用率低而移除 CatBoost。
+NN_TORCH 和 GBM 默认各用一组基线和两组内置搜索空间抽样配置。
 所有候选共享一次软标签蒸馏。每个家族按验证分数选优。
 学生保留蒸馏参数。蒸馏整体异常向上传播。缺失学生记录为失败。
 结束或异常时恢复副本默认教师。源教师目录由调用方隔离保存。
@@ -23,9 +24,6 @@ from autogluon.core.constants import SOFTCLASS
 from autogluon.core.searcher.exceptions import ExhaustedSearchSpaceError
 from autogluon.core.searcher.local_random_searcher import LocalRandomSearcher
 from autogluon.tabular import TabularPredictor
-from autogluon.tabular.models.catboost.hyperparameters import (
-    searchspaces as cat_spaces,
-)
 from autogluon.tabular.models.lgb.hyperparameters import (
     searchspaces as gbm_spaces,
 )
@@ -35,7 +33,7 @@ from autogluon.tabular.models.tabular_nn.hyperparameters import (
 import pandas as pd
 
 RANDOM_STATE = 42
-STUDENT_NUM_GPUS = 1  # NN 最多一张 GPU。GBM 与 CAT 使用 CPU。
+STUDENT_NUM_GPUS = 1  # NN 最多一张 GPU。GBM 使用 CPU。
 DISTILL_TIME_LIMIT = None  # 总时限以秒计。None 表示不限时。
 
 STUDENT_TRIALS_PER_FAMILY = 3  # 包含一组基线的候选数量上限。
@@ -43,12 +41,10 @@ STUDENT_TRIALS_PER_FAMILY = 3  # 包含一组基线的候选数量上限。
 STUDENT_HYPERPARAMETERS: dict[str, dict[str, Any]] = {
     "NN_TORCH": {},
     "GBM": {},
-    "CAT": {},
 }
 STUDENT_TYPES = {
     "NN_TORCH": "TabularNeuralNetTorchModel",
     "GBM": "LGBModel",
-    "CAT": "CatBoostModel",
 }
 
 logger = logging.getLogger(__name__)
@@ -116,7 +112,6 @@ def _student_parameters(
     seed_parameters = {
         "NN_TORCH": "seed_value",
         "GBM": "seed",
-        "CAT": "random_seed",
     }
     parameters = {}
     for family, fixed in STUDENT_HYPERPARAMETERS.items():
@@ -139,11 +134,9 @@ def _student_searchspace(family: str) -> dict[str, Space]:
         return nn_spaces.get_default_searchspace(
             MULTICLASS, framework="pytorch"
         )
-    builders = {
-        "GBM": gbm_spaces.get_default_searchspace,
-        "CAT": cat_spaces.get_default_searchspace,
-    }
-    return builders[family](SOFTCLASS)
+    if family == "GBM":
+        return gbm_spaces.get_default_searchspace(SOFTCLASS)
+    raise KeyError(family)
 
 
 def _student_candidates(

@@ -13,9 +13,6 @@ from autogluon.common.space import Categorical
 from autogluon.common.space import Space
 from autogluon.core.constants import MULTICLASS
 from autogluon.core.constants import SOFTCLASS
-from autogluon.tabular.models.catboost.hyperparameters import (
-    searchspaces as cat_spaces,
-)
 from autogluon.tabular.models.lgb.hyperparameters import (
     searchspaces as gbm_spaces,
 )
@@ -38,11 +35,10 @@ def _check(condition: bool, message: str) -> None:
 def _check_student_parameters(
     parameters: StudentParameters, cpus: int, seed: int, nn_gpu: int
 ) -> None:
-    _check(set(parameters) == {"NN_TORCH", "GBM", "CAT"}, "Student families")
+    _check(set(parameters) == {"NN_TORCH", "GBM"}, "Student families")
     for family, seed_key in (
         ("NN_TORCH", "seed_value"),
         ("GBM", "seed"),
-        ("CAT", "random_seed"),
     ):
         for options in parameters[family]:
             _check(options[seed_key] == seed, f"Training seed for {family}")
@@ -68,7 +64,7 @@ def _distill_module(monkeypatch: pytest.MonkeyPatch) -> DistillFixture:
     return module, constructor
 
 
-def student_predictor(*, missing_cat: bool = False) -> SimpleNamespace:
+def student_predictor(*, missing_gbm: bool = False) -> SimpleNamespace:
     """Build a predictor with a mix of candidate outcomes."""
     kinds = {
         "nn_student": "TabularNeuralNetTorchModel",
@@ -77,7 +73,6 @@ def student_predictor(*, missing_cat: bool = False) -> SimpleNamespace:
         "nn_tied": "TabularNeuralNetTorchModel",
         "nn_nan": "TabularNeuralNetTorchModel",
         "nn_cannot_infer": "TabularNeuralNetTorchModel",
-        "cat_student": "CatBoostModel",
         "student_ensemble": "WeightedEnsembleModel",
         "teacher_FULL": "TabularNeuralNetTorchModel",
     }
@@ -85,7 +80,7 @@ def student_predictor(*, missing_cat: bool = False) -> SimpleNamespace:
         name
         for name in kinds
         if name != "teacher_FULL"
-        and not (missing_cat and name == "cat_student")
+        and not (missing_gbm and name == "gbm_student")
     ]
     leaderboard = pd.DataFrame(
         [
@@ -96,7 +91,6 @@ def student_predictor(*, missing_cat: bool = False) -> SimpleNamespace:
             ("nn_best", 0.8, True),
             ("nn_student", 0.1, True),
             ("gbm_student", 0.0, True),
-            ("cat_student", 0.4, True),
             ("nn_nan", float("nan"), True),
         ],
         columns=["model", "score_val", "can_infer"],
@@ -109,7 +103,7 @@ def student_predictor(*, missing_cat: bool = False) -> SimpleNamespace:
         model_info=Mock(side_effect=lambda name: {"model_type": kinds[name]}),
         model_failures=Mock(
             return_value=pd.DataFrame(
-                [{"model": "CatBoost_DSTL", "exc_str": "numpy ABI mismatch"}]
+                [{"model": "LightGBM_DSTL", "exc_str": "planned GBM failure"}]
             )
         ),
         set_model_best=Mock(),
@@ -135,13 +129,13 @@ def test_student_gpu_budget_is_annotated_as_integer(
     _check(hints.get("num_gpus") is int, f"{name} requires an int GPU budget")
 
 
-@pytest.mark.parametrize("missing_cat", [False, True])
+@pytest.mark.parametrize("missing_gbm", [False, True])
 def test_distillation_loads_directory_and_preserves_student_protocol(
-    distill_module: DistillFixture, tmp_path: Path, missing_cat: bool
+    distill_module: DistillFixture, tmp_path: Path, missing_gbm: bool
 ) -> None:
     """Distill once and select students by validation."""
     module, constructor = distill_module
-    predictor = student_predictor(missing_cat=missing_cat)
+    predictor = student_predictor(missing_gbm=missing_gbm)
     constructor.load.return_value = predictor
     train, validation = student_data()
     originals = [frame.copy(deep=True) for frame in (train, validation)]
@@ -165,18 +159,14 @@ def test_distillation_loads_directory_and_preserves_student_protocol(
     _check_student_parameters(parameters, 15, 42, 1)
     _check(
         [row["role"] for row in records]
-        == ["student_nn_torch", "student_gbm", "student_cat"],
+        == ["student_nn_torch", "student_gbm"],
         "Return one record per family in configuration order",
     )
     _check(
-        records[-1]["status"] == ("failed" if missing_cat else "ready"),
-        "Record whether CatBoost produced a candidate",
+        records[-1]["status"] == ("failed" if missing_gbm else "ready"),
+        "Record whether LightGBM produced a candidate",
     )
-    expected = [
-        "nn_best",
-        "gbm_student",
-        None if missing_cat else "cat_student",
-    ]
+    expected = ["nn_best", None if missing_gbm else "gbm_student"]
     _check([row["model"] for row in records] == expected, "Winning candidates")
     _check(
         all(row["source_dir"] == str(tmp_path.resolve()) for row in records),
@@ -186,10 +176,10 @@ def test_distillation_loads_directory_and_preserves_student_protocol(
         all(row["teacher_model"] == "teacher_FULL" for row in records),
         "Preserve the teacher name on each record",
     )
-    if missing_cat:
+    if missing_gbm:
         _check(
-            "numpy ABI mismatch" in records[-1]["error"],
-            "Include the failure reason on the CatBoost record",
+            "planned GBM failure" in records[-1]["error"],
+            "Include the failure reason on the LightGBM record",
         )
     predictor.refit_full.assert_not_called()
     predictor.set_model_best.assert_called_with(
@@ -228,7 +218,7 @@ def test_default_candidates_use_reproducible_autogluon_spaces(
 ) -> None:
     """Draw two reproducible candidates per built-in space."""
     parameters = _submitted_parameters(distill_module, tmp_path)
-    _check(tuple(parameters) == ("NN_TORCH", "GBM", "CAT"), "Enabled families")
+    _check(tuple(parameters) == ("NN_TORCH", "GBM"), "Enabled families")
     _check(all(len(options) == 3 for options in parameters.values()), "Budget")
     _check(
         parameters == _submitted_parameters(distill_module, tmp_path),
@@ -238,7 +228,6 @@ def test_default_candidates_use_reproducible_autogluon_spaces(
     spaces = {
         "NN_TORCH": nn_spaces.get_default_searchspace(MULTICLASS, "pytorch"),
         "GBM": gbm_spaces.get_default_searchspace(SOFTCLASS),
-        "CAT": cat_spaces.get_default_searchspace(SOFTCLASS),
     }
     for family, options in parameters.items():
         _check(
