@@ -1,33 +1,37 @@
 """Train spatial teachers and students, then publish tested models.
 
-1. 启动与配置：train.sh 加载 Bash 分类单元配置，按有效分类级别选择数组，
-   设置全部命令行参数和本地模型缓存；附加参数可覆盖默认值。
-2. 核心流程：空间折数由 train.sh 配置，固定留出最后一折作学生验证，
-   其余折训练教师；独立测试集不进入训练、refit 或蒸馏选型。
-3. 模型与集成：教师模型及参数由 models.py 配置，
-   保留 L2 加权集成，教师先 refit，再普通克隆到 distillation/。
-   distill.py 自行加载副本，以独立资源和种子蒸馏不重训的 NN_TORCH 学生；
+1. 启动与配置: train.sh 加载 Bash 分类单元配置, 按有效分类级别选择数组,
+   设置全部命令行参数和本地模型缓存; 附加参数可覆盖默认值。
+2. 核心流程: 空间折数由 train.sh 配置, 固定留出最后一折作学生验证,
+   其余折训练教师; 独立测试集不进入训练、refit 或蒸馏选型。
+3. 模型与集成: 教师模型及参数由 models.py 配置,
+   保留 L2 加权集成, 教师先 refit, 再普通克隆到 distillation/。
+   distill.py 自行加载副本, 以独立资源和种子蒸馏不重训的 NN_TORCH 学生;
    两个阶段仅通过模型目录、训练表和验证表交接。
-   L1 获胜时保留最佳 L1；L2 获胜时额外保留最佳 L1 对照。
-4. 年份任务：使用整数列表组成的 JSON 列表，按输入顺序执行，不去重。
-5. 生活型与标签：生活型组不使用组名，每组为字符串或字符串列表；
-   所有组共用命令行传入的排除和目标分类单元列表，不在本模块加载分类单元配置；
-   目标列表为空时，清洗和排除后各分类单元各自成类；
-   非空时，目标各自成类，其余为 background。年份不作特征。
-6. 输出文件：log、autogluon/、distillation/、split_manifest.csv、
+   L1 获胜时保留最佳 L1; L2 获胜时额外保留最佳 L1 对照。
+4. 年份任务: 使用整数列表组成的 JSON 列表, 按输入顺序执行, 不去重。
+5. 生活型与标签: 生活型组不使用组名, 每组为字符串或字符串列表;
+   所有组共用命令行传入的排除和目标分类单元列表,
+   不在本模块加载分类单元配置;
+   目标列表为空时, 清洗和排除后各分类单元各自成类;
+   非空时, 目标各自成类, 其余为 background。年份不作特征。
+6. 输出文件: log、autogluon/、distillation/、split_manifest.csv、
    model_comparison.csv、
-   deployment_manifest.json，以及每个模型的 results/ 和 deploy/。
-   每个部署副本重载后，在相同且隔离的 Torch 随机状态下核对概率，
-   再评估同一个测试集；核对结束或失败时恢复外部 CPU/CUDA 随机状态。
-   教师训练成功后写入 supported_years.json，此后教师源目录保持只读。
-   部署副本先清除继承的年份文件，通过验证和评估后再发布该文件。
+   deployment_manifest.json, 以及每个模型的 results/ 和 deploy/。
+   每个部署副本重载后, 在相同且隔离的 Torch 随机状态下核对概率,
+   再评估同一个测试集; 核对结束或失败时恢复外部 CPU/CUDA 随机状态。
+   概率不一致仅在比较处将 AssertionError 转为 RuntimeError,
+   并保留原异常链。
+   教师训练成功后写入 supported_years.json, 此后教师源目录保持只读。
+   部署副本先清除继承的年份文件, 通过验证和评估后再发布该文件。
    候选记录中的 source_dir 区分教师源目录与蒸馏副本。
-7. 失败与日志处理：模块导入时统一设置日志，
-   由 root 处理普通日志和 AutoGluon 输出；
-   控制台和文件共用时间、级别、消息格式，日志时间使用系统本地时区；
-   训练、克隆、源目录加载或蒸馏整体异常时停止本轮，保留失败现场；
-   学生缺失及单候选部署失败记录为 partial，继续处理其他候选。
-   每轮结束后关闭文件日志处理器，并继续下一轮。
+7. 失败与日志处理: 模块导入时统一设置日志,
+   由 root 处理普通日志和 AutoGluon 输出;
+   控制台和文件共用时间、级别、消息格式, 日志时间使用系统本地时区;
+   已列举的预期异常使当前候选或本轮失败, 保留现场并继续其他候选或下一轮;
+   学生缺失及单候选部署失败记录为 partial, 继续处理其他候选。
+   未列举的异常保留原对象向上传播, 中止后续任务, 不写入失败记录。
+   每轮结束或异常上抛前均关闭已经创建的文件日志处理器。
 """
 
 from __future__ import annotations
@@ -41,12 +45,20 @@ from numbers import Integral
 from pathlib import Path
 from typing import Any
 
+from autogluon.core.utils.exceptions import ConstraintViolationError
+from autogluon.core.utils.exceptions import InsufficientTime
+from autogluon.core.utils.exceptions import NoGPUError
+from autogluon.core.utils.exceptions import NotEnoughCudaMemoryError
+from autogluon.core.utils.exceptions import NotEnoughMemoryError
+from autogluon.core.utils.exceptions import NotValidStacker
+from autogluon.core.utils.exceptions import NoValidFeatures
 from autogluon.tabular import TabularPredictor
 import numpy as np
 import pandas as pd
 import torch
 
 from model0.data_clean import clean_data
+from model0.data_clean import Lifeform
 from model0.data_loader import load
 from model0.distill import distill_students
 from model0.evaluator import evaluate
@@ -61,6 +73,19 @@ TRAIN_GROUP_COL = (
 DEPLOYMENT_CHECK_ROWS = 64  # 使用学生验证集前 64 行核对部署前后概率。
 PROBABILITY_RTOL = 1e-6  # 部署副本与源模型浮点概率比较容差。
 PROBABILITY_ATOL = 1e-7
+RECOVERABLE_ERRORS = (
+    MemoryError,
+    OSError,
+    RuntimeError,
+    ValueError,
+    ConstraintViolationError,
+    InsufficientTime,
+    NoGPUError,
+    NotEnoughCudaMemoryError,
+    NotEnoughMemoryError,
+    NotValidStacker,
+    NoValidFeatures,
+)
 
 logger = logging.getLogger(__name__)
 logging.basicConfig(
@@ -101,6 +126,7 @@ def parse_args(argv: list[str] | None = None) -> dict[str, Any]:
         ("EVAL_METRIC", str),
         ("MODEL_ROOT", Path),
         ("EXCLUDE_TAXON", str),
+        ("KEEP_RATIO", float),
         ("TARGET_TAXON", str),
     )
     for name, converter in parameters:
@@ -108,29 +134,41 @@ def parse_args(argv: list[str] | None = None) -> dict[str, Any]:
             f"--{name.lower().replace('_', '-')}",
             dest=name,
             type=converter,
-            nargs="*" if name in ("EXCLUDE_TAXON", "TARGET_TAXON") else None,
-            required=True,
+            nargs="*" if name in {"EXCLUDE_TAXON", "TARGET_TAXON"} else None,
+            required=name != "KEEP_RATIO",
+            default=0.0 if name == "KEEP_RATIO" else None,
+            help=(
+                "Retained share of excluded taxa in [0, 1] (default: 0.0)."
+                if name == "KEEP_RATIO"
+                else None
+            ),
         )
-    return vars(parser.parse_args(argv))
+    config = vars(parser.parse_args(argv))
+    if not 0.0 <= config["KEEP_RATIO"] <= 1.0:
+        parser.error("--keep-ratio must be finite and between 0.0 and 1.0.")
+    return config
 
 
 def write_supported_years(model_dir: Path, years: Sequence[int]) -> None:
     """Write validated training years as an atomic UTF-8 JSON file.
 
-    逐项校验后用集合去重，再排序为 Python int 列表。
+    逐项校验后用集合去重, 再排序为 Python int 列表。
     拒绝空列表、布尔值、非整数和非正数。
     临时文件名从 SUPPORTED_YEARS_FILENAME 派生为 *.tmp.json。
-    写入或发布失败向上传播；临时文件清理失败只记录，不覆盖原始异常。
+    写入或发布失败向上传播; 临时文件清理失败只记录, 不覆盖原始异常。
     """
-    unique_years = set()
+    unique_years: set[int] = set()
     for year in years:
         if isinstance(year, bool) or not isinstance(year, Integral):
-            raise TypeError("Supported years must contain integer values.")
+            message = "Supported years must contain integer values."
+            raise TypeError(message)
         if year <= 0:
-            raise ValueError("Supported years must contain positive integers.")
+            message = "Supported years must contain positive integers."
+            raise ValueError(message)
         unique_years.add(int(year))
     if not unique_years:
-        raise ValueError("Supported years must not be empty.")
+        message = "Supported years must not be empty."
+        raise ValueError(message)
     normalized_years = sorted(unique_years)
 
     output_path = model_dir / SUPPORTED_YEARS_FILENAME
@@ -156,15 +194,15 @@ def write_supported_years(model_dir: Path, years: Sequence[int]) -> None:
 
 def prepare_run_directory(model_root: Path) -> Path:
     """Create and return a timestamped training output directory."""
-    run_dir = model_root / f"{datetime.now():%Y%m%d_%H%M%S_%f}"
+    run_dir = model_root / f"{datetime.now().astimezone():%Y%m%d_%H%M%S_%f}"
     run_dir.mkdir(parents=True, exist_ok=False)
     return run_dir
 
 
 def run_task(
     config: dict[str, Any],
-    years: Sequence[int],
-    lifeform: str | list[str],
+    years: list[int] | tuple[int, ...],
+    lifeform: str | list[Lifeform],
     run_dir: Path,
 ) -> None:
     """Train and publish per-model deployment and test results."""
@@ -242,7 +280,9 @@ def _train_stages(
 
 
 def _prepare_data(
-    config: dict[str, Any], years: Sequence[int], lifeform: str | list[str]
+    config: dict[str, Any],
+    years: list[int] | tuple[int, ...],
+    lifeform: str | list[Lifeform],
 ) -> tuple[pd.DataFrame, dict[str, Any]]:
     """Clean, split once and reserve student validation."""
     cleaned = clean_data(
@@ -251,6 +291,7 @@ def _prepare_data(
         bounding_box=config["BOUNDING_BOX"],
         lifeform=lifeform,
         exclude_taxa=config["EXCLUDE_TAXON"],
+        keep_ratio=config["KEEP_RATIO"],
         rules={
             "max_coordinate_uncertainty_in_meters": config[
                 "MAX_COORDINATE_UNCERTAINTY_IN_METERS"
@@ -328,15 +369,17 @@ def _evaluate_sources(
 
 
 def _evaluate_candidate(
-    predictor: Any, record: dict[str, Any], context: dict[str, Any]
+    predictor: TabularPredictor,
+    record: dict[str, Any],
+    context: dict[str, Any],
 ) -> dict[str, Any]:
-    """Record each failure while allowing other candidates to finish."""
+    """Record expected failures and propagate unlisted errors."""
     result = dict(record)
     if result["status"] == "failed":
         return result
     try:
         result.update(_evaluate_export(predictor, result, context))
-    except Exception as error:
+    except RECOVERABLE_ERRORS as error:
         logger.exception("Deployment/test failed for %s", result["role"])
         result.update(
             status="failed", error=f"{type(error).__name__}: {error}"
@@ -345,7 +388,9 @@ def _evaluate_candidate(
 
 
 def _evaluate_export(
-    predictor: Any, record: dict[str, Any], context: dict[str, Any]
+    predictor: TabularPredictor,
+    record: dict[str, Any],
+    context: dict[str, Any],
 ) -> dict[str, Any]:
     """Verify a deployment and report its test predictions."""
     deployment_path = context["run_dir"] / "deploy" / record["role"]
@@ -380,7 +425,7 @@ def _evaluate_export(
 
 
 def _export_deployment(
-    predictor: Any, model_name: str, output_path: Path
+    predictor: TabularPredictor, model_name: str, output_path: Path
 ) -> dict[str, Any]:
     """Export a copy without inherited supported-year metadata."""
     new_directory = not output_path.exists()
@@ -393,8 +438,8 @@ def _export_deployment(
 
 
 def _verify_deployment(
-    source: Any,
-    deployment: Any,
+    source: TabularPredictor,
+    deployment: TabularPredictor,
     model_name: str,
     validation: pd.DataFrame,
     *,
@@ -402,13 +447,11 @@ def _verify_deployment(
 ) -> None:
     """Check probabilities with isolated CPU/CUDA random states."""
     if deployment.model_best != model_name:
-        raise RuntimeError(
-            "Deployment default model differs from the selected model."
-        )
+        message = "Deployment default model differs from the selected model."
+        raise RuntimeError(message)
     if list(source.class_labels) != list(deployment.class_labels):
-        raise RuntimeError(
-            "Deployment class order differs from the source model."
-        )
+        message = "Deployment class order differs from the source model."
+        raise RuntimeError(message)
     check_data = validation.drop(columns=[Y_NAME]).head(DEPLOYMENT_CHECK_ROWS)
     probabilities = []
     devices = list(range(torch.cuda.device_count()))
@@ -423,14 +466,18 @@ def _verify_deployment(
                     check_data, as_multiclass=True, **options
                 )
             )
-    pd.testing.assert_frame_equal(
-        probabilities[0],
-        probabilities[1],
-        check_dtype=False,
-        check_exact=False,
-        rtol=PROBABILITY_RTOL,
-        atol=PROBABILITY_ATOL,
-    )
+    try:
+        pd.testing.assert_frame_equal(
+            probabilities[0],
+            probabilities[1],
+            check_dtype=False,
+            check_exact=False,
+            rtol=PROBABILITY_RTOL,
+            atol=PROBABILITY_ATOL,
+        )
+    except AssertionError as error:
+        message = "Deployment probabilities differ from the source model."
+        raise RuntimeError(message) from error
 
 
 def _training_years(context: dict[str, Any]) -> list[int]:
@@ -506,30 +553,29 @@ def _write_manifest(path: Path, manifest: dict[str, Any]) -> None:
             )
 
 
-def _json_value(value: Any) -> Any:
+def _json_value(value: object) -> object:
     """Convert metadata paths and numpy scalars for JSON encoding."""
     if isinstance(value, Path):
         return str(value)
     if isinstance(value, np.generic):
         return value.item()
-    raise TypeError(
-        f"Cannot encode metadata value of type {type(value).__name__}."
-    )
+    message = f"Cannot encode metadata value of type {type(value).__name__}."
+    raise TypeError(message)
 
 
 def run_logged_task(
-    config: dict[str, Any], years: Sequence[int], lifeform: str | list[str]
+    config: dict[str, Any],
+    years: list[int] | tuple[int, ...],
+    lifeform: str | list[Lifeform],
 ) -> None:
-    """Log one task, handle failures, and close its file handler."""
+    """Handle expected failures and close the task file handler."""
     handler = None
     run_dir = None
     try:
         run_dir = prepare_run_directory(config["MODEL_ROOT"])
         handler = logging.FileHandler(run_dir / "log", encoding="utf-8")
-        handler.setFormatter(LOG_FORMATTER)
-        root_logger.addHandler(handler)
-        run_task(config, years, lifeform, run_dir)
-    except Exception as error:
+        _run_with_logging(config, years, lifeform, run_dir, handler)
+    except RECOVERABLE_ERRORS as error:
         logger.exception(
             "Run failed: years=%s, lifeform=%s, seed=%s",
             years,
@@ -542,6 +588,19 @@ def run_logged_task(
         if handler is not None:
             root_logger.removeHandler(handler)
             handler.close()
+
+
+def _run_with_logging(
+    config: dict[str, Any],
+    years: list[int] | tuple[int, ...],
+    lifeform: str | list[Lifeform],
+    run_dir: Path,
+    handler: logging.FileHandler,
+) -> None:
+    """Configure the owned handler and run its training task."""
+    handler.setFormatter(LOG_FORMATTER)
+    root_logger.addHandler(handler)
+    run_task(config, years, lifeform, run_dir)
 
 
 def _record_task_failure(run_dir: Path, error: Exception) -> None:
@@ -569,13 +628,14 @@ def split_teacher_data(
     """Reserve the last spatial fold and record the split."""
     train, test = datasets["train"], datasets["test"]
     if not train.index.is_unique or not test.index.is_unique:
-        raise ValueError("Spatial data indices must be unique.")
+        message = "Spatial data indices must be unique."
+        raise ValueError(message)
     if not train.index.intersection(test.index).empty:
-        raise ValueError(
-            "Teacher and test indices overlap; splits must be disjoint."
-        )
+        message = "Teacher and test indices overlap; splits must be disjoint."
+        raise ValueError(message)
     if train[group_column].isna().any():
-        raise ValueError("Spatial fold coverage is incomplete.")
+        message = "Spatial fold coverage is incomplete."
+        raise ValueError(message)
     validation_fold = train[group_column].max()
     teacher = train.loc[train[group_column] != validation_fold].copy()
     validation = (
@@ -586,9 +646,8 @@ def split_teacher_data(
     labels = pd.Index(pd.concat([train[Y_NAME], test[Y_NAME]]).unique())
     coverage = teacher.groupby(Y_NAME, observed=True)[group_column].nunique()
     if coverage.reindex(labels, fill_value=0).lt(2).any():
-        raise ValueError(
-            "Each class needs coverage in at least two teacher folds."
-        )
+        message = "Each class needs coverage in at least two teacher folds."
+        raise ValueError(message)
     parts = {
         "teacher_train": teacher,
         "student_validation": validation,

@@ -102,6 +102,8 @@ def _task_arguments(
         level,
         "--exclude-taxon",
         *(EXCLUDE_TAXA[level] if not empty else []),
+        "--keep-ratio",
+        "0.0",
         "--target-taxon",
         *(TARGET_TAXA[level] if not empty else []),
         *TASK_ARGUMENTS[4:],
@@ -320,6 +322,8 @@ def test_launcher_passes_quoted_overrides_after_defaults(
         "120",
         "--model-root",
         "model output with spaces",
+        "--keep-ratio",
+        "0.1",
     ]
     paths = _launch_fake_python(tmp_path, 0, overrides)
     arguments = paths["CAPTURE_ARGS"].read_bytes().decode().split("\0")[:-1]
@@ -332,6 +336,23 @@ def test_launcher_passes_quoted_overrides_after_defaults(
         ],
     )
     CHECK.assertFalse(paths["CAPTURE_UNEXPECTED_FINALIZE"].exists())
+
+
+def test_launcher_appends_keep_ratio_override_after_its_default(
+    tmp_path: Path,
+) -> None:
+    """Capture the default ratio and the final user override in Bash."""
+    paths = _launch_fake_python(tmp_path, 0, ["--keep-ratio", "0.1"])
+    arguments = paths["CAPTURE_ARGS"].read_bytes().decode().split("\0")[:-1]
+    positions = [
+        position
+        for position, argument in enumerate(arguments)
+        if argument == "--keep-ratio"
+    ]
+    CHECK.assertEqual(
+        [arguments[position + 1] for position in positions], ["0.0", "0.1"]
+    )
+    CHECK.assertEqual(arguments[-2:], ["--keep-ratio", "0.1"])
 
 
 @pytest.mark.parametrize(

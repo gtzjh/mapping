@@ -1,5 +1,6 @@
 #!/usr/bin/env bash
 # 从项目根目录运行：加载初始化和分类单元配置，再启动训练。
+# 可附加 --keep-ratio <比例> 设置排除名单内各分类单元的保留比例。
 set -euo pipefail
 
 source ./init.sh
@@ -28,6 +29,8 @@ training_args=(
     --random-state 42
     --target-level "$TARGET_LEVEL"
     --exclude-taxon "${EXCLUDE_TAXON[@]}"
+    # 排除名单保留比例：默认 0.0，全部删除。
+    --keep-ratio 0.0
     --target-taxon "${TARGET_TAXON[@]}"
     --year '[[2017, 2018, 2019, 2020, 2021, 2022, 2023, 2024]]'
     --model-groups '["tree"]'
