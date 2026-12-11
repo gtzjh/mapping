@@ -1,24 +1,29 @@
 """Train and refit AutoGluon teachers, and export deployment copies.
 
 根据教师训练表及资源配置返回预测器和教师候选状态。
-使用 TabPFN-3、TabICLv2、TabDPT-Turbo 及 TabM 默认和官方调优配置。
-沿用调用方空间折、指标和预算。按模型顺序执行单轮 bagging。
-关闭 stacking 和 HPO。
+使用 TabPFN-3、TabICLv2、TabDPT-Turbo、TabM 和 NN_TORCH。
+沿用调用方的空间折、指标、预算和种子。
+合并 22 个固定和 38 个预采样配置。
+按家族顺序执行单轮 bagging。关闭 stacking 和原生 HPO。
+L2 加权集成的贪心选择上限为 80 步。
 资源参数为 -1 时探测可见 GPU、CPU 亲和性及容器和宿主机配额。
 至少有两个 GPU 折槽位和两个折时使用 Ray 并行。
+教师训练要求 CUDA 可用且至少有一张卡的预算。
 每折使用一张卡并按并发折数分配 CPU。
 自动内存上限为配额的 65% (并行) 或 80% (串行)。
-拟合结束或失败后回收本次启动的 Ray。单卡和 CPU 串行拟合各折。
+拟合结束或失败后回收本次启动的 Ray。单卡串行拟合各折。
 拟合后按获胜层级显式 refit。L2 获胜时另保留最佳 L1。
 蒸馏由独立模块承担。本模块保留源预测器缓存。
 部署时克隆源预测器并在副本中选定默认模型后裁剪及重载。
-内部 refit_folds 沿用官方默认。样本、类别及内存限制可能跳过候选。
+内部 refit_folds 沿用官方默认。框架记录单候选失败和约束跳过。
+其余成功候选继续参与选模。
 """
 
 from __future__ import annotations
 
 from copy import deepcopy
 from importlib import import_module
+import json
 import logging
 import math
 import os
@@ -31,6 +36,7 @@ from autogluon.tabular import TabularPredictor
 from autogluon.tabular.configs.hyperparameter_configs import (
     get_hyperparameter_config,
 )
+import numpy as np
 import pandas as pd
 import psutil
 
@@ -41,12 +47,110 @@ FOUNDATION_PORTFOLIO = "noncommercial_2026_08_05"
 GPU_PORTFOLIO = "zeroshot_2025_12_18_gpu"
 
 # 每个候选最多使用一张 GPU 且不超过调用方预算。
-# TabICL 最多接受 50 万行。
+# TabICL 和 TabDPT-Turbo 最多接受 50 万行。
 MODEL_NUM_GPUS = 1
-TABICL_MAX_ROWS = 500_000
-# False 使用 CPU 预处理以避开 PPU 上的 QR 分解崩溃。
-# 模型推理仍可使用 PPU。
-TABPFN3_ENABLE_GPU_PREPROCESSING = False
+FOUNDATION_MAX_ROWS = 500_000
+FOUNDATION_OPTIONS: dict[str, dict[str, Any]] = {
+    # 使用 CPU 预处理以避开 PPU 上的 QR 分解崩溃。
+    "TABPFN-3": {"inference_config/ENABLE_GPU_PREPROCESSING": False},
+    "TABICL": {"ag.max_rows": FOUNDATION_MAX_ROWS},
+    "TABDPT-TURBO": {"ag.max_rows": FOUNDATION_MAX_ROWS},
+}
+TABPFN3_CHECKPOINTS = (
+    "tabpfn-v3-classifier-v3_default.ckpt",
+    "tabpfn-v3-classifier-v3_20260417_multiclass.ckpt",
+    "tabpfn-v3-classifier-v3_20260506_ood.ckpt",
+)
+TABM_EXPLICIT_OPTIONS = {
+    "num_emb_type": "pwl",
+    "gradient_clipping_norm": 1.0,
+    "patience": 16,
+    "share_training_batches": False,
+    "allow_amp": False,
+    "batch_size": "auto",
+}
+
+# k 档位对应可选宽度、深度和学习率上限。每档两种结构各采样两次。
+TABM_RANDOM_CAPACITY = {
+    16: (range(512, 1025, 128), (2, 4), 0.003),
+    32: (range(768, 1537, 128), (3, 5), 0.003),
+    64: (range(1024, 2049, 128), (4, 6), 0.0015),
+}
+TABDPT_RANDOM_CONTEXTS = (4096, 8192, 16384, 32768, None)
+TABICL_RANDOM_NORMALIZERS = (
+    ("none", "power"),
+    ("none", "power", "quantile_rtdl"),
+    ("none", "power", "robust"),
+    "quantile_rtdl",
+    "power",
+    "none",
+)
+MAX_CANDIDATE_DRAWS = 256
+_TABM_SMALL_BIN_PROBABILITY = 0.5
+_ZERO_REGULARIZATION_PROBABILITY = 0.25
+# Pinned wrapper defaults for search dimensions that fixed anchors omit.
+_TEACHER_PARAMETER_DEFAULTS: dict[str, dict[str, Any]] = {
+    "TABPFN-3": {
+        "zip_model_path": dict.fromkeys(
+            ("binary", "multiclass"), TABPFN3_CHECKPOINTS[0]
+        ),
+        "n_estimators": 8,
+        "balance_probabilities": False,
+        "softmax_temperature": 0.9,
+        "average_before_softmax": False,
+    },
+    "TABICL": {
+        "n_estimators": 8,
+        "norm_methods": None,
+        "outlier_threshold": 4.0,
+        "softmax_temperature": 0.9,
+        "average_logits": True,
+        "feat_shuffle_method": "latin",
+        "checkpoint_version": "tabicl-classifier-v2-20260212.ckpt",
+    },
+    "TABDPT-TURBO": {
+        "context_size": None,
+        "context_reduction": "subsample",
+        "n_ensembles": 8,
+        "batch_size": None,
+        "normalizer": "standard",
+        "temperature": 1.0,
+        "clip_sigma": 8,
+    },
+    "TABM": {
+        **TABM_EXPLICIT_OPTIONS,
+        "arch_type": "tabm-mini",
+        "tabm_k": 32,
+        "n_blocks": "auto",
+        "d_block": 512,
+        "num_emb_n_bins": 48,
+        "d_embedding": 16,
+        "lr": 0.002,
+        "dropout": 0.1,
+        "weight_decay": 0.0003,
+    },
+    "NN_TORCH": {
+        "num_layers": 4,
+        "hidden_size": 128,
+        "activation": "relu",
+        "use_batchnorm": False,
+        "optimizer": "adam",
+        "learning_rate": 0.0003,
+        "dropout_prob": 0.1,
+        "weight_decay": 0.000001,
+        "batch_size": None,
+        "max_batch_size": 512,
+        "proc.skew_threshold": 0.99,
+    },
+}
+_RESOURCE_PARAMETERS = frozenset(
+    {
+        "num_cpus",
+        "num_gpus",
+        "max_memory_usage_ratio",
+        "max_gpu_memory_usage_ratio",
+    }
+)
 
 # 选取各基础模型最新版本的官方配置。
 FOUNDATION_MODELS = ("TABPFN-3", "TABICL", "TABDPT-TURBO")
@@ -58,6 +162,7 @@ FIT_OPTIONS = {
     "num_stack_levels": 0,
     "dynamic_stacking": False,
     "fit_weighted_ensemble": True,
+    "aux_kwargs": {"child_hyperparameters": {"ensemble_size": 80}},
     "hyperparameter_tune_kwargs": None,
     "fit_strategy": "sequential",
     "callbacks": [],
@@ -238,50 +343,471 @@ def _candidate_resources(
     return resources
 
 
+def _apply_candidate_limits(candidate: dict[str, Any], family: str) -> None:
+    """Apply family eligibility and preprocessing options."""
+    candidate.pop("ag.min_rows", None)
+    candidate.update(FOUNDATION_OPTIONS.get(family, {}))
+
+
 def _prepare_candidate(
     candidate: dict[str, Any],
-    family: str,
     index: int,
     priority: int,
     resources: dict[str, int | float],
 ) -> None:
-    """Set family overrides, resources and identity."""
-    candidate.pop("ag.min_rows", None)
-    if family == "TABICL":
-        candidate["ag.max_rows"] = TABICL_MAX_ROWS
-    elif family == "TABPFN-3":
-        candidate["inference_config/ENABLE_GPU_PREPROCESSING"] = (
-            TABPFN3_ENABLE_GPU_PREPROCESSING
-        )
+    """Set fold resources and the candidate's identity."""
     candidate.setdefault("ag_args_fit", {}).update(resources)
     ag_args = candidate.setdefault("ag_args", {})
     ag_args["name_suffix"] = f"{ag_args.get('name_suffix', '')}_c{index:02d}"
     ag_args["priority"] = priority
 
 
-def build_hyperparameters(
-    num_gpus: int | float,  # ruff: ignore[redundant-numeric-union]
-    *,
-    num_cpus: int | None = None,
-    num_bag_folds: int | None = None,
-) -> dict[str, list[dict[str, Any]]]:
-    """Build nine independent candidates with capped GPU budgets."""
+def _tabpfn3_checkpoint(checkpoint: str) -> dict[str, str]:
+    """Use one TabPFN-3 classifier checkpoint for both label types."""
+    return {"binary": checkpoint, "multiclass": checkpoint}
+
+
+def _fixed_tabm_candidates() -> list[dict[str, Any]]:
+    """Keep the six TabM anchors and add four larger configurations."""
+    official = deepcopy(get_hyperparameter_config(GPU_PORTFOLIO)["TABM"])
+    for candidate in official:
+        # AutoGluon reads allow_amp and defaults to False.
+        candidate.setdefault("allow_amp", candidate.pop("amp", False))
+    added = [
+        {
+            "arch_type": "tabm",
+            "tabm_k": 32,
+            "n_blocks": 4,
+            "d_block": 1024,
+            "num_emb_n_bins": 16,
+            "d_embedding": 16,
+            "lr": 0.001,
+            "dropout": 0.1,
+            "weight_decay": 0.0003,
+        },
+        {
+            "arch_type": "tabm",
+            "tabm_k": 64,
+            "n_blocks": 5,
+            "d_block": 1536,
+            "num_emb_n_bins": 16,
+            "d_embedding": 24,
+            "lr": 0.0008,
+            "dropout": 0.15,
+            "weight_decay": 0.0003,
+        },
+        {
+            "arch_type": "tabm-mini",
+            "tabm_k": 64,
+            "n_blocks": 5,
+            "d_block": 1536,
+            "num_emb_n_bins": 8,
+            "d_embedding": 24,
+            "lr": 0.0008,
+            "dropout": 0.1,
+            "weight_decay": 0.0003,
+        },
+        {
+            "arch_type": "tabm",
+            "tabm_k": 32,
+            "n_blocks": 6,
+            "d_block": 2048,
+            "num_emb_n_bins": 8,
+            "d_embedding": 32,
+            "lr": 0.001,
+            "dropout": 0.1,
+            "weight_decay": 0.001,
+        },
+    ]
+    return [
+        {},
+        *official,
+        *[
+            {
+                **TABM_EXPLICIT_OPTIONS,
+                **candidate,
+                "ag_args": {"name_suffix": f"_m{index:02d}"},
+            }
+            for index, candidate in enumerate(added, 6)
+        ],
+    ]
+
+
+def _fixed_nn_torch_candidates() -> list[dict[str, Any]]:
+    """Use the default Torch model and three larger MLPs."""
+    added = [
+        {
+            "num_layers": 4,
+            "hidden_size": 512,
+            "activation": "relu",
+            "learning_rate": 0.001,
+            "dropout_prob": 0.1,
+            "weight_decay": 0.0001,
+            "batch_size": 512,
+            "proc.skew_threshold": 100.0,
+        },
+        {
+            "num_layers": 5,
+            "hidden_size": 1024,
+            "activation": "elu",
+            "learning_rate": 0.0005,
+            "dropout_prob": 0.15,
+            "weight_decay": 0.0001,
+            "batch_size": 1024,
+            "proc.skew_threshold": 100.0,
+        },
+        {
+            "num_layers": 6,
+            "hidden_size": 1024,
+            "activation": "relu",
+            "learning_rate": 0.0003,
+            "dropout_prob": 0.2,
+            "weight_decay": 0.001,
+            "batch_size": 512,
+            "proc.skew_threshold": 0.99,
+        },
+    ]
+    return [
+        {},
+        *[
+            {
+                **candidate,
+                "use_batchnorm": True,
+                "optimizer": "adamw",
+                "max_batch_size": candidate["batch_size"],
+                "ag_args": {"name_suffix": f"_n{index:02d}"},
+            }
+            for index, candidate in enumerate(added, 1)
+        ],
+    ]
+
+
+def _build_fixed_candidates() -> dict[str, list[dict[str, Any]]]:
+    """Return independent fixed candidates in teacher family order."""
     foundation = get_hyperparameter_config(FOUNDATION_PORTFOLIO)
     hyperparameters = deepcopy(
         {family: foundation[family] for family in FOUNDATION_MODELS}
     )
-    hyperparameters["TABM"] = [
-        {},
-        *deepcopy(get_hyperparameter_config(GPU_PORTFOLIO)["TABM"]),
+    hyperparameters["TABPFN-3"].extend(
+        {
+            "zip_model_path": _tabpfn3_checkpoint(checkpoint),
+            "n_estimators": 32,
+            "balance_probabilities": False,
+            "softmax_temperature": 0.9,
+            "average_before_softmax": False,
+            "ag_args": {"name_suffix": f"_p{index:02d}"},
+        }
+        for index, checkpoint in enumerate(TABPFN3_CHECKPOINTS[1:], 1)
+    )
+    hyperparameters["TABICL"].append(
+        {
+            "n_estimators": 32,
+            "norm_methods": ["none", "power", "quantile_rtdl"],
+            "outlier_threshold": 4.0,
+            "softmax_temperature": 0.9,
+            "average_logits": True,
+            "feat_shuffle_method": "latin",
+            "ag_args": {"name_suffix": "v2_i01"},
+        }
+    )
+    tabdpt_options = {
+        "normalizer": "standard",
+        "temperature": 1.0,
+        "clip_sigma": 8,
+    }
+    hyperparameters["TABDPT-TURBO"] += [
+        {
+            **tabdpt_options,
+            "context_reduction": "subsample",
+            "context_size": None,
+            "n_ensembles": 32,
+            "batch_size": None,
+            "ag_args": {"name_suffix": "_d01"},
+        },
+        {
+            **tabdpt_options,
+            "context_reduction": "retrieval",
+            "context_size": 2048,
+            "n_ensembles": 8,
+            "batch_size": 256,
+            "ag_args": {"name_suffix": "_d02"},
+        },
+    ]
+    hyperparameters["TABM"] = _fixed_tabm_candidates()
+    hyperparameters["NN_TORCH"] = _fixed_nn_torch_candidates()
+    for family, candidates in hyperparameters.items():
+        for candidate in candidates:
+            _apply_candidate_limits(candidate, family)
+    return hyperparameters
+
+
+def _tabpfn_strata(rng: np.random.Generator) -> list[dict[str, Any]]:
+    """Independently shuffle the four TabPFN quota dimensions."""
+    checkpoints = [*TABPFN3_CHECKPOINTS, str(rng.choice(TABPFN3_CHECKPOINTS))]
+    estimators = [16, 16, 32, 32]
+    balance = [False, False, True, True]
+    average = balance.copy()
+    for values in (checkpoints, estimators, balance, average):
+        rng.shuffle(values)
+    return [
+        {
+            "zip_model_path": _tabpfn3_checkpoint(checkpoint),
+            "n_estimators": count,
+            "balance_probabilities": balanced,
+            "average_before_softmax": logits,
+        }
+        for checkpoint, count, balanced, logits in zip(
+            checkpoints, estimators, balance, average, strict=True
+        )
     ]
 
+
+def _tabdpt_strata(rng: np.random.Generator) -> list[dict[str, Any]]:
+    """Allocate four contexts, alternating modes in finite slots."""
+    modes = ("subsample", "subsample-balanced")
+    mode_index = int(rng.integers(len(modes)))
+    strata = []
+    for _ in range(4):
+        index = int(rng.integers(len(TABDPT_RANDOM_CONTEXTS)))
+        context = TABDPT_RANDOM_CONTEXTS[index]
+        mode = "subsample"
+        if context is not None:
+            mode = modes[mode_index]
+            mode_index = 1 - mode_index
+        strata.append({"context_size": context, "context_reduction": mode})
+    return strata
+
+
+def _sampling_strata(
+    family: str, rng: np.random.Generator
+) -> list[dict[str, Any]]:
+    """Allocate family coverage before sampling free dimensions."""
+    if family == "TABPFN-3":
+        return _tabpfn_strata(rng)
+    if family == "TABDPT-TURBO":
+        return _tabdpt_strata(rng)
+    strata: list[dict[str, Any]]
+    if family == "TABICL":
+        strata = [
+            {"average_logits": average}
+            for average in (False, False, True, True)
+        ]
+    elif family == "TABM":
+        strata = [
+            {"tabm_k": k, "arch_type": arch}
+            for k in TABM_RANDOM_CAPACITY
+            for arch in ("tabm", "tabm-mini", "tabm", "tabm-mini")
+        ]
+    else:
+        quadrants = [
+            (activation, use_batchnorm)
+            for activation in ("relu", "elu")
+            for use_batchnorm in (False, True)
+        ]
+        rng.shuffle(quadrants)
+        strata = [
+            {"activation": activation, "use_batchnorm": use_batchnorm}
+            for activation, use_batchnorm in quadrants * 3 + quadrants[:2]
+        ]
+    rng.shuffle(strata)
+    return strata
+
+
+def _log_uniform(rng: np.random.Generator, low: float, high: float) -> float:
+    """Draw a number uniformly on the log scale."""
+    return math.exp(float(rng.uniform(math.log(low), math.log(high))))
+
+
+def _draw_tabm_candidate(
+    rng: np.random.Generator, stratum: dict[str, Any]
+) -> dict[str, Any]:
+    """Draw TabM parameters for an assigned k and architecture."""
+    widths, (min_depth, max_depth), max_lr = TABM_RANDOM_CAPACITY[
+        stratum["tabm_k"]
+    ]
+    bins = (2, 17) if rng.random() < _TABM_SMALL_BIN_PROBABILITY else (17, 129)
+    return {
+        **TABM_EXPLICIT_OPTIONS,
+        **stratum,
+        "d_block": int(rng.choice(widths)),
+        "n_blocks": int(rng.integers(min_depth, max_depth + 1)),
+        "lr": _log_uniform(rng, 0.0003, max_lr),
+        "num_emb_n_bins": int(rng.integers(*bins)),
+        "d_embedding": int(rng.choice((8, 16, 24, 32))),
+        "dropout": (
+            0.0
+            if rng.random() < _ZERO_REGULARIZATION_PROBABILITY
+            else float(rng.uniform(0.05, 0.45))
+        ),
+        "weight_decay": (
+            0.0
+            if rng.random() < _ZERO_REGULARIZATION_PROBABILITY
+            else _log_uniform(rng, 0.0001, 0.1)
+        ),
+    }
+
+
+def _draw_nn_torch_candidate(
+    rng: np.random.Generator, stratum: dict[str, Any]
+) -> dict[str, Any]:
+    """Draw NN_TORCH capacity, optimizer and an explicit batch size."""
+    batch_size = int(rng.choice((256, 512, 1024)))
+    return {
+        **stratum,
+        "hidden_size": int(rng.choice((256, 384, 512, 768, 1024, 1536))),
+        "num_layers": int(rng.integers(2, 7)),
+        "learning_rate": _log_uniform(rng, 0.0001, 0.01),
+        "dropout_prob": (
+            0.0
+            if rng.random() < _ZERO_REGULARIZATION_PROBABILITY
+            else float(rng.uniform(0.05, 0.5))
+        ),
+        "optimizer": str(rng.choice(("adam", "adamw"))),
+        "weight_decay": (
+            0.0
+            if rng.random() < _ZERO_REGULARIZATION_PROBABILITY
+            else _log_uniform(rng, 0.000001, 0.01)
+        ),
+        "batch_size": batch_size,
+        "max_batch_size": batch_size,
+        "proc.skew_threshold": float(rng.choice((0.5, 0.99, 100.0))),
+    }
+
+
+def _draw_teacher_candidate(
+    family: str, rng: np.random.Generator, stratum: dict[str, Any]
+) -> dict[str, Any]:
+    """Draw one candidate governed by the family's assigned stratum."""
+    if family == "TABPFN-3":
+        return {
+            **stratum,
+            "softmax_temperature": float(rng.choice((0.75, 0.9, 1.0))),
+        }
+    if family == "TABICL":
+        index = int(rng.integers(len(TABICL_RANDOM_NORMALIZERS)))
+        methods = TABICL_RANDOM_NORMALIZERS[index]
+        return {
+            **stratum,
+            "n_estimators": int(rng.choice((16, 32, 48))),
+            "norm_methods": (
+                list(methods) if isinstance(methods, tuple) else methods
+            ),
+            "outlier_threshold": float(rng.choice((4.0, 6.0, 8.0))),
+            "softmax_temperature": float(rng.choice((0.8, 0.9, 1.0))),
+            "feat_shuffle_method": "latin",
+        }
+    if family == "TABDPT-TURBO":
+        return {
+            **stratum,
+            "n_ensembles": int(rng.choice((16, 32, 64))),
+            "normalizer": str(rng.choice(("standard", "robust", "power"))),
+            "temperature": float(rng.uniform(0.7, 1.0)),
+            "clip_sigma": 8,
+            "batch_size": None,
+        }
+    if family == "TABM":
+        return _draw_tabm_candidate(rng, stratum)
+    return _draw_nn_torch_candidate(rng, stratum)
+
+
+def _candidate_key(family: str, candidate: dict[str, Any]) -> str:
+    """Identify a candidate by its effective model parameters."""
+    parameters = {
+        **_TEACHER_PARAMETER_DEFAULTS[family],
+        **{
+            name: value
+            for name, value in candidate.items()
+            if name.removeprefix("ag.") not in _RESOURCE_PARAMETERS
+        },
+    }
+    for group, excluded in (
+        ("ag_args", {"name_suffix", "name", "priority"}),
+        ("ag_args_fit", _RESOURCE_PARAMETERS),
+    ):
+        settings = {
+            name: value
+            for name, value in parameters.pop(group, {}).items()
+            if name.removeprefix("ag.") not in excluded
+        }
+        if settings:
+            parameters[group] = settings
+    if family == "TABDPT-TURBO" and parameters["context_size"] is None:
+        parameters["context_reduction"] = "subsample"
+    elif family == "TABICL":
+        methods = parameters["norm_methods"] or ["none", "power"]
+        parameters["norm_methods"] = (
+            [methods] if isinstance(methods, str) else methods
+        )
+    return json.dumps(parameters, sort_keys=True)
+
+
+def _draw_unique_candidate(
+    family: str,
+    rng: np.random.Generator,
+    stratum: dict[str, Any],
+    seen: set[str],
+) -> dict[str, Any]:
+    """Fill one quota slot, redrawing parameters that coincide."""
+    for _ in range(MAX_CANDIDATE_DRAWS):
+        candidate = _draw_teacher_candidate(family, rng, stratum)
+        _apply_candidate_limits(candidate, family)
+        key = _candidate_key(family, candidate)
+        if key not in seen:
+            seen.add(key)
+            candidate.setdefault("ag_args", {})["name_suffix"] = "_random"
+            return candidate
+    message = f"Could not draw a unique {family} teacher for {stratum!r}."
+    raise RuntimeError(message)
+
+
+def _add_random_candidates(
+    hyperparameters: dict[str, list[dict[str, Any]]], random_state: int
+) -> None:
+    """Extend fixed lists using independently seeded random streams."""
+    seeds = np.random.SeedSequence(random_state).spawn(len(hyperparameters))
+    for (family, candidates), seed in zip(
+        hyperparameters.items(), seeds, strict=True
+    ):
+        rng = np.random.default_rng(seed)
+        seen = {_candidate_key(family, candidate) for candidate in candidates}
+        candidates.extend(
+            _draw_unique_candidate(family, rng, stratum, seen)
+            for stratum in _sampling_strata(family, rng)
+        )
+
+
+def build_hyperparameters(
+    num_gpus: int | float,  # ruff: ignore[redundant-numeric-union]
+    *,
+    random_state: int,
+    num_cpus: int | None = None,
+    num_bag_folds: int | None = None,
+) -> dict[str, list[dict[str, Any]]]:
+    """Build fixed and seeded random candidates within the budget."""
+    hyperparameters = _build_fixed_candidates()
+    _add_random_candidates(hyperparameters, random_state)
     resources = _candidate_resources(num_gpus, num_cpus, num_bag_folds)
     priority = sum(len(candidates) for candidates in hyperparameters.values())
-    for family, candidates in hyperparameters.items():
+    for candidates in hyperparameters.values():
         for index, candidate in enumerate(candidates, 1):
-            _prepare_candidate(candidate, family, index, priority, resources)
+            _prepare_candidate(candidate, index, priority, resources)
             priority -= 1
     return hyperparameters
+
+
+def _require_teacher_gpu(
+    num_gpus: int | float,  # ruff: ignore[redundant-numeric-union]
+) -> None:
+    """Require a full GPU budget and CUDA for teacher fit."""
+    if num_gpus < MODEL_NUM_GPUS:
+        message = (
+            "Teacher training requires at least one CUDA GPU, "
+            f"got num_gpus={num_gpus}."
+        )
+        raise RuntimeError(message)
+    if not import_module("torch").cuda.is_available():
+        message = "Teacher training requires CUDA, but CUDA is unavailable."
+        raise RuntimeError(message)
 
 
 def _get_uninitialized_ray(strategy: str) -> ModuleType | None:
@@ -303,6 +829,8 @@ def run_autogluon(
 ) -> TabularPredictor:
     """Fit folds using the available resources and log the outcomes."""
     resolved_fit_kwargs = resolve_fit_resources(fit_kwargs)
+    num_gpus = resolved_fit_kwargs["num_gpus"]
+    _require_teacher_gpu(num_gpus)
     resolved_predictor_kwargs = deepcopy(predictor_kwargs)
     resolved_predictor_kwargs["verbosity"] = 3
     resolved_predictor_kwargs["learner_kwargs"] = {
@@ -310,7 +838,6 @@ def run_autogluon(
     }
     resolved_fit_kwargs.update(deepcopy(FIT_OPTIONS))
     resolved_fit_kwargs.setdefault("time_limit", None)
-    num_gpus = resolved_fit_kwargs["num_gpus"]
     num_bag_folds = int(resolved_fit_kwargs.get("num_bag_folds", 1))
     strategy = _select_fold_strategy(num_gpus, num_bag_folds)
     resolved_fit_kwargs["ag_args_ensemble"] = {
@@ -322,6 +849,7 @@ def run_autogluon(
     resolved_fit_kwargs["set_best_to_refit_full"] = False
     resolved_fit_kwargs["hyperparameters"] = build_hyperparameters(
         num_gpus,
+        random_state=random_state,
         num_cpus=resolved_fit_kwargs["num_cpus"],
         num_bag_folds=num_bag_folds,
     )

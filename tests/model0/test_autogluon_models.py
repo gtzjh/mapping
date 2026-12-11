@@ -1,12 +1,15 @@
-"""Check the four-family, nine-candidate teacher strategy."""
+"""Check AutoGluon teacher candidates and fit options."""
 
 # Semgrep requires assertions that also run under Python -O.
 # ruff: file-ignore[pytest-unittest-assertion]
 
 from __future__ import annotations
 
+from collections import Counter
 from copy import deepcopy
+import importlib
 import importlib.util
+from itertools import pairwise
 import logging
 from pathlib import Path
 import sys
@@ -15,6 +18,9 @@ from typing import Any
 from unittest import TestCase
 from unittest.mock import Mock
 
+from autogluon.tabular import TabularPredictor
+from autogluon.tabular.trainer.model_presets.presets import get_preset_models
+import numpy as np
 import pandas as pd
 import pytest
 
@@ -28,13 +34,21 @@ PORTFOLIO_NAMES = (
     "noncommercial_2026_08_05",
     "zeroshot_2025_12_18_gpu",
 )
-EXPECTED_COUNTS = {
-    "TABPFN-3": 1,
-    "TABICL": 1,
-    "TABDPT-TURBO": 1,
-    "TABM": 6,
+EXPECTED_FIXED_COUNTS = {
+    "TABPFN-3": 3,
+    "TABICL": 2,
+    "TABDPT-TURBO": 3,
+    "TABM": 10,
+    "NN_TORCH": 4,
 }
-EXPECTED_TOTAL_CANDIDATES = 9
+EXPECTED_COUNTS = {
+    "TABPFN-3": 7,
+    "TABICL": 6,
+    "TABDPT-TURBO": 7,
+    "TABM": 22,
+    "NN_TORCH": 18,
+}
+EXPECTED_TOTAL_CANDIDATES = 60
 EXCLUDED_FAMILIES = (
     "CAT",
     "GBM",
@@ -46,7 +60,6 @@ EXCLUDED_FAMILIES = (
     "TABPFN",
     "TABDPT",
     "REALMLP",
-    "NN_TORCH",
     "FASTAI",
     "FT_TRANSFORMER",
 )
@@ -56,6 +69,7 @@ EXPECTED_FIT_OPTIONS = dict(  # ruff: ignore[unnecessary-collection-call]
     num_stack_levels=0,
     dynamic_stacking=False,
     fit_weighted_ensemble=True,
+    aux_kwargs={"child_hyperparameters": {"ensemble_size": 80}},
     hyperparameter_tune_kwargs=None,
     fit_strategy="sequential",
     callbacks=[],
@@ -100,7 +114,7 @@ def _official_portfolios() -> dict[str, dict[str, list[dict[str, Any]]]]:
         PORTFOLIO_NAMES[1]: {
             **deepcopy(excluded),
             "TABM": [
-                _official_candidate(i, extra={"n_blocks": i + 2})
+                _official_candidate(i, extra={"n_blocks": i + 2, "amp": False})
                 for i in range(5)
             ],
         },
@@ -111,6 +125,7 @@ def _fake_predictor() -> types.SimpleNamespace:
     """Provide a predictor that records calls without training."""
     instance = types.SimpleNamespace(
         model_best="BaseModel",
+        set_model_best=Mock(),
         leaderboard=Mock(
             return_value=pd.DataFrame(
                 {"model": ["BaseModel"], "score_val": [1.0]}
@@ -125,6 +140,21 @@ def _fake_predictor() -> types.SimpleNamespace:
 
     instance.fit = Mock(return_value=instance)
     return instance
+
+
+def _mock_cuda(
+    monkeypatch: pytest.MonkeyPatch,
+    *,
+    available: bool = True,
+    count: int = 4,
+) -> types.SimpleNamespace:
+    """Simulate CUDA availability and record device enumeration."""
+    cuda = types.SimpleNamespace(
+        is_available=Mock(return_value=available),
+        device_count=Mock(return_value=count),
+    )
+    monkeypatch.setitem(sys.modules, "torch", types.SimpleNamespace(cuda=cuda))
+    return cuda
 
 
 def _load_models_module(
@@ -157,6 +187,7 @@ def _load_models_module(
     ] = get_config
     for name, module in modules.items():
         monkeypatch.setitem(sys.modules, name, module)
+    _mock_cuda(monkeypatch)
     spec = importlib.util.spec_from_file_location(
         "model0.models", PROJECT_ROOT / "model0" / "models.py"
     )
@@ -179,13 +210,254 @@ def _expected_candidates(
     return result
 
 
+def _assert_fixed_foundation_candidates(
+    portfolio: dict[str, list[dict[str, Any]]],
+) -> None:
+    """Check the specified foundation-model settings."""
+    pfn, icl, dpt = (
+        portfolio["TABPFN-3"],
+        portfolio["TABICL"],
+        portfolio["TABDPT-TURBO"],
+    )
+    for candidate, checkpoint in zip(
+        pfn[1:],
+        (
+            "tabpfn-v3-classifier-v3_20260417_multiclass.ckpt",
+            "tabpfn-v3-classifier-v3_20260506_ood.ckpt",
+        ),
+        strict=True,
+    ):
+        _assert_model_settings(
+            candidate,
+            {
+                "zip_model_path": {
+                    "binary": checkpoint,
+                    "multiclass": checkpoint,
+                },
+                "n_estimators": 32,
+                "balance_probabilities": False,
+                "softmax_temperature": 0.9,
+                "average_before_softmax": False,
+                "inference_config/ENABLE_GPU_PREPROCESSING": False,
+            },
+        )
+    _assert_model_settings(
+        icl[1],
+        {
+            "ag.max_rows": 500_000,
+            "n_estimators": 32,
+            "feat_shuffle_method": "latin",
+            "norm_methods": ["none", "power", "quantile_rtdl"],
+            "outlier_threshold": 4.0,
+            "average_logits": True,
+            "softmax_temperature": 0.9,
+        },
+    )
+    CHECK.assertEqual(
+        [candidate["ag.max_rows"] for candidate in dpt], [500_000] * 3
+    )
+    common_dpt = {
+        "normalizer": "standard",
+        "temperature": 1.0,
+        "clip_sigma": 8,
+    }
+    _assert_model_settings(
+        dpt[1],
+        {
+            **common_dpt,
+            "context_reduction": "subsample",
+            "context_size": None,
+            "n_ensembles": 32,
+            "batch_size": None,
+        },
+    )
+    _assert_model_settings(
+        dpt[2],
+        {
+            **common_dpt,
+            "context_reduction": "retrieval",
+            "context_size": 2048,
+            "n_ensembles": 8,
+            "batch_size": 256,
+        },
+    )
+
+
+def _assert_fixed_neural_candidates(
+    portfolio: dict[str, list[dict[str, Any]]],
+) -> None:
+    """Check the specified TabM and Torch settings."""
+    tabm_keys = (
+        "arch_type",
+        "tabm_k",
+        "n_blocks",
+        "d_block",
+        "num_emb_n_bins",
+        "d_embedding",
+        "lr",
+        "dropout",
+        "weight_decay",
+    )
+    tabm_rows = (
+        ("tabm", 32, 4, 1024, 16, 16, 0.001, 0.1, 0.0003),
+        ("tabm", 64, 5, 1536, 16, 24, 0.0008, 0.15, 0.0003),
+        ("tabm-mini", 64, 5, 1536, 8, 24, 0.0008, 0.1, 0.0003),
+        ("tabm", 32, 6, 2048, 8, 32, 0.001, 0.1, 0.001),
+    )
+    for candidate, row in zip(portfolio["TABM"][6:], tabm_rows, strict=True):
+        _assert_model_settings(
+            candidate,
+            {
+                **dict(zip(tabm_keys, row, strict=True)),
+                "num_emb_type": "pwl",
+                "batch_size": "auto",
+                "share_training_batches": False,
+                "gradient_clipping_norm": 1.0,
+                "patience": 16,
+                "allow_amp": False,
+            },
+        )
+    torch_keys = (
+        "num_layers",
+        "hidden_size",
+        "activation",
+        "learning_rate",
+        "dropout_prob",
+        "weight_decay",
+        "batch_size",
+        "proc.skew_threshold",
+    )
+    torch_rows = (
+        (4, 512, "relu", 0.001, 0.1, 0.0001, 512, 100.0),
+        (5, 1024, "elu", 0.0005, 0.15, 0.0001, 1024, 100.0),
+        (6, 1024, "relu", 0.0003, 0.2, 0.001, 512, 0.99),
+    )
+    for candidate, torch_row in zip(
+        portfolio["NN_TORCH"][1:], torch_rows, strict=True
+    ):
+        expected = dict(zip(torch_keys, torch_row, strict=True))
+        _assert_model_settings(
+            candidate,
+            {
+                **expected,
+                "use_batchnorm": True,
+                "optimizer": "adamw",
+                "max_batch_size": expected["batch_size"],
+            },
+        )
+
+
+def _assert_model_settings(
+    candidate: dict[str, Any], expected: dict[str, Any]
+) -> None:
+    """Compare model settings without framework metadata."""
+    CHECK.assertEqual({key: candidate[key] for key in expected}, expected)
+
+
+def test_fixed_teacher_candidates(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Check every fixed anchor and isolate nested source settings."""
+    models, upstream, _ = _load_models_module(monkeypatch)
+    before = deepcopy(upstream)
+    # pylint: disable-next=protected-access
+    build_fixed_candidates = models._build_fixed_candidates
+    portfolio = build_fixed_candidates()
+    CHECK.assertEqual(tuple(portfolio), tuple(EXPECTED_FIXED_COUNTS))
+    CHECK.assertEqual(
+        {family: len(candidates) for family, candidates in portfolio.items()},
+        EXPECTED_FIXED_COUNTS,
+    )
+    _assert_fixed_foundation_candidates(portfolio)
+    _assert_fixed_neural_candidates(portfolio)
+    for candidate in portfolio["TABM"][1:6]:
+        CHECK.assertNotIn("amp", candidate)
+        CHECK.assertIs(candidate["allow_amp"], False)
+    independent = build_fixed_candidates()
+    CHECK.assertEqual(portfolio, independent)
+    portfolio["TABM"][1]["nested_settings"]["values"].append("changed")
+    portfolio["TABPFN-3"][1]["zip_model_path"]["multiclass"] = "changed"
+    portfolio["TABICL"][1]["norm_methods"].append("changed")
+    CHECK.assertNotEqual(portfolio, independent)
+    CHECK.assertEqual(build_fixed_candidates(), independent)
+    CHECK.assertEqual(upstream, before)
+
+
+def test_fixed_candidates_resolve_in_autogluon(tmp_path: Path) -> None:
+    """Check registered template classes and their wrapper settings."""
+    teacher_models = importlib.import_module("model0.models")
+    full_portfolio = teacher_models.build_hyperparameters(1, random_state=42)
+    portfolio = {
+        family: candidates[: EXPECTED_FIXED_COUNTS[family]]
+        for family, candidates in full_portfolio.items()
+    }
+    templates, _ = get_preset_models(
+        path=str(tmp_path),
+        problem_type="multiclass",
+        eval_metric="f1_macro",
+        hyperparameters=portfolio,
+    )
+    CHECK.assertEqual(
+        [model.ag_key for model in templates],
+        [
+            family
+            for family, count in EXPECTED_FIXED_COUNTS.items()
+            for _ in range(count)
+        ],
+    )
+    CHECK.assertEqual(len({model.name for model in templates}), 22)
+    by_family = {
+        family: [model for model in templates if model.ag_key == family]
+        for family in EXPECTED_FIXED_COUNTS
+    }
+    pfn = by_family["TABPFN-3"]
+    for model in pfn:
+        settings = model.get_hyperparameters_init()
+        CHECK.assertIs(
+            settings["inference_config/ENABLE_GPU_PREPROCESSING"], False
+        )
+    for model, checkpoint in zip(
+        pfn[1:],
+        (
+            "tabpfn-v3-classifier-v3_20260417_multiclass.ckpt",
+            "tabpfn-v3-classifier-v3_20260506_ood.ckpt",
+        ),
+        strict=True,
+    ):
+        CHECK.assertEqual(
+            model.get_hyperparameters_init()["zip_model_path"],
+            {"binary": checkpoint, "multiclass": checkpoint},
+        )
+    icl = by_family["TABICL"][1]
+    icl_settings = icl.get_hyperparameters_init()
+    CHECK.assertEqual(
+        icl.get_checkpoint_version(icl_settings),
+        "tabicl-classifier-v2-20260212.ckpt",
+    )
+    CHECK.assertEqual(
+        icl_settings["norm_methods"], ["none", "power", "quantile_rtdl"]
+    )
+    dpt_settings = by_family["TABDPT-TURBO"][2].get_hyperparameters_init()
+    _assert_model_settings(
+        dpt_settings,
+        {"context_size": 2048, "batch_size": 256, "n_ensembles": 8},
+    )
+    for model in by_family["TABM"][1:]:
+        CHECK.assertIs(model.get_hyperparameters_init()["allow_amp"], False)
+    for model, batch_size in zip(
+        by_family["NN_TORCH"][1:], (512, 1024, 512), strict=True
+    ):
+        _assert_model_settings(
+            model.get_hyperparameters_init(),
+            {"batch_size": batch_size, "max_batch_size": batch_size},
+        )
+
+
 @pytest.mark.parametrize("num_gpus", [0, 0.5, 1, 4])
 def test_fixed_portfolio_preserves_official_parameters(
     monkeypatch: pytest.MonkeyPatch, num_gpus: float
 ) -> None:
     """Check official settings, candidate names and priorities."""
     models, upstream, requested_configs = _load_models_module(monkeypatch)
-    portfolio = models.build_hyperparameters(num_gpus)
+    portfolio = models.build_hyperparameters(num_gpus, random_state=42)
     CHECK.assertEqual(requested_configs, list(PORTFOLIO_NAMES))
     CHECK.assertEqual(
         {family: len(candidates) for family, candidates in portfolio.items()},
@@ -196,20 +468,21 @@ def test_fixed_portfolio_preserves_official_parameters(
     )
     CHECK.assertTrue(set(portfolio).isdisjoint(EXCLUDED_FAMILIES))
     expected = _expected_candidates(upstream)
-    priorities = []
+    priorities: list[int] = []
     for family, candidates in portfolio.items():
-        names = []
-        for index, (candidate, baseline) in enumerate(
-            zip(candidates, expected[family], strict=True), 1
-        ):
-            identity = assert_candidate(
-                candidate,
+        names = [
+            candidate["ag_args"]["name_suffix"] for candidate in candidates
+        ]
+        priorities.extend(
+            candidate["ag_args"]["priority"] for candidate in candidates
+        )
+        CHECK.assertEqual(len(set(names)), len(names))
+        for index, baseline in enumerate(expected.get(family, ()), 1):
+            assert_candidate(
+                candidates[index - 1],
                 baseline,
                 {"family": family, "index": index, "num_gpus": num_gpus},
             )
-            priorities.append(identity[0])
-            names.append(identity[1])
-        CHECK.assertEqual(len(set(names)), len(names))
     CHECK.assertEqual(len(set(priorities)), EXPECTED_TOTAL_CANDIDATES)
     CHECK.assertEqual(priorities, sorted(priorities, reverse=True))
     CHECK.assertEqual(upstream, _official_portfolios())
@@ -219,13 +492,15 @@ def assert_candidate(
     candidate: dict[str, Any],
     baseline: dict[str, Any],
     settings: dict[str, Any],
-) -> tuple[int, str]:
-    """Check official settings and return the candidate's identity."""
+) -> None:
+    """Check official settings and preserved candidate names."""
     baseline.pop("ag.min_rows", None)
-    if settings["family"] == "TABICL":
+    if settings["family"] in {"TABICL", "TABDPT-TURBO"}:
         baseline["ag.max_rows"] = 500_000
     elif settings["family"] == "TABPFN-3":
         baseline["inference_config/ENABLE_GPU_PREPROCESSING"] = False
+    if "amp" in baseline:
+        baseline["allow_amp"] = baseline.pop("amp")
     actual = deepcopy(candidate)
     ag_args = actual.pop("ag_args")
     original_args = baseline.pop("ag_args", {})
@@ -234,14 +509,13 @@ def assert_candidate(
         suffix,
         f"{original_args.pop('name_suffix', '')}_c{settings['index']:02d}",
     )
-    priority = ag_args.pop("priority")
+    ag_args.pop("priority")
     original_args.pop("priority", None)
     CHECK.assertEqual(ag_args, original_args)
     baseline.setdefault("ag_args_fit", {})["num_gpus"] = min(
         settings["num_gpus"], 1
     )
     CHECK.assertEqual(actual, baseline)
-    return priority, suffix
 
 
 def test_portfolio_candidates_calls_and_constants_are_isolated(
@@ -253,8 +527,8 @@ def test_portfolio_candidates_calls_and_constants_are_isolated(
         name: deepcopy(getattr(models, name))
         for name in ("FOUNDATION_MODELS", "FIT_OPTIONS")
     }
-    first = models.build_hyperparameters(1)
-    second = models.build_hyperparameters(1)
+    first = models.build_hyperparameters(1, random_state=42)
+    second = models.build_hyperparameters(1, random_state=42)
     CHECK.assertEqual(first, second)
     first["TABPFN-3"][0]["nested_settings"]["values"].append("changed")
     first["TABPFN-3"][0]["ag_args_fit"]["max_memory_usage_ratio"] = -1
@@ -262,7 +536,7 @@ def test_portfolio_candidates_calls_and_constants_are_isolated(
     first["TABM"][0]["ag_args_fit"]["num_gpus"] = -1
     CHECK.assertEqual(first["TABM"][1]["ag_args_fit"]["num_gpus"], 1)
     CHECK.assertEqual(first["TABM"][2]["nested_settings"]["values"], [1])
-    CHECK.assertEqual(second, models.build_hyperparameters(1))
+    CHECK.assertEqual(second, models.build_hyperparameters(1, random_state=42))
     CHECK.assertEqual(upstream, _official_portfolios())
     CHECK.assertTrue(
         all(
@@ -270,6 +544,320 @@ def test_portfolio_candidates_calls_and_constants_are_isolated(
         )
     )
     CHECK.assertEqual(requested_configs, list(PORTFOLIO_NAMES) * 3)
+
+
+def test_teacher_sampling_is_reproducible(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Check seeded parameters, resources and global RNG state."""
+    models, upstream, _ = _load_models_module(monkeypatch)
+    before = deepcopy(upstream)
+    rng_before = np.random.get_state()  # ruff: ignore[numpy-legacy-random]
+    limits = {"num_cpus": 20, "num_bag_folds": 10}
+    single = models.build_hyperparameters(1, random_state=42, **limits)
+    CHECK.assertEqual(
+        single, models.build_hyperparameters(1, random_state=42, **limits)
+    )
+    multi = models.build_hyperparameters(4, random_state=42, **limits)
+    other = models.build_hyperparameters(1, random_state=43, **limits)
+    for family, count in EXPECTED_FIXED_COUNTS.items():
+        CHECK.assertEqual(single[family][:count], other[family][:count])
+        CHECK.assertNotEqual(single[family][count:], other[family][count:])
+
+    for candidates in multi.values():
+        for candidate in candidates:
+            CHECK.assertEqual(candidate["ag_args_fit"].pop("num_cpus"), 5)
+    CHECK.assertEqual(single, multi)
+    CHECK.assertEqual(upstream, before)
+    rng_after = np.random.get_state()  # ruff: ignore[numpy-legacy-random]
+    np.testing.assert_array_equal(rng_before[1], rng_after[1])
+    CHECK.assertEqual(rng_before[0], rng_after[0])
+    CHECK.assertEqual(rng_before[2:], rng_after[2:])
+
+
+@pytest.mark.parametrize("seed", [42, 43, 72])
+def test_teacher_pool_layout_and_search_coverage(
+    monkeypatch: pytest.MonkeyPatch, seed: int
+) -> None:
+    """Check all five search spaces and the full priority sequence."""
+    models, _, _ = _load_models_module(monkeypatch)
+    portfolio = models.build_hyperparameters(1, random_state=seed)
+    CHECK.assertEqual(tuple(portfolio), tuple(EXPECTED_COUNTS))
+    CHECK.assertEqual(
+        {family: len(candidates) for family, candidates in portfolio.items()},
+        EXPECTED_COUNTS,
+    )
+    priorities = [
+        candidate["ag_args"]["priority"]
+        for candidates in portfolio.values()
+        for candidate in candidates
+    ]
+    CHECK.assertEqual(priorities, list(range(60, 0, -1)))
+    # pylint: disable-next=protected-access
+    key = models._candidate_key
+    CHECK.assertEqual(
+        len(
+            {
+                (family, key(family, candidate))
+                for family, candidates in portfolio.items()
+                for candidate in candidates
+            }
+        ),
+        60,
+    )
+    random = {
+        family: candidates[EXPECTED_FIXED_COUNTS[family] :]
+        for family, candidates in portfolio.items()
+    }
+    _assert_random_tabm(random["TABM"])
+    _assert_random_nn_torch(random["NN_TORCH"])
+    _assert_random_foundation(random)
+    CHECK.assertEqual(
+        [
+            item
+            for item in portfolio["TABDPT-TURBO"]
+            if item.get("context_reduction") == "retrieval"
+        ],
+        [portfolio["TABDPT-TURBO"][2]],
+    )
+
+
+def _assert_random_tabm(candidates: list[dict[str, Any]]) -> None:
+    """Check balanced architectures and TabM search bounds."""
+    CHECK.assertEqual(
+        Counter((c["tabm_k"], c["arch_type"]) for c in candidates),
+        {(k, arch): 2 for k in (16, 32, 64) for arch in ("tabm", "tabm-mini")},
+    )
+    capacity = {
+        16: (range(512, 1025, 128), range(2, 5), 0.003),
+        32: (range(768, 1537, 128), range(3, 6), 0.003),
+        64: (range(1024, 2049, 128), range(4, 7), 0.0015),
+    }
+    for candidate in candidates:
+        widths, depths, max_lr = capacity[candidate["tabm_k"]]
+        CHECK.assertIn(candidate["d_block"], widths)
+        CHECK.assertIn(candidate["n_blocks"], depths)
+        CHECK.assertLessEqual(0.0003, candidate["lr"])
+        CHECK.assertLessEqual(candidate["lr"], max_lr)
+        CHECK.assertIn(candidate["num_emb_n_bins"], range(2, 129))
+        CHECK.assertIn(candidate["d_embedding"], (8, 16, 24, 32))
+        dropout = candidate["dropout"]
+        decay = candidate["weight_decay"]
+        CHECK.assertTrue(dropout == 0 or 0.05 <= dropout <= 0.45)
+        CHECK.assertTrue(decay == 0 or 0.0001 <= decay <= 0.1)
+        _assert_model_settings(
+            candidate,
+            {
+                "num_emb_type": "pwl",
+                "gradient_clipping_norm": 1.0,
+                "allow_amp": False,
+                "patience": 16,
+                "batch_size": "auto",
+            },
+        )
+
+
+def _assert_random_nn_torch(candidates: list[dict[str, Any]]) -> None:
+    """Check quadrant balance and explicit NN_TORCH bounds."""
+    quadrants = Counter(
+        (item["activation"], item["use_batchnorm"]) for item in candidates
+    )
+    CHECK.assertEqual(
+        set(quadrants),
+        {(act, bn) for act in ("relu", "elu") for bn in (False, True)},
+    )
+    CHECK.assertEqual(sorted(quadrants.values()), [3, 3, 4, 4])
+    for candidate in candidates:
+        CHECK.assertIn(candidate["num_layers"], range(2, 7))
+        CHECK.assertIn(
+            candidate["hidden_size"], (256, 384, 512, 768, 1024, 1536)
+        )
+        CHECK.assertIn(candidate["optimizer"], ("adam", "adamw"))
+        CHECK.assertIn(candidate["proc.skew_threshold"], (0.5, 0.99, 100.0))
+        CHECK.assertIn(candidate["batch_size"], (256, 512, 1024))
+        CHECK.assertEqual(candidate["batch_size"], candidate["max_batch_size"])
+        CHECK.assertLessEqual(0.0001, candidate["learning_rate"])
+        CHECK.assertLessEqual(candidate["learning_rate"], 0.01)
+        dropout = candidate["dropout_prob"]
+        decay = candidate["weight_decay"]
+        CHECK.assertTrue(dropout == 0 or 0.05 <= dropout <= 0.5)
+        CHECK.assertTrue(decay == 0 or 0.000001 <= decay <= 0.01)
+
+
+def _assert_random_foundation(
+    candidates: dict[str, list[dict[str, Any]]],
+) -> None:
+    """Check checkpoints, averaging quotas and context strategies."""
+    pfn = candidates["TABPFN-3"]
+    checkpoints = Counter(c["zip_model_path"]["multiclass"] for c in pfn)
+    CHECK.assertEqual(
+        set(checkpoints),
+        {
+            "tabpfn-v3-classifier-v3_default.ckpt",
+            "tabpfn-v3-classifier-v3_20260417_multiclass.ckpt",
+            "tabpfn-v3-classifier-v3_20260506_ood.ckpt",
+        },
+    )
+    CHECK.assertEqual(sorted(checkpoints.values()), [1, 1, 2])
+    for candidate in pfn:
+        mapping = candidate["zip_model_path"]
+        CHECK.assertEqual(mapping["binary"], mapping["multiclass"])
+        CHECK.assertIs(
+            candidate["inference_config/ENABLE_GPU_PREPROCESSING"], False
+        )
+        CHECK.assertIn(candidate["softmax_temperature"], (0.75, 0.9, 1.0))
+    for key in ("balance_probabilities", "average_before_softmax"):
+        CHECK.assertEqual(Counter(c[key] for c in pfn), {False: 2, True: 2})
+    CHECK.assertEqual(Counter(c["n_estimators"] for c in pfn), {16: 2, 32: 2})
+    icl = candidates["TABICL"]
+    CHECK.assertEqual(
+        Counter(c["average_logits"] for c in icl), {False: 2, True: 2}
+    )
+    for candidate in icl:
+        CHECK.assertIn(candidate["n_estimators"], (16, 32, 48))
+        CHECK.assertIn(candidate["outlier_threshold"], (4.0, 6.0, 8.0))
+        CHECK.assertIn(candidate["softmax_temperature"], (0.8, 0.9, 1.0))
+        CHECK.assertIn(
+            candidate["norm_methods"],
+            (
+                ["none", "power"],
+                ["none", "power", "quantile_rtdl"],
+                ["none", "power", "robust"],
+                "quantile_rtdl",
+                "power",
+                "none",
+            ),
+        )
+    _assert_random_tabdpt(candidates["TABDPT-TURBO"])
+
+
+def _assert_random_tabdpt(candidates: list[dict[str, Any]]) -> None:
+    """Check finite contexts alternate their reduction methods."""
+    finite_modes = []
+    for candidate in candidates:
+        context = candidate["context_size"]
+        mode = candidate["context_reduction"]
+        CHECK.assertIn(context, (4096, 8192, 16384, 32768, None))
+        CHECK.assertIn(candidate["n_ensembles"], (16, 32, 64))
+        CHECK.assertIn(
+            candidate["normalizer"], ("standard", "robust", "power")
+        )
+        CHECK.assertLessEqual(0.7, candidate["temperature"])
+        CHECK.assertLess(candidate["temperature"], 1.0)
+        CHECK.assertEqual(candidate["clip_sigma"], 8)
+        CHECK.assertIsNone(candidate["batch_size"])
+        if context is None:
+            CHECK.assertEqual(mode, "subsample")
+        else:
+            CHECK.assertIn(mode, ("subsample", "subsample-balanced"))
+            finite_modes.append(mode)
+    for first, second in pairwise(finite_modes):
+        CHECK.assertNotEqual(first, second)
+
+
+def test_random_candidate_collision_is_redrawn(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Reject an anchor and an earlier draw while preserving quotas."""
+    models, _, _ = _load_models_module(monkeypatch)
+    # pylint: disable=protected-access
+    draw = models._draw_teacher_candidate
+    anchor = models._build_fixed_candidates()["TABPFN-3"][1]
+    baseline = models.build_hyperparameters(1, random_state=42)
+    attempts: list[dict[str, Any]] = []
+
+    def draw_with_repetition(
+        family: str, rng: np.random.Generator, stratum: dict[str, Any]
+    ) -> dict[str, Any]:
+        if family != "TABPFN-3":
+            return draw(family, rng, stratum)
+        attempt = len(attempts)
+        if attempt == 0:
+            candidate = deepcopy(anchor)
+        elif attempt == 2:
+            candidate = deepcopy(attempts[1])
+        else:
+            candidate = draw(family, rng, stratum)
+            candidate["softmax_temperature"] = 0.91 + attempt / 100
+        if attempt in {0, 2}:
+            mapping = candidate["zip_model_path"]
+            candidate["zip_model_path"] = dict(reversed(mapping.items()))
+            candidate["ag_args"] = {"name_suffix": "_collision"}
+            candidate["ag_args_fit"] = {"num_cpus": 99, "num_gpus": 2}
+        attempts.append(deepcopy(candidate))
+        return candidate
+
+    monkeypatch.setattr(
+        models, "_draw_teacher_candidate", draw_with_repetition
+    )
+    portfolio = models.build_hyperparameters(1, random_state=42)
+    CHECK.assertEqual(len(attempts), 6)
+    CHECK.assertEqual(
+        [c["softmax_temperature"] for c in portfolio["TABPFN-3"][3:]],
+        [attempts[index]["softmax_temperature"] for index in (1, 3, 4, 5)],
+    )
+    baseline.pop("TABPFN-3")
+    portfolio.pop("TABPFN-3")
+    CHECK.assertEqual(baseline, portfolio)
+
+
+@pytest.mark.parametrize(
+    ("family", "first", "second"),
+    [
+        (
+            "TABDPT-TURBO",
+            {"context_size": None, "context_reduction": "subsample"},
+            {"context_size": None, "context_reduction": "subsample-balanced"},
+        ),
+        (
+            "TABICL",
+            {"norm_methods": None},
+            {"norm_methods": ["none", "power"]},
+        ),
+        ("TABICL", {"norm_methods": "none"}, {"norm_methods": ["none"]}),
+    ],
+)
+def test_random_candidate_collision_is_redrawn_effective_aliases(
+    monkeypatch: pytest.MonkeyPatch,
+    family: str,
+    first: dict[str, Any],
+    second: dict[str, Any],
+) -> None:
+    """Recognize native aliases and retain non-resource fit options."""
+    models, _, _ = _load_models_module(monkeypatch)
+    # pylint: disable-next=protected-access
+    key = models._candidate_key
+    CHECK.assertEqual(key(family, first), key(family, second))
+    different = {**second, "ag_args_fit": {"max_classes": 50}}
+    CHECK.assertNotEqual(key(family, first), key(family, different))
+
+
+def test_teacher_pool_template_order(tmp_path: Path) -> None:
+    """Check real template order and stable per-family identities."""
+    models = importlib.import_module("model0.models")
+    portfolio = models.build_hyperparameters(
+        4, random_state=42, num_cpus=20, num_bag_folds=10
+    )
+    templates, _ = get_preset_models(
+        path=str(tmp_path),
+        problem_type="multiclass",
+        eval_metric="f1_macro",
+        hyperparameters=portfolio,
+    )
+    CHECK.assertEqual(
+        [template.ag_key for template in templates],
+        [
+            family
+            for family, count in EXPECTED_COUNTS.items()
+            for _ in range(count)
+        ],
+    )
+    CHECK.assertEqual(len({model.name for model in templates}), 60)
+    for family, candidates in portfolio.items():
+        names = [c["ag_args"]["name_suffix"] for c in candidates]
+        fixed = EXPECTED_FIXED_COUNTS[family]
+        CHECK.assertTrue(all("_random" not in name for name in names[:fixed]))
+        CHECK.assertTrue(all("_random" in name for name in names[fixed:]))
 
 
 @pytest.mark.parametrize(
@@ -356,7 +944,13 @@ def test_parallel_strategy_preserves_caller_inputs_and_selected_model(
             _assert_parallel_resources(
                 candidate["ag_args_fit"],
                 parallel_resources,
-                is_default_tabm=(family, index) == ("TABM", 0),
+                has_official_memory_limit=(
+                    (
+                        family in {"TABPFN-3", "TABICL", "TABDPT-TURBO"}
+                        and index == 0
+                    )
+                    or (family == "TABM" and 1 <= index <= 5)
+                ),
             )
     CHECK.assertIs(predictor, models.TabularPredictor.return_value)
     CHECK.assertEqual(predictor.model_best, "BaseModel")
@@ -369,11 +963,11 @@ def _assert_parallel_resources(
     actual: dict[str, Any],
     resources: dict[str, int | float],
     *,
-    is_default_tabm: bool,
+    has_official_memory_limit: bool,
 ) -> None:
     """Check parallel budgets and the candidate memory setting."""
     expected = resources.copy()
-    if not is_default_tabm:
+    if has_official_memory_limit:
         expected["max_memory_usage_ratio"] = 0.8
     CHECK.assertEqual(actual, expected)
 
@@ -381,7 +975,6 @@ def _assert_parallel_resources(
 @pytest.mark.parametrize(
     ("gpus", "folds", "strategy", "per_fold_cpus"),
     [
-        (0, 10, "sequential_local", None),
         (1, 10, "sequential_local", None),
         (1.5, 10, "sequential_local", None),
         (4, 1, "sequential_local", None),
@@ -581,6 +1174,99 @@ def test_reject_non_integer_cpu_count(monkeypatch: pytest.MonkeyPatch) -> None:
         models.resolve_fit_resources({"num_cpus": 1.5, "num_gpus": 0})
 
 
+@pytest.mark.parametrize(
+    ("num_gpus", "available", "count"),
+    [(0, True, 4), (0.5, True, 4), (1, False, 0), (-1, True, 0)],
+)
+def test_teacher_fit_requires_cuda(
+    monkeypatch: pytest.MonkeyPatch,
+    num_gpus: float,
+    *,
+    available: bool,
+    count: int,
+) -> None:
+    """Reject unusable GPU budgets before constructing the predictor."""
+    models, _, _ = _load_models_module(monkeypatch)
+    _mock_cuda(monkeypatch, available=available, count=count)
+    ray = Mock(return_value=None)
+    monkeypatch.setattr(models, "_get_uninitialized_ray", ray)
+    with pytest.raises(RuntimeError, match="CUDA"):
+        models.run_autogluon(
+            object(), {}, {"num_cpus": 12, "num_gpus": num_gpus}, 42
+        )
+    models.TabularPredictor.assert_not_called()
+    models.TabularPredictor.return_value.fit.assert_not_called()
+    ray.assert_not_called()
+
+
+def test_teacher_entry_probes_gpu_count_once(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Reuse the resolved GPU budget for fit and refit."""
+    models, _, _ = _load_models_module(monkeypatch)
+    cuda = _mock_cuda(monkeypatch)
+    monkeypatch.setitem(sys.modules, "ray", None)
+    selection = {"winner": "BaseModel"}
+    refit = Mock(
+        return_value={
+            "teacher_model": "BaseModel_FULL",
+            "refit_map": {"BaseModel": "BaseModel_FULL"},
+            "records": [],
+        }
+    )
+    selected = Mock(return_value=selection)
+    monkeypatch.setattr(models, "select_teachers", selected)
+    monkeypatch.setattr(models, "refit_teachers", refit)
+    options = {"num_cpus": 12, "num_gpus": -1, "num_bag_folds": 10}
+    result = models.train_teachers(object(), {}, options, 42)
+    predictor = result["predictor"]
+    cuda.device_count.assert_called_once_with()
+    CHECK.assertEqual(predictor.fit.call_args.kwargs["num_gpus"], 4)
+    refit.assert_called_once_with(
+        predictor, selection, {**options, "num_gpus": 4}
+    )
+    predictor.set_model_best.assert_called_once_with(
+        "BaseModel_FULL", save_trainer=True
+    )
+    CHECK.assertEqual(options["num_gpus"], -1)
+
+
+@pytest.mark.parametrize(("num_gpus", "seed"), [(1, 42), (4, 43)])
+def test_teacher_fit_passes_ensemble_and_seed(
+    monkeypatch: pytest.MonkeyPatch, num_gpus: int, seed: int
+) -> None:
+    """Send the seed and ensemble limit to their consumers."""
+    models, _, _ = _load_models_module(monkeypatch)
+    monkeypatch.setitem(sys.modules, "ray", None)
+    build = Mock(wraps=models.build_hyperparameters)
+    monkeypatch.setattr(models, "build_hyperparameters", build)
+    data = pd.DataFrame(
+        {"feature": range(10), "label": [0, 1] * 5, "spatial_group": range(10)}
+    )
+    predictor = models.run_autogluon(
+        data,
+        {"label": "label", "groups": "spatial_group"},
+        {"num_cpus": 12, "num_gpus": num_gpus, "num_bag_folds": 10},
+        seed,
+    )
+    build.assert_called_once_with(
+        num_gpus, random_state=seed, num_cpus=12, num_bag_folds=10
+    )
+    fit = predictor.fit.call_args.kwargs
+    CHECK.assertIs(fit["train_data"], data)
+    CHECK.assertEqual(
+        models.TabularPredictor.call_args.kwargs["groups"], "spatial_group"
+    )
+    CHECK.assertEqual(fit["ag_args_ensemble"]["model_random_seed"], seed)
+    ensemble = fit["aux_kwargs"]["child_hyperparameters"]
+    CHECK.assertEqual(ensemble["ensemble_size"], 80)
+    for key, value in EXPECTED_FIT_OPTIONS.items():
+        CHECK.assertEqual(fit[key], value, key)
+    for candidates in fit["hyperparameters"].values():
+        for candidate in candidates:
+            CHECK.assertEqual(candidate["ag_args_fit"]["num_gpus"], 1)
+
+
 @pytest.mark.parametrize("already_initialized", [False, True])
 @pytest.mark.parametrize("fit_fails", [False, True])
 def test_parallel_fit_shuts_down_only_its_own_ray(
@@ -635,6 +1321,7 @@ def test_fit_defaults_and_mutable_options_are_isolated(
     first = predictor.fit.call_args.kwargs
     CHECK.assertIsNone(first["time_limit"])
     first["callbacks"].append("changed")
+    first["aux_kwargs"]["child_hyperparameters"]["ensemble_size"] = 1
     CHECK.assertEqual(models.FIT_OPTIONS, EXPECTED_FIT_OPTIONS)
     models.run_autogluon(
         object(),
@@ -642,7 +1329,82 @@ def test_fit_defaults_and_mutable_options_are_isolated(
         {"num_bag_folds": 3, "num_cpus": 12, "num_gpus": 1},
         random_state=37,
     )
-    CHECK.assertEqual(predictor.fit.call_args_list[1].kwargs["callbacks"], [])
+    second = predictor.fit.call_args_list[1].kwargs
+    CHECK.assertEqual(second["callbacks"], [])
+    CHECK.assertEqual(second["aux_kwargs"], EXPECTED_FIT_OPTIONS["aux_kwargs"])
+
+
+def test_teacher_framework_fit_records_partial_failures(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    """Check partial failures and usable real AG models."""
+    models = importlib.import_module("model0.models")
+
+    data = pd.DataFrame(
+        {
+            "feature": [float(row) for row in range(24)],
+            "label": [row % 3 for row in range(24)],
+            "spatial_group": [0] * 12 + [1] * 12,
+        }
+    )
+    rf_arguments: dict[str, dict[str, int | str]] = {
+        "_ok2": {"max_depth": 2},
+        "_ok4": {"max_depth": 4},
+        "_broken": {"criterion": "invalid_for_test"},
+        "_limited": {"ag.max_rows": 1},
+    }
+    portfolio = {
+        "RF": [
+            {"n_estimators": 8, "ag_args": {"name_suffix": suffix}, **options}
+            for suffix, options in rf_arguments.items()
+        ]
+    }
+    monkeypatch.setattr(models, "_require_teacher_gpu", Mock())
+    build = Mock(return_value=portfolio)
+    monkeypatch.setattr(models, "build_hyperparameters", build)
+    ag_logger = logging.getLogger("autogluon")
+    monkeypatch.setattr(ag_logger, "propagate", True)
+    with caplog.at_level(logging.INFO, logger="autogluon"):
+        predictor = models.run_autogluon(
+            data,
+            {
+                "path": str(tmp_path),
+                "label": "label",
+                "eval_metric": "f1_macro",
+                "groups": "spatial_group",
+                "problem_type": "multiclass",
+            },
+            {"num_cpus": 1, "num_gpus": 0, "num_bag_folds": 2},
+            42,
+        )
+    failures = predictor.model_failures().set_index("model")
+    CHECK.assertEqual(list(failures.index), ["RandomForest_broken_BAG_L1"])
+    CHECK.assertIn("invalid_for_test", failures.iloc[0]["exc_str"])
+    CHECK.assertTrue(
+        any(
+            "Skipping RandomForest_limited_BAG_L1" in message
+            and "ag.max_rows=1" in message
+            for message in caplog.messages
+        )
+    )
+    _assert_teacher_framework_predictions(predictor, data[["feature"]])
+
+
+def _assert_teacher_framework_predictions(
+    predictor: TabularPredictor, features: pd.DataFrame
+) -> None:
+    """Check predictions from both L1 models and the L2 ensemble."""
+    ensemble = "WeightedEnsemble_L2"
+    names = ("RandomForest_ok2_BAG_L1", "RandomForest_ok4_BAG_L1", ensemble)
+    for model in names:
+        CHECK.assertEqual(
+            predictor.predict_proba(features, model=model).shape,
+            (len(features), 3),
+        )
+    info = predictor.model_info(ensemble)["bagged_info"]
+    CHECK.assertEqual(info["child_hyperparameters"]["ensemble_size"], 80)
 
 
 def test_logs_counts_configuration_and_outcomes_without_training_data(
@@ -669,8 +1431,8 @@ def test_logs_counts_configuration_and_outcomes_without_training_data(
     CHECK.assertNotIn("private_feature_column", caplog.text)
     for expected in (
         *EXPECTED_COUNTS,
-        "Model families: 4;",
-        "total candidates: 9",
+        "Model families: 5;",
+        "total candidates: 60",
         "SkippedCandidate",
         "RecordedError",
         "BaseModel",
