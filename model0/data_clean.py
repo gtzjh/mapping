@@ -2,10 +2,12 @@
 
 from __future__ import annotations
 
+from collections.abc import Mapping
 import logging
 from pathlib import Path
 from typing import Literal
 
+import numpy as np
 import pandas as pd
 import pyarrow.dataset as ds
 
@@ -15,7 +17,7 @@ TargetLevel = Literal["species", "genus", "family"]
 Lifeform = Literal["tree", "shrub", "herb"]
 LifeformFilter = str | list[Lifeform] | tuple[Lifeform, ...] | None
 ExcludedTaxa = list[str] | tuple[str, ...] | None
-BoundingBox = dict[str, float | None]
+BoundingBox = Mapping[str, float | str | None]
 
 STEP4_DIR = Path("sync/step8_spThin")  # 使用稀疏化之后的数据
 STEP9_DIR = Path("sync/step9_tag_ecoregion")
@@ -31,6 +33,8 @@ SPECIES_COLUMN = "species"
 LIFEFORM_COLUMN = "lifeform"
 COORDINATE_UNCERTAINTY_COLUMN = "coordinateUncertaintyInMeters"
 LULC_COLUMN = "LULC"
+LULC_TREE_CLASS = 2
+LULC_RANGELAND_CLASS = 11
 ECO_NAME_COLUMN = "ECO_NAME"
 BIOME_NAME_COLUMN = "BIOME_NAME"
 REALM_COLUMN = "REALM"
@@ -67,6 +71,7 @@ STEP9_COLUMNS = (
 )
 STEP12_COLUMNS = (INDEX_COLUMN, *FEATURE_COLUMNS, LULC_COLUMN)
 PARQUET_FILE_PATTERN = "global_*.parquet"
+EXCLUSION_RANDOM_SEED = 42
 
 
 def empty_output_frame() -> pd.DataFrame:
@@ -109,8 +114,8 @@ def _dataset_filter(
         field = ds.field(
             LATITUDE_COLUMN if key.startswith("lat") else LONGITUDE_COLUMN
         )
-        value = float(value)
-        expression &= field >= value if key.endswith("min") else field <= value
+        bound = float(value)
+        expression &= field >= bound if key.endswith("min") else field <= bound
     if lifeform is not None:
         field = ds.field(LIFEFORM_COLUMN)
         # Scalar equality also supports an Arrow null-typed source
@@ -143,32 +148,67 @@ def _log_drop(
     )
 
 
+def _validate_keep_ratio(keep_ratio: float) -> None:
+    """Reject shares outside the finite interval [0, 1]."""
+    if not 0.0 <= keep_ratio <= 1.0:
+        message = "keep_ratio must be finite and between 0.0 and 1.0."
+        raise ValueError(message)
+
+
 def _filter_excluded_taxa(
     dataset: pd.DataFrame,
     *,
     target_level: TargetLevel,
     exclude_taxa: tuple[str, ...] | None,
+    keep_ratio: float = 0.0,
 ) -> pd.DataFrame:
-    """Remove excluded taxa and log individual and total losses."""
+    """Retain a deterministic share of each excluded taxon's records.
+
+    ``keep_ratio`` must be finite in [0, 1] and defaults to 0.0.
+    Retain floor(n * keep_ratio) row positions per listed taxon, using
+    seed 42 independently without replacement or year/spatial strata.
+    Other taxa and the retained row order remain unchanged.
+
+    Returns:
+        Retained rows with their original index and associated columns.
+    """
+    _validate_keep_ratio(keep_ratio)
     if exclude_taxa is None:
         return dataset
 
     total_records = len(dataset)
-    keep_mask = ~dataset[target_level].isin(exclude_taxa)
+    keep_mask = ~dataset[target_level].isin(exclude_taxa).to_numpy(dtype=bool)
     for taxon in exclude_taxa:
+        taxon_mask = (
+            dataset[target_level]
+            .eq(taxon)
+            .to_numpy(dtype=bool, na_value=False)
+        )
+        taxon_positions = np.flatnonzero(taxon_mask)
+        retained_records = int(len(taxon_positions) * keep_ratio)
+        rng = np.random.default_rng(EXCLUSION_RANDOM_SEED)
+        sampled_positions = rng.choice(
+            taxon_positions, size=retained_records, replace=False
+        )
+        keep_mask[sampled_positions] = True
+        stage = f"exclude_taxa {target_level}={taxon!r}"
         _log_drop(
-            f"exclude_taxa {target_level}={taxon!r}",
-            int(dataset[target_level].eq(taxon).sum()),
+            stage,
+            len(taxon_positions) - retained_records,
             total_records,
             total_label="total records",
         )
+        logger.info("%s retained %s records.", stage, retained_records)
     _log_drop(
         "exclude_taxa total",
         int((~keep_mask).sum()),
         total_records,
         total_label="total records",
     )
-    return dataset.loc[keep_mask]
+    logger.info(
+        "exclude_taxa total retained %s records.", int(keep_mask.sum())
+    )
+    return dataset.iloc[keep_mask]
 
 
 def _filter_lulc_classes(
@@ -184,7 +224,9 @@ def _filter_lulc_classes(
     Returns:
         Records retained by LULC and optional lifeform filtering.
     """
-    keep_mask = dataset[LULC_COLUMN].isin({2, 11})
+    keep_mask = dataset[LULC_COLUMN].isin(
+        {LULC_TREE_CLASS, LULC_RANGELAND_CLASS}
+    )
     _log_drop("LULC classes", int((~keep_mask).sum()), len(dataset))
     filtered_dataset = dataset.loc[keep_mask]
 
@@ -193,10 +235,10 @@ def _filter_lulc_classes(
 
     strict_keep_mask = (
         (filtered_dataset[LIFEFORM_COLUMN] == "tree")
-        & (filtered_dataset[LULC_COLUMN] == 2)
+        & (filtered_dataset[LULC_COLUMN] == LULC_TREE_CLASS)
     ) | (
         filtered_dataset[LIFEFORM_COLUMN].isin({"shrub", "herb"})
-        & (filtered_dataset[LULC_COLUMN] == 11)
+        & (filtered_dataset[LULC_COLUMN] == LULC_RANGELAND_CLASS)
     )
     _log_drop(
         "strict lifeform/LULC",
@@ -210,7 +252,7 @@ def _filter_minimum_records(
     dataset: pd.DataFrame,
     *,
     target_level: TargetLevel,
-    minimum_records: int,
+    minimum_records: float,
 ) -> pd.DataFrame:
     """Keep taxa with at least ``minimum_records`` rows."""
     if dataset.empty:
@@ -320,12 +362,19 @@ def clean_data(
     bounding_box: BoundingBox | None = None,
     lifeform: LifeformFilter = None,
     exclude_taxa: ExcludedTaxa = None,
+    keep_ratio: float = 0.0,
     rules: dict[str, float | int | bool] | None = None,
 ) -> pd.DataFrame:
     """Read sources afresh and apply cleaning rules.
 
     ``lifeform=("shrub", "herb")`` selects shrub and herb records.
-    ``exclude_taxa`` removes names from ``target_level`` after joining.
+    ``exclude_taxa`` matches ``target_level`` names after joining.
+    ``keep_ratio`` must be finite in [0, 1]. Default 0.0 removes all
+    matches; 1.0 keeps all. Each listed taxon retains
+    floor(n * keep_ratio) joined rows, sampled independently with
+    seed 42, without year or spatial strata. LULC, strict lifeform,
+    and minimum record filters run afterwards and may remove
+    sampled rows or taxa.
     ``rules`` accepts ``max_coordinate_uncertainty_in_meters`` (10),
     ``minimum_records`` (3), and ``strict_lifeform_filter`` (False).
     Omitted rules use those defaults; input selections remain unchanged.
@@ -333,6 +382,7 @@ def clean_data(
     Returns:
         Cleaned data with the original schema and sorted id index.
     """
+    _validate_keep_ratio(keep_ratio)
     year = None if year is None else tuple(year)
     if not isinstance(lifeform, str):
         lifeform = tuple(dict.fromkeys(lifeform or ())) or None
@@ -357,7 +407,10 @@ def clean_data(
         "three-source inner join", len(frames[0]) - len(joined), len(frames[0])
     )
     joined = _filter_excluded_taxa(
-        joined, target_level=target_level, exclude_taxa=exclude_taxa
+        joined,
+        target_level=target_level,
+        exclude_taxa=exclude_taxa,
+        keep_ratio=keep_ratio,
     )
     if joined.empty:
         logger.warning(
@@ -367,7 +420,9 @@ def clean_data(
 
     joined = _filter_lulc_classes(
         joined,
-        strict_lifeform_filter=rules.get("strict_lifeform_filter", False),
+        strict_lifeform_filter=bool(
+            rules.get("strict_lifeform_filter", False)
+        ),
     )
     joined = _filter_minimum_records(
         joined,
