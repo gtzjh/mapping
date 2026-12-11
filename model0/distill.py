@@ -1,6 +1,6 @@
 """Distill students from a separate teacher predictor directory.
 
-输入为保留训练缓存的 AutoGluon 目录、学生训练表和验证表。
+输入为保留训练缓存的 AutoGluon 目录、学生训练表、验证表及 CPU/GPU 配额。
 目录中的默认模型为教师。学生写入同一副本目录。
 本模块自行加载预测器。测试集由调用方独立评估。
 NN_TORCH、GBM、CAT 默认各用一组基线和两组内置搜索空间抽样配置。
@@ -34,9 +34,6 @@ from autogluon.tabular.models.tabular_nn.hyperparameters import (
 )
 import pandas as pd
 
-# 学生使用独立的资源上限和随机种子。
-NUM_CPUS = 15
-NUM_GPUS = 1
 RANDOM_STATE = 42
 STUDENT_NUM_GPUS = 1  # NN 最多一张 GPU。GBM 与 CAT 使用 CPU。
 DISTILL_TIME_LIMIT = None  # 总时限以秒计。None 表示不限时。
@@ -61,13 +58,16 @@ def distill_students(
     teacher_dir: str | Path,
     train_data: pd.DataFrame,
     validation_data: pd.DataFrame,
+    *,
+    num_cpus: int,
+    num_gpus: int,
 ) -> list[dict[str, Any]]:
     """Load a teacher copy and return distilled student records."""
     source_dir = str(Path(teacher_dir).resolve())
     logger.info("Loading distillation teacher copy: %s", source_dir)
     predictor = TabularPredictor.load(source_dir)
     teacher = predictor.model_best
-    parameters = _student_parameters()
+    parameters = _student_parameters(num_cpus=num_cpus, num_gpus=num_gpus)
     logger.info(
         "Student configuration: teacher=%s, source=%s, random_state=%s, "
         "time_limit=%s, hyperparameters=%s",
@@ -105,7 +105,9 @@ def distill_students(
     ]
 
 
-def _student_parameters() -> dict[str, list[dict[str, Any]]]:
+def _student_parameters(
+    *, num_cpus: int, num_gpus: int
+) -> dict[str, list[dict[str, Any]]]:
     """Build deterministic fixed candidates with family resources."""
     if STUDENT_TRIALS_PER_FAMILY < 1:
         msg = "STUDENT_TRIALS_PER_FAMILY must be at least 1."
@@ -121,9 +123,9 @@ def _student_parameters() -> dict[str, list[dict[str, Any]]]:
         options = deepcopy(fixed)
         options[seed_parameters[family]] = RANDOM_STATE
         options["ag_args_fit"] = {
-            "num_cpus": NUM_CPUS,
+            "num_cpus": num_cpus,
             "num_gpus": (
-                min(NUM_GPUS, STUDENT_NUM_GPUS) if family == "NN_TORCH" else 0
+                min(num_gpus, STUDENT_NUM_GPUS) if family == "NN_TORCH" else 0
             ),
         }
         parameters[family] = _student_candidates(family, options)

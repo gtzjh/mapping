@@ -76,8 +76,6 @@ def configure_cpu_students(
     module: ModuleType, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     """Limit the native test to two short CPU GBM trials."""
-    monkeypatch.setattr(module, "NUM_CPUS", 2)
-    monkeypatch.setattr(module, "NUM_GPUS", 0)
     monkeypatch.setattr(module, "STUDENT_TRIALS_PER_FAMILY", 2)
     monkeypatch.setattr(
         module, "STUDENT_HYPERPARAMETERS", {"GBM": GBM_PARAMETERS.copy()}
@@ -204,7 +202,11 @@ def test_native_cpu_clone_distill_reload_and_export_leave_teacher_unchanged(
     )
     configure_cpu_students(case["distill"], monkeypatch)
     records = case["distill"].distill_students(
-        case["clone_dir"], case["train"], case["validation"]
+        case["clone_dir"],
+        case["train"],
+        case["validation"],
+        num_cpus=2,
+        num_gpus=0,
     )
     np.testing.assert_equal(len(records), 1)
     np.testing.assert_equal(records[0]["status"], "ready")

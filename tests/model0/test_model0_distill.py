@@ -6,7 +6,7 @@ import importlib.util
 from pathlib import Path
 from types import ModuleType
 from types import SimpleNamespace
-from typing import Any
+from typing import Any, get_type_hints
 from unittest.mock import Mock
 
 from autogluon.common.space import Categorical
@@ -125,6 +125,16 @@ def student_data() -> tuple[pd.DataFrame, pd.DataFrame]:
     )
 
 
+@pytest.mark.parametrize("name", ["distill_students", "_student_parameters"])
+def test_student_gpu_budget_is_annotated_as_integer(
+    distill_module: DistillFixture, name: str
+) -> None:
+    """Declare whole GPU budgets in the student training functions."""
+    module, _ = distill_module
+    hints = get_type_hints(getattr(module, name))
+    _check(hints.get("num_gpus") is int, f"{name} requires an int GPU budget")
+
+
 @pytest.mark.parametrize("missing_cat", [False, True])
 def test_distillation_loads_directory_and_preserves_student_protocol(
     distill_module: DistillFixture, tmp_path: Path, missing_cat: bool
@@ -135,7 +145,9 @@ def test_distillation_loads_directory_and_preserves_student_protocol(
     constructor.load.return_value = predictor
     train, validation = student_data()
     originals = [frame.copy(deep=True) for frame in (train, validation)]
-    records = module.distill_students(tmp_path, train, validation)
+    records = module.distill_students(
+        tmp_path, train, validation, num_cpus=15, num_gpus=1
+    )
     constructor.load.assert_called_once()
     _check(
         Path(constructor.load.call_args.args[0]) == tmp_path.resolve(),
@@ -193,7 +205,9 @@ def _submitted_parameters(
     module, constructor = distill_module
     predictor = student_predictor()
     constructor.load.return_value = predictor
-    module.distill_students(directory, *student_data())
+    module.distill_students(
+        directory, *student_data(), num_cpus=15, num_gpus=1
+    )
     return predictor.distill.call_args.kwargs["hyperparameters"]
 
 
@@ -274,7 +288,9 @@ def test_rejects_nonpositive_candidate_budget(
     constructor.load.return_value = predictor
     monkeypatch.setattr(module, "STUDENT_TRIALS_PER_FAMILY", 0, raising=False)
     with pytest.raises(ValueError, match="STUDENT_TRIALS_PER_FAMILY"):
-        module.distill_students(tmp_path, *student_data())
+        module.distill_students(
+            tmp_path, *student_data(), num_cpus=15, num_gpus=1
+        )
     predictor.distill.assert_not_called()
 
 
@@ -301,25 +317,28 @@ def test_finite_search_space_keeps_available_candidates(
     )
 
 
+@pytest.mark.parametrize(("num_gpus", "expected_nn_gpus"), [(0, 0), (9, 1)])
 def test_student_configuration_is_independent_and_not_mutated(
     distill_module: DistillFixture,
     monkeypatch: pytest.MonkeyPatch,
     tmp_path: Path,
+    num_gpus: int,
+    expected_nn_gpus: int,
 ) -> None:
     """Apply fixed overrides, seed and limits to each candidate copy."""
     module, constructor = distill_module
     constructor.load.return_value = student_predictor()
-    monkeypatch.setattr(module, "NUM_CPUS", 3)
-    monkeypatch.setattr(module, "NUM_GPUS", 9)
     monkeypatch.setattr(module, "RANDOM_STATE", 17)
     monkeypatch.setattr(module, "DISTILL_TIME_LIMIT", 12)
     module.STUDENT_HYPERPARAMETERS["NN_TORCH"]["learning_rate"] = 0.123
     original = deepcopy(module.STUDENT_HYPERPARAMETERS)
-    module.distill_students(tmp_path, *student_data())
+    module.distill_students(
+        tmp_path, *student_data(), num_cpus=3, num_gpus=num_gpus
+    )
     options = constructor.load.return_value.distill.call_args.kwargs
     _check(options["time_limit"] == 12, "Pass the configured time limit")
     parameters = options["hyperparameters"]
-    _check_student_parameters(parameters, 3, 17, 1)
+    _check_student_parameters(parameters, 3, 17, expected_nn_gpus)
     _check(
         [item["learning_rate"] for item in parameters["NN_TORCH"]]
         == [0.123] * 3,
@@ -347,7 +366,9 @@ def test_overall_distillation_failure_propagates_and_restores_teacher(
     else:
         getattr(predictor, failure_stage).side_effect = failure
     with pytest.raises(RuntimeError, match=failure_stage):
-        module.distill_students(tmp_path, *student_data())
+        module.distill_students(
+            tmp_path, *student_data(), num_cpus=15, num_gpus=1
+        )
     if failure_stage == "load":
         predictor.set_model_best.assert_not_called()
     else:

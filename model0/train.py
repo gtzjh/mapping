@@ -6,8 +6,8 @@
    其余折训练教师; 独立测试集不进入训练、refit 或蒸馏选型。
 3. 模型与集成: 教师模型及参数由 models.py 配置,
    保留 L2 加权集成, 教师先 refit, 再普通克隆到 distillation/。
-   distill.py 自行加载副本, 以独立资源和种子蒸馏不重训的 NN_TORCH 学生;
-   两个阶段仅通过模型目录、训练表和验证表交接。
+   distill.py 加载副本, 复用训练入口的 CPU/GPU 配额蒸馏三个学生家族。
+   学生保留蒸馏参数, 不再 refit。
    L1 获胜时保留最佳 L1; L2 获胜时额外保留最佳 L1 对照。
 4. 年份任务: 使用整数列表组成的 JSON 列表, 按输入顺序执行, 不去重。
 5. 生活型与标签: 生活型组不使用组名, 每组为字符串或字符串列表;
@@ -63,6 +63,7 @@ from model0.data_loader import load
 from model0.distill import distill_students
 from model0.evaluator import evaluate
 from model0.models import export_model
+from model0.models import resolve_fit_resources
 from model0.models import train_teachers
 
 Y_NAME = "label"
@@ -232,10 +233,16 @@ def _train_stages(
     context: dict[str, Any],
 ) -> dict[str, Any]:
     """Freeze teachers and clone a separate distillation directory."""
+    resources = resolve_fit_resources(
+        {
+            "num_cpus": fit_kwargs["num_cpus"],
+            "num_gpus": fit_kwargs["num_gpus"],
+        }
+    )
     workflow = train_teachers(
         datasets["train"],
         predictor_kwargs,
-        fit_kwargs,
+        {**fit_kwargs, **resources},
         context["random_state"],
     )
     teacher_dir = Path(predictor_kwargs["path"]).resolve()
@@ -262,6 +269,8 @@ def _train_stages(
             distillation_dir,
             datasets["train"].drop(columns=[TRAIN_GROUP_COL]),
             datasets["validation"],
+            num_cpus=resources["num_cpus"],
+            num_gpus=resources["num_gpus"],
         )
     )
     return workflow

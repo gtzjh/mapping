@@ -1,19 +1,19 @@
 """Evaluate model probabilities overall and by year.
 
-1. 对传入的训练集或测试集预测一次，取最大概率类别，
+1. 对传入的训练集或测试集预测一次, 取最大概率类别,
    分别统计总体及各年份结果。
-2. 汇总指标：support、OA，以及宏平均 AP、recall、precision、F1。
-3. 类别指标：support、AP、recall、precision、F1。
-   AP 使用类别概率，按一类对其余类别计算。
-4. 宏平均包含全部模型类别（含 background）；缺失类别指标记 0。
-5. 空年度保留记录，support 为 0，其余指标留空；年份仅用于分组。
-6. 保存 5 个 CSV：汇总指标表、类别指标表、预测明细，
-   整体混淆矩阵、误分类组合。
-   预测明细含 ID、年份、是否正确及前 5 名类别和概率；
-   类别不足 5 个时补 NA。误分类组合保留全部非零非对角组合，
-   按数量降序，不截断。
+2. 汇总指标包括 support、OA 以及宏平均 AP、recall、precision、F1。
+3. 类别指标包括 support、AP、recall、precision、F1。
+   AP 使用类别概率, 按一类对其余类别计算。
+4. 宏平均包含全部模型类别 (含 background)。缺失类别指标记 0。
+5. 空年度保留记录, support 为 0, 其余指标留空。年份仅用于分组。
+6. 保存 5 个 CSV, 分别是汇总指标表、类别指标表、预测明细、
+   整体混淆矩阵和误分类组合。
+   预测明细含 ID、年份、是否正确及前 5 名类别和概率。
+   类别不足 5 个时补 NA。误分类组合保留全部非零非对角组合,
+   按数量降序排列。
 7. 返回结果中的 balanced_accuracy 仅对 support > 0 的类别
-   取 recall 平均，口径不同于宏平均 recall，且不写入 CSV。
+   取 recall 平均, 口径不同于宏平均 recall, 且不写入 CSV。
 """
 
 from __future__ import annotations
@@ -24,6 +24,7 @@ from pathlib import Path
 from time import perf_counter
 from typing import Any
 
+from autogluon.tabular import TabularPredictor
 import numpy as np
 import pandas as pd
 from sklearn.metrics import accuracy_score
@@ -36,6 +37,7 @@ logger = logging.getLogger(__name__)
 
 PROBABILITY_SUM_RTOL = 1e-5  # Allow ordinary float32 softmax rounding.
 PROBABILITY_SUM_ATOL = 1e-8
+MIN_CLASS_COUNT = 2
 
 
 def synchronize_cuda() -> None:
@@ -46,7 +48,7 @@ def synchronize_cuda() -> None:
 
 def evaluate(
     *,
-    predictor: Any,
+    predictor: TabularPredictor,
     data: pd.DataFrame,
     context: dict[str, Any],
     output_dir: Path,
@@ -54,8 +56,9 @@ def evaluate(
     """Evaluate overall and annual groups with one prediction.
 
     Args:
-        predictor: Fitted predictor with ``predict_proba`` and an
-            ordered ``class_labels`` sequence.
+        predictor: Fitted predictor with an ordered ``class_labels``
+            sequence. Its ``predict_proba`` method must return a pandas
+            DataFrame.
         data: Evaluation rows including the true-label column.
         context: Split name, label column, row years and report years.
         output_dir: Directory for the five CSV reports.
@@ -69,10 +72,12 @@ def evaluate(
             ``TypeError`` when building the underlying set.
     """
     class_labels = tuple(predictor.class_labels)
-    if len(class_labels) < 2 or len(set(class_labels)) != len(class_labels):
-        raise ValueError(
+    class_count = len(class_labels)
+    if class_count < MIN_CLASS_COUNT or len(set(class_labels)) != class_count:
+        msg = (
             "predictor.class_labels must contain at least two unique classes."
         )
+        raise ValueError(msg)
     output_paths = tuple(
         output_dir / f"{context['split_name']}_{name}.csv"
         for name in (
@@ -165,7 +170,7 @@ def _write_reports(
 ) -> None:
     """Write reports in order with their original CSV indexes."""
     output_paths[0].parent.mkdir(parents=True, exist_ok=True)
-    for output_path, name in zip(output_paths, tables):
+    for output_path, name in zip(output_paths, tables, strict=False):
         tables[name].to_csv(output_path, index=name == "confusion")
 
 
@@ -310,7 +315,9 @@ def _grouped_reports(
     """
     summary_rows = []
     class_frames = []
-    groups = [("overall", "", np.ones(len(y_true), dtype=bool))]
+    groups: list[tuple[str, str | int, np.ndarray]] = [
+        ("overall", "", np.ones(len(y_true), dtype=bool))
+    ]
     groups.extend(
         ("year", year, year_values.to_numpy() == year)
         for year in evaluation_years
@@ -332,25 +339,31 @@ def _grouped_reports(
 
 
 def _predict_probabilities(
-    *, predictor: Any, data: pd.DataFrame, class_labels: tuple[Any, ...]
+    *,
+    predictor: TabularPredictor,
+    data: pd.DataFrame,
+    class_labels: tuple[Any, ...],
 ) -> tuple[np.ndarray, float]:
     synchronize_cuda()
     started = perf_counter()
     probability_data = predictor.predict_proba(data, as_multiclass=True)
     synchronize_cuda()
     prediction_seconds = perf_counter() - started
+    if not isinstance(probability_data, pd.DataFrame):
+        msg = "predictor.predict_proba must return a pandas DataFrame."
+        raise TypeError(msg)
     if not probability_data.index.equals(data.index) or (
         probability_data.columns.tolist() != list(class_labels)
     ):
-        raise ValueError(
+        msg = (
             "probability index and columns must exactly match data index "
             "and predictor.class_labels order."
         )
+        raise ValueError(msg)
     probability_values = probability_data.to_numpy(dtype=float)
     if not ((probability_values >= 0.0) & (probability_values <= 1.0)).all():
-        raise ValueError(
-            "probability values must be finite and between 0.0 and 1.0."
-        )
+        msg = "probability values must be finite and between 0.0 and 1.0."
+        raise ValueError(msg)
     probability_sums = probability_values.sum(axis=1)
     if not np.allclose(
         probability_sums,

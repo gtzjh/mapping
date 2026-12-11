@@ -6,7 +6,6 @@ from collections.abc import Iterator
 from copy import deepcopy
 from datetime import datetime
 from datetime import timezone
-import hashlib
 import importlib.util
 import json
 import logging
@@ -34,12 +33,12 @@ import pytest
 import torch
 
 MAIN_PATH = Path(__file__).resolve().parents[2] / "model0" / "train.py"
-CSV_NAMES = (
-    "metrics",
-    "predictions",
-    "per_class_metrics",
-    "confusion_matrix",
-    "top_confusion_pairs",
+CSV_FILENAME_PATTERNS = (
+    "{split}_metrics.csv",
+    "{split}_predictions.csv",
+    "{split}_per_class_metrics.csv",
+    "{split}_confusion_matrix.csv",
+    "{split}_top_confusion_pairs.csv",
 )
 
 
@@ -149,7 +148,11 @@ def load_train_module(monkeypatch: pytest.MonkeyPatch) -> ModuleType:
             "Lifeform": Literal["tree", "shrub", "herb"],
         },
         "model0.data_loader": {"load": Mock()},
-        "model0.models": {"train_teachers": Mock(), "export_model": Mock()},
+        "model0.models": {
+            "train_teachers": Mock(),
+            "export_model": Mock(),
+            "resolve_fit_resources": Mock(side_effect=dict),
+        },
         "model0.distill": {"distill_students": Mock()},
         "autogluon.tabular": {"TabularPredictor": Mock()},
         "model0.evaluator": {"evaluate": Mock()},
@@ -676,10 +679,9 @@ def mock_evaluation(
         "not (deployment_path / 'supported_years.json').exists()",
     )
     output_dir.mkdir(parents=True, exist_ok=True)
-    for name in CSV_NAMES:
-        (output_dir / f"{context['split_name']}_{name}.csv").write_text(
-            "value\n1\n", encoding="utf-8"
-        )
+    for pattern in CSV_FILENAME_PATTERNS:
+        filename = pattern.format(split=context["split_name"])
+        (output_dir / filename).write_text("value\n1\n", encoding="utf-8")
     year_values = context["year_values"]
     if not isinstance(year_values, pd.Series):
         pytest.fail("Evaluation years must remain a labelled series.")
@@ -773,15 +775,15 @@ def setup_run(
     return (frames, cleaned, predictor, deployed_predictors)
 
 
-def file_state(directory: Path) -> dict[str, tuple[str, int]]:
-    """File state."""
+def file_state(directory: Path) -> dict[str, tuple[bytes, int]]:
+    """Record mock file contents and modification times."""
+    files = (path for path in directory.rglob("*") if path.is_file())
     return {
         path.relative_to(directory).as_posix(): (
-            hashlib.sha256(path.read_bytes()).hexdigest(),
+            path.read_bytes(),
             path.stat().st_mtime_ns,
         )
-        for path in directory.rglob("*")
-        if path.is_file()
+        for path in files
     }
 
 
@@ -849,8 +851,15 @@ def configure_distillation(
         teacher_dir: Path,
         train_data: pd.DataFrame,
         validation_data: pd.DataFrame,
+        *,
+        num_cpus: int,
+        num_gpus: float,
     ) -> list[dict[str, str | None]]:
         """Distill."""
+        check(
+            num_cpus > 0 and num_gpus >= 0,
+            "Distillation receives a resolved resource budget",
+        )
         directory = Path(teacher_dir).resolve()
         check(
             (directory / "teacher.bin").is_file(),
@@ -890,6 +899,52 @@ def configure_distillation(
 
     module.distill_students.side_effect = distill
     module.TabularPredictor.load.side_effect = load
+
+
+@pytest.mark.parametrize(
+    ("cli_cpus", "cli_gpus", "expected"),
+    [
+        (6, 0, {"num_cpus": 6, "num_gpus": 0}),
+        (-1, -1, {"num_cpus": 12, "num_gpus": 3}),
+    ],
+)
+def test_run_task_shares_resolved_resources(
+    train_module: ModuleType,
+    tmp_path: Path,
+    cli_cpus: int,
+    cli_gpus: int,
+    expected: dict[str, int],
+) -> None:
+    """Forward explicit or detected CLI resources to both stages."""
+    setup_run(train_module)
+    resolve_resources = sys.modules["model0.models"].resolve_fit_resources
+    resolve_resources.side_effect = lambda options: options | expected
+    supplied = [
+        *arguments({"NUM_CPUS": "-1", "NUM_GPUS": "-1"}),
+        "--num-cpus",
+        str(cli_cpus),
+        "--num-gpus",
+        str(cli_gpus),
+    ]
+    train_module.run_task(
+        train_module.parse_args(supplied), [2020, 2021], "tree", tmp_path
+    )
+    train_module.distill_students.assert_called_once()
+    check(
+        train_module.distill_students.call_args.kwargs == expected,
+        "The student stage receives the resolved resources",
+    )
+    fit_options = train_module.train_teachers.call_args.args[2]
+    check(
+        {name: fit_options[name] for name in expected} == expected,
+        "The teacher stage uses the same resolved resources",
+    )
+    resolve_resources.assert_called_once()
+    requested = resolve_resources.call_args.args[0]
+    check(
+        (requested["num_cpus"], requested["num_gpus"]) == (cli_cpus, cli_gpus),
+        "Resource resolution uses the last CLI values",
+    )
 
 
 @pytest.mark.parametrize("winner", ["base_FULL", "ensemble_FULL"])
