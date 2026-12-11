@@ -104,13 +104,24 @@ def _task_arguments(
         level,
         "--exclude-taxon",
         *(EXCLUDE_TAXA[level] if not empty else []),
-        "--keep-ratio",
-        "0.0",
         "--target-taxon",
         *(TARGET_TAXA[level] if not empty else []),
         *TASK_ARGUMENTS[4:],
         *(extra_arguments or []),
     ]
+
+
+def _captured_arguments(
+    path: Path, extra_arguments: list[str] | None = None
+) -> list[str]:
+    """Read arguments and omit the configurable default keep ratio."""
+    arguments = path.read_bytes().decode().split("\0")[:-1]
+    default_end = len(arguments) - len(extra_arguments or [])
+    defaults = arguments[:default_end]
+    if "--keep-ratio" in defaults:
+        position = defaults.index("--keep-ratio")
+        del defaults[position : position + 2]
+    return [*defaults, *arguments[default_end:]]
 
 
 def _bash_executable() -> str:
@@ -242,7 +253,7 @@ def test_launcher_uses_current_environment_and_executes_python(
     paths = _launch_fake_python(tmp_path, python_exit_code, [])
     CHECK.assertFalse(paths["CAPTURE_ACTIVATION"].exists())
     CHECK.assertEqual(
-        paths["CAPTURE_ARGS"].read_bytes().decode().split("\0")[:-1],
+        _captured_arguments(paths["CAPTURE_ARGS"]),
         [
             "-m",
             "model0.train",
@@ -330,7 +341,7 @@ def test_launcher_passes_quoted_overrides_after_defaults(
         "0.25",
     ]
     paths = _launch_fake_python(tmp_path, 0, overrides)
-    arguments = paths["CAPTURE_ARGS"].read_bytes().decode().split("\0")[:-1]
+    arguments = _captured_arguments(paths["CAPTURE_ARGS"], overrides)
     CHECK.assertEqual(
         arguments,
         [
@@ -342,20 +353,12 @@ def test_launcher_passes_quoted_overrides_after_defaults(
     CHECK.assertFalse(paths["CAPTURE_UNEXPECTED_FINALIZE"].exists())
 
 
-def test_launcher_appends_keep_ratio_override_after_its_default(
+def test_launcher_appends_keep_ratio_override(
     tmp_path: Path,
 ) -> None:
-    """Capture the default ratio and the final user override in Bash."""
+    """Pass the explicit keep ratio as the final Python argument."""
     paths = _launch_fake_python(tmp_path, 0, ["--keep-ratio", "0.1"])
     arguments = paths["CAPTURE_ARGS"].read_bytes().decode().split("\0")[:-1]
-    positions = [
-        position
-        for position, argument in enumerate(arguments)
-        if argument == "--keep-ratio"
-    ]
-    CHECK.assertEqual(
-        [arguments[position + 1] for position in positions], ["0.0", "0.1"]
-    )
     CHECK.assertEqual(arguments[-2:], ["--keep-ratio", "0.1"])
 
 
@@ -373,7 +376,7 @@ def test_launcher_uses_configured_arrays_and_passes_overrides_last(
 ) -> None:
     """Select the Bash arrays and append overrides."""
     paths = _launch_fake_python(tmp_path, 0, overrides, target_level=level)
-    arguments = paths["CAPTURE_ARGS"].read_bytes().decode().split("\0")[:-1]
+    arguments = _captured_arguments(paths["CAPTURE_ARGS"], overrides)
     CHECK.assertEqual(
         arguments,
         [
@@ -395,7 +398,7 @@ def test_launcher_keeps_empty_bash_arrays_empty(tmp_path: Path) -> None:
             "taxon_target.sh": "TARGET_GENUS=()\nTARGET_SPECIES=()\n",
         },
     )
-    arguments = paths["CAPTURE_ARGS"].read_bytes().decode().split("\0")[:-1]
+    arguments = _captured_arguments(paths["CAPTURE_ARGS"])
     CHECK.assertEqual(
         arguments, ["-m", "model0.train", *_task_arguments(empty=True)]
     )
@@ -415,7 +418,7 @@ def test_launcher_passes_duplicate_and_empty_taxon_overrides_at_end(
         *replacement,
     ]
     paths = _launch_fake_python(tmp_path, 0, overrides)
-    arguments = paths["CAPTURE_ARGS"].read_bytes().decode().split("\0")[:-1]
+    arguments = _captured_arguments(paths["CAPTURE_ARGS"], overrides)
     CHECK.assertEqual(
         arguments,
         [
