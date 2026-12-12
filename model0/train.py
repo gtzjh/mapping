@@ -2,13 +2,12 @@
 
 1. 启动与配置: train.sh 加载 Bash 分类单元配置, 按有效分类级别选择数组,
    设置全部命令行参数和本地模型缓存; 附加参数可覆盖默认值。
-2. 核心流程: 空间折数由 train.sh 配置, 固定留出最后一折作学生验证,
-   其余折训练教师; 独立测试集不进入训练、refit 或蒸馏选型。
-3. 模型与集成: 教师模型及参数由 models.py 配置,
-   保留 L2 加权集成, 教师先 refit, 再普通克隆到 distillation/。
-   distill.py 加载副本, 复用训练入口的 CPU/GPU 配额蒸馏学生模型。
-   学生保留蒸馏参数, 不再 refit。
-   L1 获胜时保留最佳 L1; L2 获胜时额外保留最佳 L1 对照。
+2. 核心流程: 空间折数由 train.sh 配置, 最后一折用于教师选优和学生验证,
+   其余折训练教师。教师和学生确定后再使用独立测试集评分。
+3. 模型与集成: models.py 训练 L2 加权集成和两个概率 stacker。
+   联合 refit 后按留出折选出一个 L2 教师, 同时保留最佳 L1 对照。
+   冻结胜出的 L2 后克隆到 distillation/, 由 distill.py 蒸馏两类学生。
+   蒸馏复用训练入口的 CPU/GPU 配额, 学生保留蒸馏参数。
 4. 年份任务: 使用整数列表组成的 JSON 列表, 按输入顺序执行, 不去重。
 5. 生活型与标签: 生活型组不使用组名, 每组为字符串或字符串列表;
    所有组共用命令行传入的排除和目标分类单元列表,
@@ -18,6 +17,8 @@
 6. 输出文件: log、autogluon/、distillation/、split_manifest.csv、
    model_comparison.csv、
    deployment_manifest.json, 以及每个模型的 results/ 和 deploy/。
+   对照表保留三个 L2 的验证和测试结果。落选 L2 在冻结源内合批测试,
+   赢家的测试分数来自重载部署包。部署清单单独记录教师对照完成状态。
    每个部署副本重载后, 在相同且隔离的 Torch 随机状态下核对概率,
    再评估同一个测试集; 核对结束或失败时恢复外部 CPU/CUDA 随机状态。
    概率不一致仅在比较处将 AssertionError 转为 RuntimeError,
@@ -43,15 +44,9 @@ import json
 import logging
 from numbers import Integral
 from pathlib import Path
+from time import perf_counter
 from typing import Any
 
-from autogluon.core.utils.exceptions import ConstraintViolationError
-from autogluon.core.utils.exceptions import InsufficientTime
-from autogluon.core.utils.exceptions import NoGPUError
-from autogluon.core.utils.exceptions import NotEnoughCudaMemoryError
-from autogluon.core.utils.exceptions import NotEnoughMemoryError
-from autogluon.core.utils.exceptions import NotValidStacker
-from autogluon.core.utils.exceptions import NoValidFeatures
 from autogluon.tabular import TabularPredictor
 import numpy as np
 import pandas as pd
@@ -63,7 +58,9 @@ from model0.data_loader import load
 from model0.distill import distill_students
 from model0.evaluator import evaluate
 from model0.models import export_model
+from model0.models import RECOVERABLE_ERRORS
 from model0.models import resolve_fit_resources
+from model0.models import score_teacher_models
 from model0.models import train_teachers
 
 Y_NAME = "label"
@@ -74,20 +71,6 @@ TRAIN_GROUP_COL = (
 DEPLOYMENT_CHECK_ROWS = 64  # 使用学生验证集前 64 行核对部署前后概率。
 PROBABILITY_RTOL = 1e-6  # 部署副本与源模型浮点概率比较容差。
 PROBABILITY_ATOL = 1e-7
-RECOVERABLE_ERRORS = (
-    MemoryError,
-    OSError,
-    RuntimeError,
-    ValueError,
-    ConstraintViolationError,
-    InsufficientTime,
-    NoGPUError,
-    NotEnoughCudaMemoryError,
-    NotEnoughMemoryError,
-    NotValidStacker,
-    NoValidFeatures,
-)
-
 logger = logging.getLogger(__name__)
 logging.basicConfig(
     level=logging.INFO,
@@ -222,8 +205,15 @@ def run_task(
     }
     context["training_years"] = _training_years(context)
     workflow = _train_stages(datasets, predictor_kwargs, fit_kwargs, context)
-    outcomes = _evaluate_sources(workflow["records"], context)
-    _publish_results(workflow, outcomes, context)
+    started = perf_counter()
+    outcomes, comparison = _evaluate_sources(workflow, context)
+    logger.info(
+        "Independent testing and deployment time: %.2f seconds",
+        perf_counter() - started,
+    )
+    _publish_results(
+        {**workflow, "teacher_candidates": comparison}, outcomes, context
+    )
 
 
 def _train_stages(
@@ -244,6 +234,7 @@ def _train_stages(
         predictor_kwargs,
         {**fit_kwargs, **resources},
         context["random_state"],
+        selection_data=datasets["validation"],
     )
     teacher_dir = Path(predictor_kwargs["path"]).resolve()
     write_supported_years(teacher_dir, context["training_years"])
@@ -264,15 +255,20 @@ def _train_stages(
         }
         for record in workflow["records"]
     ]
-    workflow["records"].extend(
-        distill_students(
+    started = perf_counter()
+    try:
+        students = distill_students(
             distillation_dir,
             datasets["train"].drop(columns=[TRAIN_GROUP_COL]),
             datasets["validation"],
             num_cpus=resources["num_cpus"],
             num_gpus=resources["num_gpus"],
         )
-    )
+    finally:
+        logger.info(
+            "Distillation time: %.2f seconds", perf_counter() - started
+        )
+    workflow["records"].extend(students)
     return workflow
 
 
@@ -343,10 +339,12 @@ def _model_configuration(
 
 
 def _evaluate_sources(
-    records: list[dict[str, Any]], context: dict[str, Any]
-) -> list[dict[str, Any]]:
-    """Load each usable source once for candidate evaluation."""
+    workflow: dict[str, Any], context: dict[str, Any]
+) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
+    """Load each source once to evaluate deployments and L2 teachers."""
+    records = workflow["records"]
     outcomes = []
+    comparison = []
     for source_dir in dict.fromkeys(
         record["source_dir"] for record in records
     ):
@@ -358,12 +356,19 @@ def _evaluate_sources(
             continue
         logger.info("Loading candidate source predictor: %s", source_dir)
         predictor = TabularPredictor.load(source_dir)
-        outcomes.extend(
+        source_outcomes = [
             _evaluate_candidate(predictor, record, context)
             for record in source_records
-        )
+        ]
+        outcomes.extend(source_outcomes)
+        if any(record["role"] == "teacher_l2" for record in source_records):
+            comparison = _evaluate_teacher_comparison(
+                workflow,
+                source_outcomes,
+                {**context, "teacher_source": predictor},
+            )
         del predictor
-    return outcomes
+    return outcomes, comparison
 
 
 def _evaluate_candidate(
@@ -487,6 +492,99 @@ def _training_years(context: dict[str, Any]) -> list[int]:
     )
 
 
+def _evaluate_teacher_comparison(
+    workflow: dict[str, Any],
+    outcomes: list[dict[str, Any]],
+    context: dict[str, Any],
+) -> list[dict[str, Any]]:
+    """Return ordered L2 candidates with independent test results."""
+    candidates = workflow.get("teacher_candidates", [])
+    winner = next(
+        outcome for outcome in outcomes if outcome["role"] == "teacher_l2"
+    )
+    model_names = [
+        row["model"]
+        for row in candidates
+        if not row["selected"] and row["validation_status"] == "success"
+    ]
+    scores = _score_losing_teachers(
+        context["teacher_source"], context["datasets"]["test"], model_names
+    )
+    return [
+        _teacher_test_record(
+            row, winner if row["selected"] else scores.get(row["model"], {})
+        )
+        for row in candidates
+    ]
+
+
+def _score_losing_teachers(
+    predictor: TabularPredictor, test_data: pd.DataFrame, names: list[str]
+) -> dict[str, dict[str, Any]]:
+    """Reuse inference dependencies and log combined elapsed time."""
+    if not names:
+        return {}
+    started = perf_counter()
+    try:
+        return score_teacher_models(predictor, test_data, names)
+    except RECOVERABLE_ERRORS as error:
+        logger.exception("Teacher test scoring failed for %s", names)
+        return {
+            name: {
+                "status": "failed",
+                "error": f"{type(error).__name__}: {error}",
+            }
+            for name in names
+        }
+    finally:
+        logger.info(
+            "Teacher comparison test time for %s: %.2f seconds",
+            names,
+            perf_counter() - started,
+        )
+
+
+def _teacher_test_record(
+    candidate: dict[str, Any], result: dict[str, Any]
+) -> dict[str, Any]:
+    """Attach test metrics and keep skipped fields empty."""
+    return {
+        **candidate,
+        "test_status": result.get("status", "skipped"),
+        "error": result.get("error", candidate["error"]),
+        **{
+            key: result.get(key)
+            for key in (
+                "macro_f1",
+                "accuracy",
+                "sample_count",
+                "deployment_path",
+                "load_seconds",
+                "prediction_seconds",
+                "rows_per_second",
+            )
+        },
+    }
+
+
+def _comparison_rows(
+    outcomes: list[dict[str, Any]], candidates: list[dict[str, Any]]
+) -> list[dict[str, Any]]:
+    """Merge the winner's summary and append the two comparison rows."""
+    selected = next((row for row in candidates if row["selected"]), {})
+    return [
+        *[
+            {**row, **selected} if row["role"] == "teacher_l2" else row
+            for row in outcomes
+        ],
+        *[
+            {**row, "role": f"teacher_l2_{row['teacher_kind']}"}
+            for row in candidates
+            if not row["selected"]
+        ],
+    ]
+
+
 def _publish_results(
     workflow: dict[str, Any],
     outcomes: list[dict[str, Any]],
@@ -494,7 +592,12 @@ def _publish_results(
 ) -> None:
     """Publish results without changing the frozen teacher directory."""
     complete = all(item["status"] == "success" for item in outcomes)
-    report = pd.DataFrame(outcomes)
+    candidates = workflow["teacher_candidates"]
+    comparison_complete = bool(candidates) and all(
+        row["validation_status"] == row["test_status"] == "success"
+        for row in candidates
+    )
+    report = pd.DataFrame(_comparison_rows(outcomes, candidates))
     for column in (
         "sample_count",
         "load_seconds",
@@ -516,6 +619,10 @@ def _publish_results(
         "refit_map": workflow.get("refit_map", {}),
         "timing_protocol": "first_full_test_after_validation_check",
         "models": outcomes,
+        "teacher_candidates": candidates,
+        "teacher_comparison_status": (
+            "complete" if comparison_complete else "partial"
+        ),
     }
     _write_manifest(context["run_dir"] / "deployment_manifest.json", manifest)
     if complete:

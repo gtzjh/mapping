@@ -32,6 +32,8 @@ import pandas as pd
 import pytest
 import torch
 
+from model0 import models as teacher_models
+
 MAIN_PATH = Path(__file__).resolve().parents[2] / "model0" / "train.py"
 CSV_FILENAME_PATTERNS = (
     "{split}_metrics.csv",
@@ -152,6 +154,8 @@ def load_train_module(monkeypatch: pytest.MonkeyPatch) -> ModuleType:
             "train_teachers": Mock(),
             "export_model": Mock(),
             "resolve_fit_resources": Mock(side_effect=dict),
+            "RECOVERABLE_ERRORS": RECOVERABLE_ERROR_TYPES,
+            "score_teacher_models": teacher_models.score_teacher_models,
         },
         "model0.distill": {"distill_students": Mock()},
         "autogluon.tabular": {"TabularPredictor": Mock()},
@@ -795,6 +799,8 @@ def configure_training(module: ModuleType, predictor: SimpleNamespace) -> None:
         predictor_kwargs: dict[str, str],
         fit_kwargs: dict[str, int],
         random_state: int,
+        *,
+        selection_data: pd.DataFrame,
     ) -> dict[str, object]:
         """Train."""
         check("label" in train_data, "'label' in train_data")
@@ -803,6 +809,10 @@ def configure_training(module: ModuleType, predictor: SimpleNamespace) -> None:
             "fit_kwargs['num_bag_folds'] == 5",
         )
         check(random_state == 42, "random_state == 42")
+        check(
+            set(selection_data.index) == {111, 112},
+            "The reserved spatial fold is passed for selection.",
+        )
         source = Path(predictor_kwargs["path"]).resolve()
         source.mkdir(parents=True)
         (source / "teacher.bin").write_bytes(b"frozen teacher")
@@ -899,6 +909,362 @@ def configure_distillation(
 
     module.distill_students.side_effect = distill
     module.TabularPredictor.load.side_effect = load
+
+
+def test_stacking_entry_distills_only_winner(
+    train_module: ModuleType,
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+) -> None:
+    """Run the entry with real selection over a fake predictor."""
+    frames, _, predictor, _ = setup_run(train_module)
+    names = [name for _, name in teacher_models.TEACHER_L2_MODELS]
+    full_names = {name: f"{name}_FULL" for name in ["base", *names]}
+    winner = full_names[names[1]]
+    selection_data = (
+        frames["train"]
+        .loc[[111, 112]]
+        .drop(columns=[train_module.TRAIN_GROUP_COL])
+    )
+    original_fit = train_module.train_teachers.side_effect
+    original_clone = predictor.clone.side_effect
+    original_distill = train_module.distill_students.side_effect
+    predictor.label = "label"
+    predictor.model_best = names[0]
+    predictor.model_info = Mock(return_value={})
+    predictor.model_names = Mock(return_value=list(full_names.values()))
+    predictor.model_failures = Mock(return_value=pd.DataFrame())
+    predictor.refit_full = Mock(return_value=full_names)
+    predictor.leaderboard = Mock(
+        return_value=pd.DataFrame(
+            {
+                "model": ["base", *names],
+                "stack_level": [1, 2, 2, 2],
+                "can_infer": [True] * 4,
+                "score_val": [0.6, 0.8, 0.7, 0.65],
+            }
+        )
+    )
+    # pylint: disable-next=protected-access
+    predictor._trainer = SimpleNamespace(
+        get_base_model_names=Mock(return_value=["base_FULL"])
+    )
+
+    def fit(
+        data: pd.DataFrame,
+        predictor_options: dict[str, object],
+        fitting_options: dict[str, object],
+        seed: int,
+    ) -> SimpleNamespace:
+        """Write the fake predictor using teacher rows only."""
+        check(
+            set(data.index) == set(range(101, 111)), "Fit uses teacher rows."
+        )
+        original_fit(
+            data,
+            predictor_options,
+            fitting_options,
+            seed,
+            selection_data=selection_data,
+        )
+        return predictor
+
+    def score(
+        *, data: pd.DataFrame, models: list[str], as_multiclass: bool
+    ) -> dict[str, pd.DataFrame]:
+        """Score the reserved fold before the independent test."""
+        if predictor.events == ["train"]:
+            pd.testing.assert_frame_equal(
+                data, selection_data.drop(columns=["label"])
+            )
+        else:
+            check(
+                predictor.events == ["train", "clone", "distill"]
+                and winner not in models,
+                "Only score losing teachers after distillation.",
+            )
+            pd.testing.assert_frame_equal(
+                data, frames["test"].drop(columns=["label"])
+            )
+        check(as_multiclass, "Scoring uses multiclass probability columns.")
+        return {
+            model: pd.DataFrame(
+                [[1.0, 0.0], [0.0, 1.0]]
+                if model == winner
+                else [[0.0, 1.0], [1.0, 0.0]],
+                index=data.index,
+                columns=["a", "b"],
+            )
+            for model in models
+        }
+
+    def save_default(model: str, *, save_trainer: bool) -> None:
+        """Simulate the persisted selection on the fake source."""
+        check(save_trainer, "Save the trainer with the selected default.")
+        predictor.model_best = model
+
+    def clone(*, path: Path) -> str:
+        """Observe the saved default when creating the student copy."""
+        check(predictor.model_best == winner, "Clone the selected FULL model.")
+        return original_clone(path=path)
+
+    def distill(
+        teacher_dir: Path,
+        train_data: pd.DataFrame,
+        validation_data: pd.DataFrame,
+        *,
+        num_cpus: int,
+        num_gpus: float,
+    ) -> list[dict[str, object]]:
+        """Capture just the two student roles used by the entry."""
+        check(
+            predictor.model_best == winner,
+            "Distill from the selected FULL model.",
+        )
+        return [
+            row
+            for row in original_distill(
+                teacher_dir,
+                train_data,
+                validation_data,
+                num_cpus=num_cpus,
+                num_gpus=num_gpus,
+            )
+            if row["role"] in {"student_gbm", "student_nn_torch"}
+        ]
+
+    monkeypatch.setattr(teacher_models, "run_autogluon", fit)
+    train_module.train_teachers.side_effect = teacher_models.train_teachers
+    predictor.predict_proba_multi = Mock(side_effect=score)
+    predictor.set_model_best.side_effect = save_default
+    predictor.clone.side_effect = clone
+    train_module.distill_students.side_effect = distill
+    train_module.run_task(
+        train_module.parse_args(arguments()), [2020, 2021], "tree", tmp_path
+    )
+
+    pd.testing.assert_frame_equal(
+        train_module.train_teachers.call_args.kwargs["selection_data"],
+        selection_data,
+    )
+    predictor.set_model_best.assert_called_once_with(winner, save_trainer=True)
+    predictor.clone.assert_called_once()
+    train_module.distill_students.assert_called_once()
+    assert_complete_manifest(tmp_path, 4, winner)
+
+
+def _teacher_comparison_fixture(
+    module: ModuleType, *, unavailable: bool = False
+) -> SimpleNamespace:
+    """Return a frozen teacher with validation and test results."""
+    models = teacher_models.TEACHER_L2_MODELS
+    weighted, winner, neural = (name for _, name in models)
+    winner_full = f"{winner}_FULL"
+    frames, _, predictor, _ = setup_run(module, winner=winner_full)
+    original_fit = module.train_teachers.side_effect
+    original_distill = module.distill_students.side_effect
+    predictor.label = "label"
+
+    def fit(
+        train_data: pd.DataFrame,
+        predictor_kwargs: dict[str, object],
+        fit_kwargs: dict[str, object],
+        random_state: int,
+        *,
+        selection_data: pd.DataFrame,
+    ) -> dict[str, object]:
+        """Return three ordered validation results."""
+        workflow = original_fit(
+            train_data,
+            predictor_kwargs,
+            fit_kwargs,
+            random_state,
+            selection_data=selection_data,
+        )
+        candidates = [
+            {
+                "teacher_kind": kind,
+                "original_model": name,
+                "model": f"{name}_FULL",
+                "original_score_val": 0.7,
+                "fit_status": "success",
+                "refit_status": "success",
+                "validation_status": "success",
+                "validation_macro_f1": 0.8 if name == winner else 0.6,
+                "validation_accuracy": 0.9 if name == winner else 0.7,
+                "base_models": ["base_FULL"],
+                "selected": name == winner,
+                "error": "",
+            }
+            for kind, name in models
+        ]
+        if unavailable:
+            candidates[2].update(
+                model=None,
+                original_score_val=None,
+                fit_status="failed",
+                refit_status="skipped",
+                validation_status="skipped",
+                validation_macro_f1=None,
+                validation_accuracy=None,
+                base_models=[],
+                error="RuntimeError: fixture fit failed",
+            )
+        workflow.update(teacher_candidates=candidates, winner_original=winner)
+        workflow["records"].append(
+            {
+                "role": "teacher_l2",
+                "model": winner_full,
+                "original_model": winner,
+                "status": "ready",
+                "error": "",
+            }
+        )
+        return workflow
+
+    def distill(
+        teacher_dir: Path,
+        train_data: pd.DataFrame,
+        validation_data: pd.DataFrame,
+        *,
+        num_cpus: int,
+        num_gpus: float,
+    ) -> list[dict[str, object]]:
+        """Supply two students from the existing clone fixture."""
+        return [
+            row
+            for row in original_distill(
+                teacher_dir,
+                train_data,
+                validation_data,
+                num_cpus=num_cpus,
+                num_gpus=num_gpus,
+            )
+            if row["role"] in {"student_gbm", "student_nn_torch"}
+        ]
+
+    def predict(
+        *, data: pd.DataFrame, models: list[str], as_multiclass: bool
+    ) -> dict[str, pd.DataFrame]:
+        """Score distinct predictions on the independent test."""
+        pd.testing.assert_frame_equal(
+            data, frames["test"].drop(columns=["label"])
+        )
+        check(as_multiclass, "Use multiclass probabilities.")
+        check(predictor.events[-1] == "distill", "Freeze students first.")
+        check(
+            models == [f"{weighted}_FULL"]
+            if unavailable
+            else models == [f"{weighted}_FULL", f"{neural}_FULL"],
+            "Score the usable losers together.",
+        )
+        return {
+            name: pd.DataFrame(
+                [[1.0, 0.0], [0.0, 1.0]]
+                if name == f"{weighted}_FULL"
+                else [[0.0, 1.0], [1.0, 0.0]],
+                index=data.index,
+                columns=["a", "b"],
+            )
+            for name in models
+        }
+
+    module.train_teachers.side_effect = fit
+    module.distill_students.side_effect = distill
+    predictor.predict_proba_multi = Mock(side_effect=predict)
+    return predictor
+
+
+def test_stacking_reports_all_l2(
+    train_module: ModuleType, tmp_path: Path, caplog: pytest.LogCaptureFixture
+) -> None:
+    """Report all L2s and score the reloaded winner."""
+    caplog.set_level(logging.INFO)
+    predictor = _teacher_comparison_fixture(train_module)
+    train_module.run_task(
+        train_module.parse_args(arguments()), [2020, 2021], "tree", tmp_path
+    )
+    report = pd.read_csv(tmp_path / "model_comparison.csv").set_index("role")
+    loser_roles = ["teacher_l2_weighted", "teacher_l2_stacking_nntorch"]
+    check(len(report) == 6, "Include three L2, one L1 and two student rows.")
+    winner = report.loc["teacher_l2"]
+    losers = report.loc[loser_roles]
+    check(winner["teacher_kind"] == "stacking_lgbm", "Use the selected L2.")
+    check(
+        winner["macro_f1"] == pytest.approx(0.4),
+        "Use reloaded deployment evaluation.",
+    )
+    check(
+        winner["prediction_seconds"] == pytest.approx(1.0),
+        "Keep deployment timing.",
+    )
+    check(
+        winner["validation_macro_f1"] == pytest.approx(0.8),
+        "Record validation separately.",
+    )
+    check(losers["macro_f1"].tolist() == [1.0, 0.0], "Score both losers.")
+    check(losers["accuracy"].tolist() == [1.0, 0.0], "Report test accuracy.")
+    check(losers["sample_count"].tolist() == [2, 2], "Use the same test rows.")
+    timing = ["load_seconds", "prediction_seconds", "rows_per_second"]
+    check(
+        losers[["deployment_path", *timing]].isna().all().all(),
+        "Leave individual deployment paths and timings blank for losers.",
+    )
+    predictor.predict_proba_multi.assert_called_once()
+    check("comparison test time" in caplog.text, "Log joint test timing.")
+    manifest = json.loads((tmp_path / "deployment_manifest.json").read_text())
+    check(
+        manifest["teacher_comparison_status"] == "complete", "Compare all L2."
+    )
+    check(
+        [row["teacher_kind"] for row in manifest["teacher_candidates"]]
+        == [kind for kind, _ in teacher_models.TEACHER_L2_MODELS],
+        "Preserve the teacher order in the manifest.",
+    )
+    roles = {"teacher_l1", "teacher_l2", "student_gbm", "student_nn_torch"}
+    check(
+        {row["role"] for row in manifest["models"]} == roles,
+        "Deploy four roles.",
+    )
+    check(
+        {path.name for path in (tmp_path / "deploy").iterdir()} == roles,
+        "Export only these roles.",
+    )
+    check(
+        {path.name for path in (tmp_path / "results").iterdir()} == roles,
+        "Only deployed models receive detailed reports.",
+    )
+    check(
+        train_module.TabularPredictor.load.call_count == 2,
+        "Load each source once.",
+    )
+
+
+def test_stacking_comparison_partial(
+    train_module: ModuleType, tmp_path: Path
+) -> None:
+    """Preserve deployment success when an L2 comparison is missing."""
+    _teacher_comparison_fixture(train_module, unavailable=True)
+    train_module.run_task(
+        train_module.parse_args(arguments()), [2020, 2021], "tree", tmp_path
+    )
+    report = pd.read_csv(tmp_path / "model_comparison.csv").set_index("role")
+    failed_role = "teacher_l2_stacking_nntorch"
+    check(failed_role in report.index, "Keep the unsuccessful L2 row.")
+    failed = report.loc[failed_role]
+    check(failed["test_status"] == "skipped", "Skip the unavailable model.")
+    metrics = ["validation_macro_f1", "macro_f1", "accuracy", "sample_count"]
+    check(failed[metrics].isna().all(), "Leave unavailable metrics blank.")
+    check(
+        failed["error"] == "RuntimeError: fixture fit failed",
+        "Retain the error.",
+    )
+    manifest = json.loads((tmp_path / "deployment_manifest.json").read_text())
+    check(manifest["status"] == "complete", "Deployment remains complete.")
+    check(
+        manifest["teacher_comparison_status"] == "partial",
+        "Comparison is partial.",
+    )
 
 
 @pytest.mark.parametrize(

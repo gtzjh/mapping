@@ -1,18 +1,19 @@
 """Train and refit AutoGluon teachers, and export deployment copies.
 
-根据教师训练表及资源配置返回预测器和教师候选状态。
+根据教师训练表、留出空间折及资源配置返回预测器和候选状态。
 使用 TabPFN-3、TabICLv2、TabDPT-Turbo、TabM 和 NN_TORCH。
 沿用调用方的空间折、指标、预算和种子。
-合并 22 个固定和 38 个预采样配置。
-按家族顺序执行单轮 bagging。关闭 stacking 和原生 HPO。
+合并 21 个固定和 38 个预采样配置。
+按家族顺序执行单轮 L1 bagging。关闭原生 HPO。
 L2 加权集成的贪心选择上限为 80 步。
+在同一预测器追加两个以折外概率为特征的 stacker。
 资源参数为 -1 时探测可见 GPU、CPU 亲和性及容器和宿主机配额。
 至少有两个 GPU 折槽位和两个折时使用 Ray 并行。
 教师训练要求 CUDA 可用且至少有一张卡的预算。
 每折使用一张卡并按并发折数分配 CPU。
 自动内存上限为配额的 65% (并行) 或 80% (串行)。
 拟合结束或失败后回收本次启动的 Ray。单卡串行拟合各折。
-拟合后按获胜层级显式 refit。L2 获胜时另保留最佳 L1。
+联合 refit 可用 L2 和最佳 L1。使用留出空间折选出实际 FULL 教师。
 蒸馏由独立模块承担。本模块保留源预测器缓存。
 部署时克隆源预测器并在副本中选定默认模型后裁剪及重载。
 内部 refit_folds 沿用官方默认。框架记录单候选失败和约束跳过。
@@ -26,12 +27,23 @@ from importlib import import_module
 import json
 import logging
 import math
+from operator import itemgetter
 import os
 from pathlib import Path
+
+# AutoGluon loads the OOF artifacts. Handle its corrupt-artifact error.
+from pickle import UnpicklingError  # ruff: ignore[suspicious-pickle-import]
 from time import perf_counter
 from types import ModuleType
 from typing import Any
 
+from autogluon.core.utils.exceptions import ConstraintViolationError
+from autogluon.core.utils.exceptions import InsufficientTime
+from autogluon.core.utils.exceptions import NoGPUError
+from autogluon.core.utils.exceptions import NotEnoughCudaMemoryError
+from autogluon.core.utils.exceptions import NotEnoughMemoryError
+from autogluon.core.utils.exceptions import NotValidStacker
+from autogluon.core.utils.exceptions import NoValidFeatures
 from autogluon.tabular import TabularPredictor
 from autogluon.tabular.configs.hyperparameter_configs import (
     get_hyperparameter_config,
@@ -39,8 +51,24 @@ from autogluon.tabular.configs.hyperparameter_configs import (
 import numpy as np
 import pandas as pd
 import psutil
+from sklearn.metrics import accuracy_score
+from sklearn.metrics import f1_score
 
 logger = logging.getLogger(__name__)
+
+RECOVERABLE_ERRORS = (
+    MemoryError,
+    OSError,
+    RuntimeError,
+    ValueError,
+    ConstraintViolationError,
+    InsufficientTime,
+    NoGPUError,
+    NotEnoughCudaMemoryError,
+    NotEnoughMemoryError,
+    NotValidStacker,
+    NoValidFeatures,
+)
 
 # 固定官方参数组合的日期以避免跟随预设别名更换候选。
 FOUNDATION_PORTFOLIO = "noncommercial_2026_08_05"
@@ -155,6 +183,32 @@ _RESOURCE_PARAMETERS = frozenset(
 # 选取各基础模型最新版本的官方配置。
 FOUNDATION_MODELS = ("TABPFN-3", "TABICL", "TABDPT-TURBO")
 
+TEACHER_L2_MODELS = (
+    ("weighted", "WeightedEnsemble_L2"),
+    ("stacking_lgbm", "LightGBM_STACK_BAG_L2"),
+    ("stacking_nntorch", "NeuralNetTorch_STACK_BAG_L2"),
+)
+STACK_BASE_MODEL_LIMITS = {"max_base_models": 0, "max_base_models_per_type": 0}
+TEACHER_STACK_HYPERPARAMETERS = {
+    "GBM": {
+        "max_depth": 4,
+        "num_leaves": 15,
+        "learning_rate": 0.05,
+        "num_boost_round": 200,
+        "min_data_in_leaf": 20,
+        "ag.num_gpus": 0,
+    },
+    "NN_TORCH": {
+        "num_layers": 2,
+        "hidden_size": 64,
+        "learning_rate": 0.001,
+        "num_epochs": 40,
+        "epochs_wo_improve": 8,
+        "dropout_prob": 0.1,
+        "max_batch_size": 512,
+    },
+}
+
 # 时限、空间折数、评价指标和总资源由调用方配置。
 FIT_OPTIONS = {
     "presets": "noncommercial",
@@ -162,7 +216,10 @@ FIT_OPTIONS = {
     "num_stack_levels": 0,
     "dynamic_stacking": False,
     "fit_weighted_ensemble": True,
-    "aux_kwargs": {"child_hyperparameters": {"ensemble_size": 80}},
+    "aux_kwargs": {
+        "child_hyperparameters": {"ensemble_size": 80},
+        "ag_args_ensemble": STACK_BASE_MODEL_LIMITS,
+    },
     "hyperparameter_tune_kwargs": None,
     "fit_strategy": "sequential",
     "callbacks": [],
@@ -510,29 +567,18 @@ def _build_fixed_candidates() -> dict[str, list[dict[str, Any]]]:
             "ag_args": {"name_suffix": "v2_i01"},
         }
     )
-    tabdpt_options = {
-        "normalizer": "standard",
-        "temperature": 1.0,
-        "clip_sigma": 8,
-    }
-    hyperparameters["TABDPT-TURBO"] += [
+    hyperparameters["TABDPT-TURBO"].append(
         {
-            **tabdpt_options,
+            "normalizer": "standard",
+            "temperature": 1.0,
+            "clip_sigma": 8,
             "context_reduction": "subsample",
             "context_size": None,
             "n_ensembles": 32,
             "batch_size": None,
             "ag_args": {"name_suffix": "_d01"},
-        },
-        {
-            **tabdpt_options,
-            "context_reduction": "retrieval",
-            "context_size": 2048,
-            "n_ensembles": 8,
-            "batch_size": 256,
-            "ag_args": {"name_suffix": "_d02"},
-        },
-    ]
+        }
+    )
     hyperparameters["TABM"] = _fixed_tabm_candidates()
     hyperparameters["NN_TORCH"] = _fixed_nn_torch_candidates()
     for family, candidates in hyperparameters.items():
@@ -821,6 +867,117 @@ def _get_uninitialized_ray(strategy: str) -> ModuleType | None:
     return None if ray.is_initialized() else ray
 
 
+def _fit_teacher_stackers(
+    predictor: TabularPredictor, fit_kwargs: dict[str, Any], started_at: float
+) -> None:
+    """Add probability-only stackers to the fitted teacher predictor."""
+    weighted_name = TEACHER_L2_MODELS[0][1]
+    if weighted_name in predictor.model_names(level=2):
+        logger.info(
+            "%s OOF input candidates: %s",
+            weighted_name,
+            predictor.model_names(stack_name="core", level=1),
+        )
+        weighted_info = predictor.model_info(weighted_name)["stacker_info"]
+        logger.info(
+            "%s inference dependencies: %s",
+            weighted_name,
+            weighted_info["base_model_names"],
+        )
+    time_limit = fit_kwargs["time_limit"]
+    deadline = None if time_limit is None else started_at + time_limit
+    if deadline is not None and perf_counter() >= deadline:
+        logger.info("Skipping teacher stackers: %s", "fit budget exhausted")
+        return
+
+    base_names = _teacher_stack_bases(predictor)
+    if not base_names:
+        logger.info("Skipping teacher stackers: %s", "no usable L1 OOF inputs")
+        return
+
+    hyperparameters = deepcopy(TEACHER_STACK_HYPERPARAMETERS)
+    num_gpus = fit_kwargs["num_gpus"]
+    hyperparameters["NN_TORCH"]["ag.num_gpus"] = min(num_gpus, MODEL_NUM_GPUS)
+    extra_started = perf_counter()
+    remaining = None if deadline is None else deadline - extra_started
+    if remaining is not None and remaining <= 0:
+        logger.info("Skipping teacher stackers: %s", "fit budget exhausted")
+        return
+
+    predictor.fit_extra(
+        hyperparameters=hyperparameters,
+        time_limit=remaining,
+        base_model_names=base_names,
+        fit_weighted_ensemble=False,
+        num_stack_levels=0,
+        num_cpus=fit_kwargs["num_cpus"],
+        num_gpus=num_gpus,
+        memory_limit=fit_kwargs.get("memory_limit", "auto"),
+        fit_strategy=fit_kwargs["fit_strategy"],
+        ag_args={"name_suffix": "_STACK"},
+        ag_args_ensemble={
+            **fit_kwargs["ag_args_ensemble"],
+            "use_orig_features": False,
+            **STACK_BASE_MODEL_LIMITS,
+        },
+    )
+    logger.info(
+        "Teacher stacker fit time: %.2f seconds",
+        perf_counter() - extra_started,
+    )
+
+
+def _teacher_stack_bases(predictor: TabularPredictor) -> list[str]:
+    """Collect compatible OOF sources in first-fit model order."""
+    originals = predictor.model_names(stack_name="core", level=1)
+    if not originals:
+        return []
+    eligible = set(
+        predictor.model_names(stack_name="core", level=1, can_infer=True)
+    )
+    scores = predictor.leaderboard().set_index("model")["score_val"]
+    _, labels = predictor.load_data_internal(return_X=False)
+    base_names = []
+    excluded = {}
+    for name in originals:
+        if name not in eligible:
+            excluded[name] = "model cannot infer"
+            continue
+        if pd.isna(scores.get(name)) or not math.isfinite(scores[name]):
+            excluded[name] = "no finite validation score"
+            continue
+        try:
+            _check_teacher_oof(predictor, name, labels.index)
+        except (
+            AssertionError,
+            EOFError,
+            OSError,
+            UnpicklingError,
+            ValueError,
+        ) as error:
+            excluded[name] = f"{type(error).__name__}: {error}"
+        else:
+            base_names.append(name)
+    logger.info(
+        "Teacher stacker OOF inputs (%d): %s", len(base_names), base_names
+    )
+    logger.info("Excluded teacher stacker OOF inputs: %s", excluded)
+    return base_names
+
+
+def _check_teacher_oof(
+    predictor: TabularPredictor, model: str, train_index: pd.Index
+) -> None:
+    """Check OOF probabilities against the training index."""
+    oof = predictor.predict_proba_oof(model=model, internal_oof=True)
+    if not oof.index.equals(train_index) or oof.empty:
+        message = "OOF probabilities do not align with internal training rows"
+        raise ValueError(message)
+    if not np.isfinite(oof.to_numpy()).all():
+        message = "OOF probabilities contain non-finite values"
+        raise ValueError(message)
+
+
 def run_autogluon(
     train_data: pd.DataFrame | str,
     predictor_kwargs: dict[str, Any],
@@ -874,6 +1031,11 @@ def run_autogluon(
     start = perf_counter()
     try:
         predictor = predictor.fit(train_data=train_data, **resolved_fit_kwargs)
+        logger.info(
+            "L1 and weighted ensemble fit time: %.2f seconds",
+            perf_counter() - start,
+        )
+        _fit_teacher_stackers(predictor, resolved_fit_kwargs, start)
     finally:
         if local_ray is not None and local_ray.is_initialized():
             local_ray.shutdown()
@@ -886,103 +1048,401 @@ def run_autogluon(
         "Model failures:\n%s",
         predictor.model_failures().to_string(index=False),
     )
-    logger.info("Selected model: %s", predictor.model_best)
+    logger.info("Default model after fit: %s", predictor.model_best)
     return predictor
 
 
-def select_teachers(predictor: TabularPredictor) -> dict[str, Any]:
-    """Select the winner and its required L1 comparison."""
-    leaderboard = predictor.leaderboard()
-    eligible = leaderboard.loc[
-        leaderboard["can_infer"] & leaderboard["score_val"].notna()
-    ]
-    winner = predictor.model_best
-    winner_row = eligible.loc[eligible["model"] == winner].iloc[0]
-    if winner_row["stack_level"] == 1:
-        selected = [_teacher_record(winner_row, "teacher_l1")]
-    else:
-        best_l1 = (
-            eligible.loc[eligible["stack_level"] == 1]
-            .sort_values("score_val", ascending=False, kind="stable")
-            .iloc[0]
-        )
-        selected = [
-            _teacher_record(best_l1, "teacher_l1"),
-            _teacher_record(winner_row, "teacher_l2"),
-        ]
-    return {"winner": winner, "selected": selected}
-
-
-def _teacher_record(row: pd.Series, role: str) -> dict[str, Any]:
-    """Describe the selected teacher before refit."""
-    return {
-        "role": role,
-        "original_model": str(row["model"]),
-        "original_score_val": float(row["score_val"]),
+def _fitted_teacher_records(
+    predictor: TabularPredictor,
+) -> list[dict[str, Any]]:
+    """Enumerate the required L2s and the strongest available L1."""
+    leaderboard = predictor.leaderboard().set_index("model", drop=False)
+    scores = pd.to_numeric(leaderboard["score_val"])
+    best_l1 = leaderboard.loc[
+        (leaderboard["stack_level"] == 1)
+        & leaderboard["can_infer"]
+        & np.isfinite(scores)
+    ].sort_values("score_val", ascending=False, kind="stable")
+    l1_record = {
+        "role": "teacher_l1",
+        "original_model": None,
+        "original_score_val": None,
+        "fit_status": "skipped",
+        "error": "No fitted L1 with a finite score can infer.",
     }
+    if not best_l1.empty:
+        row = best_l1.iloc[0]
+        l1_record.update(
+            original_model=str(row["model"]),
+            original_score_val=float(row["score_val"]),
+            fit_status="success",
+            error="",
+        )
+    failures = _teacher_failure_messages(predictor)
+    return [
+        l1_record,
+        *[
+            _fitted_l2_record(leaderboard, kind, name, failures.get(name, ""))
+            for kind, name in TEACHER_L2_MODELS
+        ],
+    ]
+
+
+def _teacher_failure_messages(predictor: TabularPredictor) -> dict[str, str]:
+    """Keep framework exception types and messages."""
+    return {
+        row.model: f"{row.exc_type}: {row.exc_str}"
+        for row in predictor.model_failures().itertuples(index=False)
+    }
+
+
+def _fitted_l2_record(
+    leaderboard: pd.DataFrame, kind: str, name: str, failure: str
+) -> dict[str, Any]:
+    """Describe each planned original even when training skipped it."""
+    record: dict[str, Any] = {
+        "teacher_kind": kind,
+        "original_model": name,
+        "original_score_val": None,
+        "fit_status": "failed" if failure else "skipped",
+        "error": failure or "The planned L2 was not fitted.",
+    }
+    if name in leaderboard.index:
+        row = leaderboard.loc[name]
+        score = row["score_val"]
+        finite = pd.notna(score) and math.isfinite(score)
+        available = row["can_infer"] and finite
+        record.update(
+            original_score_val=float(score) if finite else None,
+            fit_status="success" if available else "failed",
+            error=(
+                ""
+                if available
+                else failure
+                or "The fitted L2 cannot infer or has no finite score."
+            ),
+        )
+    return record
 
 
 def refit_teachers(
     predictor: TabularPredictor,
-    selection: dict[str, Any],
+    candidates: list[dict[str, Any]],
     resources: dict[str, Any],
 ) -> dict[str, Any]:
-    """Refit teachers and return their mapping and outcome records."""
-    selected_names = [item["original_model"] for item in selection["selected"]]
-    mapping = predictor.refit_full(
-        model=selected_names,
-        set_best_to_refit_full=False,
-        num_cpus=resources["num_cpus"],
-        num_gpus=resources["num_gpus"],
-        fit_strategy="sequential",
-    )
-    winner = selection["winner"]
-    if winner not in mapping:
-        message = f"Native refit did not produce teacher {winner!r}."
-        raise RuntimeError(message)
-    records = [
-        _refit_record(predictor, item, mapping)
-        for item in selection["selected"]
+    """Refit eligible teachers with their shared dependency graph."""
+    names = [
+        item["original_model"]
+        for item in candidates
+        if item["fit_status"] == "success"
     ]
-    return {
-        "teacher_model": mapping[winner],
-        "records": records,
-        "refit_map": mapping,
-    }
+    started = perf_counter()
+    mapping = {}
+    refit_error = ""
+    if names:
+        try:
+            mapping = predictor.refit_full(
+                model=names,
+                set_best_to_refit_full=False,
+                num_cpus=resources["num_cpus"],
+                num_gpus=resources["num_gpus"],
+                fit_strategy="sequential",
+            )
+        except RECOVERABLE_ERRORS as error:
+            refit_error = f"{type(error).__name__}: {error}"
+            logger.exception("Joint teacher refit failed for %s", names)
+    logger.info(
+        "Joint teacher refit time: %.2f seconds; mapping: %s",
+        perf_counter() - started,
+        mapping,
+    )
+    inferable = (
+        set(predictor.model_names(can_infer=True)) if mapping else set()
+    )
+    failures = _teacher_failure_messages(predictor) if names else {}
+    records = [
+        _refit_record(
+            predictor, item, mapping, inferable, failures, refit_error
+        )
+        for item in candidates
+    ]
+    return {"records": records, "refit_map": mapping}
 
 
 def _refit_record(
-    predictor: TabularPredictor, item: dict[str, Any], mapping: dict[str, str]
+    predictor: TabularPredictor,
+    item: dict[str, Any],
+    mapping: dict[str, str],
+    inferable: set[str],
+    failures: dict[str, str],
+    refit_error: str,
 ) -> dict[str, Any]:
-    """Describe native refit, including TabM's first-fold fallback."""
-    original = item["original_model"]
-    model_name = mapping.get(original)
+    """Describe each actual refit model and any first-fold fallback."""
     record = {
         **item,
-        "model": model_name,
-        "status": "ready" if model_name else "failed",
-        "error": "" if model_name else f"Native refit produced no {original}.",
+        "model": None,
+        "base_models": [],
+        "refit_status": "skipped",
     }
-    if model_name:
-        info = predictor.model_info(original)
-        bag = info.get("bagged_info", {})
-        model_type = bag.get("child_model_type", info.get("model_type", ""))
-        record.update(
-            original_model_type=model_type,
-            original_child_count=bag.get("num_child_models"),
-            refit_action=(
-                "copy_first_fold"
-                if model_type == "TabMModel"
-                else "native_refit"
-            ),
+    if item["fit_status"] != "success":
+        return record
+    original = item["original_model"]
+    model_name = mapping.get(original)
+    record.update(model=model_name, refit_status="failed")
+    if not model_name:
+        record["error"] = (
+            failures.get(f"{original}_FULL")
+            or refit_error
+            or f"Native refit produced no mapping for {original}."
         )
-        if model_type == "TabMModel":
-            logger.warning(
-                "%s uses native TabM refit: the first fold is copied, "
-                "not retrained on all rows.",
-                original,
+    elif model_name not in inferable:
+        record["error"] = f"Refitted model {model_name} cannot infer."
+    else:
+        try:
+            record.update(
+                _refit_metadata(predictor, original, model_name, failures)
+            )
+        except RECOVERABLE_ERRORS as error:
+            record["error"] = f"{type(error).__name__}: {error}"
+            logger.exception(
+                "Could not read refit metadata for %s", model_name
             )
     return record
+
+
+def _refit_metadata(
+    predictor: TabularPredictor,
+    original: str,
+    model_name: str,
+    failures: dict[str, str],
+) -> dict[str, Any]:
+    """Record refit metadata and direct inference dependencies."""
+    info = predictor.model_info(original)
+    bag = info.get("bagged_info", {})
+    model_type = bag.get("child_model_type", info.get("model_type", ""))
+    copied = model_type == "TabMModel" or model_name in failures
+    if copied:
+        logger.warning(
+            "%s uses a first-fold copy of %s after refit. %s",
+            model_name,
+            original,
+            failures.get(model_name, ""),
+        )
+    return {
+        "refit_status": "success",
+        "original_model_type": model_type,
+        "original_child_count": bag.get("num_child_models"),
+        "refit_action": "copy_first_fold" if copied else "native_refit",
+        "base_models": _active_base_models(predictor, model_name),
+    }
+
+
+def _active_base_models(
+    predictor: TabularPredictor, model_name: str
+) -> list[str]:
+    """Return model graph parents in the stacker's feature order."""
+    info = predictor.model_info(model_name).get("stacker_info", {})
+    reported = info.get("base_model_names", [])
+    # AutoGluon 1.6.1 retains old names in stacker_info after relinking.
+    # pylint: disable-next=protected-access
+    active = predictor._trainer.get_base_model_names(model_name)
+    active_names = set(active)
+    ordered = dict.fromkeys([*reported, *active])
+    return [name for name in ordered if name in active_names]
+
+
+def score_teacher_models(
+    predictor: TabularPredictor, data: pd.DataFrame, model_names: list[str]
+) -> dict[str, dict[str, Any]]:
+    """Score specified models against the predictor's fixed classes."""
+    if not model_names:
+        return {}
+    if data.empty:
+        return {
+            name: {
+                "macro_f1": None,
+                "accuracy": None,
+                "sample_count": 0,
+                "status": "skipped",
+                "error": "No rows to score.",
+            }
+            for name in model_names
+        }
+    class_labels = pd.Index(predictor.class_labels)
+    target = class_labels.get_indexer(data[predictor.label])
+    if (target < 0).any():
+        message = "Scoring labels fall outside predictor.class_labels."
+        raise ValueError(message)
+    features = data.drop(columns=[predictor.label])
+
+    probabilities: dict[str, Any] | None
+    try:
+        probabilities = predictor.predict_proba_multi(
+            data=features, models=model_names, as_multiclass=True
+        )
+    except RECOVERABLE_ERRORS as error:
+        logger.warning(
+            "Teacher prediction batch failed for %s: %s: %s",
+            model_names,
+            type(error).__name__,
+            error,
+        )
+        probabilities = None
+    return {
+        name: _score_teacher_model(
+            predictor, features, name, class_labels, target, probabilities
+        )
+        for name in model_names
+    }
+
+
+def _score_teacher_model(
+    predictor: TabularPredictor,
+    features: pd.DataFrame,
+    name: str,
+    class_labels: pd.Index,
+    target: np.ndarray,
+    probabilities: dict[str, Any] | None,
+) -> dict[str, Any]:
+    """Score one result and isolate expected candidate errors."""
+    try:
+        if probabilities is None:
+            probabilities = predictor.predict_proba_multi(
+                data=features, models=[name], as_multiclass=True
+            )
+        return _teacher_scores(
+            probabilities.get(name), features.index, class_labels, target
+        )
+    except RECOVERABLE_ERRORS as error:
+        logger.warning(
+            "Teacher scoring failed for %s: %s: %s",
+            name,
+            type(error).__name__,
+            error,
+        )
+        return {
+            "macro_f1": None,
+            "accuracy": None,
+            "sample_count": None,
+            "status": "failed",
+            "error": f"{type(error).__name__}: {error}",
+        }
+
+
+def _teacher_scores(
+    probabilities: pd.DataFrame | None,
+    index: pd.Index,
+    class_labels: pd.Index,
+    target: np.ndarray,
+) -> dict[str, Any]:
+    """Validate probability alignment and compute the two metrics."""
+    if probabilities is None:
+        message = "No prediction probabilities were returned."
+        raise ValueError(message)
+    if not isinstance(probabilities, pd.DataFrame):
+        message = "Prediction probabilities must be a pandas DataFrame."
+        raise TypeError(message)
+    if not probabilities.index.equals(index):
+        message = "Probability index does not match evaluation rows."
+        raise ValueError(message)
+    if not probabilities.columns.equals(class_labels):
+        message = "Probability columns do not match predictor.class_labels."
+        raise ValueError(message)
+    values = probabilities.to_numpy(dtype=float)
+    if not ((values >= 0) & (values <= 1)).all():
+        message = "Probabilities contain nonfinite or out-of-range values."
+        raise ValueError(message)
+    predictions = values.argmax(axis=1)
+    return {
+        "macro_f1": float(
+            f1_score(
+                target,
+                predictions,
+                labels=np.arange(len(class_labels)),
+                average="macro",
+                zero_division=0,
+            )
+        ),
+        "accuracy": float(accuracy_score(target, predictions)),
+        "sample_count": len(target),
+        "status": "success",
+        "error": "",
+    }
+
+
+def select_teachers(
+    predictor: TabularPredictor,
+    refitted: dict[str, Any],
+    selection_data: pd.DataFrame,
+) -> dict[str, Any]:
+    """Select the best FULL L2 on the reserved spatial fold."""
+    by_kind = {
+        row["teacher_kind"]: row
+        for row in refitted["records"]
+        if "teacher_kind" in row
+    }
+    candidates = [by_kind[kind] for kind, _ in TEACHER_L2_MODELS]
+    usable = [
+        row["model"] for row in candidates if row["refit_status"] == "success"
+    ]
+    start = perf_counter()
+    scores = score_teacher_models(predictor, selection_data, usable)
+    logger.info(
+        "Teacher validation scoring time: %.2f seconds; rows: %d",
+        perf_counter() - start,
+        len(selection_data),
+    )
+    candidates = [_validation_record(row, scores) for row in candidates]
+    winner = max(
+        (row for row in candidates if row["validation_status"] == "success"),
+        key=itemgetter("validation_macro_f1", "validation_accuracy"),
+        default=None,
+    )
+    if winner is None:
+        reasons = "; ".join(
+            f"{row['original_model']}: {row['error']}" for row in candidates
+        )
+        message = f"No available L2 teacher. {reasons}"
+        raise RuntimeError(message)
+    winner["selected"] = True
+    logger.info(
+        "Selected teacher %s: holdout macro-F1=%s, accuracy=%s",
+        winner["model"],
+        winner["validation_macro_f1"],
+        winner["validation_accuracy"],
+    )
+    records = [
+        {
+            **row,
+            "status": "ready"
+            if row["refit_status"] == "success"
+            else "failed",
+        }
+        for row in refitted["records"]
+        if row.get("role") == "teacher_l1"
+    ]
+    records.append({**winner, "role": "teacher_l2", "status": "ready"})
+    return {
+        "winner_original": winner["original_model"],
+        "teacher_model": winner["model"],
+        "records": records,
+        "teacher_candidates": candidates,
+    }
+
+
+def _validation_record(
+    row: dict[str, Any], scores: dict[str, dict[str, Any]]
+) -> dict[str, Any]:
+    """Attach held-out validation outcomes to a candidate."""
+    score = scores.get(row["model"], {})
+    return {
+        **row,
+        "validation_status": score.get("status", "skipped"),
+        "validation_macro_f1": score.get("macro_f1"),
+        "validation_accuracy": score.get("accuracy"),
+        "selected": False,
+        "error": score.get("error", row["error"]),
+    }
 
 
 def train_teachers(
@@ -990,22 +1450,22 @@ def train_teachers(
     predictor_kwargs: dict[str, Any],
     fit_kwargs: dict[str, Any],
     random_state: int,
+    *,
+    selection_data: pd.DataFrame,
 ) -> dict[str, Any]:
     """Fit and refit teachers, and persist the selected default."""
     resources = resolve_fit_resources(fit_kwargs)
     predictor = run_autogluon(
         train_data, predictor_kwargs, resources, random_state
     )
-    selection = select_teachers(predictor)
-    refitted = refit_teachers(predictor, selection, resources)
-    teacher = refitted["teacher_model"]
-    predictor.set_model_best(teacher, save_trainer=True)
+    candidates = _fitted_teacher_records(predictor)
+    refitted = refit_teachers(predictor, candidates, resources)
+    selection = select_teachers(predictor, refitted, selection_data)
+    predictor.set_model_best(selection["teacher_model"], save_trainer=True)
     return {
         "predictor": predictor,
-        "teacher_model": teacher,
-        "winner_original": selection["winner"],
         "refit_map": refitted["refit_map"],
-        "records": refitted["records"],
+        **selection,
     }
 
 

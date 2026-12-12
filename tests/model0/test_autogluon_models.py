@@ -9,7 +9,9 @@ from collections import Counter
 from copy import deepcopy
 import importlib
 import importlib.util
+from itertools import chain
 from itertools import pairwise
+from itertools import repeat
 import logging
 from pathlib import Path
 import sys
@@ -18,6 +20,10 @@ from typing import Any
 from unittest import TestCase
 from unittest.mock import Mock
 
+from autogluon.common.utils.cv_splitter import CVSplitter
+from autogluon.core.models.ensemble.bagged_ensemble_model import (
+    BaggedEnsembleModel,
+)
 from autogluon.tabular import TabularPredictor
 from autogluon.tabular.trainer.model_presets.presets import get_preset_models
 import numpy as np
@@ -37,18 +43,23 @@ PORTFOLIO_NAMES = (
 EXPECTED_FIXED_COUNTS = {
     "TABPFN-3": 3,
     "TABICL": 2,
-    "TABDPT-TURBO": 3,
+    "TABDPT-TURBO": 2,
     "TABM": 10,
     "NN_TORCH": 4,
 }
 EXPECTED_COUNTS = {
     "TABPFN-3": 7,
     "TABICL": 6,
-    "TABDPT-TURBO": 7,
+    "TABDPT-TURBO": 6,
     "TABM": 22,
     "NN_TORCH": 18,
 }
-EXPECTED_TOTAL_CANDIDATES = 60
+EXPECTED_TOTAL_CANDIDATES = 59
+EXPECTED_L2 = [
+    "WeightedEnsemble_L2",
+    "LightGBM_STACK_BAG_L2",
+    "NeuralNetTorch_STACK_BAG_L2",
+]
 EXCLUDED_FAMILIES = (
     "CAT",
     "GBM",
@@ -69,7 +80,13 @@ EXPECTED_FIT_OPTIONS = dict(  # ruff: ignore[unnecessary-collection-call]
     num_stack_levels=0,
     dynamic_stacking=False,
     fit_weighted_ensemble=True,
-    aux_kwargs={"child_hyperparameters": {"ensemble_size": 80}},
+    aux_kwargs={
+        "child_hyperparameters": {"ensemble_size": 80},
+        "ag_args_ensemble": {
+            "max_base_models": 0,
+            "max_base_models_per_type": 0,
+        },
+    },
     hyperparameter_tune_kwargs=None,
     fit_strategy="sequential",
     callbacks=[],
@@ -126,6 +143,7 @@ def _fake_predictor() -> types.SimpleNamespace:
     instance = types.SimpleNamespace(
         model_best="BaseModel",
         set_model_best=Mock(),
+        model_names=Mock(return_value=[]),
         leaderboard=Mock(
             return_value=pd.DataFrame(
                 {"model": ["BaseModel"], "score_val": [1.0]}
@@ -254,7 +272,7 @@ def _assert_fixed_foundation_candidates(
         },
     )
     CHECK.assertEqual(
-        [candidate["ag.max_rows"] for candidate in dpt], [500_000] * 3
+        [candidate["ag.max_rows"] for candidate in dpt], [500_000, 500_000]
     )
     common_dpt = {
         "normalizer": "standard",
@@ -269,16 +287,6 @@ def _assert_fixed_foundation_candidates(
             "context_size": None,
             "n_ensembles": 32,
             "batch_size": None,
-        },
-    )
-    _assert_model_settings(
-        dpt[2],
-        {
-            **common_dpt,
-            "context_reduction": "retrieval",
-            "context_size": 2048,
-            "n_ensembles": 8,
-            "batch_size": 256,
         },
     )
 
@@ -403,7 +411,10 @@ def test_fixed_candidates_resolve_in_autogluon(tmp_path: Path) -> None:
             for _ in range(count)
         ],
     )
-    CHECK.assertEqual(len({model.name for model in templates}), 22)
+    CHECK.assertEqual(
+        len({model.name for model in templates}),
+        sum(EXPECTED_FIXED_COUNTS.values()),
+    )
     by_family = {
         family: [model for model in templates if model.ag_key == family]
         for family in EXPECTED_FIXED_COUNTS
@@ -435,10 +446,10 @@ def test_fixed_candidates_resolve_in_autogluon(tmp_path: Path) -> None:
     CHECK.assertEqual(
         icl_settings["norm_methods"], ["none", "power", "quantile_rtdl"]
     )
-    dpt_settings = by_family["TABDPT-TURBO"][2].get_hyperparameters_init()
+    dpt_settings = by_family["TABDPT-TURBO"][1].get_hyperparameters_init()
     _assert_model_settings(
         dpt_settings,
-        {"context_size": 2048, "batch_size": 256, "n_ensembles": 8},
+        {"context_size": None, "batch_size": None, "n_ensembles": 32},
     )
     for model in by_family["TABM"][1:]:
         CHECK.assertIs(model.get_hyperparameters_init()["allow_amp"], False)
@@ -582,6 +593,10 @@ def test_teacher_pool_layout_and_search_coverage(
     """Check all five search spaces and the full priority sequence."""
     models, _, _ = _load_models_module(monkeypatch)
     portfolio = models.build_hyperparameters(1, random_state=seed)
+    CHECK.assertNotIn(
+        "retrieval",
+        [item.get("context_reduction") for item in portfolio["TABDPT-TURBO"]],
+    )
     CHECK.assertEqual(tuple(portfolio), tuple(EXPECTED_COUNTS))
     CHECK.assertEqual(
         {family: len(candidates) for family, candidates in portfolio.items()},
@@ -592,7 +607,9 @@ def test_teacher_pool_layout_and_search_coverage(
         for candidates in portfolio.values()
         for candidate in candidates
     ]
-    CHECK.assertEqual(priorities, list(range(60, 0, -1)))
+    CHECK.assertEqual(
+        priorities, list(range(EXPECTED_TOTAL_CANDIDATES, 0, -1))
+    )
     # pylint: disable-next=protected-access
     key = models._candidate_key
     CHECK.assertEqual(
@@ -603,7 +620,7 @@ def test_teacher_pool_layout_and_search_coverage(
                 for candidate in candidates
             }
         ),
-        60,
+        EXPECTED_TOTAL_CANDIDATES,
     )
     random = {
         family: candidates[EXPECTED_FIXED_COUNTS[family] :]
@@ -612,14 +629,6 @@ def test_teacher_pool_layout_and_search_coverage(
     _assert_random_tabm(random["TABM"])
     _assert_random_nn_torch(random["NN_TORCH"])
     _assert_random_foundation(random)
-    CHECK.assertEqual(
-        [
-            item
-            for item in portfolio["TABDPT-TURBO"]
-            if item.get("context_reduction") == "retrieval"
-        ],
-        [portfolio["TABDPT-TURBO"][2]],
-    )
 
 
 def _assert_random_tabm(candidates: list[dict[str, Any]]) -> None:
@@ -852,7 +861,9 @@ def test_teacher_pool_template_order(tmp_path: Path) -> None:
             for _ in range(count)
         ],
     )
-    CHECK.assertEqual(len({model.name for model in templates}), 60)
+    CHECK.assertEqual(
+        len({model.name for model in templates}), EXPECTED_TOTAL_CANDIDATES
+    )
     for family, candidates in portfolio.items():
         names = [c["ag_args"]["name_suffix"] for c in candidates]
         fixed = EXPECTED_FIXED_COUNTS[family]
@@ -1206,25 +1217,33 @@ def test_teacher_entry_probes_gpu_count_once(
     models, _, _ = _load_models_module(monkeypatch)
     cuda = _mock_cuda(monkeypatch)
     monkeypatch.setitem(sys.modules, "ray", None)
-    selection = {"winner": "BaseModel"}
-    refit = Mock(
+    candidates = [{"original_model": "BaseModel"}]
+    fitted = Mock(return_value=candidates)
+    refitted = {"refit_map": {"BaseModel": "BaseModel_FULL"}, "records": []}
+    refit = Mock(return_value=refitted)
+    selected = Mock(
         return_value={
             "teacher_model": "BaseModel_FULL",
-            "refit_map": {"BaseModel": "BaseModel_FULL"},
+            "winner_original": "BaseModel",
             "records": [],
+            "teacher_candidates": [],
         }
     )
-    selected = Mock(return_value=selection)
+    monkeypatch.setattr(models, "_fitted_teacher_records", fitted)
     monkeypatch.setattr(models, "select_teachers", selected)
     monkeypatch.setattr(models, "refit_teachers", refit)
     options = {"num_cpus": 12, "num_gpus": -1, "num_bag_folds": 10}
-    result = models.train_teachers(object(), {}, options, 42)
+    selection_data = pd.DataFrame({"label": ["a"]})
+    result = models.train_teachers(
+        object(), {}, options, 42, selection_data=selection_data
+    )
     predictor = result["predictor"]
     cuda.device_count.assert_called_once_with()
     CHECK.assertEqual(predictor.fit.call_args.kwargs["num_gpus"], 4)
     refit.assert_called_once_with(
-        predictor, selection, {**options, "num_gpus": 4}
+        predictor, candidates, {**options, "num_gpus": 4}
     )
+    selected.assert_called_once_with(predictor, refitted, selection_data)
     predictor.set_model_best.assert_called_once_with(
         "BaseModel_FULL", save_trainer=True
     )
@@ -1380,8 +1399,9 @@ def test_teacher_framework_fit_records_partial_failures(
             42,
         )
     failures = predictor.model_failures().set_index("model")
-    CHECK.assertEqual(list(failures.index), ["RandomForest_broken_BAG_L1"])
-    CHECK.assertIn("invalid_for_test", failures.iloc[0]["exc_str"])
+    l1_failures = failures.loc[failures.index.str.endswith("_L1")]
+    CHECK.assertEqual(list(l1_failures.index), ["RandomForest_broken_BAG_L1"])
+    CHECK.assertIn("invalid_for_test", l1_failures.iloc[0]["exc_str"])
     CHECK.assertTrue(
         any(
             "Skipping RandomForest_limited_BAG_L1" in message
@@ -1390,6 +1410,277 @@ def test_teacher_framework_fit_records_partial_failures(
         )
     )
     _assert_teacher_framework_predictions(predictor, data[["feature"]])
+
+
+@pytest.fixture(name="stacking_predictor")
+def _stacking_predictor(
+    monkeypatch: pytest.MonkeyPatch,
+) -> tuple[types.ModuleType, types.SimpleNamespace]:
+    """Provide ordered L1 models with aligned OOF probabilities."""
+    models, _, _ = _load_models_module(monkeypatch)
+    monkeypatch.setitem(sys.modules, "ray", None)
+    predictor = models.TabularPredictor.return_value
+    labels = pd.Series([0, 1], index=[17, 21])
+    predictor.load_data_internal = Mock(return_value=(None, labels))
+    predictor.predict_proba_oof = Mock(
+        return_value=pd.DataFrame([[0.3, 0.7], [0.2, 0.8]], index=labels.index)
+    )
+    predictor.leaderboard.return_value = pd.DataFrame(
+        {
+            "model": ["unusable", "base_b", "base_a", EXPECTED_L2[0]],
+            "score_val": [1.0, 0.9, 0.8, 0.79],
+            "can_infer": [False, True, True, True],
+            "stack_level": [1, 1, 1, 2],
+        }
+    )
+    predictor.model_best = EXPECTED_L2[0]
+
+    def model_names(
+        level: int, *, can_infer: bool = False, stack_name: str | None = None
+    ) -> list[str]:
+        if level == 2:
+            return EXPECTED_L2[:1]
+        if level != 1 or stack_name not in {None, "core"}:
+            return []
+        names = ["base_a", "base_b"]
+        if not can_infer:
+            names.append("unusable")
+        return names
+
+    predictor.model_names.side_effect = model_names
+    predictor.fit_extra = Mock(return_value=predictor)
+    predictor.model_info = Mock(
+        return_value={"stacker_info": {"base_model_names": ["base_a"]}}
+    )
+    predictor.predict_proba = Mock()
+    return models, predictor
+
+
+def test_stacking_reuses_all_l1(
+    stacking_predictor: tuple[types.ModuleType, types.SimpleNamespace],
+) -> None:
+    """Preserve resources and pass every usable L1 to both stackers."""
+    models, predictor = stacking_predictor
+    options = {
+        "num_cpus": 8,
+        "num_gpus": 4,
+        "num_bag_folds": 3,
+        "memory_limit": 24,
+    }
+    result = models.run_autogluon(
+        "teacher.csv", {"groups": "spatial_group"}, options, 47
+    )
+    CHECK.assertIs(result, predictor)
+    predictor.fit.assert_called_once()
+    predictor.fit_extra.assert_called_once()
+    fit = predictor.fit.call_args.kwargs
+    extra = predictor.fit_extra.call_args.kwargs
+    CHECK.assertEqual(fit["train_data"], "teacher.csv")
+    CHECK.assertEqual(tuple(fit["hyperparameters"]), tuple(EXPECTED_COUNTS))
+    CHECK.assertEqual(fit["aux_kwargs"], EXPECTED_FIT_OPTIONS["aux_kwargs"])
+    CHECK.assertEqual(extra["base_model_names"], ["base_a", "base_b"])
+    CHECK.assertEqual(extra["num_stack_levels"], 0)
+    CHECK.assertFalse(extra["fit_weighted_ensemble"])
+    CHECK.assertEqual(extra["fit_strategy"], "sequential")
+    CHECK.assertEqual(
+        extra["ag_args_ensemble"],
+        {
+            **fit["ag_args_ensemble"],
+            "use_orig_features": False,
+            "max_base_models": 0,
+            "max_base_models_per_type": 0,
+        },
+    )
+    CHECK.assertNotIn("train_data", extra)
+    CHECK.assertNotIn("num_bag_folds", extra)
+    for resource in ("num_cpus", "num_gpus", "memory_limit"):
+        CHECK.assertEqual(extra[resource], fit[resource])
+    CHECK.assertEqual(tuple(extra["hyperparameters"]), ("GBM", "NN_TORCH"))
+    CHECK.assertEqual(extra["hyperparameters"]["GBM"]["ag.num_gpus"], 0)
+    CHECK.assertEqual(extra["hyperparameters"]["NN_TORCH"]["ag.num_gpus"], 1)
+
+
+@pytest.mark.parametrize(
+    ("budget", "spent", "remaining"),
+    [(20, 13, 7), (20, 20, 0), (None, 31, None)],
+)
+def test_stacking_budget(
+    stacking_predictor: tuple[types.ModuleType, types.SimpleNamespace],
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
+    budget: int | None,
+    spent: int,
+    remaining: int | None,
+) -> None:
+    """Use any leftover budget and log depletion."""
+    models, predictor = stacking_predictor
+    clock = Mock(side_effect=chain([100.0], repeat(100.0 + spent)))
+    monkeypatch.setattr(models, "perf_counter", clock)
+    with caplog.at_level(logging.INFO, logger="model0.models"):
+        models.run_autogluon(
+            "teacher.csv",
+            {},
+            {"time_limit": budget, "num_cpus": 2, "num_gpus": 1},
+            42,
+        )
+    CHECK.assertEqual(predictor.fit.call_args.kwargs["time_limit"], budget)
+    if remaining == 0:
+        predictor.fit_extra.assert_not_called()
+        CHECK.assertTrue(
+            any("budget exhausted" in message for message in caplog.messages)
+        )
+    else:
+        predictor.fit_extra.assert_called_once()
+        CHECK.assertEqual(
+            predictor.fit_extra.call_args.kwargs["time_limit"], remaining
+        )
+
+
+def test_stacking_preserves_weighted_after_failures(
+    stacking_predictor: tuple[types.ModuleType, types.SimpleNamespace],
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    """Keep the weighted model and log missing OOF or fit failures."""
+    models, predictor = stacking_predictor
+    oof = predictor.predict_proba_oof.return_value
+    predictor.predict_proba_oof.side_effect = [
+        oof,
+        FileNotFoundError("OOF artifact missing"),
+    ]
+    predictor.model_failures.return_value = pd.DataFrame(
+        {
+            "model": EXPECTED_L2[1:],
+            "exc_type": ["ValueError", "RuntimeError"],
+            "exc_str": ["LightGBM fit error", "NeuralNetTorch fit error"],
+        }
+    )
+    with caplog.at_level(logging.INFO, logger="model0.models"):
+        result = models.run_autogluon(
+            "teacher.csv", {}, {"num_cpus": 2, "num_gpus": 1}, 42
+        )
+    CHECK.assertIs(result, predictor)
+    predictor.fit_extra.assert_called_once()
+    CHECK.assertEqual(
+        predictor.fit_extra.call_args.kwargs["base_model_names"], ["base_a"]
+    )
+    CHECK.assertEqual(result.model_best, EXPECTED_L2[0])
+    CHECK.assertEqual(
+        result.model_names(level=2, can_infer=True), EXPECTED_L2[:1]
+    )
+    result.set_model_best.assert_not_called()
+    CHECK.assertIs(
+        result.predict_proba(pd.DataFrame({"x": [2]}), model=EXPECTED_L2[0]),
+        predictor.predict_proba.return_value,
+    )
+    for reason in (
+        "base_b",
+        "FileNotFoundError",
+        "OOF artifact missing",
+        "LightGBM fit error",
+        "NeuralNetTorch fit error",
+    ):
+        CHECK.assertIn(reason, caplog.text)
+
+
+def test_teacher_framework_stacking(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    """Fit three L2 models on the same groups and refit them."""
+    models = importlib.import_module("model0.models")
+    data = pd.DataFrame(
+        {
+            "feature": [float(row % 15) for row in range(240)],
+            "label": ["a", "b", "background"] * 80,
+            "spatial_group": np.repeat([10, 20, 30, 40], 60),
+        },
+        index=range(501, 741),
+    )
+    training = data.iloc[:180]
+    holdout = data.iloc[180:]
+    portfolio = {
+        "RF": [
+            {
+                "n_estimators": 8,
+                "max_depth": depth,
+                "ag_args": {"name_suffix": f"_depth{depth}"},
+            }
+            for depth in (2, 4)
+        ]
+    }
+    monkeypatch.setattr(models, "_require_teacher_gpu", Mock())
+    monkeypatch.setattr(
+        models, "build_hyperparameters", Mock(return_value=portfolio)
+    )
+    # pylint: disable-next=protected-access
+    original_splitter = BaggedEnsembleModel._get_cv_splitter
+    splits: dict[str, tuple[int, list[int]]] = {}
+
+    def track_splits(
+        model: BaggedEnsembleModel,
+        n_splits: int,
+        n_repeats: int,
+        groups: pd.Series | np.ndarray | None = None,
+    ) -> CVSplitter:
+        if groups is not None:
+            splits[model.name] = (n_splits, list(groups))
+        return original_splitter(model, n_splits, n_repeats, groups)
+
+    monkeypatch.setattr(BaggedEnsembleModel, "_get_cv_splitter", track_splits)
+    predictor = models.run_autogluon(
+        training,
+        {
+            "path": str(tmp_path),
+            "label": "label",
+            "eval_metric": "f1_macro",
+            "groups": "spatial_group",
+            "problem_type": "multiclass",
+        },
+        {"num_cpus": 1, "num_gpus": 0, "num_bag_folds": 3},
+        42,
+    )
+    _assert_stacked_teachers(predictor, splits, training, holdout)
+
+
+def _assert_stacked_teachers(
+    predictor: TabularPredictor,
+    splits: dict[str, tuple[int, list[int]]],
+    training: pd.DataFrame,
+    holdout: pd.DataFrame,
+) -> None:
+    """Check fitted dependencies, OOF, and refit holdout inference."""
+    base_names = ["RandomForest_depth2_BAG_L1", "RandomForest_depth4_BAG_L1"]
+    CHECK.assertCountEqual(predictor.model_names(level=1), base_names)
+    CHECK.assertCountEqual(predictor.model_names(level=2), EXPECTED_L2)
+    CHECK.assertEqual(predictor.model_names(level=3), [])
+    for name in (*base_names, *EXPECTED_L2[1:]):
+        CHECK.assertEqual(
+            splits[name], (3, training["spatial_group"].tolist())
+        )
+    for name in EXPECTED_L2[1:]:
+        info = predictor.model_info(name)
+        CHECK.assertEqual(info["stacker_info"]["base_model_names"], base_names)
+    internal, _ = predictor.load_data_internal()
+    CHECK.assertTrue(internal.index.equals(training.index))
+    for name in (*base_names, *EXPECTED_L2):
+        oof = predictor.predict_proba_oof(model=name, internal_oof=True)
+        CHECK.assertEqual(list(oof.columns), predictor.class_labels)
+        CHECK.assertTrue(oof.index.equals(internal.index))
+        CHECK.assertTrue(np.isfinite(oof.to_numpy()).all())
+    mapping = predictor.refit_full(
+        model=EXPECTED_L2,
+        set_best_to_refit_full=False,
+        num_cpus=1,
+        num_gpus=0,
+        fit_strategy="sequential",
+    )
+    for name in EXPECTED_L2:
+        CHECK.assertTrue(mapping[name].endswith("_FULL"))
+        proba = predictor.predict_proba(
+            holdout[["feature"]], model=mapping[name]
+        )
+        CHECK.assertEqual(list(proba.columns), predictor.class_labels)
+        CHECK.assertTrue(proba.index.equals(holdout.index))
+        CHECK.assertTrue(np.isfinite(proba.to_numpy()).all())
 
 
 def _assert_teacher_framework_predictions(
@@ -1413,7 +1704,7 @@ def test_logs_counts_configuration_and_outcomes_without_training_data(
     """Log fit metadata and outcomes without training values."""
     models, _, _ = _load_models_module(monkeypatch)
     data = pd.DataFrame({"private_feature_column": ["DATA_VALUE_NOT_FOR_LOG"]})
-    times = iter((100.0, 101.234))
+    times = iter((100.0, 101.234, 101.234))
     monkeypatch.setattr(models, "perf_counter", lambda: next(times))
     with caplog.at_level(logging.INFO, logger="model0.models"):
         models.run_autogluon(
@@ -1432,7 +1723,7 @@ def test_logs_counts_configuration_and_outcomes_without_training_data(
     for expected in (
         *EXPECTED_COUNTS,
         "Model families: 5;",
-        "total candidates: 60",
+        f"total candidates: {EXPECTED_TOTAL_CANDIDATES}",
         "SkippedCandidate",
         "RecordedError",
         "BaseModel",
