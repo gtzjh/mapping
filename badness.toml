@@ -19,3 +19,9 @@ extend-select = [
   "dash-length",
   "encoding-hints",
 ]
+
+[environments.tabular]
+like = "verbatim"
+
+[environments.longtable]
+like = "verbatim"

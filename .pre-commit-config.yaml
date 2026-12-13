@@ -35,14 +35,31 @@ repos:
       - id: lintr
         name: lintr check
         entry: >-
-          Rscript -e 'failed <- FALSE;
-          for (file in commandArgs(trailingOnly = TRUE)) {
-            lints <- lintr::lint(file);
+          Rscript -e 'renv::load(project = ".");
+          changed <- commandArgs(trailingOnly = TRUE);
+          r_pattern <- "[.][Rr]$";
+          files <- grep(r_pattern, changed, value = TRUE);
+          if (".lintr" %in% changed) {
+            tracked_file <- tempfile();
+            status <- system2("git", c("ls-files", "-z", "--",
+              shQuote("*.[Rr]"), shQuote(":(exclude,top)renv/")), stdout = tracked_file);
+            if (status != 0L) {
+              unlink(tracked_file);
+              stop("Could not list tracked R files.");
+            };
+            tracked <- readBin(tracked_file, "character", n = file.size(tracked_file));
+            unlink(tracked_file);
+            files <- c(files, tracked);
+          };
+          files <- files[utils::file_test("-f", files)];
+          failed <- FALSE;
+          for (file in unique(normalizePath(files))) {
+            lints <- lintr::lint(file, cache = FALSE);
             print(lints);
             failed <- failed || length(lints) > 0L;
           };
           quit(status = as.integer(failed))'
-        files: '\.[Rr]$'
+        files: '(\.[Rr]$|^\.lintr$)'
         exclude: '^renv/'
         language: unsupported
         require_serial: true
@@ -86,6 +103,12 @@ repos:
         name: Pylint lint
         entry: pylint --rcfile=.pylintrc
         files: '\.py$'
+        language: unsupported
+        require_serial: true
+      - id: badness-format
+        name: Badness format
+        entry: badness format --force-exclude
+        files: '\.(tex|bib|sty|cls|dtx|ins)$'
         language: unsupported
         require_serial: true
       - id: badness-lint
