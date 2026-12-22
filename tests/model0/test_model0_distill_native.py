@@ -72,16 +72,6 @@ def fit_teacher(
     return predictor, original
 
 
-def configure_cpu_students(
-    module: ModuleType, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    """Limit the native test to two short CPU GBM trials."""
-    monkeypatch.setattr(module, "STUDENT_TRIALS_PER_FAMILY", 2)
-    monkeypatch.setattr(
-        module, "STUDENT_HYPERPARAMETERS", {"GBM": GBM_PARAMETERS.copy()}
-    )
-
-
 def check_deployment(
     module: ModuleType,
     source: TabularPredictor,
@@ -152,14 +142,16 @@ def check_validation_winner(
 ) -> None:
     """Check student scores using the original validation metric."""
     existing = set(teacher.model_names())
+    # AutoGluon may add an auxiliary ensemble alongside the NN.
     students = [
         model
         for model in clone.model_names()
         if model not in existing
-        and clone.model_info(model)["model_type"] == "LGBModel"
+        and clone.model_info(model)["model_type"] != "WeightedEnsembleModel"
     ]
+    np.testing.assert_equal(students, [winner])
     np.testing.assert_equal(
-        len(students), 2, err_msg="Expected two GBM students"
+        clone.model_info(winner)["model_type"], "TabularNeuralNetTorchModel"
     )
     leaderboard = clone.leaderboard(silent=True).set_index("model")
     np.testing.assert_equal(
@@ -184,13 +176,10 @@ def check_validation_winner(
         rtol=1e-6,
         atol=1e-7,
     )
-    np.testing.assert_equal(
-        scores[winner], max(scores.values()), err_msg="Wrong validation winner"
-    )
 
 
 def test_native_cpu_clone_distill_reload_and_export_leave_teacher_unchanged(
-    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+    tmp_path: Path,
 ) -> None:
     """Deploy a distilled student and verify teacher isolation."""
     case = native_case(tmp_path)
@@ -200,7 +189,6 @@ def test_native_cpu_clone_distill_reload_and_export_leave_teacher_unchanged(
         case["frozen"],
         err_msg="Clone changed source",
     )
-    configure_cpu_students(case["distill"], monkeypatch)
     records = case["distill"].distill_students(
         case["clone_dir"],
         case["train"],

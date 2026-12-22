@@ -1,7 +1,6 @@
 """Test student handoff and independent module dependencies."""
 
 import ast
-from copy import deepcopy
 import importlib.util
 from pathlib import Path
 from types import ModuleType
@@ -9,22 +8,12 @@ from types import SimpleNamespace
 from typing import Any, get_type_hints
 from unittest.mock import Mock
 
-from autogluon.common.space import Categorical
-from autogluon.common.space import Space
-from autogluon.core.constants import MULTICLASS
-from autogluon.core.constants import SOFTCLASS
-from autogluon.tabular.models.lgb.hyperparameters import (
-    searchspaces as gbm_spaces,
-)
-from autogluon.tabular.models.tabular_nn.hyperparameters import (
-    searchspaces as nn_spaces,
-)
 import pandas as pd
 import pytest
 
 MODEL_ROOT = Path(__file__).resolve().parents[2] / "model0"
 DistillFixture = tuple[ModuleType, Mock]
-StudentParameters = dict[str, list[dict[str, Any]]]
+StudentParameters = dict[str, dict[str, Any]]
 
 
 def _check(condition: bool, message: str) -> None:
@@ -35,20 +24,16 @@ def _check(condition: bool, message: str) -> None:
 def _check_student_parameters(
     parameters: StudentParameters, cpus: int, seed: int, nn_gpu: int
 ) -> None:
-    _check(set(parameters) == {"NN_TORCH", "GBM"}, "Student families")
-    for family, seed_key in (
-        ("NN_TORCH", "seed_value"),
-        ("GBM", "seed"),
-    ):
-        for options in parameters[family]:
-            _check(options[seed_key] == seed, f"Training seed for {family}")
-            resources = {
-                "num_cpus": cpus,
-                "num_gpus": nn_gpu if family == "NN_TORCH" else 0,
+    _check(
+        parameters
+        == {
+            "NN_TORCH": {
+                "seed_value": seed,
+                "ag_args_fit": {"num_cpus": cpus, "num_gpus": nn_gpu},
             }
-            _check(
-                options["ag_args_fit"] == resources, f"Resources for {family}"
-            )
+        },
+        "Distill only the default NN with the supplied resource limits",
+    )
 
 
 @pytest.fixture(name="distill_module")
@@ -64,35 +49,11 @@ def _distill_module(monkeypatch: pytest.MonkeyPatch) -> DistillFixture:
     return module, constructor
 
 
-def student_predictor(*, missing_gbm: bool = False) -> SimpleNamespace:
-    """Build a predictor with a mix of candidate outcomes."""
-    kinds = {
-        "nn_student": "TabularNeuralNetTorchModel",
-        "gbm_student": "LGBModel",
-        "nn_best": "TabularNeuralNetTorchModel",
-        "nn_tied": "TabularNeuralNetTorchModel",
-        "nn_nan": "TabularNeuralNetTorchModel",
-        "nn_cannot_infer": "TabularNeuralNetTorchModel",
-        "student_ensemble": "WeightedEnsembleModel",
-        "teacher_FULL": "TabularNeuralNetTorchModel",
-    }
-    names = [
-        name
-        for name in kinds
-        if name != "teacher_FULL"
-        and not (missing_gbm and name == "gbm_student")
-    ]
+def student_predictor(*, missing_nn: bool = False) -> SimpleNamespace:
+    """Return only the names created during distillation."""
+    names = [] if missing_nn else ["nn_student"]
     leaderboard = pd.DataFrame(
-        [
-            ("teacher_FULL", 1.0, True),
-            ("student_ensemble", 1.0, True),
-            ("nn_cannot_infer", 0.9, False),
-            ("nn_tied", 0.8, True),
-            ("nn_best", 0.8, True),
-            ("nn_student", 0.1, True),
-            ("gbm_student", 0.0, True),
-            ("nn_nan", float("nan"), True),
-        ],
+        [("teacher_FULL", 1.0, True), ("nn_student", 0.7, True)],
         columns=["model", "score_val", "can_infer"],
     )
     return SimpleNamespace(
@@ -100,10 +61,17 @@ def student_predictor(*, missing_gbm: bool = False) -> SimpleNamespace:
         eval_metric=SimpleNamespace(name="f1_macro"),
         distill=Mock(return_value=names),
         leaderboard=Mock(return_value=leaderboard),
-        model_info=Mock(side_effect=lambda name: {"model_type": kinds[name]}),
+        model_info=Mock(
+            return_value={"model_type": "TabularNeuralNetTorchModel"}
+        ),
         model_failures=Mock(
             return_value=pd.DataFrame(
-                [{"model": "LightGBM_DSTL", "exc_str": "planned GBM failure"}]
+                [
+                    {
+                        "model": "NeuralNetTorch_DSTL",
+                        "exc_str": "planned NN failure",
+                    }
+                ]
             )
         ),
         set_model_best=Mock(),
@@ -129,13 +97,13 @@ def test_student_gpu_budget_is_annotated_as_integer(
     _check(hints.get("num_gpus") is int, f"{name} requires an int GPU budget")
 
 
-@pytest.mark.parametrize("missing_gbm", [False, True])
+@pytest.mark.parametrize("missing_nn", [False, True])
 def test_distillation_loads_directory_and_preserves_student_protocol(
-    distill_module: DistillFixture, tmp_path: Path, missing_gbm: bool
+    distill_module: DistillFixture, tmp_path: Path, missing_nn: bool
 ) -> None:
     """Distill once and select students by validation."""
     module, constructor = distill_module
-    predictor = student_predictor(missing_gbm=missing_gbm)
+    predictor = student_predictor(missing_nn=missing_nn)
     constructor.load.return_value = predictor
     train, validation = student_data()
     originals = [frame.copy(deep=True) for frame in (train, validation)]
@@ -158,16 +126,17 @@ def test_distillation_loads_directory_and_preserves_student_protocol(
     parameters = options["hyperparameters"]
     _check_student_parameters(parameters, 15, 42, 1)
     _check(
-        [row["role"] for row in records]
-        == ["student_nn_torch", "student_gbm"],
-        "Return one record per family in configuration order",
+        [row["role"] for row in records] == ["student_nn_torch"],
+        "Only the NN student is returned",
     )
     _check(
-        records[-1]["status"] == ("failed" if missing_gbm else "ready"),
-        "Record whether LightGBM produced a candidate",
+        records[0]["status"] == ("failed" if missing_nn else "ready"),
+        "Record whether the NN student was trained",
     )
-    expected = ["nn_best", None if missing_gbm else "gbm_student"]
-    _check([row["model"] for row in records] == expected, "Winning candidates")
+    _check(
+        records[0]["model"] == (None if missing_nn else "nn_student"),
+        "NN student",
+    )
     _check(
         all(row["source_dir"] == str(tmp_path.resolve()) for row in records),
         "Preserve the source directory on each record",
@@ -176,10 +145,10 @@ def test_distillation_loads_directory_and_preserves_student_protocol(
         all(row["teacher_model"] == "teacher_FULL" for row in records),
         "Preserve the teacher name on each record",
     )
-    if missing_gbm:
+    if missing_nn:
         _check(
-            "planned GBM failure" in records[-1]["error"],
-            "Include the failure reason on the LightGBM record",
+            "planned NN failure" in records[-1]["error"],
+            "Include the failure reason on the NeuralNetTorch record",
         )
     predictor.refit_full.assert_not_called()
     predictor.set_model_best.assert_called_with(
@@ -189,138 +158,19 @@ def test_distillation_loads_directory_and_preserves_student_protocol(
         pd.testing.assert_frame_equal(actual, original)
 
 
-def _submitted_parameters(
-    distill_module: DistillFixture, directory: Path
-) -> StudentParameters:
-    module, constructor = distill_module
-    predictor = student_predictor()
-    constructor.load.return_value = predictor
-    module.distill_students(
-        directory, *student_data(), num_cpus=15, num_gpus=1
-    )
-    return predictor.distill.call_args.kwargs["hyperparameters"]
-
-
-def _check_draw(candidate: dict[str, Any], space: dict[str, Space]) -> None:
-    for key, value_space in space.items():
-        value = candidate[key]
-        if isinstance(value_space, Categorical):
-            _check(value in value_space.data, f"Official categories for {key}")
-        else:
-            _check(
-                value_space.lower <= value <= value_space.upper,
-                f"Official range for {key}",
-            )
-
-
-def test_default_candidates_use_reproducible_autogluon_spaces(
-    distill_module: DistillFixture, tmp_path: Path
-) -> None:
-    """Draw two reproducible candidates per built-in space."""
-    parameters = _submitted_parameters(distill_module, tmp_path)
-    _check(tuple(parameters) == ("NN_TORCH", "GBM"), "Enabled families")
-    _check(all(len(options) == 3 for options in parameters.values()), "Budget")
-    _check(
-        parameters == _submitted_parameters(distill_module, tmp_path),
-        "Same seed reproduces all candidates",
-    )
-
-    spaces = {
-        "NN_TORCH": nn_spaces.get_default_searchspace(MULTICLASS, "pytorch"),
-        "GBM": gbm_spaces.get_default_searchspace(SOFTCLASS),
-    }
-    for family, options in parameters.items():
-        _check(
-            "learning_rate" not in options[0], f"Default baseline for {family}"
-        )
-        for number, candidate in enumerate(options[1:], start=1):
-            _check(
-                candidate["ag_args"]["name_suffix"] == f"_T{number:02d}",
-                f"Candidate name for {family}",
-            )
-            _check_draw(candidate, spaces[family])
-
-
-def test_single_candidate_budget_uses_fixed_values(
-    distill_module: DistillFixture,
-    monkeypatch: pytest.MonkeyPatch,
-    tmp_path: Path,
-) -> None:
-    """Submit just the fixed baseline when budget is one."""
-    module, _ = distill_module
-    monkeypatch.setattr(module, "STUDENT_TRIALS_PER_FAMILY", 1, raising=False)
-    seed_only = {"GBM": {"learning_rate": 0.123}}
-    monkeypatch.setattr(module, "STUDENT_HYPERPARAMETERS", seed_only)
-    expected = {
-        "GBM": [
-            {
-                "learning_rate": 0.123,
-                "seed": 42,
-                "ag_args_fit": {"num_cpus": 15, "num_gpus": 0},
-            }
-        ]
-    }
-    _check(
-        _submitted_parameters(distill_module, tmp_path) == expected,
-        "One GBM with its fixed override and resources",
-    )
-
-
-def test_rejects_nonpositive_candidate_budget(
-    distill_module: DistillFixture,
-    monkeypatch: pytest.MonkeyPatch,
-    tmp_path: Path,
-) -> None:
-    """Reject a zero trial budget before training."""
-    module, constructor = distill_module
-    predictor = student_predictor()
-    constructor.load.return_value = predictor
-    monkeypatch.setattr(module, "STUDENT_TRIALS_PER_FAMILY", 0, raising=False)
-    with pytest.raises(ValueError, match="STUDENT_TRIALS_PER_FAMILY"):
-        module.distill_students(
-            tmp_path, *student_data(), num_cpus=15, num_gpus=1
-        )
-    predictor.distill.assert_not_called()
-
-
-def test_finite_search_space_keeps_available_candidates(
-    distill_module: DistillFixture,
-    monkeypatch: pytest.MonkeyPatch,
-    tmp_path: Path,
-) -> None:
-    """Keep the baseline and draws after a finite space exhausts."""
-    module, _ = distill_module
-    monkeypatch.setattr(module, "STUDENT_TRIALS_PER_FAMILY", 4)
-    monkeypatch.setattr(module, "STUDENT_HYPERPARAMETERS", {"GBM": {}})
-    monkeypatch.setattr(
-        module,
-        "_student_searchspace",
-        lambda _: {"num_leaves": Categorical(16, 32)},
-    )
-    candidates = _submitted_parameters(distill_module, tmp_path)["GBM"]
-    _check(len(candidates) == 3, "One baseline and two unique draws")
-    _check("num_leaves" not in candidates[0], "Unmodified baseline")
-    _check(
-        {candidate["num_leaves"] for candidate in candidates[1:]} == {16, 32},
-        "All available categorical values",
-    )
-
-
 @pytest.mark.parametrize(("num_gpus", "expected_nn_gpus"), [(0, 0), (9, 1)])
-def test_student_configuration_is_independent_and_not_mutated(
+def test_student_configuration_caps_gpu_budget(
     distill_module: DistillFixture,
     monkeypatch: pytest.MonkeyPatch,
     tmp_path: Path,
     num_gpus: int,
     expected_nn_gpus: int,
 ) -> None:
-    """Apply fixed overrides, seed and limits to each candidate copy."""
+    """Apply seed and resource limits to the default NN."""
     module, constructor = distill_module
     constructor.load.return_value = student_predictor()
     monkeypatch.setattr(module, "RANDOM_STATE", 17)
     monkeypatch.setattr(module, "DISTILL_TIME_LIMIT", 12)
-    module.STUDENT_HYPERPARAMETERS["NN_TORCH"]["learning_rate"] = 0.123
-    original = deepcopy(module.STUDENT_HYPERPARAMETERS)
     module.distill_students(
         tmp_path, *student_data(), num_cpus=3, num_gpus=num_gpus
     )
@@ -328,15 +178,6 @@ def test_student_configuration_is_independent_and_not_mutated(
     _check(options["time_limit"] == 12, "Pass the configured time limit")
     parameters = options["hyperparameters"]
     _check_student_parameters(parameters, 3, 17, expected_nn_gpus)
-    _check(
-        [item["learning_rate"] for item in parameters["NN_TORCH"]]
-        == [0.123] * 3,
-        "Keep explicit learning rate overrides",
-    )
-    _check(
-        original == module.STUDENT_HYPERPARAMETERS,
-        "Preserve the original hyperparameter overrides",
-    )
 
 
 @pytest.mark.parametrize(
