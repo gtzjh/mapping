@@ -736,8 +736,7 @@ def test_prepare_output_copies_tags_and_returns_encoding_contract(
         "transform": from_origin(500000, 6000000, 10, 10),
     }
     class_codes = {"Alnus": 1, "background": 0}
-    tags = {
-        "target_level": "genus",
+    expected = {
         "model_group": "tree",
         "model_dir": model.as_posix(),
         "classification_rule": (
@@ -752,15 +751,15 @@ def test_prepare_output_copies_tags_and_returns_encoding_contract(
         ),
         "probability_scale_factor": "10000",
         "probability_valid_range": "0 10000",
+    }
+    metadata: dict = {"model_dir": model, "model_group": "tree"}
+    fallback = writer.prepare_output(source_profile, class_codes, metadata)
+    np.testing.assert_equal(fallback["dataset_tags"], expected)
+    tags = expected | {
         "inference_backend": "cpu",
         "survey_origin": "窗口观测",
     }
-    metadata = {
-        "model_dir": model,
-        "target_level": "genus",
-        "model_group": "tree",
-        "dataset_tags": tags,
-    }
+    metadata["dataset_tags"] = tags
     original_tags = tags.copy()
 
     result = writer.prepare_output(source_profile, class_codes, metadata)

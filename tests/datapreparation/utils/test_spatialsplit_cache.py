@@ -33,7 +33,7 @@ from test_spatialsplit import split_by_region
 from test_spatialsplit import split_with
 from test_spatialsplit import SplitSettings
 
-spatial = import_module("model0.utils.spatialsplit")
+spatial = import_module("datapreparation.utils.spatialsplit")
 
 _build_grid_polygon_table: partial[pd.DataFrame] = partial(
     vars(spatial)["_build_grid_polygon_table"]

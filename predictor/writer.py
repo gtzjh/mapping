@@ -30,7 +30,7 @@ logger = logging.getLogger(__name__)
 
 
 def build_dataset_tags(
-    class_codes: dict, model_dir: Path, target_level: str, model_group: str
+    class_codes: dict, model_dir: Path, model_group: str
 ) -> dict[str, str]:
     """返回记录类别编码、概率缩放和模型来源的栅格标签."""
     rows = [
@@ -38,7 +38,6 @@ def build_dataset_tags(
         for band, (label, code) in enumerate(class_codes.items(), 1)
     ]
     return {
-        "target_level": target_level,
         "model_group": model_group,
         "model_dir": model_dir.as_posix(),
         "classification_rule": RULE,
@@ -98,7 +97,6 @@ def prepare_output(
         tags = build_dataset_tags(
             class_codes,
             model_metadata["model_dir"],
-            model_metadata["target_level"],
             model_metadata["model_group"],
         )
     return {

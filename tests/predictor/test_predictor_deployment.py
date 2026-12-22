@@ -1,14 +1,17 @@
-"""真实部署的三图预检和完整推理；无显式环境配置时跳过."""
+"""仅在显式环境配置下执行真实部署的三图预检和完整推理."""
 
 from hashlib import sha256
 import json
 import os
 from pathlib import Path
 import time
+from typing import NoReturn
 
 import numpy as np
+from numpy.typing import NDArray
 import pytest
 import rasterio
+from rasterio.windows import Window
 
 from predictor import predict as pipeline
 from predictor import processor
@@ -21,7 +24,8 @@ OUTPUT = os.getenv("PREDICTOR_DEPLOYMENT_OUTPUT", "")
 PHASE = os.getenv("PREDICTOR_DEPLOYMENT_PHASE", "preflight")
 
 
-def deployment_config():
+def deployment_config() -> tuple[dict, dict]:
+    """按清单链接输入瓦片并配置本阶段的输出目录."""
     manifest = json.loads(Path(MANIFEST).read_text(encoding="utf-8-sig"))
     root = Path(OUTPUT)
     inputs = root / "inputs"
@@ -47,16 +51,18 @@ def deployment_config():
     return manifest, config
 
 
-def compare_outputs(left_root, right_root):
+def compare_outputs(left_root: Path, right_root: Path) -> list[str]:
+    """逐窗口对比两次推理输出的空间信息、波段和像素."""
     files = sorted(left_root.rglob("*.tif"))
-    assert len(files) == 3
+    np.testing.assert_equal(len(files), 3)
     result = []
     for path in files:
         other = next(right_root.rglob(path.name))
         with rasterio.open(path) as left, rasterio.open(other) as right:
-            assert left.count == right.count == 6
-            assert left.descriptions == right.descriptions
-            assert left.crs == right.crs and left.transform == right.transform
+            np.testing.assert_equal((left.count, right.count), (6, 6))
+            np.testing.assert_equal(left.descriptions, right.descriptions)
+            np.testing.assert_equal(left.crs, right.crs)
+            np.testing.assert_equal(left.transform, right.transform)
             for _index, window in left.block_windows(1):
                 np.testing.assert_array_equal(
                     left.read(window=window), right.read(window=window)
@@ -65,7 +71,8 @@ def compare_outputs(left_root, right_root):
     return result
 
 
-def preflight_context(config):
+def preflight_context(config: dict) -> dict:
+    """加载部署模型并准备 GPU 预检上下文."""
     inputs = reader.prepare_inputs(
         config["MODEL_PATH"],
         config["INPUT_ROOT"],
@@ -76,7 +83,7 @@ def preflight_context(config):
         config["MODEL_PATH"], inputs["source_contract"]
     )
     tags = writer.build_dataset_tags(
-        codes, config["MODEL_PATH"], "genus", "tree"
+        codes, config["MODEL_PATH"], config["MODEL_GROUP"]
     )
     prepared = processor.prepare_prediction(
         predictor,
@@ -106,19 +113,26 @@ def preflight_context(config):
     }
 
 
-def valid_source_window(path, size):
+def valid_source_window(
+    path: str, size: int
+) -> tuple[Window, NDArray[np.int8]]:
+    """选择第一个含有效目标像素的窗口."""
     with rasterio.open(path) as source:
         for window in reader.read_windows(source.width, source.height, size):
             values = source.read(window=window)
             target = (values[-1] == 2) & (values[:64] != -128).all(axis=0)
             if np.any(target & np.any(values[:64] != 0, axis=0)):
                 return window, values
-    raise AssertionError(f"no valid target pixels in {path}")
+    message = f"no valid target pixels in {path}"
+    raise AssertionError(message)
 
 
-def compare_preflight(values, call, config):
+def compare_preflight(
+    values: NDArray[np.int8], call: dict, config: dict
+) -> dict:
+    """核对重复执行、不同设备、重新加载及中断恢复的编码结果."""
     first = processor.run_window(values, call)
-    assert first["valid_pixels"] > 0
+    np.testing.assert_equal(first["valid_pixels"] > 0, True)
     second = processor.run_window(values, call)
     np.testing.assert_array_equal(first["encoded"], second["encoded"])
     cpu = dict(call, options={**call["options"], "post_gpu": False})
@@ -137,9 +151,10 @@ def compare_preflight(values, call, config):
     )
     native = call["predict_proba_fn"]
 
-    def failed(data, **kwargs):
-        native(data, **kwargs)
-        raise RuntimeError("injected native interruption")
+    def failed(data: object, *, as_multiclass: bool) -> NoReturn:
+        native(data, as_multiclass=as_multiclass)
+        message = "injected native interruption"
+        raise RuntimeError(message)
 
     call["predict_proba_fn"] = failed
     with pytest.raises(RuntimeError, match="injected native interruption"):
@@ -151,7 +166,8 @@ def compare_preflight(values, call, config):
     return first
 
 
-def preflight(config, manifest):
+def preflight(config: dict, manifest: dict) -> dict:
+    """为每幅选中影像记录一个有效窗口的预检结果."""
     context = preflight_context(config)
     result = []
     size = int(os.getenv("PREDICTOR_PREFLIGHT_WINDOW", "128"))
@@ -189,7 +205,8 @@ def preflight(config, manifest):
     }
 
 
-def run_phase(config, manifest):
+def run_phase(config: dict, manifest: dict) -> dict:
+    """运行指定阶段并核对重复推理或断点恢复的结果."""
     if PHASE == "preflight":
         return preflight(config, manifest)
     if PHASE == "resume":
@@ -200,7 +217,8 @@ def run_phase(config, manifest):
             Path(OUTPUT) / "baseline", Path(OUTPUT) / "repeat"
         )
     if PHASE == "resume":
-        assert sum(year["counts"]["resumed"] for year in report["years"]) == 3
+        resumed = sum(year["counts"]["resumed"] for year in report["years"])
+        np.testing.assert_equal(resumed, 3)
     return report
 
 
@@ -208,7 +226,8 @@ def run_phase(config, manifest):
     not (MANIFEST and MODEL and OUTPUT),
     reason="real deployment requires explicit environment",
 )
-def test_real_deployment_phase():
+def test_real_deployment_phase() -> None:
+    """记录指定部署阶段的结果和起止时间."""
     started = time.time()
     manifest, config = deployment_config()
     report = run_phase(config, manifest)

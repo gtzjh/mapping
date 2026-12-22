@@ -37,11 +37,10 @@ class FakePredictor:
 
 
 def _data(
-    labels: list[str], *, index: list[int] | None = None
+    labels: list[str], *, index: list[int] | list[str] | None = None
 ) -> pd.DataFrame:
-    return pd.DataFrame(
-        {"feature": range(len(labels)), "label": labels}, index=index
-    )
+    features = {f"A{i:02d}": range(len(labels)) for i in range(64)}
+    return pd.DataFrame({**features, "target": labels}, index=index)
 
 
 def _check(condition: bool, message: str) -> None:
@@ -56,14 +55,29 @@ def _evaluate(
     *,
     year_values: pd.Series | None = None,
     evaluation_years: tuple[int, ...] | list[int] = (2020,),
+    teacher_taxonomy: pd.DataFrame | None = None,
+    test_taxonomy: pd.DataFrame | None = None,
 ) -> dict[str, Any]:
     if year_values is None:
         year_values = pd.Series(2020, index=data.index)
+    if teacher_taxonomy is None:
+        teacher_taxonomy = pd.DataFrame(
+            {
+                "target": predictor.class_labels,
+                "family": predictor.class_labels,
+            }
+        ).assign(genus=None, species=None)
+    if test_taxonomy is None:
+        test_taxonomy = data[["target"]].assign(
+            family=data["target"], genus=None, species=None
+        )
     context: dict[str, Any] = {
         "split_name": "test",
-        "y_name": "label",
+        "y_name": "target",
         "year_values": year_values,
         "evaluation_years": evaluation_years,
+        "teacher_taxonomy": teacher_taxonomy,
+        "test_taxonomy": test_taxonomy,
     }
     return evaluate(
         predictor=predictor,
@@ -71,6 +85,255 @@ def _evaluate(
         context=context,
         output_dir=tmp_path / "nested",
     )
+
+
+def _check_matrix(
+    path: Path, labels: list[str], pairs: list[tuple[str, str]]
+) -> None:
+    matrix = pd.read_csv(path, index_col=0)
+    expected = pd.DataFrame(0, index=labels, columns=labels)
+    for actual, predicted in pairs:
+        expected.loc[actual, predicted] = 1
+    pd.testing.assert_frame_equal(matrix, expected, check_names=False)
+    _check(matrix.to_numpy().sum() == 4, "Count every row once")
+
+
+def test_rank_counts(tmp_path: Path) -> None:
+    """Write all four matrices from one feature-only prediction."""
+    species = "Plantago lanceolata"
+    classes = ["Poaceae", "Artemisia", species, "background"]
+    ids = ["0001", "0002", "0003", "0004"]
+    truth = pd.DataFrame(
+        {
+            "target": classes,
+            "family": [
+                "Poaceae",
+                "Asteraceae",
+                "Plantaginaceae",
+                "Asteraceae",
+            ],
+            "genus": ["Poa", "Artemisia", "Plantago", "Taraxacum"],
+            "species": [
+                "Poa annua",
+                "Artemisia vulgaris",
+                species,
+                "Taraxacum officinale",
+            ],
+        },
+        index=ids,
+    )
+    teacher = truth.set_axis(["t1", "t2", "t3", "t4"])
+    teacher.loc["t5"] = ["Artemisia", "Asteraceae", "Artemisia", "Artemisia"]
+    predictor = FakePredictor(
+        pd.DataFrame(
+            [
+                [0.7, 0.1, 0.1, 0.1],
+                [0.1, 0.1, 0.1, 0.7],
+                [0.1, 0.1, 0.7, 0.1],
+                [0.1, 0.7, 0.1, 0.1],
+            ],
+            columns=classes,
+            index=ids,
+        )
+    )
+    result = _evaluate(
+        predictor,
+        _data(classes, index=ids),
+        tmp_path,
+        year_values=pd.Series([2020, 2021, 2020, 2021], index=ids).iloc[::-1],
+        evaluation_years=(2020, 2021),
+        teacher_taxonomy=teacher,
+        test_taxonomy=truth.iloc[::-1],
+    )
+    output_dir = tmp_path / "nested"
+    _check(len(predictor.calls) == 1, "Predict only once")
+    _check(len(list(output_dir.glob("*.csv"))) == 8, "Write eight reports")
+    _check(
+        predictor.calls[0][0].columns.tolist()
+        == [f"A{i:02d}" for i in range(64)],
+        "Predict with ordered features only",
+    )
+    details = pd.read_csv(result["prediction_csv_path"], dtype={"id": str})
+    _check(details["id"].tolist() == ids, "Keep leading zeros")
+    _check(details["year"].tolist() == [2020, 2021, 2020, 2021], "Align years")
+    _check_matrix(
+        result["confusion_matrix_csv_path"],
+        classes,
+        [
+            ("Poaceae", "Poaceae"),
+            ("Artemisia", "background"),
+            (species, species),
+            ("background", "Artemisia"),
+        ],
+    )
+    for rank in ("family", "genus", "species"):
+        _check(
+            result[f"{rank}_confusion_matrix_csv_path"]
+            == output_dir / f"test_confusion_matrix_{rank}.csv",
+            rank,
+        )
+    _check_matrix(
+        result["family_confusion_matrix_csv_path"],
+        ["Asteraceae", "Plantaginaceae", "Poaceae", "未解析", "background"],
+        [
+            ("Poaceae", "Poaceae"),
+            ("Asteraceae", "background"),
+            ("Plantaginaceae", "Plantaginaceae"),
+            ("background", "Asteraceae"),
+        ],
+    )
+    _check_matrix(
+        result["genus_confusion_matrix_csv_path"],
+        ["Artemisia", "Plantago", "Poa", "未解析", "background"],
+        [
+            ("Poa", "未解析"),
+            ("Artemisia", "background"),
+            ("Plantago", "Plantago"),
+            ("background", "Artemisia"),
+        ],
+    )
+    _check_matrix(
+        result["species_confusion_matrix_csv_path"],
+        ["Artemisia vulgaris", species, "Poa annua", "未解析", "background"],
+        [
+            ("Poa annua", "未解析"),
+            ("Artemisia vulgaris", "background"),
+            (species, species),
+            ("background", "未解析"),
+        ],
+    )
+
+
+def test_top1_and_lineage(tmp_path: Path) -> None:
+    """Map the winner using only the teacher lineage."""
+    classes = ["Alnus", "Betula", "Fagus"]
+    teacher = pd.DataFrame(
+        {
+            "target": classes,
+            "family": ["Betulaceae", "Betulaceae", "Fagaceae"],
+            "genus": classes,
+            "species": ["Alnus incana", "Betula nana", "Fagus sylvatica"],
+        }
+    )
+    predictor = FakePredictor(
+        pd.DataFrame([[0.30, 0.30, 0.40]], columns=classes)
+    )
+    for genus in ("Fagus", "changed"):
+        truth = pd.DataFrame(
+            {
+                "target": ["Fagus"],
+                "family": ["Other"],
+                "genus": [genus],
+                "species": [None],
+            }
+        )
+        result = _evaluate(
+            predictor,
+            _data(["Fagus"]),
+            tmp_path / genus,
+            teacher_taxonomy=teacher,
+            test_taxonomy=truth,
+        )
+        row = pd.read_csv(result["prediction_csv_path"]).iloc[0]
+        _check(
+            row.get("predicted_family") == "Fagaceae",
+            "0.40 wins over 0.30 + 0.30",
+        )
+        _check(row["true_genus"] == genus, "Use the test genus for truth")
+        _check(row["predicted_genus"] == "Fagus", "Keep the teacher genus")
+        _check(
+            row["true_species"] == row["predicted_species"] == "未解析",
+            "Keep missing truth and unknown descendants unresolved",
+        )
+
+
+@pytest.mark.parametrize("other_family", ["Other", None, " "])
+def test_unresolved_teacher_ancestor(
+    tmp_path: Path, caplog: pytest.LogCaptureFixture, other_family: str | None
+) -> None:
+    """Warn on ambiguous or missing ancestors, never infer species."""
+    teacher = pd.DataFrame(
+        {
+            "target": ["Alnus", "Alnus", "Artemisia"],
+            "family": ["Betulaceae", other_family, "Asteraceae"],
+            "genus": ["Alnus", "Alnus", "Artemisia"],
+            "species": ["Alnus incana", "Alnus incana", "Artemisia"],
+        },
+        index=["t1", "t2", "t3"],
+    )
+    predictor = FakePredictor(
+        pd.DataFrame([[0.6, 0.4], [0.4, 0.6]], columns=["Alnus", "Artemisia"])
+    )
+    with caplog.at_level(logging.WARNING):
+        result = _evaluate(
+            predictor,
+            _data(["Alnus", "Artemisia"]),
+            tmp_path,
+            teacher_taxonomy=teacher,
+            test_taxonomy=teacher.iloc[[0, 2]].reset_index(drop=True),
+        )
+    _check(
+        "Alnus" in caplog.text and "family" in caplog.text,
+        "Warn with the target and unresolved rank",
+    )
+    predictions = pd.read_csv(result["prediction_csv_path"])
+    _check(
+        predictions["predicted_family"].tolist() == ["未解析", "Asteraceae"],
+        "Only complete and unique ancestors can be reported",
+    )
+    _check(
+        predictions["predicted_species"].tolist() == ["未解析", "未解析"],
+        "Identical genus and species names still resolve to genus",
+    )
+
+
+def test_invalid_teacher_target(tmp_path: Path) -> None:
+    """Reject a target without a rank common to all teacher rows."""
+    teacher = pd.DataFrame(
+        {
+            "target": ["a", "a", "b"],
+            "family": ["a", None, "b"],
+            "genus": [None, "a", None],
+            "species": [None, None, None],
+        },
+        index=["t1", "t2", "t3"],
+    )
+    predictor = FakePredictor(pd.DataFrame([[0.6, 0.4]], columns=["a", "b"]))
+    with pytest.raises(ValueError, match=r"\ba\b"):
+        _evaluate(predictor, _data(["a"]), tmp_path, teacher_taxonomy=teacher)
+
+
+@pytest.mark.parametrize(
+    "error",
+    ["missing", "duplicate", "target", "year_missing", "year_duplicate"],
+)
+def test_inconsistent_metadata(tmp_path: Path, error: str) -> None:
+    """Reject incorrect metadata before predicting any probabilities."""
+    data = _data(["a", "b"], index=["001", "002"])
+    truth = data[["target"]].assign(
+        family=["a", "b"], genus=None, species=None
+    )
+    years = pd.Series(2020, index=data.index)
+    if error == "target":
+        truth.loc["001", "target"] = "b"
+    else:
+        ids = ["001", "001" if error.endswith("duplicate") else "003"]
+        if error.startswith("year"):
+            years.index = ids
+        else:
+            truth.index = ids
+    predictor = FakePredictor(
+        pd.DataFrame(
+            [[0.6, 0.4], [0.4, 0.6]],
+            columns=["a", "b"],
+            index=data.index,
+        )
+    )
+    with pytest.raises(ValueError, match=r"target|ID"):
+        _evaluate(
+            predictor, data, tmp_path, year_values=years, test_taxonomy=truth
+        )
+    _check(not predictor.calls, "Validate row identity before prediction")
 
 
 @pytest.mark.parametrize("class_labels", [["a"], ["a", "a"]])
@@ -84,6 +347,31 @@ def test_evaluate_rejects_too_few_unique_classes(
 
     with pytest.raises(ValueError, match="at least two unique classes"):
         _evaluate(predictor, _data(["a"]), tmp_path)
+
+
+@pytest.mark.parametrize("second_id", ["t1", "", None])
+def test_invalid_teacher_ids(tmp_path: Path, second_id: str | None) -> None:
+    """Reject duplicate or missing teacher IDs."""
+    teacher = pd.DataFrame(
+        {"target": ["a", "b"], "family": ["a", "b"]},
+        index=["t1", second_id],
+    ).assign(genus=None, species=None)
+    predictor = FakePredictor(pd.DataFrame([[0.6, 0.4]], columns=["a", "b"]))
+    with pytest.raises(ValueError, match="ID"):
+        _evaluate(predictor, _data(["a"]), tmp_path, teacher_taxonomy=teacher)
+    _check(not predictor.calls, "Validate teacher IDs before prediction")
+
+
+def test_missing_model_label_in_truth(tmp_path: Path) -> None:
+    """Reject models missing a test label before counting."""
+    predictor = FakePredictor(
+        pd.DataFrame(
+            [[0.8, 0.2], [0.2, 0.8]], columns=["Poaceae", "background"]
+        )
+    )
+    with pytest.raises(ValueError, match="Artemisia"):
+        _evaluate(predictor, _data(["Poaceae", "Artemisia"]), tmp_path)
+    _check(not predictor.calls, "Reject missing labels before prediction")
 
 
 def test_evaluate_computes_metrics_with_argmax(tmp_path: Path) -> None:
@@ -104,7 +392,7 @@ def test_evaluate_computes_metrics_with_argmax(tmp_path: Path) -> None:
     result = _evaluate(predictor, data, tmp_path)
 
     _check(
-        predictor.calls == [(data, True)],
+        len(predictor.calls) == 1 and predictor.calls[0][1],
         "Predict exactly once with multiclass probabilities",
     )
     _check(
@@ -159,6 +447,9 @@ def test_evaluate_saves_compact_predictions_and_all_artifacts(
             "prediction_csv_path",
             "per_class_csv_path",
             "confusion_matrix_csv_path",
+            "family_confusion_matrix_csv_path",
+            "genus_confusion_matrix_csv_path",
+            "species_confusion_matrix_csv_path",
             "top_confusion_pairs_csv_path",
         },
         "Return the expected metrics and report paths",
@@ -181,6 +472,12 @@ def test_evaluate_saves_compact_predictions_and_all_artifacts(
                     f"rank_{rank}_probability",
                 )
             ],
+            "true_family",
+            "predicted_family",
+            "true_genus",
+            "predicted_genus",
+            "true_species",
+            "predicted_species",
         ],
         "Write the expected prediction report columns",
     )
@@ -402,9 +699,8 @@ def test_yearly_reports_use_probability_ap_and_all_model_classes(
         len(predictor.calls) == 1,
         "Use one prediction for the overall and yearly reports",
     )
-    _check(
-        predictor.calls[0][0] is data,
-        "Pass the original data object to the predictor",
+    pd.testing.assert_frame_equal(
+        predictor.calls[0][0], data.drop(columns="target")
     )
     _check(
         "year" not in data.columns,
@@ -494,7 +790,7 @@ def test_yearly_reports_use_probability_ap_and_all_model_classes(
         "Keep the year values aligned with the input rows",
     )
     _check(
-        predictions["true_label"].tolist() == data["label"].tolist(),
+        predictions["true_label"].tolist() == data["target"].tolist(),
         "Keep the true labels aligned with the input rows",
     )
     _check(
@@ -643,7 +939,7 @@ def test_generated_report_paths_are_distinct(tmp_path: Path) -> None:
         value for key, value in result.items() if key.endswith("_csv_path")
     ]
     _check(
-        len(paths) == len(set(paths)) == 5,
+        len(paths) == len(set(paths)) == 8,
         "Return a unique output path for each report",
     )
     _check(

@@ -24,7 +24,8 @@ def test_pandas_metadata_is_optional_for_nullable_region_ids(
 ) -> None:
     """Compare signed and unsigned IDs without pandas metadata."""
     monkeypatch.setattr(
-        "model0.utils.spatialsplit.REGION_CACHE_DIR", tmp_path / "cache"
+        "datapreparation.utils.spatialsplit.REGION_CACHE_DIR",
+        tmp_path / "cache",
     )
     original = tmp_path / "pandas.parquet"
     stripped = tmp_path / "arrow.parquet"
@@ -59,7 +60,8 @@ def test_parquet_preserves_nullable_large_ids_and_split_membership(
 ) -> None:
     """Split both regions after dropping the null source ID."""
     monkeypatch.setattr(
-        "model0.utils.spatialsplit.REGION_CACHE_DIR", tmp_path / "cache"
+        "datapreparation.utils.spatialsplit.REGION_CACHE_DIR",
+        tmp_path / "cache",
     )
     path = tmp_path / "regions.parquet"
     geopandas.GeoDataFrame(
@@ -90,7 +92,8 @@ def test_parquet_requires_explicit_crs_instead_of_default_crs84(
 ) -> None:
     """Reject source geometry metadata missing an explicit CRS."""
     monkeypatch.setattr(
-        "model0.utils.spatialsplit.REGION_CACHE_DIR", tmp_path / "cache"
+        "datapreparation.utils.spatialsplit.REGION_CACHE_DIR",
+        tmp_path / "cache",
     )
     path = tmp_path / "implicit-crs.parquet"
     geopandas.GeoDataFrame(
@@ -122,7 +125,9 @@ def test_canonical_parquet_skips_only_redundant_projected_cache(
 ) -> None:
     """Compare canonical data with a source requiring projection."""
     cache = tmp_path / "cache"
-    monkeypatch.setattr("model0.utils.spatialsplit.REGION_CACHE_DIR", cache)
+    monkeypatch.setattr(
+        "datapreparation.utils.spatialsplit.REGION_CACHE_DIR", cache
+    )
     path = tmp_path / "regions.parquet"
     fields = {"region": ["A"]}
     if extra_column:

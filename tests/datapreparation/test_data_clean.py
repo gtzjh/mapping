@@ -2,34 +2,41 @@
 
 from __future__ import annotations
 
+import argparse
 from copy import deepcopy
 import inspect
+import logging
+import os
 from pathlib import Path
 import random
+import re
+from subprocess import run  # ruff: ignore[suspicious-subprocess-import]
+import sys
 from unittest.mock import call
 from unittest.mock import create_autospec
 
 import numpy as np
 import pandas as pd
 import pyarrow.dataset as ds
+import pyarrow.parquet as pq
 import pytest
 
-from model0 import data_clean as data_clean2
+from datapreparation import data_clean as data_clean2
 
 RuleValues = dict[str, float | int | bool]
 
+TAXONOMY_COLUMNS = ["family", "genus", "species"]
 EXPECTED_OUTPUT_COLUMNS = (
     "year",
     "decimalLatitude",
     "decimalLongitude",
-    "family",
-    "genus",
-    "species",
+    *TAXONOMY_COLUMNS,
     "lifeform",
     *(f"A{i:02d}" for i in range(64)),
     "ECO_NAME",
     "BIOME_NAME",
     "REALM",
+    "target",
 )
 
 
@@ -156,6 +163,22 @@ def write_complete_sources(
     write_parquet(paths["step12"] / f"global_{year}.parquet", step12_rows)
 
 
+@pytest.mark.parametrize("invalid_id", [None, "", "  "])
+def test_reject_missing_source_ids(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, invalid_id: str | None
+) -> None:
+    """Reject null IDs before they become ordinary strings."""
+    paths = patch_input_dirs(monkeypatch, tmp_path)
+    write_complete_sources(
+        paths,
+        step4_rows=[step4_row(row_id="001") | {"id": invalid_id}],
+        step9_rows=[step9_row(row_id="001")],
+        step12_rows=[step12_row(row_id="001")],
+    )
+    with pytest.raises(ValueError, match=r"Step8.*id"):
+        data_clean2.clean_data(target_taxa=["Species"])
+
+
 def test_public_api_exposes_function_without_custom_classes() -> None:
     """Expose the cleaning function and keep the module procedural."""
     check(
@@ -194,20 +217,134 @@ def test_path_constants_use_pipeline_directories() -> None:
     )
 
 
-@pytest.mark.parametrize("target_level", ["species", "genus", "family"])
-def test_clean_accepts_supported_target_levels(
-    target_level: data_clean2.TargetLevel,
+def write_taxonomy(
+    paths: dict[str, Path], taxa: list[tuple[str, str, str]]
 ) -> None:
-    """Accept each supported taxonomic level."""
-    cleaned = data_clean2.clean_data(target_level=target_level)
-    pd.testing.assert_frame_equal(cleaned, data_clean2.empty_output_frame())
+    """Write all three sources with padded IDs."""
+    ids = [f"{i:03d}" for i in range(1, len(taxa) + 1)]
+    write_complete_sources(
+        paths,
+        step4_rows=[
+            step4_row(row_id=key, family=family, genus=genus, species=species)
+            for key, (family, genus, species) in zip(ids, taxa, strict=True)
+        ],
+        step9_rows=[step9_row(row_id=key, eco=f"eco-{key}") for key in ids],
+        step12_rows=[
+            step12_row(row_id=key, feature_value=float(key)) for key in ids
+        ],
+    )
+
+
+MIXED_TAXA = [
+    ("Poaceae", "Poa", "Poa annua"),
+    ("Asteraceae", "Artemisia", "Artemisia"),
+    ("Plantaginaceae", "Plantago", "Plantago lanceolata"),
+    ("Plantaginaceae", "Plantago", "Plantago major"),
+]
+
+
+def test_mixed_names(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """Match mixed ranks, including a shared genus and species name."""
+    write_taxonomy(patch_input_dirs(monkeypatch, tmp_path), MIXED_TAXA)
+    targets = [" Poaceae ", "Artemisia", "Artemisia", "Plantago lanceolata"]
+    out = data_clean2.clean_data(
+        target_taxa=targets, rules={"minimum_records": 0}
+    )
+    np.testing.assert_array_equal(out.index, ["001", "002", "003", "004"])
+    np.testing.assert_array_equal(
+        out["target"], ["Poaceae", "Artemisia", targets[-1], "background"]
+    )
+    np.testing.assert_array_equal(out[TAXONOMY_COLUMNS], MIXED_TAXA)
+
+
+@pytest.mark.parametrize(
+    ("names", "excluded", "offending"),
+    [
+        ([], [], ["target"]),
+        ([" "], [], ["target"]),
+        (["Poa"], [" "], ["exclude"]),
+        ([" background "], [], ["background"]),
+        (["Poa"], ["background"], ["background"]),
+        (["Poa"], [" Poa "], ["Poa"]),
+        (["Asteraceae", "Artemisia"], [], ["Asteraceae", "Artemisia"]),
+        (["Artemisia"], ["Poaceae", "Poa"], ["Poaceae", "Poa"]),
+        (["Poaceae"], ["Poa"], ["Poaceae", "Poa"]),
+    ],
+)
+def test_name_conflicts(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    names: list[str],
+    excluded: list[str],
+    offending: list[str],
+) -> None:
+    """Reject invalid and overlapping names before exclusions."""
+    write_taxonomy(patch_input_dirs(monkeypatch, tmp_path), MIXED_TAXA)
+    with pytest.raises(ValueError, match=offending[0]) as error:
+        data_clean2.clean_data(
+            target_taxa=names, exclude_taxa=excluded, keep_ratio=0
+        )
+    check(
+        all(s in str(error.value) for s in offending),
+        f"Missing offending names: {error.value}",
+    )
+
+
+def test_sampling_and_target_minimum(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Pool independently sampled exclusions as background."""
+    paths = patch_input_dirs(monkeypatch, tmp_path)
+    write_taxon_sampling_sources(paths)
+    sampled = data_clean2.clean_data(
+        target_taxa=["Outside"],
+        exclude_taxa=["A", "B", "Tiny", "Absent"],
+        keep_ratio=0.5,
+        rules={"minimum_records": 0},
+    )
+    kept_counts = {
+        name: int(sampled["species"].eq(name).sum())
+        for name in ("A", "B", "Tiny", "Outside")
+    }
+    check(
+        kept_counts == {"A": 6, "B": 3, "Tiny": 0, "Outside": 4},
+        f"Sampling: {kept_counts}",
+    )
+    expected_ids = sorted(
+        f"{name}-{i:02d}"
+        for name, size, keep in (("A", 13, 6), ("B", 7, 3), ("Outside", 4, 4))
+        for i in np.random.default_rng(42).choice(
+            size, size=keep, replace=False
+        )
+    )
+    np.testing.assert_array_equal(sampled.index, expected_ids)
+    np.testing.assert_array_equal(
+        sampled["target"], ["background"] * 9 + ["Outside"] * 4
+    )
+
+    write_taxonomy(
+        paths,
+        [
+            MIXED_TAXA[0],
+            ("Poaceae", "Lolium", "Lolium perenne"),
+            *MIXED_TAXA[1:3],
+        ],
+    )
+    merged = data_clean2.clean_data(
+        target_taxa=["Poaceae"], rules={"minimum_records": 2}
+    )
+    check(
+        merged["target"].value_counts().to_dict()
+        == {"Poaceae": 2, "background": 2},
+        "Final target minimum",
+    )
 
 
 def test_clean_public_signature_matches_scaffold_spec() -> None:
     """Keep the public keyword-only signature and explicit defaults."""
     parameters = inspect.signature(data_clean2.clean_data).parameters
     defaults = {
-        "target_level": inspect.Parameter.empty,
+        "target_taxa": inspect.Parameter.empty,
         "year": None,
         "bounding_box": None,
         "lifeform": None,
@@ -229,7 +366,7 @@ def test_clean_public_signature_matches_scaffold_spec() -> None:
 
 
 def write_taxon_sampling_sources(
-    paths: dict[str, Path], target_level: data_clean2.TargetLevel = "species"
+    paths: dict[str, Path], rank: str = "species"
 ) -> None:
     """Write unequal taxon groups with identifiable source payloads."""
     records = [
@@ -246,7 +383,7 @@ def write_taxon_sampling_sources(
                 genus="Other level",
                 family="Other level",
             )
-            | {target_level: taxon}
+            | {rank: taxon}
             for row_id, taxon in records
         ],
         step9_rows=[
@@ -260,7 +397,7 @@ def write_taxon_sampling_sources(
     )
 
 
-@pytest.mark.parametrize("target_level", ["species", "genus", "family"])
+@pytest.mark.parametrize("rank", ["species", "genus", "family"])
 @pytest.mark.parametrize(
     ("keep_ratio", "expected_counts"),
     [
@@ -271,38 +408,36 @@ def write_taxon_sampling_sources(
     ],
 )
 def test_keep_ratio_samples_each_matching_taxon_and_preserves_other_rows(
-    target_level: data_clean2.TargetLevel,
+    rank: str,
     keep_ratio: float,
     expected_counts: dict[str, int],
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     """Round each taxon down and preserve unrelated rows and data."""
-    write_taxon_sampling_sources(
-        patch_input_dirs(monkeypatch, tmp_path), target_level
-    )
+    write_taxon_sampling_sources(patch_input_dirs(monkeypatch, tmp_path), rank)
     original = data_clean2.clean_data(
-        target_level=target_level,
+        target_taxa=["Outside"],
         rules={"minimum_records": 1},
     )
     sampled = data_clean2.clean_data(
-        target_level=target_level,
+        target_taxa=["Outside"],
         exclude_taxa=("A", "B", "Tiny", "Absent"),
         keep_ratio=keep_ratio,
         rules={"minimum_records": 1},
     )
 
-    counts = sampled[target_level].value_counts().to_dict()
+    counts = sampled[rank].value_counts().to_dict()
     check(counts == expected_counts, f"Unexpected sample counts: {counts}")
     check(sampled.index.is_monotonic_increasing, "Sample has unsorted IDs")
     pd.testing.assert_frame_equal(sampled, original.loc[sampled.index])
     pd.testing.assert_frame_equal(
-        sampled.loc[sampled[target_level].eq("Outside")],
-        original.loc[original[target_level].eq("Outside")],
+        sampled.loc[sampled[rank].eq("Outside")],
+        original.loc[original[rank].eq("Outside")],
     )
     pd.testing.assert_frame_equal(
         data_clean2.clean_data(
-            target_level=target_level, rules={"minimum_records": 1}
+            target_taxa=["Outside"], rules={"minimum_records": 1}
         ),
         original,
     )
@@ -319,11 +454,11 @@ def test_keep_ratio_without_exclusions_preserves_all_rows(
     """Leave every record intact when the exclusion list is absent."""
     write_taxon_sampling_sources(patch_input_dirs(monkeypatch, tmp_path))
     original = data_clean2.clean_data(
-        target_level="species",
+        target_taxa=["Outside"],
         rules={"minimum_records": 1},
     )
     sampled = data_clean2.clean_data(
-        target_level="species",
+        target_taxa=["Outside"],
         exclude_taxa=exclude_taxa,
         keep_ratio=keep_ratio,
         rules={"minimum_records": 1},
@@ -338,7 +473,7 @@ def test_keep_ratio_is_reproducible_and_independent_per_taxon(
     paths = patch_input_dirs(monkeypatch, tmp_path)
     write_taxon_sampling_sources(paths)
     sampled = data_clean2.clean_data(
-        target_level="species",
+        target_taxa=["Outside"],
         exclude_taxa=("A", "B"),
         keep_ratio=0.5,
         rules={"minimum_records": 1},
@@ -352,7 +487,7 @@ def test_keep_ratio_is_reproducible_and_independent_per_taxon(
         pd.testing.assert_frame_equal(
             sampled,
             data_clean2.clean_data(
-                target_level="species",
+                target_taxa=["Outside"],
                 exclude_taxa=exclusions,
                 keep_ratio=0.5,
                 rules={"minimum_records": 1},
@@ -365,7 +500,7 @@ def test_keep_ratio_is_reproducible_and_independent_per_taxon(
             step4_file, index=False
         )
         independent = data_clean2.clean_data(
-            target_level="species",
+            target_taxa=["Outside"],
             exclude_taxa=(taxon,),
             keep_ratio=0.5,
             rules={"minimum_records": 1},
@@ -385,7 +520,7 @@ def test_keep_ratio_preserves_global_random_states(
     numpy_state = deepcopy(np.random.get_bit_generator().state)
 
     sampled = data_clean2.clean_data(
-        target_level="species",
+        target_taxa=["Outside"],
         exclude_taxa=("A", "B"),
         keep_ratio=0.5,
         rules={"minimum_records": 1},
@@ -415,7 +550,7 @@ def test_clean_rejects_invalid_keep_ratio_before_loading_sources(
 
     with pytest.raises(ValueError, match="keep_ratio"):
         data_clean2.clean_data(
-            target_level="species",
+            target_taxa=["Outside"],
             exclude_taxa=exclude_taxa,
             keep_ratio=keep_ratio,
         )
@@ -432,7 +567,7 @@ def test_keep_ratio_logs_actual_drops_and_retained_counts(
     write_taxon_sampling_sources(patch_input_dirs(monkeypatch, tmp_path))
     with caplog.at_level("INFO", logger=data_clean2.__name__):
         sampled = data_clean2.clean_data(
-            target_level="species",
+            target_taxa=["Outside"],
             exclude_taxa=("A", "B", "Tiny", "Absent"),
             keep_ratio=0.5,
             rules={"minimum_records": 1},
@@ -445,7 +580,7 @@ def test_keep_ratio_logs_actual_drops_and_retained_counts(
         ("Tiny", 1, 0),
         ("Absent", 0, 0),
     ):
-        stage = f"exclude_taxa species={taxon!r}"
+        stage = f"exclude_taxa name={taxon!r}"
         check(
             f"{stage} dropped {dropped} records" in caplog.text,
             f"Missing drop count for {taxon}",
@@ -474,7 +609,7 @@ def test_clean_normalizes_public_config_and_keeps_calls_independent(
     )
 
     first = data_clean2.clean_data(
-        target_level="species",
+        target_taxa=["Target species"],
         year=[2024],
         bounding_box={"lon_max": 30, "lat_min": -10, "lat_max": None},
         lifeform=["tree", "tree"],
@@ -489,7 +624,7 @@ def test_clean_normalizes_public_config_and_keeps_calls_independent(
     expected = first.copy()
     first.loc["target", data_clean2.SPECIES_COLUMN] = "Mutated species"
     second = data_clean2.clean_data(
-        target_level="species",
+        target_taxa=["Target species"],
         year=(2024,),
         bounding_box={"lat_min": -10.0, "lon_max": 30.0},
         lifeform=("tree",),
@@ -527,11 +662,15 @@ def test_clean_retries_after_initial_read_failure(
 
     with pytest.raises(OSError, match="transient read failure"):
         data_clean2.clean_data(
-            target_level="species", year=(2024,), rules={"minimum_records": 1}
+            target_taxa=["Target species"],
+            year=(2024,),
+            rules={"minimum_records": 1},
         )
 
     cleaned = data_clean2.clean_data(
-        target_level="species", year=(2024,), rules={"minimum_records": 1}
+        target_taxa=["Target species"],
+        year=(2024,),
+        rules={"minimum_records": 1},
     )
 
     np.testing.assert_array_equal(cleaned.index.tolist(), ["target"])
@@ -637,7 +776,7 @@ def test_clean_reads_three_sources_and_uses_step4_coordinates(
     )
 
     cleaned = data_clean2.clean_data(
-        target_level="species",
+        target_taxa=["Target species"],
         year=(2024,),
         bounding_box={
             "lat_min": 40.0,
@@ -756,7 +895,7 @@ def test_clean_filters_by_global_year_filename_rows_and_bounding_box(
     )
 
     cleaned = data_clean2.clean_data(
-        target_level="species",
+        target_taxa=["Target species"],
         year=(2024,),
         bounding_box={
             "lat_min": 40.0,
@@ -807,7 +946,7 @@ def test_clean_returns_empty_when_source_missing_requested_year_file(
 
     with caplog.at_level("WARNING", logger=data_clean2.__name__):
         cleaned = data_clean2.clean_data(
-            target_level="species",
+            target_taxa=["Target species"],
             year=(2023, 2024),
             rules={"minimum_records": 1},
         )
@@ -823,6 +962,10 @@ def test_clean_returns_empty_when_source_missing_requested_year_file(
     check(
         "Missing requested yearly parquet files" in caplog.text,
         "Expected filter counts in the cleaning log",
+    )
+    check(
+        "step8=1 missing=(2023,)" in caplog.text.lower(),
+        "Expected Step8 to identify the missing year",
     )
 
 
@@ -843,7 +986,9 @@ def test_clean_missing_requested_source_file_returns_empty_and_warns(
 
     with caplog.at_level("WARNING", logger=data_clean2.__name__):
         cleaned = data_clean2.clean_data(
-            target_level="species", year=(2024,), rules={"minimum_records": 1}
+            target_taxa=["Target species"],
+            year=(2024,),
+            rules={"minimum_records": 1},
         )
 
     check(cleaned.empty, "Unexpected number of retained records")
@@ -904,7 +1049,7 @@ def test_clean_preserves_empty_output_schema_after_filters(
     )
 
     cleaned = data_clean2.clean_data(
-        target_level="species",
+        target_taxa=["Target species"],
         year=(2024,),
         exclude_taxa=exclude_taxa,
         rules=rules,
@@ -915,7 +1060,7 @@ def test_clean_preserves_empty_output_schema_after_filters(
     cleaned.loc["synthetic", data_clean2.YEAR_COLUMN] = 2024
     pd.testing.assert_frame_equal(
         data_clean2.clean_data(
-            target_level="species",
+            target_taxa=["Target species"],
             year=(2024,),
             exclude_taxa=exclude_taxa,
             rules=rules,
@@ -1034,7 +1179,7 @@ def test_clean_applies_uncertainty_lulc_and_minimum_records(
 
     with caplog.at_level("INFO", logger=data_clean2.__name__):
         cleaned = data_clean2.clean_data(
-            target_level="species",
+            target_taxa=["Kept tree", "Kept herb"],
             year=(2024,),
             rules={
                 "max_coordinate_uncertainty_in_meters": 10,
@@ -1099,7 +1244,7 @@ def test_clean_applies_uncertainty_lulc_and_minimum_records(
         "Expected filter counts in the cleaning log",
     )
     check(
-        "minimum records for species dropped 1 taxa and 1 records"
+        "minimum records for target dropped 1 taxa and 1 records"
         in caplog.text,
         "Expected filter counts in the cleaning log",
     )
@@ -1143,7 +1288,7 @@ def test_clean_strict_lifeform_filter_requires_matching_lulc(
     )
 
     cleaned = data_clean2.clean_data(
-        target_level="species",
+        target_taxa=["Outside"],
         year=(2024,),
         rules={"minimum_records": 1, "strict_lifeform_filter": strict_rule},
     )
@@ -1154,19 +1299,19 @@ def test_clean_strict_lifeform_filter_requires_matching_lulc(
 
 
 @pytest.mark.parametrize(
-    ("target_level", "expected_ids"),
+    ("targets", "expected_ids"),
     [
-        ("species", ["a", "b"]),
-        ("genus", ["a", "b", "c"]),
-        ("family", ["a", "b", "c", "d"]),
+        (["S1", "S2", "S3", "S4"], ["a", "b"]),
+        (["G1", "G2", "G3"], ["a", "b", "c"]),
+        (["F1", "F2"], ["a", "b", "c", "d"]),
     ],
 )
-def test_clean_minimum_records_uses_target_level(
+def test_clean_minimum_records_uses_requested_taxa(
     *,
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
     caplog: pytest.LogCaptureFixture,
-    target_level: data_clean2.TargetLevel,
+    targets: list[str],
     expected_ids: list[str],
 ) -> None:
     """Count records at the selected taxonomic level."""
@@ -1198,25 +1343,18 @@ def test_clean_minimum_records_uses_target_level(
 
     with caplog.at_level("INFO", logger=data_clean2.__name__):
         cleaned = data_clean2.clean_data(
-            target_level=target_level,
+            target_taxa=targets,
             year=(2024,),
             rules={"minimum_records": 2},
         )
 
     np.testing.assert_array_equal(cleaned.index.tolist(), expected_ids)
     check(
-        f"minimum records for {target_level} dropped" in caplog.text,
+        "minimum records for target dropped" in caplog.text,
         "Expected filter counts in the cleaning log",
     )
 
 
-@pytest.mark.parametrize(
-    "case",
-    [
-        ("species", ["genus-match", "kept"], "species", (2, 0)),
-        ("genus", ["kept", "species-match-only"], "genus", (0, 2)),
-    ],
-)
 @pytest.mark.parametrize(
     "exclude_taxa",
     [
@@ -1224,19 +1362,19 @@ def test_clean_minimum_records_uses_target_level(
         (" Excluded species", "Excluded genus", "Excluded species"),
     ],
 )
-def test_clean_excludes_taxa_at_target_level_and_logs_record_counts(
+def test_clean_excludes_taxa_across_ranks_and_logs_record_counts(
     *,
-    case: tuple[data_clean2.TargetLevel, list[str], str, tuple[int, int]],
     exclude_taxa: list[str] | tuple[str, ...],
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
     caplog: pytest.LogCaptureFixture,
 ) -> None:
-    """Log exclusions once per taxon at the selected level."""
-    target_level, expected_ids, target_column, expected_drop_counts = case
+    """Log exclusions once per taxon across all levels."""
+    expected_ids = ["kept", "other"]
+    expected_drop_counts = (1, 1)
     paths = patch_input_dirs(monkeypatch, tmp_path)
     taxa = (
-        ("species-match", "Excluded genus", "Excluded species"),
+        ("other", "Other genus", "Other species"),
         ("genus-match", "Excluded genus", "Kept species"),
         ("species-match-only", "Kept genus", "Excluded species"),
         ("kept", "Kept genus", "Kept species"),
@@ -1253,7 +1391,7 @@ def test_clean_excludes_taxa_at_target_level_and_logs_record_counts(
 
     with caplog.at_level("INFO", logger=data_clean2.__name__):
         cleaned = data_clean2.clean_data(
-            target_level=target_level,
+            target_taxa=["Outside"],
             year=(2024,),
             exclude_taxa=exclude_taxa,
             rules={"minimum_records": 1},
@@ -1262,7 +1400,7 @@ def test_clean_excludes_taxa_at_target_level_and_logs_record_counts(
 
     pd.testing.assert_frame_equal(
         data_clean2.clean_data(
-            target_level=target_level,
+            target_taxa=["Outside"],
             year=(2024,),
             exclude_taxa=("Excluded species", "Excluded genus"),
             rules={"minimum_records": 1},
@@ -1276,17 +1414,14 @@ def test_clean_excludes_taxa_at_target_level_and_logs_record_counts(
         strict=True,
     ):
         check(
-            f"exclude_taxa {target_column}={taxon!r} "
+            f"exclude_taxa name={taxon!r} "
             f"dropped {dropped_records} "
             f"records ({dropped_records / 4 * 100:.2f}% of 4 total records)."
             in first_run_log,
             "Expected filter counts in the cleaning log",
         )
         check(
-            first_run_log.count(
-                f"exclude_taxa {target_column}={taxon!r} dropped"
-            )
-            == 1,
+            first_run_log.count(f"exclude_taxa name={taxon!r} dropped") == 1,
             "Expected filter counts in the cleaning log",
         )
     check(
@@ -1322,7 +1457,7 @@ def test_clean_keep_ratio_normalizes_repeated_exclusions(
     exclusions = [" A ", "B", "A", " B "]
     before = exclusions.copy()
     sampled = data_clean2.clean_data(
-        target_level="species",
+        target_taxa=["Outside"],
         exclude_taxa=exclusions,
         keep_ratio=0.5,
         rules={"minimum_records": 1},
@@ -1346,7 +1481,7 @@ def test_clean_keep_ratio_normalizes_repeated_exclusions(
         pd.testing.assert_frame_equal(
             sampled,
             data_clean2.clean_data(
-                target_level="species",
+                target_taxa=["Outside"],
                 exclude_taxa=normalized,
                 keep_ratio=0.5,
                 rules={"minimum_records": 1},
@@ -1388,10 +1523,12 @@ def test_clean_keep_ratio_samples_across_years_without_stratification(
         )
 
     original = data_clean2.clean_data(
-        target_level="species", year=(2023, 2024), rules={"minimum_records": 1}
+        target_taxa=["Outside"],
+        year=(2023, 2024),
+        rules={"minimum_records": 1},
     )
     sampled = data_clean2.clean_data(
-        target_level="species",
+        target_taxa=["Outside"],
         year=(2023, 2024),
         exclude_taxa=("A",),
         keep_ratio=0.1,
@@ -1424,7 +1561,7 @@ def test_clean_keep_ratio_uses_the_three_source_join_population(
     )
 
     sampled = data_clean2.clean_data(
-        target_level="species",
+        target_taxa=["Outside"],
         exclude_taxa=("A",),
         keep_ratio=0.5,
         rules={"minimum_records": 1},
@@ -1455,7 +1592,7 @@ def test_clean_keep_ratio_still_applies_default_minimum_records(
         step12_rows=[step12_row(row_id=row_id) for row_id in row_ids],
     )
     before_minimum = data_clean2.clean_data(
-        target_level="species",
+        target_taxa=["B"],
         exclude_taxa=("A",),
         keep_ratio=0.5,
         rules={"minimum_records": 1},
@@ -1467,14 +1604,14 @@ def test_clean_keep_ratio_still_applies_default_minimum_records(
 
     with caplog.at_level("INFO", logger=data_clean2.__name__):
         cleaned = data_clean2.clean_data(
-            target_level="species", exclude_taxa=("A",), keep_ratio=0.5
+            target_taxa=["B"], exclude_taxa=("A",), keep_ratio=0.5
         )
 
     np.testing.assert_array_equal(
         cleaned.index.tolist(), ["B-0", "B-1", "B-2"]
     )
     check(
-        "minimum records for species dropped 1 taxa and 2 records"
+        "minimum records for target dropped 1 taxa and 2 records"
         in caplog.text,
         "Expected filter counts in the cleaning log",
     )
@@ -1499,14 +1636,14 @@ def test_clean_keep_ratio_precedes_lulc_and_strict_lifeform_filters(
 
     with caplog.at_level("INFO", logger=data_clean2.__name__):
         cleaned = data_clean2.clean_data(
-            target_level="species",
+            target_taxa=["Outside"],
             exclude_taxa=("A",),
             keep_ratio=0.5,
             rules={"minimum_records": 1, "strict_lifeform_filter": True},
         )
 
     expected_messages = [
-        "exclude_taxa species='A' retained 4 records.",
+        "exclude_taxa name='A' retained 4 records.",
         "LULC classes dropped 0 records (0.00% of 4 records).",
         "strict lifeform/LULC dropped 4 records (100.00% of 4 records).",
     ]
@@ -1544,7 +1681,7 @@ def test_clean_keep_ratio_samples_joined_rows_with_duplicate_ids(
         ],
     )
     sampled = data_clean2.clean_data(
-        target_level="species",
+        target_taxa=["Outside"],
         exclude_taxa=("A",),
         keep_ratio=keep_ratio,
         rules={"minimum_records": 1},
@@ -1606,14 +1743,14 @@ def test_clean_reads_sources_again_for_same_parameters(
     )
 
     first = data_clean2.clean_data(
-        target_level="species", year=(2024,), rules={"minimum_records": 1}
+        target_taxa=["Outside"], year=(2024,), rules={"minimum_records": 1}
     )
     first.loc["shared-a", data_clean2.SPECIES_COLUMN] = "Mutated species"
     monkeypatch.setattr(data_clean2, "STEP4_DIR", tmp_path / "missing_step4")
     monkeypatch.setattr(data_clean2, "STEP9_DIR", tmp_path / "missing_step9")
     monkeypatch.setattr(data_clean2, "STEP12_DIR", tmp_path / "missing_step12")
     second = data_clean2.clean_data(
-        target_level="species", year=(2024,), rules={"minimum_records": 1}
+        target_taxa=["Outside"], year=(2024,), rules={"minimum_records": 1}
     )
 
     pd.testing.assert_frame_equal(second, data_clean2.empty_output_frame())
@@ -1640,7 +1777,7 @@ def test_clean_accepts_different_parameters_on_later_calls(
         )
 
     result = data_clean2.clean_data(
-        target_level="species", year=(2024,), rules={"minimum_records": 1}
+        target_taxa=["Outside"], year=(2024,), rules={"minimum_records": 1}
     )
     check(
         result.empty == (not has_source_rows),
@@ -1648,7 +1785,7 @@ def test_clean_accepts_different_parameters_on_later_calls(
     )
 
     second = data_clean2.clean_data(
-        target_level="genus", year=(2023,), rules={"minimum_records": 2}
+        target_taxa=["Outside"], year=(2023,), rules={"minimum_records": 2}
     )
     pd.testing.assert_frame_equal(second, data_clean2.empty_output_frame())
 
@@ -1724,7 +1861,7 @@ def test_clean_lifeform_parameter_prefilters_step4(
     )
 
     cleaned = data_clean2.clean_data(
-        target_level="species",
+        target_taxa=["Kept shrub", "Kept herb", "Kept tree"],
         year=(2024,),
         lifeform="herb",
         rules={"minimum_records": 2},
@@ -1762,7 +1899,7 @@ def test_clean_single_lifeform_filter_handles_all_null_source_values(
         )
 
     cleaned = data_clean2.clean_data(
-        target_level="species",
+        target_taxa=["Kept shrub", "Kept herb", "Kept tree"],
         year=(2024,),
         lifeform="tree",
         rules={"minimum_records": 1},
@@ -1810,7 +1947,7 @@ def test_clean_lifeform_sequence_prefilters_shrub_and_herb_records(
     )
 
     cleaned = data_clean2.clean_data(
-        target_level="species",
+        target_taxa=["Kept shrub", "Kept herb", "Kept tree"],
         year=(2024,),
         lifeform=("shrub", "herb", "shrub"),
         rules={"minimum_records": 2},
@@ -1818,7 +1955,7 @@ def test_clean_lifeform_sequence_prefilters_shrub_and_herb_records(
 
     pd.testing.assert_frame_equal(
         data_clean2.clean_data(
-            target_level="species",
+            target_taxa=["Kept shrub", "Kept herb", "Kept tree"],
             year=[2024],
             lifeform=["shrub", "herb"],
             rules={"minimum_records": 2},
@@ -1859,7 +1996,7 @@ def test_clean_lifeform_list_and_empty_sequences(
     )
 
     cleaned = data_clean2.clean_data(
-        target_level="species",
+        target_taxa=["Kept shrub", "Kept herb", "Kept tree"],
         year=(2024,),
         lifeform=lifeform,
         rules={"minimum_records": 1},
@@ -1915,10 +2052,12 @@ def test_clean_rule_defaults_and_partial_overrides(
     )
     if "rules" in options:
         cleaned = data_clean2.clean_data(
-            target_level="species", rules=options["rules"]
+            target_taxa=["base", "sparse", "uncertain"], rules=options["rules"]
         )
     else:
-        cleaned = data_clean2.clean_data(target_level="species")
+        cleaned = data_clean2.clean_data(
+            target_taxa=["base", "sparse", "uncertain"]
+        )
     expected_ids = sorted(
         row_id for row_id, group, _ in records if group in expected_groups
     )
@@ -1948,7 +2087,7 @@ def test_clean_does_not_mutate_selection_or_rules(
     options = (year, bounding_box, lifeform, exclude_taxa, rules)
     before = deepcopy(options)
     cleaned = data_clean2.clean_data(
-        target_level="species",
+        target_taxa=["Kept shrub", "Kept herb", "Kept tree"],
         year=year,
         bounding_box=bounding_box,
         lifeform=lifeform,
@@ -1972,14 +2111,16 @@ def test_clean_sees_replaced_source_data(
         step12_rows=[step12_row(row_id="target")],
     )
     first = data_clean2.clean_data(
-        target_level="species", rules={"minimum_records": 1}
+        target_taxa=["Kept shrub", "Kept herb", "Kept tree"],
+        rules={"minimum_records": 1},
     )
     write_parquet(
         paths["step4"] / "global_2024.parquet",
         [step4_row(row_id="target", species="After")],
     )
     second = data_clean2.clean_data(
-        target_level="species", rules={"minimum_records": 1}
+        target_taxa=["Kept shrub", "Kept herb", "Kept tree"],
+        rules={"minimum_records": 1},
     )
     check(
         first.loc["target", "species"] == "Before",
@@ -2003,7 +2144,9 @@ def test_clean_checks_all_source_files_before_reading(
 
     dataset = create_autospec(ds.dataset)
     monkeypatch.setattr(ds, "dataset", dataset)
-    cleaned = data_clean2.clean_data(target_level="species", year=[2024])
+    cleaned = data_clean2.clean_data(
+        target_taxa=["Kept shrub", "Kept herb", "Kept tree"], year=[2024]
+    )
     pd.testing.assert_frame_equal(cleaned, data_clean2.empty_output_frame())
     dataset.assert_not_called()
 
@@ -2036,7 +2179,7 @@ def test_clean_strict_filter_handles_missing_and_unknown_lifeforms(
     )
     with caplog.at_level("INFO", logger=data_clean2.__name__):
         cleaned = data_clean2.clean_data(
-            target_level="species",
+            target_taxa=["Kept shrub", "Kept herb", "Kept tree"],
             rules={"minimum_records": 1, "strict_lifeform_filter": True},
         )
     np.testing.assert_array_equal(
@@ -2053,9 +2196,9 @@ def test_clean_strict_filter_handles_missing_and_unknown_lifeforms(
     )
 
 
-@pytest.mark.parametrize("target_level", ["species", "genus", "family"])
+@pytest.mark.parametrize("rank", ["species", "genus", "family"])
 def test_clean_minimum_records_counts_missing_taxon_names(
-    target_level: data_clean2.TargetLevel,
+    rank: str,
     monkeypatch: pytest.MonkeyPatch,
     tmp_path: Path,
 ) -> None:
@@ -2065,17 +2208,16 @@ def test_clean_minimum_records_counts_missing_taxon_names(
     write_complete_sources(
         paths,
         step4_rows=[
-            step4_row(row_id=row_id)
-            | {target_level: None if number < 3 else "Sparse"}
+            step4_row(row_id=row_id) | {rank: None if number < 3 else "Sparse"}
             for number, row_id in enumerate(row_ids)
         ],
         step9_rows=[step9_row(row_id=row_id) for row_id in row_ids],
         step12_rows=[step12_row(row_id=row_id) for row_id in row_ids],
     )
-    cleaned = data_clean2.clean_data(target_level=target_level)
+    cleaned = data_clean2.clean_data(target_taxa=["Sparse"])
     np.testing.assert_array_equal(cleaned.index.tolist(), ["0", "1", "2"])
     check(
-        cleaned[target_level].isna().all(),
+        cleaned[rank].isna().all(),
         "Expected to retain the group with missing taxon names",
     )
 
@@ -2099,7 +2241,7 @@ def test_clean_minimum_records_uses_fractional_threshold(
         step12_rows=[step12_row(row_id=row_id) for row_id, _ in groups],
     )
     cleaned = data_clean2.clean_data(
-        target_level="species", rules={"minimum_records": 3.5}
+        target_taxa=["Four", "Three"], rules={"minimum_records": 3.5}
     )
     np.testing.assert_array_equal(
         cleaned.index.tolist(), [f"Four-{number}" for number in range(4)]
@@ -2121,7 +2263,9 @@ def test_clean_preserves_many_to_many_inner_joins(
             step12_row(row_id="same", feature_value=value) for value in (1, 2)
         ],
     )
-    cleaned = data_clean2.clean_data(target_level="species")
+    cleaned = data_clean2.clean_data(
+        target_taxa=["Kept shrub", "Kept herb", "Kept tree"]
+    )
     np.testing.assert_array_equal(cleaned.index.tolist(), ["same"] * 8)
     check(
         sorted(
@@ -2151,10 +2295,398 @@ def test_clean_step9_uses_filename_year_without_row_year_filter(
         step12_rows=[step12_row(row_id="target")],
     )
     cleaned = data_clean2.clean_data(
-        target_level="species", year=[2024], rules={"minimum_records": 1}
+        target_taxa=["Kept shrub", "Kept herb", "Kept tree"],
+        year=[2024],
+        rules={"minimum_records": 1},
     )
     np.testing.assert_array_equal(cleaned.index.tolist(), ["target"])
     check(
         cleaned.loc["target", "year"] == 2024,
         "Unexpected cleaned record payload",
+    )
+
+
+def pair_options(tmp_path: Path) -> argparse.Namespace:
+    """Use non-default settings to catch ignored split parameters."""
+    return argparse.Namespace(
+        run_dir=tmp_path,
+        year=[2024],
+        lifeform=["tree"],
+        target_taxon=[" Poaceae "],
+        exclude_taxon=[],
+        keep_ratio=0.001,
+        bounding_box=None,
+        max_coordinate_uncertainty_in_meters=10,
+        minimum_class_records=0,
+        strict_lifeform_filter=True,
+        spatial_grid_size=12000,
+        spatial_crs=3035,
+        spatial_buffer_distance=250,
+        test_size=0.25,
+        train_fold_count=9,
+        random_state=17,
+    )
+
+
+def install_split(monkeypatch: pytest.MonkeyPatch, failure: str = "") -> None:
+    """Leave the first eighteen samples in nine fixed folds."""
+
+    def split(
+        frame: pd.DataFrame,
+        *,
+        lon_col: str,
+        lat_col: str,
+        grid_size: float,
+        crs: int,
+        region_path: str,
+        region_col: str,
+        test_size: float,
+        label_col: str,
+        random_state: int,
+        buffer_distance: float,
+        n_splits: int,
+        fold_col: str,
+    ) -> tuple[pd.DataFrame, pd.DataFrame]:
+        check(
+            failure not in {"missing", "minimum", "duplicate", "blank"},
+            "Late validation",
+        )
+        check(set(frame.columns) == {lon_col, lat_col, label_col}, "Inputs")
+        check(
+            label_col == "target" and fold_col == "spatial_fold",
+            "Split roles",
+        )
+        check(
+            (grid_size, crs, test_size, random_state, buffer_distance)
+            == (12000, 3035, 0.25, 17, 250),
+            "Spatial parameters",
+        )
+        check(
+            Path(region_path)
+            == Path("sync/GISData/Ecoregions2017_3035.parquet")
+            and region_col == "ECO_NAME",
+            "Region source",
+        )
+        train, test = frame.iloc[:18].copy(), frame.iloc[18:]
+        train[fold_col] = np.repeat(np.arange(n_splits, dtype="int64"), 2)
+        if failure == "empty test":
+            test = test.iloc[:0]
+        elif failure == "overlap":
+            test = frame.iloc[:1]
+        elif failure == "wrong folds":
+            train[fold_col] += 1
+        return train, test
+
+    monkeypatch.setattr(data_clean2, "spatialsplit", split)
+
+
+def cli_options(tmp_path: Path) -> dict[str, list[str]]:
+    """Supply all options, including an empty exclusion list."""
+    return {
+        "--run-dir": [str(tmp_path)],
+        "--year": ["2024"],
+        "--lifeform": ["shrub", "tree"],
+        "--target-taxon": [" Poaceae "],
+        "--exclude-taxon": [],
+        "--keep-ratio": ["0.001"],
+        "--bounding-box": [
+            '{"lat_min": 35, "lat_max": 70, "lon_min": -10, "lon_max": 40}'
+        ],
+        "--max-coordinate-uncertainty-in-meters": ["10"],
+        "--minimum-class-records": ["0"],
+        "--strict-lifeform-filter": ["true"],
+        "--spatial-grid-size": ["12000"],
+        "--spatial-crs": ["3035"],
+        "--spatial-buffer-distance": ["250"],
+        "--test-size": ["0.25"],
+        "--train-fold-count": ["9"],
+        "--random-state": ["17"],
+    }
+
+
+def cli_args(options: dict[str, list[str]]) -> list[str]:
+    """Expand the argument groups to individual shell words."""
+    return [arg for key, values in options.items() for arg in (key, *values)]
+
+
+@pytest.mark.parametrize("missing", list(cli_options(Path())))
+def test_prepare_requires_explicit_options(
+    tmp_path: Path, missing: str, capsys: pytest.CaptureFixture
+) -> None:
+    """No experiment setting may silently fall back to a CLI default."""
+    options = cli_options(tmp_path)
+    del options[missing]
+    with pytest.raises(SystemExit) as error:
+        data_clean2.main(cli_args(options))
+    check(error.value.code == 2, "Expected a usage error")
+    check(missing in capsys.readouterr().err.splitlines()[-1], missing)
+
+
+def test_publish_pair(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """Verify physical columns and all source fields in both files."""
+    write_taxonomy(
+        patch_input_dirs(monkeypatch, tmp_path),
+        MIXED_TAXA[:2] * 9 + [MIXED_TAXA[1]],
+    )
+    cleaned = data_clean2.clean_data(
+        target_taxa=["Poaceae"], rules={"minimum_records": 0}
+    )
+    install_split(monkeypatch)
+    data_clean2.main(cli_args(cli_options(tmp_path)))
+    data_dir = tmp_path / "data"
+    check(
+        sorted(p.name for p in data_dir.iterdir())
+        == ["test.parquet", "train.parquet"],
+        "Pair",
+    )
+    train = pd.read_parquet(data_dir / "train.parquet")
+    test = pd.read_parquet(data_dir / "test.parquet")
+    check((train.shape, test.shape) == ((18, 77), (1, 76)), "Physical columns")
+    for name, columns in (("train", ["spatial_fold"]), ("test", [])):
+        with pq.ParquetFile(data_dir / f"{name}.parquet") as parquet:
+            np.testing.assert_array_equal(
+                parquet.schema.names,
+                ["id", *EXPECTED_OUTPUT_COLUMNS, *columns],
+            )
+    check(train["spatial_fold"].dtype == np.dtype("int64"), "Fold type")
+    np.testing.assert_array_equal(
+        train.spatial_fold, np.repeat(np.arange(9), 2)
+    )
+    pd.testing.assert_frame_equal(
+        train.set_index("id").drop(columns="spatial_fold"), cleaned.iloc[:18]
+    )
+    pd.testing.assert_frame_equal(test.set_index("id"), cleaned.iloc[18:])
+    check(set(train.id).isdisjoint(test.id), "Overlapping IDs")
+
+
+def test_cli_logs_published_counts(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture,
+) -> None:
+    """Report the published counts once in each output."""
+    write_taxonomy(
+        patch_input_dirs(monkeypatch, tmp_path),
+        MIXED_TAXA[:2] * 9 + [MIXED_TAXA[1]],
+    )
+    install_split(monkeypatch)
+    package = logging.getLogger("datapreparation")
+    monkeypatch.setattr(package, "handlers", [logging.StreamHandler()])
+    monkeypatch.setattr(package, "propagate", False)
+    data_clean2.main(cli_args(cli_options(tmp_path)))
+    path = tmp_path / "clean.log"
+    check(path.is_file(), "Successful run missing clean.log")
+    log = path.read_text(encoding="utf-8")
+    check(log == capsys.readouterr().err, "Console and file differ")
+    check(log.count("Step8 candidate records") == 1, "Source log")
+    check(
+        bool(
+            re.search(r"\d{4}-\d\d-\d\d .* INFO .*train=18\b.*test=1\b", log)
+        ),
+        "Missing published row counts",
+    )
+    logging.getLogger(data_clean2.__name__).warning("after publication")
+    check(
+        capsys.readouterr().err.strip() == "after publication",
+        "Caller stream handler was lost or duplicated",
+    )
+    check(path.read_text(encoding="utf-8") == log, "Log still attached")
+    path.rename(tmp_path / "finished.log")
+
+
+def test_cli_preserves_split_failure(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
+    capsys: pytest.CaptureFixture,
+) -> None:
+    """Keep spatial warnings and errors isolated to the failed run."""
+    write_taxonomy(patch_input_dirs(monkeypatch, tmp_path), MIXED_TAXA)
+    monkeypatch.setattr(data_clean2, "REGION_PATH", str(tmp_path / "unused"))
+    options = cli_options(tmp_path)
+    options["--exclude-taxon"] = ["排除项"]
+    options["--spatial-buffer-distance"] = ["10000"]
+    with pytest.raises(ValueError, match="grid-edge"):
+        data_clean2.main(cli_args(options))
+    check(
+        {p.name for p in tmp_path.iterdir()} == {"clean.log", "sync"},
+        "Expected only the clean log alongside source data",
+    )
+    path = tmp_path / "clean.log"
+    log = path.read_text(encoding="utf-8")
+    for output in (log, capsys.readouterr().err):
+        check("排除项" in output, "Missing UTF-8 cleaning diagnostics")
+        check("WARNING buffer_distance" in output, "Missing split warning")
+        check(" ERROR " in output and "ValueError:" in output, "Error log")
+    logging.getLogger("datapreparation.utils.spatialsplit").warning("later")
+    check("later" in caplog.messages, "Caller logging was disrupted")
+    check(path.read_text(encoding="utf-8") == log, "Log still attached")
+    path.rename(tmp_path / "failed.log")
+
+
+def test_module_reports_exception_once(tmp_path: Path) -> None:
+    """Keep one traceback when the launcher invokes python -m."""
+    options = cli_options(tmp_path)
+    options["--exclude-taxon"] = ["Poaceae"]
+    root = Path(__file__).resolve().parents[2]
+    result = run(  # ruff: ignore[subprocess-without-shell-equals-true]
+        [
+            sys.executable,
+            "-m",
+            "datapreparation.data_clean",
+            *cli_args(options),
+        ],
+        cwd=tmp_path,
+        env={**os.environ, "PYTHONPATH": str(root), "PYTHONUTF8": "1"},
+        capture_output=True,
+        encoding="utf-8",
+        check=False,
+    )
+    check(result.returncode != 0, "Expected a failed process")
+    log = (tmp_path / "clean.log").read_text(encoding="utf-8")
+    for output in (log, result.stderr):
+        check(output.count("Traceback") == 1, output)
+        check("ValueError: Shared targets" in output, output)
+
+
+def fail_second_write(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Raise a disk error after one file has really been written."""
+    original = pd.DataFrame.to_parquet
+
+    def write(frame: pd.DataFrame, path: Path, *, index: bool) -> None:
+        if path.name == "test.parquet":
+            check(
+                (path.parent / "train.parquet").exists(), "First write missing"
+            )
+            message = "second write"
+            raise OSError(message)
+        original(frame, path, index=index)
+
+    monkeypatch.setattr(pd.DataFrame, "to_parquet", write)
+
+
+@pytest.mark.parametrize(
+    ("failure", "reason"),
+    [
+        ("missing", "Missing taxon"),
+        ("minimum", "Poaceae"),
+        ("coverage", "Poaceae"),
+        ("duplicate", "id"),
+        ("blank", "id"),
+        ("write", "second write"),
+        ("empty test", "test"),
+        ("single class", "class"),
+        ("overlap", "id"),
+        ("wrong folds", "fold"),
+        ("sparse background", "background"),
+    ],
+)
+def test_prepare_rejects_incomplete_pair(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, failure: str, reason: str
+) -> None:
+    """Fail before publishing a corrupt or incomplete data directory."""
+    options = pair_options(tmp_path)
+    paths = patch_input_dirs(monkeypatch, tmp_path)
+    taxa = MIXED_TAXA[:2] * 9 + [MIXED_TAXA[1]]
+    if failure == "missing":
+        options.target_taxon.append("Missing taxon")
+    elif failure == "minimum":
+        options.minimum_class_records = 10
+    elif failure == "coverage":
+        taxa = [MIXED_TAXA[1]] * 19
+        taxa[0] = taxa[16] = MIXED_TAXA[0]
+    elif failure == "sparse background":
+        taxa = [MIXED_TAXA[0]] * 19
+        taxa[0] = taxa[16] = MIXED_TAXA[1]
+    elif failure == "single class":
+        taxa = [MIXED_TAXA[0]] * 19
+    write_taxonomy(paths, taxa)
+    if failure in {"duplicate", "blank"}:
+        path = paths["step9"] / "global_2024.parquet"
+        regions = pd.read_parquet(path)
+        regions.loc[1, "id"] = "001" if failure == "duplicate" else " "
+        regions.to_parquet(path, index=False)
+    if failure == "write":
+        fail_second_write(monkeypatch)
+
+    install_split(monkeypatch, failure)
+    with pytest.raises(
+        OSError if failure == "write" else ValueError, match=reason
+    ):
+        data_clean2.prepare(options)
+    check(
+        list(tmp_path.iterdir()) == [tmp_path / "sync"], "Partial publication"
+    )
+
+
+def test_publish_pair_preserves_existing_directory(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Refuse to overwrite existing experiment data."""
+    write_taxonomy(
+        patch_input_dirs(monkeypatch, tmp_path),
+        MIXED_TAXA[:2] * 9 + [MIXED_TAXA[1]],
+    )
+    install_split(monkeypatch)
+    directory = tmp_path / "data"
+    directory.mkdir()
+    marker = directory / "train.parquet"
+    marker.write_bytes(b"previous run")
+    with pytest.raises(FileExistsError):
+        data_clean2.prepare(pair_options(tmp_path))
+    check(
+        marker.read_bytes() == b"previous run"
+        and list(directory.iterdir()) == [marker],
+        "Existing data changed",
+    )
+
+
+def test_publish_pair_filters_single_fold_background(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Drop undercovered background on both sides without refolding."""
+    options = pair_options(tmp_path)
+    options.target_taxon.append("Artemisia")
+    taxa = MIXED_TAXA[:2] * 9 + [MIXED_TAXA[0], MIXED_TAXA[2]]
+    taxa[0] = MIXED_TAXA[2]
+    write_taxonomy(patch_input_dirs(monkeypatch, tmp_path), taxa)
+    install_split(monkeypatch)
+    data_clean2.prepare(options)
+    train = pd.read_parquet(tmp_path / "data/train.parquet")
+    test = pd.read_parquet(tmp_path / "data/test.parquet")
+    np.testing.assert_array_equal(train.id, [f"{i:03d}" for i in range(2, 19)])
+    np.testing.assert_array_equal(
+        train.spatial_fold, np.repeat(np.arange(9), 2)[1:]
+    )
+    np.testing.assert_array_equal(test.id, ["019"])
+
+
+@pytest.mark.parametrize(
+    ("option", "value"),
+    [
+        ("--strict-lifeform-filter", '"false"'),
+        ("--strict-lifeform-filter", "1"),
+        ("--year", "-2024"),
+        ("--bounding-box", '{"lon_mni": 45}'),
+        ("--bounding-box", "[]"),
+        ("--bounding-box", '{"lon_min": true}'),
+        ("--train-fold-count", "2"),
+        ("--spatial-buffer-distance", "-1"),
+    ],
+)
+def test_prepare_requires_typed_filters(
+    tmp_path: Path,
+    option: str,
+    value: str,
+    capsys: pytest.CaptureFixture,
+) -> None:
+    """Do not silently reinterpret invalid filter options."""
+    options = cli_options(tmp_path)
+    options[option] = [value]
+    with pytest.raises(SystemExit) as error:
+        data_clean2.main(cli_args(options))
+    check(
+        error.value.code == 2
+        and option in capsys.readouterr().err.splitlines()[-1],
+        "Expected the invalid filter to be identified by the parser",
     )

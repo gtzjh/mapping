@@ -195,12 +195,12 @@ def test_main_uses_model_directory_option_with_optional_cli(
     monkeypatch.setattr(
         pipeline,
         "default_config",
-        Mock(return_value={"TARGET_LEVEL": "genus"}),
+        Mock(return_value={"MODEL_GROUP": "tree"}),
     )
     pipeline.main()
     run.assert_called_once_with(
         {
-            "TARGET_LEVEL": "genus",
+            "MODEL_GROUP": "tree",
             "MODEL_PATH": Path("actual/deploy"),
             "YEARS": None,
             "OUTPUT_DIR": None,

@@ -21,7 +21,7 @@ from pyproj import Transformer
 import pytest
 from shapely.geometry import shape
 
-split_module = import_module("model0.utils.spatialsplit")
+split_module = import_module("datapreparation.utils.spatialsplit")
 
 SplitSettings = tuple[
     ModuleType, float, int | str | None, Path | None, str | None

@@ -1,11 +1,9 @@
-"""Test the renamed training entry and frozen deployment contracts."""
+"""Test a prepared training pair and frozen deployment contracts."""
 
 from __future__ import annotations
 
 from collections.abc import Iterator
 from copy import deepcopy
-from datetime import datetime
-from datetime import timezone
 import importlib.util
 import json
 import logging
@@ -14,7 +12,6 @@ import shutil
 import sys
 from types import ModuleType
 from types import SimpleNamespace
-from typing import Literal
 from unittest.mock import Mock
 
 from autogluon.core.utils.exceptions import AutoGluonException
@@ -33,13 +30,16 @@ import pytest
 import torch
 
 MAIN_PATH = Path(__file__).resolve().parents[2] / "model0" / "train.py"
-CSV_FILENAME_PATTERNS = (
-    "{split}_metrics.csv",
-    "{split}_predictions.csv",
-    "{split}_per_class_metrics.csv",
-    "{split}_confusion_matrix.csv",
-    "{split}_top_confusion_pairs.csv",
-)
+TEST_REPORT_NAMES = {
+    "metrics_csv_path": "test_metrics.csv",
+    "prediction_csv_path": "test_predictions.csv",
+    "per_class_csv_path": "test_per_class_metrics.csv",
+    "confusion_matrix_csv_path": "test_confusion_matrix.csv",
+    "top_confusion_pairs_csv_path": "test_top_confusion_pairs.csv",
+    "family_confusion_matrix_csv_path": "test_confusion_matrix_family.csv",
+    "genus_confusion_matrix_csv_path": "test_confusion_matrix_genus.csv",
+    "species_confusion_matrix_csv_path": "test_confusion_matrix_species.csv",
+}
 
 
 RECOVERABLE_ERROR_TYPES = (
@@ -73,41 +73,21 @@ def check(condition: bool, message: str) -> None:
         pytest.fail(message)
 
 
-def arguments(
-    overrides: dict[str, str | list[str]] | None = None,
-) -> list[str]:
-    """Arguments."""
-    values: dict[str, str | list[str]] = {
+def arguments(overrides: dict[str, str] | None = None) -> list[str]:
+    """Build the training flags supplied by the shell launcher."""
+    values = {
+        "RUN_DIR": "output with spaces",
         "RANDOM_STATE": "42",
-        "TARGET_LEVEL": "genus",
-        "EXCLUDE_TAXON": ["Excluded"],
-        "KEEP_RATIO": "0.0",
-        "TARGET_TAXON": ["a", "b"],
-        "YEAR": "[[2020,2021]]",
-        "MODEL_GROUPS": '["tree"]',
-        "BOUNDING_BOX": '{"lon_min":-10,"lon_max":40}',
-        "MAX_COORDINATE_UNCERTAINTY_IN_METERS": "10",
-        "MINIMUM_CLASS_RECORDS": "3",
-        "STRICT_LIFEFORM_FILTER": "true",
-        "SPATIAL_GRID_SIZE": "10000",
-        "SPATIAL_CRS": "3035",
-        "SPATIAL_BUFFER_DISTANCE": "100",
-        "TEST_SIZE": "0.2",
-        "TRAIN_FOLD_COUNT": "6",
         "NUM_CPUS": "15",
         "NUM_GPUS": "1",
         "MEMORY_LIMIT": "250",
         "TIME_LIMIT": "null",
         "EVAL_METRIC": "f1_macro",
-        "MODEL_ROOT": "output/predictors",
     }
     return [
         token
         for key, value in (values | (overrides or {})).items()
-        for token in (
-            f"--{key.lower().replace('_', '-')}",
-            *(value if isinstance(value, list) else [value]),
-        )
+        for token in (f"--{key.lower().replace('_', '-')}", value)
     ]
 
 
@@ -142,12 +122,8 @@ def close_new_handlers(
 @pytest.fixture(name="train_module")
 def load_train_module(monkeypatch: pytest.MonkeyPatch) -> ModuleType:
     """Load the training entry with isolated mock dependencies."""
+    monkeypatch.setitem(sys.modules, "datapreparation", None)
     exports = {
-        "model0.data_clean": {
-            "clean_data": Mock(),
-            "Lifeform": Literal["tree", "shrub", "herb"],
-        },
-        "model0.data_loader": {"load": Mock()},
         "model0.models": {
             "train_teachers": Mock(),
             "export_model": Mock(),
@@ -170,147 +146,82 @@ def load_train_module(monkeypatch: pytest.MonkeyPatch) -> ModuleType:
     return module
 
 
-def spatial_frames(
-    group_column: str, fold_count: int = 6
-) -> dict[str, pd.DataFrame]:
-    """Spatial frames."""
-    row_count = fold_count * 2
-    train = pd.DataFrame(
+FEATURES = [f"A{i:02d}" for i in range(64)]
+TARGETS = ["Poaceae", "Artemisia", "background"]
+
+
+def spatial_frames(fold_count: int = 3) -> dict[str, pd.DataFrame]:
+    """Build two tables with a distinct holdout year."""
+    folds = np.repeat(np.arange(fold_count), 3)
+    rows = len(folds) + 3
+    frame = pd.DataFrame(
         {
-            "A00": np.arange(row_count, dtype=float),
-            "label": ["a", "b"] * fold_count,
-            group_column: np.repeat(np.arange(fold_count), 2),
-        },
-        index=np.arange(101, 101 + row_count),
+            "id": [f"{i:04d}" for i in range(1, rows + 1)],
+            "year": [2019] * (rows - 6) + [2020] * 3 + [2021] * 3,
+            "decimalLatitude": 50.0,
+            "decimalLongitude": 10.0,
+            "family": ["Poaceae", "Asteraceae", "Plantaginaceae"]
+            * (fold_count + 1),
+            "genus": ["Poa", "Artemisia", "Plantago"] * (fold_count + 1),
+            "species": ["Poa annua", "Artemisia", "Plantago major"]
+            * (fold_count + 1),
+            "lifeform": "herb",
+            **{name: np.arange(rows, dtype=float) for name in FEATURES},
+            "ECO_NAME": "test",
+            "BIOME_NAME": "biome",
+            "REALM": "realm",
+            "target": TARGETS * (fold_count + 1),
+        }
     )
-    test = pd.DataFrame(
-        {"A00": [20.0, 21.0], "label": ["a", "b"]}, index=[201, 202]
-    )
-    return {"train": train, "test": test}
+    return {
+        "train": frame.iloc[:-3].assign(spatial_fold=folds),
+        "test": frame.iloc[-3:].copy(),
+    }
+
+
+def write_pair(run_dir: Path, frames: dict[str, pd.DataFrame]) -> None:
+    """Write only the two inputs available at training time."""
+    data_dir = run_dir / "data"
+    data_dir.mkdir(parents=True)
+    for split, data in frames.items():
+        data.to_parquet(data_dir / f"{split}.parquet", index=False)
+
+
+@pytest.mark.parametrize("missing", arguments()[::2])
+def test_parser_requires_each_training_option(
+    train_module: ModuleType, missing: str, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """Require every launcher option, including the time limit."""
+    supplied = arguments()
+    index = supplied.index(missing)
+    del supplied[index : index + 2]
+    with pytest.raises(SystemExit) as caught:
+        train_module.parse_args(supplied)
+    check(caught.value.code == 2, f"Missing {missing} should fail parsing")
+    check(missing in capsys.readouterr().err.splitlines()[-1], "Missing flag")
 
 
 def test_parser_preserves_literal_values_and_does_not_mutate(
     train_module: ModuleType,
 ) -> None:
-    """Test parser preserves literal values and does not mutate."""
-    supplied = arguments(
-        {
-            "YEAR": "[[2024],[2020,2022,2020],[2024]]",
-            "MODEL_GROUPS": '["tree",["shrub","herb"]]',
-            "TARGET_TAXON": ["", " a ", "NA", "a", "a"],
-            "MODEL_ROOT": "output with spaces",
-        }
-    )
+    """Parse just the path and model settings."""
+    supplied = arguments()
     before = supplied.copy()
     parsed = train_module.parse_args(supplied)
     check(
-        parsed["YEAR"] == [[2024], [2020, 2022, 2020], [2024]],
-        "parsed['YEAR'] == [[2024], [2020, 2022, 2020], [2024]]",
+        parsed
+        == {
+            "RUN_DIR": Path("output with spaces"),
+            "RANDOM_STATE": 42,
+            "NUM_CPUS": 15,
+            "NUM_GPUS": 1,
+            "MEMORY_LIMIT": 250.0,
+            "TIME_LIMIT": None,
+            "EVAL_METRIC": "f1_macro",
+        },
+        "Unexpected training configuration",
     )
-    check(
-        parsed["MODEL_GROUPS"] == ["tree", ["shrub", "herb"]],
-        "parsed['MODEL_GROUPS'] == ['tree', ['shrub', 'herb']]",
-    )
-    check(
-        parsed["TARGET_TAXON"] == ["", " a ", "NA", "a", "a"],
-        "parsed['TARGET_TAXON'] == ['', ' a ', 'NA', 'a', 'a']",
-    )
-    check(
-        parsed["MODEL_ROOT"] == Path("output with spaces"),
-        "parsed['MODEL_ROOT'] == Path('output with spaces')",
-    )
-    check(parsed["TIME_LIMIT"] is None, "parsed['TIME_LIMIT'] is None")
-    check(parsed["TRAIN_FOLD_COUNT"] == 6, "parsed['TRAIN_FOLD_COUNT'] == 6")
-    check(len(parsed) == 22, "len(parsed) == 22")
-    check(supplied == before, "supplied == before")
-    check(
-        parsed["KEEP_RATIO"] == pytest.approx(0.0, rel=0, abs=0),
-        "parsed['KEEP_RATIO'] == 0.0",
-    )
-
-
-@pytest.mark.parametrize("keep_ratio", ["0.0", "0.1", "0.5", "1.0"])
-def test_parser_keep_ratio_uses_a_float_and_the_last_override(
-    train_module: ModuleType, keep_ratio: str
-) -> None:
-    """Parse float ratios and use the last supplied flag."""
-    supplied = [*arguments({"KEEP_RATIO": "0.9"}), "--keep-ratio", keep_ratio]
-    parsed = train_module.parse_args(supplied)
-    check(
-        isinstance(parsed["KEEP_RATIO"], float),
-        "isinstance(parsed['KEEP_RATIO'], float)",
-    )
-    check(
-        parsed["KEEP_RATIO"] == pytest.approx(float(keep_ratio), rel=0, abs=0),
-        "parsed['KEEP_RATIO'] == float(keep_ratio)",
-    )
-
-
-def test_parser_test_size_uses_last_override(
-    train_module: ModuleType,
-) -> None:
-    """Use the last explicit test ratio."""
-    supplied = [*arguments(), "--test-size", "0.25"]
-    parsed = train_module.parse_args(supplied)
-    check(
-        parsed["TEST_SIZE"] == pytest.approx(0.25, rel=0, abs=0),
-        "parsed['TEST_SIZE'] == 0.25",
-    )
-
-
-def test_parser_keeps_native_parsing_without_range_checks(
-    train_module: ModuleType,
-) -> None:
-    """Test parser keeps native parsing without range checks."""
-    parsed = train_module.parse_args(
-        arguments(
-            {
-                "NUM_CPUS": "0",
-                "NUM_GPUS": "0",
-                "TRAIN_FOLD_COUNT": "1",
-                "RANDOM_STATE": "-1",
-                "SPATIAL_GRID_SIZE": "-1",
-                "KEEP_RATIO": "1.1",
-                "TEST_SIZE": "0",
-                "TIME_LIMIT": "0.5",
-                "TARGET_LEVEL": "arbitrary",
-            }
-        )
-    )
-    check(
-        parsed["NUM_CPUS"] == parsed["NUM_GPUS"],
-        "parsed['NUM_CPUS'] == parsed['NUM_GPUS']",
-    )
-    check(parsed["NUM_GPUS"] == 0, "parsed['NUM_GPUS'] == 0")
-    check(parsed["TRAIN_FOLD_COUNT"] == 1, "parsed['TRAIN_FOLD_COUNT'] == 1")
-    check(parsed["RANDOM_STATE"] == -1, "parsed['RANDOM_STATE'] == -1")
-    check(
-        parsed["SPATIAL_GRID_SIZE"] == -1, "parsed['SPATIAL_GRID_SIZE'] == -1"
-    )
-    check(
-        parsed["KEEP_RATIO"] == pytest.approx(1.1, rel=0, abs=0),
-        "parsed['KEEP_RATIO'] == 1.1",
-    )
-    check(
-        parsed["TEST_SIZE"] == pytest.approx(0.0, rel=0, abs=0),
-        "parsed['TEST_SIZE'] == 0.0",
-    )
-    check(
-        parsed["TIME_LIMIT"] == pytest.approx(0.5, rel=0, abs=0),
-        "parsed['TIME_LIMIT'] == 0.5",
-    )
-
-
-def test_parser_omitted_flags_are_none_and_ignore_environment(
-    train_module: ModuleType, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    """Leave omitted flags unset even if an environment value exists."""
-    monkeypatch.setenv("MODEL0_KEEP_RATIO", "0.9")
-    parsed = train_module.parse_args([])
-    check(
-        len(parsed) == 22 and all(value is None for value in parsed.values()),
-        "Expected all 22 omitted arguments to be None",
-    )
+    check(supplied == before, "Parser modified input")
 
 
 @pytest.mark.parametrize(
@@ -319,238 +230,277 @@ def test_parser_omitted_flags_are_none_and_ignore_environment(
         ["--unknown", "1"],
         ["--num-c", "1"],
         ["--num-cpus", "bad"],
-        ["--year", "[bad-json"],
-        ["--strict-lifeform-filter", "False"],
         ["--time-limit", "None"],
-        ["--keep-ratio", "bad"],
-        ["--keep-ratio"],
-        ["--test-size", "20%"],
+        ["--year", "[[2024]]"],
+        ["--target-level", "genus"],
+        ["--target-taxon", "Poa"],
+        ["--model-groups", '["tree"]'],
+        ["--model-root", "output"],
+        ["--test-size", "0.25"],
     ],
 )
 def test_parser_rejects_native_syntax_errors(
     train_module: ModuleType, suffix: list[str]
 ) -> None:
-    """Reject invalid CLI syntax and malformed ratio arguments."""
+    """Reject malformed, abbreviated and preparation-only arguments."""
     with pytest.raises(SystemExit) as caught:
         train_module.parse_args(arguments() + suffix)
-    check(caught.value.code == 2, "caught.value.code == 2")
+    check(caught.value.code == 2, "Invalid flag accepted")
 
 
 def test_parser_last_flag_wins_and_can_read_argv(
     train_module: ModuleType, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    """Test parser last flag wins and can read argv."""
-    supplied = [*arguments(), "--year", "[[2024]]", "--target-taxon"]
+    """Keep numeric CLI conversions and last-value semantics."""
+    supplied = [*arguments(), "--time-limit", "0.5", "--num-gpus", "0"]
     monkeypatch.setattr(sys, "argv", [str(MAIN_PATH), *supplied])
     parsed = train_module.parse_args()
-    check(parsed["YEAR"] == [[2024]], "parsed['YEAR'] == [[2024]]")
-    check(parsed["TARGET_TAXON"] == [], "parsed['TARGET_TAXON'] == []")
+    check(parsed["NUM_GPUS"] == 0, "CPU override lost")
+    check(parsed["TIME_LIMIT"] == pytest.approx(0.5), "Time override lost")
 
 
-@pytest.mark.parametrize("keep_ratio", [0.0, 0.1])
-def test_run_task_forwards_keep_ratio_to_clean_data(
-    train_module: ModuleType, tmp_path: Path, keep_ratio: float
+def test_train_from_pair_only(
+    train_module: ModuleType, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    """Pass the configured ratio directly into cleaning."""
-    _, cleaned, _, _ = setup_run(train_module)
-    supplied = arguments({"KEEP_RATIO": str(keep_ratio)})
-    train_module.run_task(
-        train_module.parse_args(supplied), [2020, 2021], "tree", tmp_path
-    )
-    train_module.load.assert_called_once()
-    check(
-        train_module.load.call_args.kwargs["dataset"] is cleaned,
-        "Pass the original cleaned frame into the public data loader",
-    )
-    check(
-        len(train_module.train_teachers.call_args.args[0]) == 10,
-        "Teacher training retains ten rows after validation holdout",
-    )
-    train_module.clean_data.assert_called_once_with(
-        target_level="genus",
-        year=[2020, 2021],
-        bounding_box={"lon_min": -10, "lon_max": 40},
-        lifeform="tree",
-        exclude_taxa=["Excluded"],
-        keep_ratio=keep_ratio,
-        rules={
-            "max_coordinate_uncertainty_in_meters": 10,
-            "minimum_records": 3,
-            "strict_lifeform_filter": True,
-        },
-    )
-
-
-@pytest.mark.parametrize(
-    ("overrides", "expected_test_size"),
-    [([], 0.2), (["--test-size", "0.25"], 0.25)],
-)
-def test_run_task_forwards_test_size_to_loader(
-    train_module: ModuleType,
-    tmp_path: Path,
-    overrides: list[str],
-    expected_test_size: float,
-) -> None:
-    """Forward the effective test ratio to the data loader."""
-    setup_run(train_module)
-    config = train_module.parse_args([*arguments(), *overrides])
-    train_module.run_task(config, [2020, 2021], "tree", tmp_path)
-    train_module.load.assert_called_once()
-    actual = train_module.load.call_args.kwargs.get("test_size")
-    check(
-        actual == expected_test_size,
-        f"Expected {expected_test_size}, got {actual}",
-    )
-
-
-def test_main_preserves_task_order_and_duplicates(
-    train_module: ModuleType, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    """Test main preserves task order and duplicates."""
-    config = train_module.parse_args(
-        arguments(
-            {
-                "YEAR": "[[2024],[2020,2022],[2024]]",
-                "MODEL_GROUPS": '["tree","herb"]',
-            }
-        )
-    )
-    calls = Mock()
-    monkeypatch.setattr(train_module, "parse_args", Mock(return_value=config))
-    monkeypatch.setattr(train_module, "run_logged_task", calls)
+    """Keep taxonomy, holdout years and groups out of model features."""
+    frames, _, _ = setup_run(train_module, tmp_path)
+    supplied = arguments({"RUN_DIR": str(tmp_path)})
+    monkeypatch.setattr(sys, "argv", [str(MAIN_PATH), *supplied])
     train_module.main()
-    expected = [
-        (config, years, group)
-        for years in config["YEAR"]
-        for group in config["MODEL_GROUPS"]
-    ]
+    teacher, predictor_kwargs, fit_kwargs = (
+        train_module.train_teachers.call_args.args[:3]
+    )
     check(
-        [call.args for call in calls.call_args_list] == expected,
-        "[call.args for call in calls.call_args_list] == expected",
+        predictor_kwargs["label"] == "target"
+        and predictor_kwargs["groups"] == "spatial_fold",
+        "roles",
+    )
+    check(fit_kwargs["num_bag_folds"] == 2, "holdout")
+    check(
+        teacher.columns.tolist() == [*FEATURES, "target", "spatial_fold"],
+        "teacher isolation",
+    )
+    check(
+        teacher.index.tolist()
+        == ["0001", "0002", "0003", "0004", "0005", "0006"],
+        "teacher rows",
+    )
+    _, student, validation = train_module.distill_students.call_args.args
+    pd.testing.assert_frame_equal(
+        student, teacher.drop(columns="spatial_fold")
+    )
+    check(validation.columns.tolist() == [*FEATURES, "target"], "validation")
+    check(validation.index.tolist() == ["0007", "0008", "0009"], "holdout IDs")
+    call = train_module.evaluate.call_args.kwargs
+    test = call["data"]
+    check(test.columns.tolist() == [*FEATURES, "target"], "test isolation")
+    ctx = call["context"]
+    check(ctx["y_name"] == "target", "evaluation label")
+    check(
+        list(ctx["evaluation_years"]) == [2019, 2020, 2021], "observed union"
+    )
+    test_rows = frames["test"].set_index("id")
+    pd.testing.assert_series_equal(ctx["year_values"], test_rows["year"])
+    ranks = ["target", "family", "genus", "species"]
+    pd.testing.assert_frame_equal(ctx["test_taxonomy"], test_rows[ranks])
+    pd.testing.assert_frame_equal(
+        ctx["teacher_taxonomy"],
+        frames["train"].set_index("id").loc[teacher.index, ranks],
+    )
+    check(
+        "Run completed:"
+        in (tmp_path / "train.log").read_text(encoding="utf-8"),
+        "Missing successful training log",
+    )
+    check(not (tmp_path / "log").exists(), "Created a legacy task log")
+    deploy_dir = tmp_path / "deploy" / "student_nn_torch"
+    check(
+        json.loads((deploy_dir / "supported_years.json").read_text())
+        == [2019],
+        "teacher only",
     )
 
 
-@pytest.mark.parametrize("fold_count", [6, 11])
-def test_split_reserves_one_fold_without_touching_test(
-    train_module: ModuleType, fold_count: int
+def test_training_log_isolates_autogluon_output(
+    capsys: pytest.CaptureFixture[str],
+    request: pytest.FixtureRequest,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """Test split reserves one fold without touching test."""
-    frames = spatial_frames(train_module.TRAIN_GROUP_COL, fold_count)
-    original = {name: frame.copy(deep=True) for name, frame in frames.items()}
-    split = train_module.split_teacher_data(
-        frames, train_module.TRAIN_GROUP_COL
-    )
-    validation_ids = [99 + fold_count * 2, 100 + fold_count * 2]
-    check(
-        split["validation_fold"] == fold_count - 1,
-        "split['validation_fold'] == fold_count - 1",
-    )
-    check(
-        split["train"][train_module.TRAIN_GROUP_COL].nunique()
-        == fold_count - 1,
-        (
-            "split['train'][train_module.TRAIN_GROUP_COL].nunique() "
-            "== fold_count - 1"
-        ),
-    )
-    check(
-        split["validation"].index.tolist() == validation_ids,
-        "split['validation'].index.tolist() == validation_ids",
-    )
-    check(
-        train_module.TRAIN_GROUP_COL not in split["validation"],
-        "train_module.TRAIN_GROUP_COL not in split['validation']",
-    )
-    pd.testing.assert_frame_equal(split["test"], frames["test"])
-    check(
-        not set(split["train"].index) & set(split["validation"].index),
-        ("not set(split['train'].index) & set(split['validation'].index)"),
-    )
-    manifest = split["manifest"].set_index("id")
-    check(manifest.index.is_unique, "manifest.index.is_unique")
-    check(
-        len(manifest) == fold_count * 2 + 2,
-        "len(manifest) == fold_count * 2 + 2",
-    )
-    check(
-        set(manifest.loc[validation_ids, "split"]) == {"student_validation"},
-        (
-            "set(manifest.loc[validation_ids, 'split']) == "
-            "{'student_validation'}"
-        ),
-    )
-    check(
-        set(manifest.loc[[201, 202], "split"]) == {"test"},
-        "set(manifest.loc[[201, 202], 'split']) == {'test'}",
-    )
-    check(
-        set(manifest.loc[101 : validation_ids[0] - 1, "split"])
-        == {"teacher_train"},
-        (
-            "set(manifest.loc[101:validation_ids[0] - 1, "
-            "'split']) == {'teacher_train'}"
-        ),
-    )
-    for name, frame in original.items():
-        pd.testing.assert_frame_equal(frames[name], frame)
+    """Keep AutoGluon output on the console and in the training log."""
+    # The module binds stderr on import. Pytest closes its setup stream.
+    train_module = request.getfixturevalue("train_module")
+    clean_log = tmp_path / "clean.log"
+    clean_log.write_bytes(b"prepared")
+    config = train_module.parse_args(arguments({"RUN_DIR": str(tmp_path)}))
+    ag_logger = logging.getLogger("autogluon")
+    # A previous AutoGluon fit with verbosity=0 suppresses warnings.
+    ag_logger.setLevel(logging.WARNING)
+
+    def emit_output(_config: dict[str, object], _run_dir: Path) -> None:
+        """Emit a message through the real AutoGluon logger."""
+        ag_logger.warning("fitting teacher")
+
+    monkeypatch.setattr(train_module, "run_task", emit_output)
+    train_module.run_logged_task(config, tmp_path)
+    console = capsys.readouterr().err
+    check("Logging error" not in console, console)
+    check(console.count("fitting teacher") == 1, console)
+    ag_logger.warning("after training")
+    output = (tmp_path / "train.log").read_text(encoding="utf-8")
+    check(output.count("fitting teacher") == 1, "Expected one AutoGluon log")
+    check("after training" not in output, "Leaked task handler")
+    check(clean_log.read_bytes() == b"prepared", "Changed the cleaning log")
 
 
-def test_split_reserves_highest_existing_id_without_reassigning(
-    train_module: ModuleType,
+@pytest.mark.parametrize("missing", ["public", "internal", "deployment"])
+def test_missing_model_target(
+    train_module: ModuleType, tmp_path: Path, missing: str
 ) -> None:
-    """Test split reserves highest existing id without reassigning."""
-    frames = spatial_frames(train_module.TRAIN_GROUP_COL)
-    frames["train"][train_module.TRAIN_GROUP_COL] += 10
-    split = train_module.split_teacher_data(
-        frames, train_module.TRAIN_GROUP_COL
+    """Fail on dropped labels in the source or the exported copy."""
+    _, predictor, _ = setup_run(train_module, tmp_path)
+    if missing == "public":
+        predictor.student_source.class_labels = ["Poaceae", "background"]
+    elif missing == "internal":
+        del predictor.student_source.class_labels_internal_map["Artemisia"]
+    else:
+        original_export = train_module.export_model.side_effect
+
+        def export(
+            source: SimpleNamespace, name: str, path: Path
+        ) -> dict[str, SimpleNamespace]:
+            """Simulate a clone that retains a zero-filled label."""
+            package = original_export(source, name, path)
+            if name == "nn_torch":
+                del package["predictor"].class_labels_internal_map["Artemisia"]
+            return package
+
+        train_module.export_model.side_effect = export
+    train_module.run_task(train_module.parse_args(arguments()), tmp_path)
+    manifest = json.loads((tmp_path / "deployment_manifest.json").read_text())
+    student = next(
+        row for row in manifest["models"] if row["role"] == "student_nn_torch"
     )
-    check(split["validation_fold"] == 15, "split['validation_fold'] == 15")
+    check(manifest["status"] == "partial", "Missing class marked complete")
+    check(student["status"] == "failed", "Incomplete candidate published")
+    deploy_dir = tmp_path / "deploy" / "student_nn_torch"
     check(
-        split["train"][train_module.TRAIN_GROUP_COL].unique().tolist()
-        == [10, 11, 12, 13, 14],
-        (
-            "split['train'][train_module.TRAIN_GROUP_COL].unique().tolist() "
-            "== [10, 11, 12, 13, 14]"
-        ),
+        "Artemisia" in student["error"]
+        and not (deploy_dir / "supported_years.json").exists(),
+        "missing target",
     )
 
 
-def test_split_rejects_insufficient_class_coverage_after_holdout(
-    train_module: ModuleType,
+def test_dropped_teacher_target_stops_before_cloning(
+    train_module: ModuleType, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    """Test split rejects insufficient class coverage after holdout."""
-    frames = spatial_frames(train_module.TRAIN_GROUP_COL)
-    frames["train"]["label"] = "a"
-    frames["train"].loc[[101, 111], "label"] = "b"
-    with pytest.raises(ValueError, match=r"fold|coverage"):
-        train_module.split_teacher_data(frames, train_module.TRAIN_GROUP_COL)
+    """Block a zero-filled class before publishing teacher years."""
+    _, predictor, _ = setup_run(train_module, tmp_path)
+    del predictor.class_labels_internal_map["Artemisia"]
+    supplied = arguments({"RUN_DIR": str(tmp_path)})
+    monkeypatch.setattr(sys, "argv", [str(MAIN_PATH), *supplied])
+    with pytest.raises(SystemExit) as caught:
+        train_module.main()
+    check(caught.value.code != 0, "Dropped teacher target ignored")
+    manifest = json.loads((tmp_path / "deployment_manifest.json").read_text())
+    check(
+        manifest["status"] == "failed" and "Artemisia" in manifest["error"],
+        "Missing target not identified",
+    )
+    check(
+        not (tmp_path / "autogluon" / "supported_years.json").exists(),
+        "Published an incomplete teacher",
+    )
+    check(not (tmp_path / "distillation").exists(), "Cloned a bad teacher")
+    check(not (tmp_path / "deploy").exists(), "Published a bad teacher")
 
 
-def test_split_rejects_overlap_and_missing_training_classes(
-    train_module: ModuleType,
+def test_all_candidates_failed_keeps_diagnostics_and_exits(
+    train_module: ModuleType, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    """Test split rejects overlap and missing training classes."""
-    frames = spatial_frames(train_module.TRAIN_GROUP_COL)
-    frames["test"].index = [101, 202]
-    with pytest.raises(ValueError, match=r"overlap|disjoint"):
-        train_module.split_teacher_data(frames, train_module.TRAIN_GROUP_COL)
-    frames = spatial_frames(train_module.TRAIN_GROUP_COL)
-    frames["train"].loc[[111, 112], "label"] = "unseen"
-    with pytest.raises(ValueError, match=r"class|label|coverage"):
-        train_module.split_teacher_data(frames, train_module.TRAIN_GROUP_COL)
+    """Report a failed run when no usable model remains."""
+    _, predictor, _ = setup_run(train_module, tmp_path)
+
+    def load_incomplete_source(path: str) -> SimpleNamespace:
+        """Simulate a failure discovered only after source reload."""
+        if Path(path).name == "autogluon":
+            predictor.class_labels = ["Poaceae", "background"]
+            return predictor
+        predictor.student_source.class_labels = ["Artemisia", "background"]
+        return predictor.student_source
+
+    train_module.TabularPredictor.load.side_effect = load_incomplete_source
+    supplied = arguments({"RUN_DIR": str(tmp_path)})
+    monkeypatch.setattr(sys, "argv", [str(MAIN_PATH), *supplied])
+    with pytest.raises(SystemExit) as caught:
+        train_module.main()
+    check(caught.value.code != 0, "No usable deployment must fail the run")
+    manifest = json.loads((tmp_path / "deployment_manifest.json").read_text())
+    check(manifest["status"] == "failed", "No candidate succeeded")
+    report = pd.read_csv(tmp_path / "model_comparison.csv").set_index("role")
+    errors = {row["role"]: row["error"] for row in manifest["models"]}
+    check(errors == report["error"].to_dict(), "Lost candidate errors")
+    check("Artemisia" in errors["teacher_l1"], "Missing L1 diagnosis")
+    check("Artemisia" in errors["teacher_l2"], "Missing L2 diagnosis")
+    check("Poaceae" in errors["student_nn_torch"], "Missing NN diagnosis")
+    check(
+        not list(tmp_path.glob("deploy/*/supported_years.json")),
+        "Unusable deployments published supported years",
+    )
+
+
+def test_loader_failure_stops_training(
+    train_module: ModuleType, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Record broken input and exit with nonzero status."""
+    frames = spatial_frames()
+    frames["train"] = frames["train"].drop(columns="A63")
+    write_pair(tmp_path, frames)
+    supplied = arguments({"RUN_DIR": str(tmp_path)})
+    monkeypatch.setattr(sys, "argv", [str(MAIN_PATH), *supplied])
+    with pytest.raises(SystemExit) as caught:
+        train_module.main()
+    check(caught.value.code != 0, "Bad input exited successfully")
+    manifest = json.loads((tmp_path / "deployment_manifest.json").read_text())
+    check(
+        manifest["status"] == "failed" and "A63" in manifest["error"],
+        "Missing feature failure not recorded",
+    )
+    train_module.train_teachers.assert_not_called()
+
+
+def test_descending_fold_ids_survive_validation_holdout(
+    train_module: ModuleType, tmp_path: Path
+) -> None:
+    """Hold out fold five and preserve descending IDs."""
+    frames = spatial_frames(6)
+    frames["train"] = frames["train"].iloc[::-1]
+    setup_run(train_module, tmp_path, frames=frames)
+    train_module.run_task(train_module.parse_args(arguments()), tmp_path)
+    teacher, _, fit = train_module.train_teachers.call_args.args[:3]
+    check(fit["num_bag_folds"] == 5, "Unexpected bag count")
+    check(
+        teacher["spatial_fold"].unique().tolist() == [4, 3, 2, 1, 0],
+        "Teacher folds changed",
+    )
+    manifest = pd.read_csv(tmp_path / "split_manifest.csv", dtype={"id": str})
+    holdout = manifest.loc[manifest["split"] == "student_validation"]
+    check(set(holdout["id"]) == {"0016", "0017", "0018"}, "Holdout rows")
+    check(set(holdout["spatial_fold"]) == {5}, "Wrong validation fold")
 
 
 def fake_probabilities(
     data: pd.DataFrame, *, as_multiclass: bool = True, model: str | None = None
 ) -> pd.DataFrame:
     """Fake probabilities."""
+    check(data.columns.tolist() == FEATURES, "Deployment input leaked")
     check(as_multiclass, "as_multiclass")
     check(
         model is None or isinstance(model, str),
         "model is None or isinstance(model, str)",
     )
     return pd.DataFrame(
-        [[0.6, 0.4]] * len(data), columns=["a", "b"], index=data.index
+        [[0.6, 0.3, 0.1]] * len(data), columns=TARGETS, index=data.index
     )
 
 
@@ -569,12 +519,12 @@ def test_deployment_check_isolates_random_state(
     ) -> pd.DataFrame:
         """Predict."""
         check(as_multiclass, "as_multiclass")
-        check("label" not in data, "'label' not in data")
+        check(data.columns.tolist() == FEATURES, "Deployment input leaked")
         check(
             model is None or isinstance(model, str),
             "model is None or isinstance(model, str)",
         )
-        values = torch.rand((len(data), 2), device=device).cpu().numpy()
+        values = torch.rand((len(data), 3), device=device).cpu().numpy()
         calls.append(values.copy())
         if len(calls) == 2:
             if outcome == "exception":
@@ -582,9 +532,9 @@ def test_deployment_check_isolates_random_state(
                 raise RuntimeError(message)
             if outcome == "mismatch":
                 values += 0.01
-        return pd.DataFrame(values, index=data.index, columns=["a", "b"])
+        return pd.DataFrame(values, index=data.index, columns=TARGETS)
 
-    _, _, predictor, _ = setup_run(train_module)
+    _, predictor, _ = setup_run(train_module, tmp_path)
     predictor.predict_proba = predict
     original_export = train_module.export_model.side_effect
 
@@ -599,9 +549,7 @@ def test_deployment_check_isolates_random_state(
     train_module.export_model.side_effect = export
     cuda_before = torch.cuda.get_rng_state_all()
     cpu_before = torch.get_rng_state().clone()
-    train_module.run_task(
-        train_module.parse_args(arguments()), [2020, 2021], "tree", tmp_path
-    )
+    train_module.run_task(train_module.parse_args(arguments()), tmp_path)
     report = pd.read_csv(
         tmp_path / "model_comparison.csv", keep_default_na=False
     ).set_index("role")
@@ -660,17 +608,21 @@ def mock_evaluation(
     data: pd.DataFrame,
     context: dict[str, object],
     output_dir: Path,
-) -> dict[str, float]:
-    """Mock evaluation."""
+) -> dict[str, object]:
+    """Return the eight report paths of a completed evaluation."""
+    del predictor
     deployment_path = output_dir.parent.parent / "deploy" / output_dir.name
     check(
         not (deployment_path / "supported_years.json").exists(),
         "not (deployment_path / 'supported_years.json').exists()",
     )
     output_dir.mkdir(parents=True, exist_ok=True)
-    for pattern in CSV_FILENAME_PATTERNS:
-        filename = pattern.format(split=context["split_name"])
-        (output_dir / filename).write_text("value\n1\n", encoding="utf-8")
+    paths = {
+        name: output_dir / pattern
+        for name, pattern in TEST_REPORT_NAMES.items()
+    }
+    for path in paths.values():
+        path.write_text("value\n1\n", encoding="utf-8")
     year_values = context["year_values"]
     if not isinstance(year_values, pd.Series):
         pytest.fail("Evaluation years must remain a labelled series.")
@@ -678,11 +630,8 @@ def mock_evaluation(
         year_values.index.equals(data.index),
         "context['year_values'].index.equals(data.index)",
     )
-    check(
-        predictor.class_labels == ["a", "b"],
-        "predictor.class_labels == ['a', 'b']",
-    )
     return {
+        **paths,
         "sample_count": len(data),
         "accuracy": 0.5,
         "macro_f1": 0.4,
@@ -696,24 +645,28 @@ def mock_evaluation(
 
 def setup_run(
     module: ModuleType,
+    run_dir: Path,
     *,
+    frames: dict[str, pd.DataFrame] | None = None,
     winner: str = "ensemble_FULL",
     failed_nn: bool = False,
 ) -> tuple[
     dict[str, pd.DataFrame],
-    pd.DataFrame,
     SimpleNamespace,
     list[SimpleNamespace],
 ]:
     """Setup run."""
-    frames = spatial_frames(module.TRAIN_GROUP_COL)
-    all_rows = pd.concat([frames["train"], frames["test"]])
-    cleaned = all_rows.assign(year=[2020, 2021] * 7)
-    module.clean_data.return_value = cleaned
-    module.load.return_value = frames
+    if frames is None:
+        frames = spatial_frames()
+    write_pair(run_dir, frames)
     predictor = SimpleNamespace(
         model_best=winner,
-        class_labels=["a", "b"],
+        class_labels=TARGETS.copy(),
+        class_labels_internal_map={
+            "Poaceae": 0,
+            "Artemisia": 1,
+            "background": 2,
+        },
         predict_proba=Mock(side_effect=fake_probabilities),
         set_model_best=Mock(),
         clone=Mock(),
@@ -721,7 +674,8 @@ def setup_run(
     )
     predictor.student_source = SimpleNamespace(
         model_best=winner,
-        class_labels=["a", "b"],
+        class_labels=TARGETS.copy(),
+        class_labels_internal_map=predictor.class_labels_internal_map.copy(),
         predict_proba=Mock(side_effect=fake_probabilities),
         set_model_best=Mock(),
     )
@@ -753,7 +707,8 @@ def setup_run(
         )
         loaded = SimpleNamespace(
             model_best=name,
-            class_labels=["a", "b"],
+            class_labels=source.class_labels.copy(),
+            class_labels_internal_map=source.class_labels_internal_map.copy(),
             predict_proba=fake_probabilities,
         )
         deployed_predictors.append(loaded)
@@ -761,7 +716,7 @@ def setup_run(
 
     module.export_model.side_effect = export
     module.evaluate.side_effect = mock_evaluation
-    return (frames, cleaned, predictor, deployed_predictors)
+    return (frames, predictor, deployed_predictors)
 
 
 def file_state(directory: Path) -> dict[str, tuple[bytes, int]]:
@@ -780,17 +735,12 @@ def configure_training(module: ModuleType, predictor: SimpleNamespace) -> None:
     """Configure training."""
 
     def train(
-        train_data: pd.DataFrame,
+        _train_data: pd.DataFrame,
         predictor_kwargs: dict[str, str],
-        fit_kwargs: dict[str, int],
+        _fit_kwargs: dict[str, int],
         random_state: int,
     ) -> dict[str, object]:
         """Train."""
-        check("label" in train_data, "'label' in train_data")
-        check(
-            fit_kwargs["num_bag_folds"] == 5,
-            "fit_kwargs['num_bag_folds'] == 5",
-        )
         check(random_state == 42, "random_state == 42")
         source = Path(predictor_kwargs["path"]).resolve()
         source.mkdir(parents=True)
@@ -817,10 +767,10 @@ def configure_training(module: ModuleType, predictor: SimpleNamespace) -> None:
         source = Path(predictor.path)
         check(
             json.loads((source / "supported_years.json").read_text())
-            == [2020, 2021],
+            == [2019],
             (
                 "json.loads((source / "
-                "'supported_years.json').read_text()) == [2020, 2021]"
+                "'supported_years.json').read_text()) == [2019]"
             ),
         )
         predictor.events.append("clone")
@@ -838,8 +788,8 @@ def configure_distillation(
 
     def distill(
         teacher_dir: Path,
-        train_data: pd.DataFrame,
-        validation_data: pd.DataFrame,
+        _train_data: pd.DataFrame,
+        _validation_data: pd.DataFrame,
         *,
         num_cpus: int,
         num_gpus: float,
@@ -853,18 +803,6 @@ def configure_distillation(
         check(
             (directory / "teacher.bin").is_file(),
             "(directory / 'teacher.bin').is_file()",
-        )
-        check(
-            "_spatial_fold_xyzxyzxyz" not in train_data,
-            "'_spatial_fold_xyzxyzxyz' not in train_data",
-        )
-        check(
-            set(train_data.index) == set(range(101, 111)),
-            "set(train_data.index) == set(range(101, 111))",
-        )
-        check(
-            set(validation_data.index) == {111, 112},
-            "set(validation_data.index) == {111, 112}",
         )
         predictor.events.append("distill")
         predictor.student_source.path = str(directory)
@@ -890,21 +828,6 @@ def configure_distillation(
     module.TabularPredictor.load.side_effect = load
 
 
-def test_validation_fold_reserved_for_student(
-    train_module: ModuleType, tmp_path: Path
-) -> None:
-    """The teacher never sees the reserved validation or test rows."""
-    setup_run(train_module)
-    train_module.run_task(
-        train_module.parse_args(arguments()), [2020, 2021], "tree", tmp_path
-    )
-    teacher = train_module.train_teachers.call_args
-    check("selection_data" not in teacher.kwargs, "Holdout sent to teacher")
-    check(set(teacher.args[0].index) == set(range(101, 111)), "Teacher rows")
-    student = train_module.distill_students.call_args
-    check(set(student.args[2].index) == {111, 112}, "Student validation rows")
-
-
 @pytest.mark.parametrize(
     ("cli_cpus", "cli_gpus", "expected"),
     [
@@ -920,7 +843,7 @@ def test_run_task_shares_resolved_resources(
     expected: dict[str, int],
 ) -> None:
     """Forward explicit or detected CLI resources to both stages."""
-    setup_run(train_module)
+    setup_run(train_module, tmp_path)
     resolve_resources = sys.modules["model0.models"].resolve_fit_resources
     resolve_resources.side_effect = lambda options: options | expected
     supplied = [
@@ -930,9 +853,7 @@ def test_run_task_shares_resolved_resources(
         "--num-gpus",
         str(cli_gpus),
     ]
-    train_module.run_task(
-        train_module.parse_args(supplied), [2020, 2021], "tree", tmp_path
-    )
+    train_module.run_task(train_module.parse_args(supplied), tmp_path)
     train_module.distill_students.assert_called_once()
     check(
         train_module.distill_students.call_args.kwargs == expected,
@@ -956,42 +877,19 @@ def test_run_task_exports_and_tests_each_required_candidate(
 ) -> None:
     """Test run task exports and tests each required candidate."""
     winner = "ensemble_FULL"
-    frames, _, predictor, deployed_predictors = setup_run(
-        train_module, winner=winner
+    run_dir = tmp_path / "run"
+    frames, predictor, deployed_predictors = setup_run(
+        train_module, run_dir, winner=winner
     )
     config = train_module.parse_args(arguments())
     before = deepcopy(config)
-    run_dir = tmp_path / "run"
-    run_dir.mkdir()
-    train_module.run_task(config, [2020, 2021], "tree", run_dir)
-    train_module.clean_data.assert_called_once_with(
-        target_level="genus",
-        year=[2020, 2021],
-        bounding_box={"lon_min": -10, "lon_max": 40},
-        lifeform="tree",
-        exclude_taxa=["Excluded"],
-        keep_ratio=0.0,
-        rules={
-            "max_coordinate_uncertainty_in_meters": 10,
-            "minimum_records": 3,
-            "strict_lifeform_filter": True,
-        },
-    )
-    train_data, predictor_kwargs, fit_kwargs = (
-        train_module.train_teachers.call_args.args[:3]
-    )
-    check(
-        set(train_data.index) == set(range(101, 111)),
-        "set(train_data.index) == set(range(101, 111))",
-    )
+    train_module.run_task(config, run_dir)
+    teacher = train_module.train_teachers.call_args
+    check("selection_data" not in teacher.kwargs, "Holdout sent to teacher")
+    predictor_kwargs = teacher.args[1]
     check(
         "sample_weight" not in predictor_kwargs,
         "'sample_weight' not in predictor_kwargs",
-    )
-    check(fit_kwargs["num_bag_folds"] == 5, "fit_kwargs['num_bag_folds'] == 5")
-    check(
-        train_module.load.call_args.kwargs["train_fold_count"] == 6,
-        "train_module.load.call_args.kwargs['train_fold_count'] == 6",
     )
     count = 3
     comparisons = pd.read_csv(run_dir / "model_comparison.csv")
@@ -1001,8 +899,8 @@ def test_run_task_exports_and_tests_each_required_candidate(
         "set(comparisons['status']) == {'success'}",
     )
     check(
-        set(comparisons["sample_count"]) == {2},
-        "set(comparisons['sample_count']) == {2}",
+        set(comparisons["sample_count"]) == {3},
+        "set(comparisons['sample_count']) == {3}",
     )
     check(
         set(comparisons["prediction_seconds"]) == {1.0},
@@ -1017,26 +915,29 @@ def test_run_task_exports_and_tests_each_required_candidate(
         len(deployed_predictors) == count, "len(deployed_predictors) == count"
     )
     assert_evaluation_calls(
-        train_module, deployed_predictors, predictor, frames["test"]
+        train_module,
+        deployed_predictors,
+        predictor,
+        frames["test"].set_index("id")[[*FEATURES, "target"]],
     )
     for row in comparisons.to_dict("records"):
-        check(
-            (run_dir / "results" / row["role"] / "test_metrics.csv").exists(),
-            (
-                "(run_dir / 'results' / row['role'] / "
-                "'test_metrics.csv').exists()"
-            ),
-        )
+        output = run_dir / "results" / row["role"]
+        for key, pattern in TEST_REPORT_NAMES.items():
+            expected_path = output / pattern
+            check(
+                Path(row[key]) == expected_path and expected_path.is_file(),
+                f"Missing report path {key}",
+            )
         check(
             json.loads(
                 (
                     run_dir / "deploy" / row["role"] / "supported_years.json"
                 ).read_text()
             )
-            == [2020, 2021],
+            == [2019],
             (
                 "json.loads((run_dir / 'deploy' / row['role'] / "
-                "'supported_years.json').read_text()) == [2020, 2021]"
+                "'supported_years.json').read_text()) == [2019]"
             ),
         )
     check(
@@ -1159,12 +1060,9 @@ def test_failed_student_is_reported_and_not_exported(
 ) -> None:
     """Test failed student is reported and not exported."""
     caplog.set_level(logging.INFO)
-    setup_run(train_module, failed_nn=True)
     run_dir = tmp_path / "partial"
-    run_dir.mkdir()
-    train_module.run_task(
-        train_module.parse_args(arguments()), [2020, 2021], "tree", run_dir
-    )
+    setup_run(train_module, run_dir, failed_nn=True)
+    train_module.run_task(train_module.parse_args(arguments()), run_dir)
     report = pd.read_csv(
         run_dir / "model_comparison.csv", keep_default_na=False
     )
@@ -1191,7 +1089,7 @@ def test_deployment_prediction_mismatch_is_not_published(
     train_module: ModuleType, tmp_path: Path
 ) -> None:
     """Test deployment prediction mismatch is not published."""
-    setup_run(train_module)
+    setup_run(train_module, tmp_path)
     original_export = train_module.export_model.side_effect
 
     def export(
@@ -1206,16 +1104,14 @@ def test_deployment_prediction_mismatch_is_not_published(
             ) -> pd.DataFrame:
                 """Different."""
                 return fake_probabilities(data, as_multiclass=as_multiclass)[
-                    ["b", "a"]
+                    TARGETS[::-1]
                 ]
 
             result["predictor"].predict_proba = different
         return result
 
     train_module.export_model.side_effect = export
-    train_module.run_task(
-        train_module.parse_args(arguments()), [2020, 2021], "tree", tmp_path
-    )
+    train_module.run_task(train_module.parse_args(arguments()), tmp_path)
     report = pd.read_csv(tmp_path / "model_comparison.csv")
     check(
         report.loc[report["role"] == "student_nn_torch", "status"].item()
@@ -1240,7 +1136,7 @@ def test_export_failure_does_not_hide_other_results(
     train_module: ModuleType, tmp_path: Path
 ) -> None:
     """Test export failure does not hide other results."""
-    setup_run(train_module)
+    setup_run(train_module, tmp_path / "partial")
     original_export = train_module.export_model.side_effect
 
     def export(
@@ -1256,10 +1152,7 @@ def test_export_failure_does_not_hide_other_results(
 
     train_module.export_model.side_effect = export
     run_dir = tmp_path / "partial"
-    run_dir.mkdir()
-    train_module.run_task(
-        train_module.parse_args(arguments()), [2020, 2021], "tree", run_dir
-    )
+    train_module.run_task(train_module.parse_args(arguments()), run_dir)
     report = pd.read_csv(
         run_dir / "model_comparison.csv", keep_default_na=False
     )
@@ -1295,14 +1188,12 @@ def test_existing_deployment_directory_is_not_cleaned(
     train_module: ModuleType, tmp_path: Path
 ) -> None:
     """Test existing deployment directory is not cleaned."""
-    setup_run(train_module)
+    setup_run(train_module, tmp_path)
     existing = tmp_path / "deploy" / "teacher_l1"
     existing.mkdir(parents=True)
     (existing / "supported_years.json").write_text("[1998]")
     before = file_state(existing)
-    train_module.run_task(
-        train_module.parse_args(arguments()), [2020, 2021], "tree", tmp_path
-    )
+    train_module.run_task(train_module.parse_args(arguments()), tmp_path)
     check(file_state(existing) == before, "file_state(existing) == before")
     report = pd.read_csv(tmp_path / "model_comparison.csv").set_index("role")
     check(
@@ -1325,7 +1216,7 @@ def test_stage_exception_marks_run_failed_without_deploying(
     failure_stage: str,
 ) -> None:
     """Test stage exception marks run failed without deploying."""
-    _, _, predictor, _ = setup_run(train_module)
+    _, predictor, _ = setup_run(train_module, tmp_path)
     failure = RuntimeError(f"planned {failure_stage} failure")
     if failure_stage == "years":
         monkeypatch.setattr(
@@ -1337,11 +1228,11 @@ def test_stage_exception_marks_run_failed_without_deploying(
         train_module.TabularPredictor.load.side_effect = failure
     else:
         train_module.distill_students.side_effect = failure
-    config = train_module.parse_args(arguments({"MODEL_ROOT": str(tmp_path)}))
-    train_module.run_logged_task(config, [2020, 2021], "tree")
-    directories = list(tmp_path.iterdir())
-    check(len(directories) == 1, "len(directories) == 1")
-    run_dir = directories[0]
+    config = train_module.parse_args(arguments({"RUN_DIR": str(tmp_path)}))
+    run_dir = tmp_path
+    with pytest.raises(SystemExit) as caught:
+        train_module.run_logged_task(config, run_dir)
+    check(caught.value.code != 0, "Failed stage must exit nonzero")
     manifest = json.loads((run_dir / "deployment_manifest.json").read_text())
     check(manifest["status"] == "failed", "manifest['status'] == 'failed'")
     check(
@@ -1349,8 +1240,8 @@ def test_stage_exception_marks_run_failed_without_deploying(
         "failure_stage in manifest['error']",
     )
     check(
-        failure_stage in (run_dir / "log").read_text(),
-        "failure_stage in (run_dir / 'log').read_text()",
+        str(failure) in (run_dir / "train.log").read_text(encoding="utf-8"),
+        "Missing stage failure in training log",
     )
     check(
         not (run_dir / "deploy").exists(), "not (run_dir / 'deploy').exists()"
@@ -1371,7 +1262,7 @@ def test_clone_refuses_existing_directory_without_overwriting(
     train_module: ModuleType, tmp_path: Path
 ) -> None:
     """Test clone refuses existing directory without overwriting."""
-    setup_run(train_module)
+    setup_run(train_module, tmp_path)
     clone_dir = tmp_path / "distillation"
     clone_dir.mkdir()
     (clone_dir / "existing.bin").write_bytes(b"preserve")
@@ -1379,68 +1270,11 @@ def test_clone_refuses_existing_directory_without_overwriting(
     with pytest.raises(FileExistsError):
         train_module.run_task(
             train_module.parse_args(arguments()),
-            [2020, 2021],
-            "tree",
             tmp_path,
         )
     check(file_state(clone_dir) == before, "file_state(clone_dir) == before")
     train_module.distill_students.assert_not_called()
     train_module.export_model.assert_not_called()
-
-
-def test_logged_failure_keeps_log_closes_handler_and_runs_next(
-    train_module: ModuleType, monkeypatch: pytest.MonkeyPatch, tmp_path: Path
-) -> None:
-    """Test logged failure keeps log closes handler and runs next."""
-    config = train_module.parse_args(arguments({"MODEL_ROOT": str(tmp_path)}))
-    paths = iter([tmp_path / "one", tmp_path / "two"])
-
-    def directory(_root: Path) -> Path:
-        """Directory."""
-        path = next(paths)
-        path.mkdir()
-        return path
-
-    handler_count = len(logging.getLogger().handlers)
-    monkeypatch.setattr(train_module, "prepare_run_directory", directory)
-    monkeypatch.setattr(
-        train_module,
-        "run_task",
-        Mock(side_effect=[RuntimeError("planned"), None]),
-    )
-    train_module.run_logged_task(config, [2020], "tree")
-    train_module.run_logged_task(config, [2020], "herb")
-    check(
-        "planned" in (tmp_path / "one" / "log").read_text(),
-        "'planned' in (tmp_path / 'one' / 'log').read_text()",
-    )
-    check(
-        (tmp_path / "two" / "log").exists(),
-        "(tmp_path / 'two' / 'log').exists()",
-    )
-    check(
-        len(logging.getLogger().handlers) == handler_count,
-        "len(logging.getLogger().handlers) == handler_count",
-    )
-
-
-def test_timestamp_collision_preserves_existing_files(
-    train_module: ModuleType, monkeypatch: pytest.MonkeyPatch, tmp_path: Path
-) -> None:
-    """Test timestamp collision preserves existing files."""
-    monkeypatch.setattr(
-        train_module,
-        "datetime",
-        SimpleNamespace(
-            now=lambda: datetime(2026, 11, 11, 12, 30, tzinfo=timezone.utc)
-        ),
-    )
-    first = train_module.prepare_run_directory(tmp_path)
-    sentinel = first / "existing"
-    sentinel.write_text("keep", encoding="utf-8")
-    with pytest.raises(FileExistsError):
-        train_module.prepare_run_directory(tmp_path)
-    check(sentinel.read_text() == "keep", "sentinel.read_text() == 'keep'")
 
 
 def test_supported_years_are_atomic_sorted_and_unique(
@@ -1493,7 +1327,10 @@ def test_supported_years_preserve_old_file_on_publish_failure(
 
 
 def configure_candidate_failure(
-    module: ModuleType, failure: Exception, stage: str
+    module: ModuleType,
+    predictor: SimpleNamespace,
+    failure: Exception,
+    stage: str,
 ) -> None:
     """Inject one candidate error at a public dependency boundary."""
     if stage == "export":
@@ -1509,7 +1346,6 @@ def configure_candidate_failure(
 
         module.export_model.side_effect = export
     elif stage == "predict":
-        _, _, predictor, _ = setup_run(module)
         predictor.predict_proba.side_effect = failure
     else:
         module.evaluate.side_effect = failure
@@ -1520,12 +1356,10 @@ def test_known_candidate_error_records_failure_and_continues(
     train_module: ModuleType, tmp_path: Path, error_type: type[Exception]
 ) -> None:
     """Continue candidates after each listed recoverable error."""
-    setup_run(train_module)
+    _, predictor, _ = setup_run(train_module, tmp_path)
     failure = error_type("planned known candidate failure")
-    configure_candidate_failure(train_module, failure, "export")
-    train_module.run_task(
-        train_module.parse_args(arguments()), [2020, 2021], "tree", tmp_path
-    )
+    configure_candidate_failure(train_module, predictor, failure, "export")
+    train_module.run_task(train_module.parse_args(arguments()), tmp_path)
     report = pd.read_csv(tmp_path / "model_comparison.csv").set_index("role")
     check(report.loc["teacher_l1", "status"] == "failed", "Known error status")
     check(
@@ -1549,9 +1383,9 @@ def test_unknown_candidate_error_escapes_without_failure_publication(
     stage: str,
 ) -> None:
     """Propagate unknown errors before failure publication."""
-    setup_run(train_module)
+    _, predictor, _ = setup_run(train_module, tmp_path)
     failure = error_type("planned unknown candidate failure")
-    configure_candidate_failure(train_module, failure, stage)
+    configure_candidate_failure(train_module, predictor, failure, stage)
     log = Mock()
     monkeypatch.setattr(train_module, "logger", log)
     with pytest.raises(
@@ -1559,8 +1393,6 @@ def test_unknown_candidate_error_escapes_without_failure_publication(
     ) as caught:
         train_module.run_task(
             train_module.parse_args(arguments()),
-            [2020, 2021],
-            "tree",
             tmp_path,
         )
     check(caught.value is failure, "Propagate the original candidate error")
@@ -1577,33 +1409,28 @@ def test_unknown_candidate_error_escapes_without_failure_publication(
 
 
 @pytest.mark.parametrize("error_type", RECOVERABLE_ERROR_TYPES)
-def test_known_task_error_records_failure_and_main_continues(
+def test_known_task_error_records_failure_and_exits(
     train_module: ModuleType,
     monkeypatch: pytest.MonkeyPatch,
     tmp_path: Path,
     error_type: type[Exception],
 ) -> None:
-    """Continue the next task after each listed recoverable error."""
-    config = train_module.parse_args(
-        arguments(
-            {"MODEL_ROOT": str(tmp_path), "MODEL_GROUPS": '["tree","herb"]'}
-        )
-    )
+    """Record a recoverable task error and stop with a failure code."""
+    config = train_module.parse_args(arguments({"RUN_DIR": str(tmp_path)}))
     monkeypatch.setattr(train_module, "parse_args", Mock(return_value=config))
-    run = Mock(side_effect=[error_type("planned known task failure"), None])
+    run = Mock(side_effect=error_type("planned known task failure"))
     monkeypatch.setattr(train_module, "run_task", run)
-    train_module.main()
-    check(run.call_count == 2, "Main continues the next task")
-    first_directory = run.call_args_list[0].args[3]
+    with pytest.raises(SystemExit) as caught:
+        train_module.main()
+    check(caught.value.code != 0, "Task failure must exit nonzero")
+    check(run.call_count == 1, "Unexpected retry")
     manifest = json.loads(
-        (first_directory / "deployment_manifest.json").read_text(
-            encoding="utf-8"
-        )
+        (tmp_path / "deployment_manifest.json").read_text(encoding="utf-8")
     )
     check(manifest["status"] == "failed", "Known task failure is recorded")
     check(
         "planned known task failure"
-        in (first_directory / "log").read_text(encoding="utf-8"),
+        in (tmp_path / "train.log").read_text(encoding="utf-8"),
         "Known task error retains its log",
     )
 
@@ -1617,12 +1444,8 @@ def test_unknown_task_error_escapes_and_main_stops(
     tmp_path: Path,
     error_type: type[BaseException],
 ) -> None:
-    """Stop later tasks and preserve the original unknown error."""
-    config = train_module.parse_args(
-        arguments(
-            {"MODEL_ROOT": str(tmp_path), "MODEL_GROUPS": '["tree","herb"]'}
-        )
-    )
+    """Preserve the original unknown error."""
+    config = train_module.parse_args(arguments({"RUN_DIR": str(tmp_path)}))
     monkeypatch.setattr(train_module, "parse_args", Mock(return_value=config))
     failure = error_type("planned unknown task failure")
     run = Mock(side_effect=failure)
@@ -1636,7 +1459,7 @@ def test_unknown_task_error_escapes_and_main_stops(
     check(caught.value is failure, "Propagate the original task error")
     check(run.call_count == 1, "Stop the next main task")
     check(len(list(tmp_path.iterdir())) == 1, "No later output directory")
-    run_dir = run.call_args.args[3]
+    run_dir = run.call_args.args[1]
     check(
         not (run_dir / "deployment_manifest.json").exists(),
         "Unknown failures cannot publish failed manifests",
@@ -1663,7 +1486,7 @@ def test_handler_is_closed_after_setup_or_task_failure(
     """Close the handler after logger setup or task failure."""
     run_dir = tmp_path / "run"
     run_dir.mkdir()
-    handler = logging.FileHandler(run_dir / "log", encoding="utf-8")
+    handler = logging.FileHandler(run_dir / "train.log", encoding="utf-8")
     failure = (
         RuntimeError("planned handler failure")
         if known_error
@@ -1671,9 +1494,6 @@ def test_handler_is_closed_after_setup_or_task_failure(
     )
     run = Mock(side_effect=failure if failure_stage == "task" else None)
     log = Mock()
-    monkeypatch.setattr(
-        train_module, "prepare_run_directory", Mock(return_value=run_dir)
-    )
     monkeypatch.setattr(logging, "FileHandler", Mock(return_value=handler))
     monkeypatch.setattr(train_module, "run_task", run)
     monkeypatch.setattr(train_module, "logger", log)
@@ -1692,10 +1512,12 @@ def test_handler_is_closed_after_setup_or_task_failure(
                 raise failure
 
         monkeypatch.setattr(root, "addHandler", attach)
-    config = train_module.parse_args(arguments({"MODEL_ROOT": str(tmp_path)}))
+    config = train_module.parse_args(arguments({"RUN_DIR": str(tmp_path)}))
     manifest_path = run_dir / "deployment_manifest.json"
     if known_error:
-        train_module.run_logged_task(config, [2020], "tree")
+        with pytest.raises(SystemExit) as caught_exit:
+            train_module.run_logged_task(config, run_dir)
+        check(caught_exit.value.code != 0, "Nonzero exit on setup failure")
         manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
         check(
             manifest
@@ -1710,7 +1532,7 @@ def test_handler_is_closed_after_setup_or_task_failure(
         with pytest.raises(
             TypeError, match="planned handler failure"
         ) as caught:
-            train_module.run_logged_task(config, [2020], "tree")
+            train_module.run_logged_task(config, run_dir)
         check(caught.value is failure, "Keep handler setup error identity")
         check(
             not manifest_path.exists(),
@@ -1730,7 +1552,7 @@ def test_probability_comparison_failure_is_runtime_error_with_original_cause(
     train_module: ModuleType, monkeypatch: pytest.MonkeyPatch, tmp_path: Path
 ) -> None:
     """Wrap a probability mismatch and retain its assertion cause."""
-    setup_run(train_module)
+    setup_run(train_module, tmp_path)
     original_export = train_module.export_model.side_effect
     original_compare = pd.testing.assert_frame_equal
     failures: list[BaseException] = []
@@ -1788,9 +1610,7 @@ def test_probability_comparison_failure_is_runtime_error_with_original_cause(
     train_module.export_model.side_effect = export
     monkeypatch.setattr(train_module, "logger", log)
     monkeypatch.setattr(pd.testing, "assert_frame_equal", compare)
-    train_module.run_task(
-        train_module.parse_args(arguments()), [2020, 2021], "tree", tmp_path
-    )
+    train_module.run_task(train_module.parse_args(arguments()), tmp_path)
     check(len(failures) == 1, "Log exactly one model failure")
     check(len(causes) == 1, "Observe exactly one real probability assertion")
     failure = failures[0]

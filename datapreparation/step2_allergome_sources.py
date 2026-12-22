@@ -11,7 +11,8 @@ grouped.jsonl 为可重建的分组快照, 包含已处理记录。
 按斜杠分名并逐次请求; 同次响应给出谱系, 不缓存、不补查。
 按种、属、科归组, 缺失记 OTHER。保留中间谱系、文献及多物种关联。
 配置: 下方大写变量设置路径、筛选、阶元、COL XR 和网络时限。
-训练目标手工整理到 model0/taxon_target.sh。在 ag 环境的项目根目录运行:
+将选定的学名填入 train.sh 的 --target-taxon 参数。
+在 mapping 环境的项目根目录运行以下命令采集来源。
     python datapreparation/step2_allergome_sources.py
 """
 

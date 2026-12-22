@@ -1,208 +1,148 @@
-"""Build model0 multiclass datasets with spatial separation.
-
-输入为已清理的数据框，使用 species、genus 或 family 生成标签。
-指定目标时，目标各自成类，其余合为 background。
-一次调用空间划分函数，取得 train/test 和训练表中的 fold。
-按训练 fold 覆盖数，同步删除两侧覆盖不足两个 fold 的类别，
-不重新分配 fold。
-输出保留 A00–A63 和 label；可选训练分组列为 int64。
-保留原始行索引，不修改输入。
-"""
+"""Restore model inputs and audit rows from a prepared Parquet pair."""
 
 from __future__ import annotations
 
-import logging
-from typing import Literal
+from pathlib import Path
+from typing import Any
 
 import pandas as pd
 
-from model0.utils.spatialsplit import spatialsplit
-
-logger = logging.getLogger(__name__)
-
-TargetLevel = Literal["species", "genus", "family"]
-
-# 输入和输出列
-_SPECIES_COLUMN = "species"
-_GENUS_COLUMN = "genus"
-_FAMILY_COLUMN = "family"
-_LABEL_COLUMN = "label"
-_LATITUDE_COLUMN = "decimalLatitude"
-_LONGITUDE_COLUMN = "decimalLongitude"
-_FEATURE_COLUMNS = tuple(f"A{i:02d}" for i in range(64))
-_BACKGROUND_LABEL = "background"  # 指定目标时，合并非目标类别。
-
-# 空间划分默认配置
-_REGION_PATH = "sync/GISData/Ecoregions2017_3035.parquet"  # 规范化生态区边界
-_REGION_COLUMN = "ECO_NAME"  # 边界文件中的生态区名称列
-_DEFAULT_SPATIAL_GRID_SIZE = 10_000  # 投影坐标网格边长，单位：米
-_DEFAULT_SPATIAL_CRS = 3035  # 空间划分使用的投影 CRS
-_DEFAULT_SPATIAL_BUFFER_DISTANCE = 500  # 所有网格每侧向内退让距离，单位：米
-_DEFAULT_TEST_SIZE = 0.2  # 初始测试集比例
-_DEFAULT_MULTICLASS_TRAIN_FOLD_COUNT = 10  # 训练集空间 fold 数量
+FEATURE_COLUMNS = tuple(f"A{i:02d}" for i in range(64))
+_MIN_CLASSES = 2
+_MIN_TEACHER_FOLDS = 2
+_METADATA_COLUMNS = [
+    "year",
+    "decimalLatitude",
+    "decimalLongitude",
+    "family",
+    "genus",
+    "species",
+    "lifeform",
+    "ECO_NAME",
+    "BIOME_NAME",
+    "REALM",
+    "target",
+]
 
 
-def load(
-    dataset: pd.DataFrame,
-    *,
-    target_level: TargetLevel,
-    spatial_grid_size: float = _DEFAULT_SPATIAL_GRID_SIZE,
-    spatial_crs: int | str | None = _DEFAULT_SPATIAL_CRS,
-    spatial_buffer_distance: float | None = _DEFAULT_SPATIAL_BUFFER_DISTANCE,
-    test_size: float = _DEFAULT_TEST_SIZE,
-    train_fold_count: int = _DEFAULT_MULTICLASS_TRAIN_FOLD_COUNT,
-    train_group_col: str | None = None,
-    random_state: int = 42,
-    target_taxa: list[str] | tuple[str, ...] | None = None,
-) -> dict[str, pd.DataFrame]:
-    """Build a spatial train/test split without changing input data.
-
-    Use each taxon as a label when target_taxa is None. Otherwise,
-    retain target labels and map other rows to background. Assign folds
-    once, then remove classes covering fewer than two training folds
-    from both splits. Retain features, labels and source indices in the
-    row order returned by fold assignment.
-
-    Args:
-        dataset: Cleaned samples with coordinates and A00-A63 features.
-        target_level: Taxonomic column used to generate labels.
-        spatial_grid_size: Grid side length in projected CRS units.
-        spatial_crs: Projected CRS used for spatial splitting.
-        spatial_buffer_distance: Inward setback from every grid edge.
-            None disables edge filtering.
-        test_size: Initial proportion of grids reserved for testing.
-        train_fold_count: Number of nonempty training folds.
-        train_group_col: Optional output column for training fold IDs.
-        random_state: Seed for spatial splitting and fold assignment.
-        target_taxa: Labels to retain; other taxa become background.
-
-    Returns:
-        Training and test frames; train may include an int64 group.
-    """
-    dataset, input_classes = _prepare_labels(
-        dataset, target_level, target_taxa
+def load(data_dir: Path) -> dict[str, Any]:
+    """Load a prepared pair and isolate model inputs from metadata."""
+    train = _read_table(data_dir / "train.parquet")
+    test = _read_table(data_dir / "test.parquet")
+    if not train.index.intersection(test.index).empty:
+        message = "train and test id values overlap"
+        raise ValueError(message)
+    folds = train["spatial_fold"]
+    validation_fold = _validation_fold(folds)
+    held_out = folds.eq(validation_fold)
+    columns = [*FEATURE_COLUMNS, "target"]
+    teacher = train.loc[~held_out, [*columns, "spatial_fold"]]
+    validation = train.loc[held_out, columns]
+    metadata = pd.concat([train[_METADATA_COLUMNS], test[_METADATA_COLUMNS]])
+    _check_coverage(teacher, metadata["target"])
+    roles = {
+        "teacher_train": teacher.index,
+        "student_validation": validation.index,
+        "test": test.index,
+    }
+    manifest = pd.concat(
+        [
+            _split_rows(metadata.loc[ids, ["target", "year"]], role, folds)
+            for role, ids in roles.items()
+        ],
+        ignore_index=True,
     )
-    fold_col = "_spatialsplit_fold"
-    while fold_col in dataset.columns:
-        fold_col = f"_{fold_col}"
-    train_df, test_df = spatialsplit(
-        dataset,
-        lon_col=_LONGITUDE_COLUMN,
-        lat_col=_LATITUDE_COLUMN,
-        grid_size=spatial_grid_size,
-        crs=spatial_crs,
-        region_path=_REGION_PATH,
-        region_col=_REGION_COLUMN,
-        test_size=test_size,
-        label_col=_LABEL_COLUMN,
-        random_state=random_state,
-        buffer_distance=spatial_buffer_distance,
-        n_splits=train_fold_count,
-        fold_col=fold_col,
-    )
-    folds = train_df.pop(fold_col).rename(None)
-    train_df, test_df, folds = _filter_fold_classes(
-        train_df,
-        test_df,
-        folds,
-        input_classes,
-        train_fold_count=train_fold_count,
-    )
-    if train_group_col is not None:
-        train_df[train_group_col] = folds.astype("int64")
-
-    _log_class_counts(train_df, test_df)
-    return {"train": train_df, "test": test_df}
+    return {
+        "train": teacher,
+        "validation": validation,
+        "test": test[columns],
+        "metadata": metadata,
+        "manifest": manifest,
+        "validation_fold": validation_fold,
+    }
 
 
-def _prepare_labels(
-    dataset: pd.DataFrame,
-    target_level: TargetLevel,
-    target_taxa: list[str] | tuple[str, ...] | None,
-) -> tuple[pd.DataFrame, pd.Index]:
-    """Return labeled data and the original class order."""
-    labels = dataset[target_level]
-    if target_taxa is not None:
-        labels = labels.astype(object).where(
-            labels.isin(target_taxa), _BACKGROUND_LABEL
-        )
-    input_classes = pd.Index(labels.unique())
-    if input_classes.hasnans:
-        raise ValueError("Multiclass labels must not contain missing values.")
-    if any(
-        isinstance(label, str) and not label.strip() for label in input_classes
+def _read_table(path: Path) -> pd.DataFrame:
+    """Validate required columns and preserve IDs as stored strings."""
+    if not path.is_file():
+        raise FileNotFoundError(path)
+    frame = pd.read_parquet(path)
+    required = {"id", *FEATURE_COLUMNS, *_METADATA_COLUMNS}
+    if path.name == "train.parquet":
+        required.add("spatial_fold")
+    elif "spatial_fold" in frame:
+        message = f"{path} must not contain spatial_fold"
+        raise ValueError(message)
+    if missing := required.difference(frame.columns):
+        message = f"{path} missing columns: {sorted(missing)}"
+        raise ValueError(message)
+    if frame.empty:
+        message = f"{path} is empty"
+        raise ValueError(message)
+    _validate_rows(frame, path)
+    return frame.set_index("id")
+
+
+def _validate_rows(frame: pd.DataFrame, path: Path) -> None:
+    """Reject missing or unusable sample identifiers and labels."""
+    for name in ("id", "target"):
+        values = frame[name]
+        if (
+            values.isna().any()
+            or not pd.api.types.is_string_dtype(values)
+            or values.str.strip().eq("").any()
+        ):
+            message = f"{path} requires nonblank strings in {name}"
+            raise ValueError(message)
+    if not frame["id"].is_unique:
+        message = f"{path} contains duplicate id values"
+        raise ValueError(message)
+    years = frame["year"]
+    if (
+        years.isna().any()
+        or not pd.api.types.is_integer_dtype(years)
+        or years.le(0).any()
     ):
-        raise ValueError("Multiclass labels must not contain blank values.")
-    if target_taxa is None and _BACKGROUND_LABEL in input_classes:
-        raise ValueError(
-            f"Multiclass labels must not contain {_BACKGROUND_LABEL!r}."
-        )
-    if len(input_classes) < 2:
-        raise ValueError("Multiclass data must contain at least two classes.")
-    return dataset.assign(**{_LABEL_COLUMN: labels}), input_classes
+        message = f"{path} requires positive integers in year"
+        raise ValueError(message)
 
 
-def _filter_fold_classes(
-    train_df: pd.DataFrame,
-    test_df: pd.DataFrame,
-    folds: pd.Series,
-    input_classes: pd.Index,
-    *,
-    train_fold_count: int,
-) -> tuple[pd.DataFrame, pd.DataFrame, pd.Series]:
-    """Filter classes and return both splits with their folds."""
-    if not folds.index.symmetric_difference(train_df.index).empty:
-        raise ValueError(
-            "Spatial fold assignment must cover exactly the training rows."
-        )
-    train_df = train_df.loc[folds.index]
-    fold_counts = (
-        folds.groupby(train_df[_LABEL_COLUMN], observed=True)
-        .nunique()
-        .reindex(input_classes, fill_value=0)
+def _validation_fold(folds: pd.Series) -> int:
+    """Require consecutive integer folds starting at zero."""
+    if folds.isna().any() or not pd.api.types.is_integer_dtype(folds):
+        message = "spatial_fold must contain nonmissing integers"
+        raise ValueError(message)
+    last = int(folds.max())
+    if folds.min() != 0 or last != folds.nunique() - 1:
+        message = "spatial_fold must be consecutive from zero"
+        raise ValueError(message)
+    return last
+
+
+def _check_coverage(teacher: pd.DataFrame, targets: pd.Series) -> None:
+    """Require two teacher folds for every observed target."""
+    classes = targets.unique()
+    if len(classes) < _MIN_CLASSES:
+        message = "At least two target classes are required"
+        raise ValueError(message)
+    grouped = teacher.groupby("target", observed=True)
+    coverage = grouped["spatial_fold"].nunique()
+    counts = coverage.reindex(classes, fill_value=0)
+    if missing := counts[counts < _MIN_TEACHER_FOLDS].index.tolist():
+        message = f"Fewer than two teacher folds for targets: {missing}"
+        raise ValueError(message)
+
+
+def _split_rows(
+    frame: pd.DataFrame, role: str, folds: pd.Series
+) -> pd.DataFrame:
+    """Preserve audit column names and original string IDs."""
+    return pd.DataFrame(
+        {
+            "id": frame.index,
+            "split": role,
+            "spatial_fold": folds.reindex(frame.index),
+            "label": frame["target"],
+            "year": frame["year"],
+        }
     )
-    removed = fold_counts[fold_counts < 2]
-    if not removed.empty:
-        logger.warning(
-            "Removed multiclass labels with fewer than two "
-            "training folds: %s.",
-            removed.to_dict(),
-        )
-    retained_classes = fold_counts.index[fold_counts >= 2]
-    if len(retained_classes) < 2:
-        raise ValueError(
-            "Multiclass training data must retain at least two classes after "
-            "fold-coverage filtering."
-        )
-
-    output_columns = [*_FEATURE_COLUMNS, _LABEL_COLUMN]
-    train_df = train_df.loc[
-        train_df[_LABEL_COLUMN].isin(retained_classes), output_columns
-    ].copy()
-    test_df = test_df.loc[
-        test_df[_LABEL_COLUMN].isin(retained_classes), output_columns
-    ]
-    folds = folds.loc[train_df.index]
-    if test_df.empty:
-        raise ValueError(
-            "Multiclass test data must not be empty after "
-            "fold-coverage filtering."
-        )
-    actual_fold_count = folds.nunique()
-    if actual_fold_count != train_fold_count:
-        raise ValueError(
-            "Multiclass training data must retain exactly "
-            f"{train_fold_count} nonempty folds after class filtering; found "
-            f"{actual_fold_count}."
-        )
-    return train_df, test_df, folds
-
-
-def _log_class_counts(train_df: pd.DataFrame, test_df: pd.DataFrame) -> None:
-    """Log training and test label counts in the original order."""
-    for name, frame in (("Training", train_df), ("Test", test_df)):
-        logger.info(
-            "%s set:\n%s",
-            name,
-            frame[_LABEL_COLUMN].value_counts().to_string(),
-        )

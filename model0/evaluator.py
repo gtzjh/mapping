@@ -1,15 +1,16 @@
 """Evaluate model probabilities overall and by year.
 
-1. 对传入的训练集或测试集预测一次, 取最大概率类别,
+1. 仅用测试集的 64 个特征预测一次, 取最大概率类别,
    分别统计总体及各年份结果。
 2. 汇总指标包括 support、OA 以及宏平均 AP、recall、precision、F1。
 3. 类别指标包括 support、AP、recall、precision、F1。
    AP 使用类别概率, 按一类对其余类别计算。
 4. 宏平均包含全部模型类别 (含 background)。缺失类别指标记 0。
 5. 空年度保留记录, support 为 0, 其余指标留空。年份仅用于分组。
-6. 保存 5 个 CSV, 分别是汇总指标表、类别指标表、预测明细、
-   整体混淆矩阵和误分类组合。
-   预测明细含 ID、年份、是否正确及前 5 名类别和概率。
+6. 保存 8 个 CSV, 分别是汇总指标表、类别指标表、预测明细、
+   目标及科属种四张混淆矩阵和误分类组合。
+   预测明细含 ID、年份、是否正确、前 5 名类别和概率及各层级真值和预测。
+   预测的层级只由教师训练行解释, 下级与不明确的上级记为未解析。
    类别不足 5 个时补 NA。误分类组合保留全部非零非对角组合,
    按数量降序排列。
 7. 返回结果中的 balanced_accuracy 仅对 support > 0 的类别
@@ -18,7 +19,6 @@
 
 from __future__ import annotations
 
-from collections.abc import Sequence
 import logging
 from pathlib import Path
 from time import perf_counter
@@ -33,11 +33,16 @@ from sklearn.metrics import confusion_matrix
 from sklearn.metrics import precision_recall_fscore_support
 import torch
 
+from model0.data_loader import FEATURE_COLUMNS
+
 logger = logging.getLogger(__name__)
 
 PROBABILITY_SUM_RTOL = 1e-5  # Allow ordinary float32 softmax rounding.
 PROBABILITY_SUM_ATOL = 1e-8
 MIN_CLASS_COUNT = 2
+RANKS = ("family", "genus", "species")
+UNRESOLVED = "未解析"
+BACKGROUND = "background"
 
 
 def synchronize_cuda() -> None:
@@ -60,49 +65,65 @@ def evaluate(
             sequence. Its ``predict_proba`` method must return a pandas
             DataFrame.
         data: Evaluation rows including the true-label column.
-        context: Split name, label column, row years and report years.
-        output_dir: Directory for the five CSV reports.
+        context: Split, label column, years and ID-indexed teacher
+            and test taxonomy tables.
+        output_dir: Directory for the eight CSV reports.
 
     Returns:
-        Metrics, prediction timing and five CSV output paths.
+        Metrics, prediction timing and eight CSV output paths.
 
     Raises:
-        ValueError: If ``class_labels`` has fewer than two classes or
-            contains duplicates. Unhashable labels naturally raise
-            ``TypeError`` when building the underlying set.
+        ValueError: If classes, row identifiers, target labels,
+            teacher ranks or probabilities are inconsistent.
     """
     class_labels = tuple(predictor.class_labels)
-    class_count = len(class_labels)
-    if class_count < MIN_CLASS_COUNT or len(set(class_labels)) != class_count:
+    if len(class_labels) < MIN_CLASS_COUNT or len(set(class_labels)) != len(
+        class_labels
+    ):
         msg = (
             "predictor.class_labels must contain at least two unique classes."
         )
         raise ValueError(msg)
-    output_paths = tuple(
-        output_dir / f"{context['split_name']}_{name}.csv"
-        for name in (
-            "metrics",
-            "predictions",
-            "per_class_metrics",
-            "confusion_matrix",
-            "top_confusion_pairs",
-        )
-    )
     normalized_years = tuple(
         sorted({int(year) for year in context["evaluation_years"]})
     )
     y_true = data[context["y_name"]]
+    teacher = context["teacher_taxonomy"]
+    truth = context["test_taxonomy"]
+    years = context["year_values"]
+    for ids in (teacher.index, data.index):
+        if not ids.is_unique or ids.hasnans or "" in ids:
+            msg = "Teacher and test IDs must be unique and nonempty."
+            raise ValueError(msg)
+    for metadata in (truth, years):
+        if (
+            not metadata.index.is_unique
+            or len(metadata) != len(data)
+            or not data.index.isin(metadata.index).all()
+        ):
+            msg = "Evaluation metadata IDs must uniquely match test IDs."
+            raise ValueError(msg)
+    if not truth.loc[data.index, "target"].eq(y_true).fillna(False).all():
+        msg = "Test taxonomy target differs from the evaluation target."
+        raise ValueError(msg)
+    if missing := set(y_true.unique()).difference(class_labels):
+        msg = f"Model is missing test targets: {sorted(missing)}"
+        raise ValueError(msg)
+    lookup = _taxonomy_lookup(teacher)
     probability_values, prediction_seconds = _predict_probabilities(
-        predictor=predictor, data=data, class_labels=class_labels
+        predictor=predictor,
+        data=data.loc[:, list(FEATURE_COLUMNS)],
+        class_labels=class_labels,
     )
     tables = _evaluation_tables(
         y_true=y_true,
         probability_values=probability_values,
         class_labels=class_labels,
-        year_values=context["year_values"],
+        year_values=years.loc[data.index],
         evaluation_years=normalized_years,
     )
-    _write_reports(tables, output_paths)
+    tables.update(_rank_reports(tables["predictions"], truth, lookup))
+    output_paths = _write_reports(tables, output_dir, context["split_name"])
     result = _evaluation_result(
         split_name=context["split_name"],
         sample_count=len(data),
@@ -115,6 +136,71 @@ def evaluate(
         len(data) / prediction_seconds if prediction_seconds else None
     )
     return result
+
+
+def _taxonomy_lookup(teacher: pd.DataFrame) -> pd.DataFrame:
+    """Resolve each target using only its teacher rows."""
+    groups = teacher.groupby("target", sort=False, observed=True)
+    lineages = {
+        target: _target_lineage(target, group) for target, group in groups
+    }
+    return pd.DataFrame.from_dict(lineages, orient="index").rename_axis(
+        "target"
+    )
+
+
+def _target_lineage(target: str, group: pd.DataFrame) -> dict[str, str]:
+    """Stop at the coarsest matching rank."""
+    if target == BACKGROUND:
+        return dict.fromkeys(RANKS, BACKGROUND)
+    lineage = dict.fromkeys(RANKS, UNRESOLVED)
+    for rank in RANKS:
+        names = group[rank]
+        first = names.iloc[0]
+        if (
+            pd.isna(first)
+            or not first.strip()
+            or not names.eq(first).fillna(False).all()
+        ):
+            logger.warning("Unresolved %s for teacher target %s", rank, target)
+            continue
+        lineage[rank] = first
+        if first == target:
+            return lineage
+    msg = f"No common taxonomic rank for teacher target {target!r}."
+    raise ValueError(msg)
+
+
+def _rank_reports(
+    predictions: pd.DataFrame, truth: pd.DataFrame, lookup: pd.DataFrame
+) -> dict[str, pd.DataFrame]:
+    """Compare original test ranks to ranks of the top prediction."""
+    rows = truth.loc[predictions["id"]]
+    winners = lookup.loc[predictions["predicted_label"]]
+    details = predictions.copy()
+    reports = {"predictions": details}
+    for rank in RANKS:
+        actual = (
+            rows[rank].astype("string").replace(r"^\s*$", pd.NA, regex=True)
+        )
+        actual = actual.fillna(UNRESOLVED).mask(
+            rows["target"].eq(BACKGROUND), BACKGROUND
+        )
+        predicted = winners[rank]
+        details[f"true_{rank}"] = actual.to_numpy()
+        details[f"predicted_{rank}"] = predicted.to_numpy()
+        names = set(actual) | set(predicted)
+        labels = [
+            *sorted(names - {UNRESOLVED, BACKGROUND}),
+            UNRESOLVED,
+            BACKGROUND,
+        ]
+        reports[rank] = pd.DataFrame(
+            confusion_matrix(actual, predicted, labels=labels),
+            index=pd.Index(labels, name=f"true_{rank}"),
+            columns=pd.Index(labels, name=f"predicted_{rank}"),
+        )
+    return reports
 
 
 def _evaluation_tables(
@@ -166,12 +252,23 @@ def _evaluation_tables(
 
 
 def _write_reports(
-    tables: dict[str, pd.DataFrame], output_paths: Sequence[Path]
-) -> None:
-    """Write reports in order with their original CSV indexes."""
-    output_paths[0].parent.mkdir(parents=True, exist_ok=True)
-    for output_path, name in zip(output_paths, tables, strict=False):
-        tables[name].to_csv(output_path, index=name == "confusion")
+    tables: dict[str, pd.DataFrame], output_dir: Path, split_name: str
+) -> dict[str, Path]:
+    """Write the reports, retaining row labels on confusion matrices."""
+    output_dir.mkdir(parents=True, exist_ok=True)
+    names = {
+        "metrics": "metrics",
+        "predictions": "predictions",
+        "per_class": "per_class_metrics",
+        "confusion": "confusion_matrix",
+        "top_confusion_pairs": "top_confusion_pairs",
+        **{rank: f"confusion_matrix_{rank}" for rank in RANKS},
+    }
+    paths = {}
+    for key, name in names.items():
+        paths[key] = output_dir / f"{split_name}_{name}.csv"
+        tables[key].to_csv(paths[key], index=key in {"confusion", *RANKS})
+    return paths
 
 
 def _evaluation_result(
@@ -179,7 +276,7 @@ def _evaluation_result(
     split_name: str,
     sample_count: int,
     tables: dict[str, pd.DataFrame],
-    output_paths: Sequence[Path],
+    output_paths: dict[str, Path],
     class_labels: tuple[Any, ...],
 ) -> dict[str, Any]:
     """Log group metrics and return the summary and paths."""
@@ -200,11 +297,15 @@ def _evaluation_result(
         "macro_precision": float(overall["precision"]),
         "macro_recall": float(overall["recall"]),
         "macro_ap": float(overall["AP"]),
-        "metrics_csv_path": output_paths[0],
-        "prediction_csv_path": output_paths[1],
-        "per_class_csv_path": output_paths[2],
-        "confusion_matrix_csv_path": output_paths[3],
-        "top_confusion_pairs_csv_path": output_paths[4],
+        "metrics_csv_path": output_paths["metrics"],
+        "prediction_csv_path": output_paths["predictions"],
+        "per_class_csv_path": output_paths["per_class"],
+        "confusion_matrix_csv_path": output_paths["confusion"],
+        "top_confusion_pairs_csv_path": output_paths["top_confusion_pairs"],
+        **{
+            f"{rank}_confusion_matrix_csv_path": output_paths[rank]
+            for rank in RANKS
+        },
     }
     for row in tables["metrics"].itertuples(index=False):
         if row.scope == "year" and row.support == 0:

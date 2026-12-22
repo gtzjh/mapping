@@ -63,7 +63,7 @@ _TRANSFER_COMPLETE = (
 
 INPUT_ROOT = Path("LargeImages/masked")
 OUTPUT_ROOT = Path("LargeImages/predictions")
-TARGET_LEVEL, MODEL_GROUP, UTM_ZONES = "genus", "tree", ()
+MODEL_GROUP, UTM_ZONES = "tree", ()
 READ_WINDOW_SIZE = 1024
 PREDICTION_BATCH_SIZE = 262144
 PERSIST_MAX_MEMORY = 0.4
@@ -75,7 +75,6 @@ def default_config() -> dict:
     return {
         "INPUT_ROOT": INPUT_ROOT,
         "OUTPUT_ROOT": OUTPUT_ROOT,
-        "TARGET_LEVEL": TARGET_LEVEL,
         "MODEL_GROUP": MODEL_GROUP,
         "UTM_ZONES": UTM_ZONES,
         "READ_WINDOW_SIZE": READ_WINDOW_SIZE,
@@ -971,7 +970,7 @@ def _start_run(c: dict, ctx: dict, r: dict, started: float) -> None:
 def _setup_model(
     c: dict, ctx: dict, path: Path, inputs: dict, codes: dict
 ) -> None:
-    tags = build_dataset_tags(codes, path, c["TARGET_LEVEL"], c["MODEL_GROUP"])
+    tags = build_dataset_tags(codes, path, c["MODEL_GROUP"])
     ctx["stage"] = "model_preparation"
     source = inputs["source_contract"]
     model = ctx["predictor"]
@@ -989,7 +988,6 @@ def _setup_model(
         input_root=c["INPUT_ROOT"],
         output_root=c["OUTPUT_ROOT"],
         model_path=path,
-        target_level=c["TARGET_LEVEL"],
         model_group=c["MODEL_GROUP"],
         target_lulc=inputs["target_lulc"],
         window_size=c["READ_WINDOW_SIZE"],

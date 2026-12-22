@@ -1,36 +1,33 @@
-"""Train spatial teachers and students, then publish tested models.
+"""Train, distill and evaluate models from one prepared Parquet pair.
 
-1. 启动与配置: train.sh 加载 Bash 分类单元配置, 按有效分类级别选择数组,
-   设置全部命令行参数和本地模型缓存; 附加参数可覆盖默认值。
-2. 核心流程: 空间折数由 train.sh 配置, 最后一折留给学生验证,
-   其余折训练教师。教师和学生确定后再使用独立测试集评分。
-3. 模型与集成: 联合 refit 最佳 L1 对照和 L2 加权集成。
+train.sh 显式传入实验目录和全部训练参数, 不限时传 --time-limit null。
+加载器从 data/ 读回空间折, 留出最高折供学生验证。
+教师只按 spatial_fold 分组, 监督列为 target。
+年度报告覆盖两表实有年份, 部署年份仅取教师训练行。
+分类信息仅供评估使用。
+
+1. 模型与集成: 联合 refit 最佳 L1 对照和 L2 加权集成。
    仅用加权集成 FULL 作为教师, 失败时终止本轮。
    克隆冻结教师到 distillation/, 复用入口资源蒸馏一个默认 NN_TORCH。
-4. 年份任务: 使用整数列表组成的 JSON 列表, 按输入顺序执行, 不去重。
-5. 生活型与标签: 生活型组不使用组名, 每组为字符串或字符串列表;
-   所有组共用命令行传入的排除和目标分类单元列表,
-   不在本模块加载分类单元配置;
-   目标列表为空时, 清洗和排除后各分类单元各自成类;
-   非空时, 目标各自成类, 其余为 background。年份不作特征。
-6. 输出文件: log、autogluon/、distillation/、split_manifest.csv、
-   model_comparison.csv、
-   deployment_manifest.json, 以及每个模型的 results/ 和 deploy/。
+2. 输出文件: train.log、autogluon/、distillation/、
+   split_manifest.csv、model_comparison.csv、deployment_manifest.json
+   和每个模型的 results/ 和 deploy/。
    对照表记录最佳 L1、加权集成和 NN 学生的独立测试结果。
    部署清单中的 L2 记录包含参与集成的模型和权重。
    每个部署副本重载后, 在相同且隔离的 Torch 随机状态下核对概率,
    再评估同一个测试集; 核对结束或失败时恢复外部 CPU/CUDA 随机状态。
    概率不一致仅在比较处将 AssertionError 转为 RuntimeError,
    并保留原异常链。
-   教师训练成功后写入 supported_years.json, 此后教师源目录保持只读。
+   教师、候选源与副本须同时保留全部目标的公开标签与内部映射。
+   教师通过检查后写入 supported_years.json, 此后教师源目录保持只读。
    部署副本先清除继承的年份文件, 通过验证和评估后再发布该文件。
    候选记录中的 source_dir 区分教师源目录与蒸馏副本。
-7. 失败与日志处理: 模块导入时统一设置日志,
+3. 失败与日志处理: 模块导入时统一设置日志,
    由 root 处理普通日志和 AutoGluon 输出;
    控制台和文件共用时间、级别、消息格式, 日志时间使用系统本地时区;
-   已列举的预期异常使当前候选或本轮失败, 保留现场并继续其他候选或下一轮;
-   学生缺失及单候选部署失败记录为 partial, 继续处理其他候选。
-   未列举的异常保留原对象向上传播, 中止后续任务, 不写入失败记录。
+   可恢复的整轮失败写入失败清单并返回非零退出码。
+   部分候选成功记为 partial。全部候选失败时保留逐项诊断并非零退出。
+   未列举的异常保留原对象向上传播, 不写入失败记录。
    每轮结束或异常上抛前均关闭已经创建的文件日志处理器。
 """
 
@@ -38,7 +35,6 @@ from __future__ import annotations
 
 import argparse
 from collections.abc import Sequence
-from datetime import datetime
 import json
 import logging
 from numbers import Integral
@@ -51,8 +47,6 @@ import numpy as np
 import pandas as pd
 import torch
 
-from model0.data_clean import clean_data
-from model0.data_clean import Lifeform
 from model0.data_loader import load
 from model0.distill import distill_students
 from model0.evaluator import evaluate
@@ -61,11 +55,9 @@ from model0.models import RECOVERABLE_ERRORS
 from model0.models import resolve_fit_resources
 from model0.models import train_teachers
 
-Y_NAME = "label"
+Y_NAME = "target"
 SUPPORTED_YEARS_FILENAME = "supported_years.json"  # 随模型保存的预测年份列表。
-TRAIN_GROUP_COL = (
-    "_spatial_fold_xyzxyzxyz"  # 用一个比较奇怪的名字来保证不与任何输入重名
-)
+TRAIN_GROUP_COL = "spatial_fold"
 DEPLOYMENT_CHECK_ROWS = 64  # 使用学生验证集前 64 行核对部署前后概率。
 PROBABILITY_RTOL = 1e-6  # 部署副本与源模型浮点概率比较容差。
 PROBABILITY_ATOL = 1e-7
@@ -83,39 +75,24 @@ LOG_FORMATTER = root_logger.handlers[0].formatter
 
 
 def parse_args(argv: list[str] | None = None) -> dict[str, Any]:
-    """Parse CLI settings, JSON tasks, and literal taxon lists."""
+    """Parse the experiment directory and training settings."""
     parser = argparse.ArgumentParser(
-        description="按年份任务和生活型训练、评估多分类 GPU 模型。",
+        description="在本次实验目录训练和评估模型。",
         allow_abbrev=False,
     )
-    parameters: dict[str, dict[str, Any]] = {
-        "RANDOM_STATE": {"type": int},
-        "TARGET_LEVEL": {"type": str},
-        "YEAR": {"type": json.loads},
-        "MODEL_GROUPS": {"type": json.loads},
-        "BOUNDING_BOX": {"type": json.loads},
-        "MAX_COORDINATE_UNCERTAINTY_IN_METERS": {"type": float},
-        "MINIMUM_CLASS_RECORDS": {"type": int},
-        "STRICT_LIFEFORM_FILTER": {"type": json.loads},
-        "SPATIAL_GRID_SIZE": {"type": float},
-        "SPATIAL_CRS": {"type": int},
-        "SPATIAL_BUFFER_DISTANCE": {"type": float},
-        "TRAIN_FOLD_COUNT": {"type": int},
-        "NUM_CPUS": {"type": int},
-        "NUM_GPUS": {"type": int},
-        "MEMORY_LIMIT": {"type": float},
-        "TIME_LIMIT": {"type": json.loads},
-        "EVAL_METRIC": {"type": str},
-        "MODEL_ROOT": {"type": Path},
-        "EXCLUDE_TAXON": {"type": str, "nargs": "*"},
-        "KEEP_RATIO": {"type": float},
-        "TARGET_TAXON": {"type": str, "nargs": "*"},
-        "TEST_SIZE": {"type": float},
-    }
-    for name, options in parameters.items():
-        parser.add_argument(
-            f"--{name.lower().replace('_', '-')}", dest=name, **options
-        )
+    parser.add_argument("--run-dir", dest="RUN_DIR", type=Path, required=True)
+    parser.add_argument(
+        "--random-state", dest="RANDOM_STATE", type=int, required=True
+    )
+    parser.add_argument("--num-cpus", dest="NUM_CPUS", type=int, required=True)
+    parser.add_argument("--num-gpus", dest="NUM_GPUS", type=int, required=True)
+    parser.add_argument(
+        "--memory-limit", dest="MEMORY_LIMIT", type=float, required=True
+    )
+    parser.add_argument(
+        "--time-limit", dest="TIME_LIMIT", type=json.loads, required=True
+    )
+    parser.add_argument("--eval-metric", dest="EVAL_METRIC", required=True)
     return vars(parser.parse_args(argv))
 
 
@@ -162,46 +139,33 @@ def write_supported_years(model_dir: Path, years: Sequence[int]) -> None:
     )
 
 
-def prepare_run_directory(model_root: Path) -> Path:
-    """Create and return a timestamped training output directory."""
-    run_dir = model_root / f"{datetime.now().astimezone():%Y%m%d_%H%M%S_%f}"
-    run_dir.mkdir(parents=True, exist_ok=False)
-    return run_dir
-
-
-def run_task(
-    config: dict[str, Any],
-    years: list[int] | tuple[int, ...],
-    lifeform: str | list[Lifeform],
-    run_dir: Path,
-) -> None:
+def run_task(config: dict[str, Any], run_dir: Path) -> None:
     """Train and publish per-model deployment and test results."""
-    logger.info(
-        "Task: years=%s, lifeform=%s, output=%s\n"
-        "Configuration: %s\nTaxa: target=%s, exclude=%s",
-        years,
-        lifeform,
-        run_dir,
-        config,
-        config["TARGET_TAXON"],
-        config["EXCLUDE_TAXON"],
-    )
-    cleaned, datasets = _prepare_data(config, years, lifeform)
-    datasets["manifest"]["year"] = cleaned.loc[
-        datasets["manifest"]["id"], "year"
-    ].to_numpy()
+    logger.info("Training in %s with configuration %s", run_dir, config)
+    datasets = load(run_dir / "data")
     datasets["manifest"].to_csv(run_dir / "split_manifest.csv", index=False)
+    teacher = datasets["train"]
+    teacher_folds = teacher[TRAIN_GROUP_COL].nunique()
+    logger.info(
+        "Dataset: teacher_rows=%s, validation_rows=%s, test_rows=%s, "
+        "teacher_folds=%s, validation_fold=%s",
+        len(teacher),
+        len(datasets["validation"]),
+        len(datasets["test"]),
+        teacher_folds,
+        datasets["validation_fold"],
+    )
     predictor_kwargs, fit_kwargs = _model_configuration(
-        config, run_dir, datasets["train"][TRAIN_GROUP_COL].nunique()
+        config, run_dir, teacher_folds
     )
     context = {
         "run_dir": run_dir,
-        "years": years,
-        "cleaned": cleaned,
         "datasets": datasets,
         "random_state": config["RANDOM_STATE"],
+        "training_years": _training_years(datasets),
+        "targets": set(teacher[Y_NAME].unique()),
+        "evaluation": _evaluation_context(datasets),
     }
-    context["training_years"] = _training_years(context)
     workflow = _train_stages(datasets, predictor_kwargs, fit_kwargs, context)
     started = perf_counter()
     outcomes = _evaluate_sources(workflow, context)
@@ -231,10 +195,11 @@ def _train_stages(
         {**fit_kwargs, **resources},
         context["random_state"],
     )
+    predictor = workflow.pop("predictor")
+    _check_model_targets(predictor, context["targets"])
     teacher_dir = Path(predictor_kwargs["path"]).resolve()
     write_supported_years(teacher_dir, context["training_years"])
     distillation_dir = (context["run_dir"] / "distillation").resolve()
-    predictor = workflow.pop("predictor")
     logger.info(
         "Cloning frozen teacher predictor from %s to %s",
         teacher_dir,
@@ -265,52 +230,6 @@ def _train_stages(
         )
     workflow["records"].extend(students)
     return workflow
-
-
-def _prepare_data(
-    config: dict[str, Any],
-    years: list[int] | tuple[int, ...],
-    lifeform: str | list[Lifeform],
-) -> tuple[pd.DataFrame, dict[str, Any]]:
-    """Clean, split once and reserve student validation."""
-    cleaned = clean_data(
-        target_level=config["TARGET_LEVEL"],
-        year=years,
-        bounding_box=config["BOUNDING_BOX"],
-        lifeform=lifeform,
-        exclude_taxa=config["EXCLUDE_TAXON"],
-        keep_ratio=config["KEEP_RATIO"],
-        rules={
-            "max_coordinate_uncertainty_in_meters": config[
-                "MAX_COORDINATE_UNCERTAINTY_IN_METERS"
-            ],
-            "minimum_records": config["MINIMUM_CLASS_RECORDS"],
-            "strict_lifeform_filter": config["STRICT_LIFEFORM_FILTER"],
-        },
-    )
-    datasets = load(
-        dataset=cleaned,
-        target_level=config["TARGET_LEVEL"],
-        target_taxa=config["TARGET_TAXON"] or None,
-        spatial_grid_size=config["SPATIAL_GRID_SIZE"],
-        spatial_crs=config["SPATIAL_CRS"],
-        spatial_buffer_distance=config["SPATIAL_BUFFER_DISTANCE"],
-        test_size=config["TEST_SIZE"],
-        train_fold_count=config["TRAIN_FOLD_COUNT"],
-        train_group_col=TRAIN_GROUP_COL,
-        random_state=config["RANDOM_STATE"],
-    )
-    datasets = split_teacher_data(datasets, TRAIN_GROUP_COL)
-    logger.info(
-        "Dataset: teacher_rows=%s, validation_rows=%s, test_rows=%s, "
-        "teacher_folds=%s, validation_fold=%s",
-        len(datasets["train"]),
-        len(datasets["validation"]),
-        len(datasets["test"]),
-        datasets["train"][TRAIN_GROUP_COL].nunique(),
-        datasets["validation_fold"],
-    )
-    return cleaned, datasets
 
 
 def _model_configuration(
@@ -377,14 +296,29 @@ def _evaluate_candidate(
     return result
 
 
+def _check_model_targets(
+    predictor: TabularPredictor, targets: set[str]
+) -> None:
+    """Reject dropped targets even if predictions include zeros."""
+    learned = set(predictor.class_labels).intersection(
+        predictor.class_labels_internal_map
+    )
+    missing = targets - learned
+    if missing:
+        message = f"Model is missing targets: {sorted(missing)}"
+        raise RuntimeError(message)
+
+
 def _evaluate_export(
     predictor: TabularPredictor,
     record: dict[str, Any],
     context: dict[str, Any],
 ) -> dict[str, Any]:
     """Verify a deployment and report its test predictions."""
+    _check_model_targets(predictor, context["targets"])
     deployment_path = context["run_dir"] / "deploy" / record["role"]
     package = _export_deployment(predictor, record["model"], deployment_path)
+    _check_model_targets(package["predictor"], context["targets"])
     _verify_deployment(
         predictor,
         package["predictor"],
@@ -396,12 +330,7 @@ def _evaluate_export(
     result = evaluate(
         predictor=package["predictor"],
         data=test_data,
-        context={
-            "split_name": "test",
-            "y_name": Y_NAME,
-            "year_values": context["cleaned"].loc[test_data.index, "year"],
-            "evaluation_years": context["years"],
-        },
+        context=context["evaluation"],
         output_dir=context["run_dir"] / "results" / record["role"],
     )
     write_supported_years(deployment_path, context["training_years"])
@@ -470,13 +399,25 @@ def _verify_deployment(
         raise RuntimeError(message) from error
 
 
-def _training_years(context: dict[str, Any]) -> list[int]:
+def _training_years(datasets: dict[str, Any]) -> list[int]:
     """Read supported years from actual teacher-training rows only."""
-    return (
-        context["cleaned"]
-        .loc[context["datasets"]["train"].index, "year"]
-        .tolist()
-    )
+    teacher_ids = datasets["train"].index
+    return datasets["metadata"].loc[teacher_ids, "year"].unique().tolist()
+
+
+def _evaluation_context(datasets: dict[str, Any]) -> dict[str, Any]:
+    """Align lineage and dates by ID outside the model input tables."""
+    metadata = datasets["metadata"]
+    test_ids = datasets["test"].index
+    taxonomy = [Y_NAME, "family", "genus", "species"]
+    return {
+        "split_name": "test",
+        "y_name": Y_NAME,
+        "year_values": metadata.loc[test_ids, "year"],
+        "evaluation_years": sorted(metadata["year"].unique().tolist()),
+        "teacher_taxonomy": metadata.loc[datasets["train"].index, taxonomy],
+        "test_taxonomy": metadata.loc[test_ids, taxonomy],
+    }
 
 
 def _publish_results(
@@ -485,7 +426,13 @@ def _publish_results(
     context: dict[str, Any],
 ) -> None:
     """Publish results without changing the frozen teacher directory."""
-    complete = all(item["status"] == "success" for item in outcomes)
+    successes = sum(item["status"] == "success" for item in outcomes)
+    if not successes:
+        status = "failed"
+    elif successes == len(outcomes):
+        status = "complete"
+    else:
+        status = "partial"
     report = pd.DataFrame(outcomes)
     for column in (
         "sample_count",
@@ -497,7 +444,7 @@ def _publish_results(
             report[column] = pd.NA
     report.to_csv(context["run_dir"] / "model_comparison.csv", index=False)
     manifest = {
-        "status": "complete" if complete else "partial",
+        "status": status,
         "winner_original": workflow["winner_original"],
         "teacher_model": workflow["teacher_model"],
         "default_model": workflow["teacher_model"],
@@ -510,7 +457,10 @@ def _publish_results(
         "models": outcomes,
     }
     _write_manifest(context["run_dir"] / "deployment_manifest.json", manifest)
-    if complete:
+    if status == "failed":
+        logger.error("No model succeeded in %s", context["run_dir"])
+        raise SystemExit(1)
+    if status == "complete":
         logger.info("Run completed: output=%s", context["run_dir"])
     else:
         logger.error(
@@ -553,44 +503,27 @@ def _json_value(value: object) -> object:
     raise TypeError(message)
 
 
-def run_logged_task(
-    config: dict[str, Any],
-    years: list[int] | tuple[int, ...],
-    lifeform: str | list[Lifeform],
-) -> None:
+def run_logged_task(config: dict[str, Any], run_dir: Path) -> None:
     """Handle expected failures and close the task file handler."""
     handler = None
-    run_dir = None
     try:
-        run_dir = prepare_run_directory(config["MODEL_ROOT"])
-        handler = logging.FileHandler(run_dir / "log", encoding="utf-8")
-        _run_with_logging(config, years, lifeform, run_dir, handler)
+        handler = logging.FileHandler(run_dir / "train.log", encoding="utf-8")
+        _attach_log_handler(handler)
+        run_task(config, run_dir)
     except RECOVERABLE_ERRORS as error:
-        logger.exception(
-            "Run failed: years=%s, lifeform=%s, seed=%s",
-            years,
-            lifeform,
-            config["RANDOM_STATE"],
-        )
-        if run_dir is not None:
-            _record_task_failure(run_dir, error)
+        logger.exception("Run failed: %s", run_dir)
+        _record_task_failure(run_dir, error)
+        raise SystemExit(1) from error
     finally:
         if handler is not None:
             root_logger.removeHandler(handler)
             handler.close()
 
 
-def _run_with_logging(
-    config: dict[str, Any],
-    years: list[int] | tuple[int, ...],
-    lifeform: str | list[Lifeform],
-    run_dir: Path,
-    handler: logging.FileHandler,
-) -> None:
-    """Configure the owned handler and run its training task."""
+def _attach_log_handler(handler: logging.FileHandler) -> None:
+    """Use the same log format in the console and experiment file."""
     handler.setFormatter(LOG_FORMATTER)
     root_logger.addHandler(handler)
-    run_task(config, years, lifeform, run_dir)
 
 
 def _record_task_failure(run_dir: Path, error: Exception) -> None:
@@ -605,72 +538,9 @@ def _record_task_failure(run_dir: Path, error: Exception) -> None:
 
 
 def main() -> None:
-    """Run configured year tasks and lifeform groups in order."""
+    """Train one model group in the freshly prepared experiment."""
     config = parse_args()
-    for years in config["YEAR"]:
-        for lifeform in config["MODEL_GROUPS"]:
-            run_logged_task(config, years, lifeform)
-
-
-def split_teacher_data(
-    datasets: dict[str, Any], group_column: str
-) -> dict[str, Any]:
-    """Reserve the last spatial fold and record the split."""
-    train, test = datasets["train"], datasets["test"]
-    if not train.index.is_unique or not test.index.is_unique:
-        message = "Spatial data indices must be unique."
-        raise ValueError(message)
-    if not train.index.intersection(test.index).empty:
-        message = "Teacher and test indices overlap; splits must be disjoint."
-        raise ValueError(message)
-    if train[group_column].isna().any():
-        message = "Spatial fold coverage is incomplete."
-        raise ValueError(message)
-    validation_fold = train[group_column].max()
-    teacher = train.loc[train[group_column] != validation_fold].copy()
-    validation = (
-        train.loc[train[group_column] == validation_fold]
-        .drop(columns=[group_column])
-        .copy()
-    )
-    labels = pd.Index(pd.concat([train[Y_NAME], test[Y_NAME]]).unique())
-    coverage = teacher.groupby(Y_NAME, observed=True)[group_column].nunique()
-    if coverage.reindex(labels, fill_value=0).lt(2).any():
-        message = "Each class needs coverage in at least two teacher folds."
-        raise ValueError(message)
-    parts = {
-        "teacher_train": teacher,
-        "student_validation": validation,
-        "test": test,
-    }
-    manifest = pd.concat(
-        [
-            _split_rows(frame, role, train[group_column])
-            for role, frame in parts.items()
-        ],
-        ignore_index=True,
-    )
-    return {
-        "train": teacher,
-        "validation": validation,
-        "test": test,
-        "manifest": manifest,
-        "validation_fold": int(validation_fold),
-    }
-
-
-def _split_rows(
-    frame: pd.DataFrame, role: str, folds: pd.Series
-) -> pd.DataFrame:
-    """Preserve original row IDs and folds in the audit table."""
-    return pd.DataFrame(
-        {
-            "id": frame.index.to_numpy(),
-            "split": role,
-            "spatial_fold": folds.reindex(frame.index).to_numpy(),
-            "label": frame[Y_NAME].to_numpy(),
-        }
-    )
+    run_logged_task(config, config["RUN_DIR"])
 
 
 if __name__ == "__main__":

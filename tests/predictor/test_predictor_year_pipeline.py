@@ -68,12 +68,9 @@ def annual_context(tmp_path: Path) -> tuple[Path, dict]:
         "overwrite": True,
         "model_path": model,
         "model_group": "tree",
-        "target_level": "genus",
         "task_dir": tmp_path / "task",
     }
-    context["dataset_tags"] = writer.build_dataset_tags(
-        CODES, model, "genus", "tree"
-    )
+    context["dataset_tags"] = writer.build_dataset_tags(CODES, model, "tree")
     context["model_identity"] = pipeline.build_model_identity(model, context)
     return tile, context
 
@@ -91,6 +88,8 @@ def test_publication_is_closed_six_band_tiff_and_can_resume(
     )[str(tile)]
     with rasterio.open(record["output"]) as result:
         np.testing.assert_equal(result.count, 6)
+        np.testing.assert_equal("target_level" in result.tags(), False)
+        np.testing.assert_equal(result.tags()["model_group"], "tree")
         descriptions = [f"probability_{label}" for label in CODES]
         np.testing.assert_equal(
             result.descriptions, (*descriptions, "predicted_class")

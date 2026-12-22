@@ -37,7 +37,7 @@ CONTRACT = {
     "predictor.writer": [
         (
             "build_dataset_tags(class_codes: dict, model_dir: Path, "
-            "target_level: str, model_group: str) -> dict[str, str]"
+            "model_group: str) -> dict[str, str]"
         ),
         (
             "build_output_profile(source_profile: dict, class_count: int) -> "

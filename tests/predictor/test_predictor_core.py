@@ -49,6 +49,7 @@ def test_main_model_override_preserves_defaults(
         "MODEL_PATH" in before, False, err_msg=repr(before)
     )
     np.testing.assert_equal("TASK_ID" in before, False, err_msg=repr(before))
+    np.testing.assert_equal("TARGET_LEVEL" in before, False)
     execute = Mock()
     monkeypatch.setenv("MODEL_PATH", "wrong/old/environment")
     monkeypatch.setattr(pipeline, "run", execute)
@@ -373,9 +374,59 @@ def test_argmax_uses_unquantized_probabilities_and_first_exact_tie() -> None:
     np.testing.assert_array_equal(output[:-1, 0], 2000)
 
 
+@pytest.mark.parametrize("prebuilt", [True, False])
+def test_mixed_dataset_tags(
+    source: Path, tmp_path: Path, *, prebuilt: bool
+) -> None:
+    """验证两种标签路径都按模型顺序写入混合学名且不指定统一分类层级."""
+    codes = {
+        "Poaceae": 1,
+        "background": 0,
+        "Artemisia": 2,
+        "Plantago lanceolata": 3,
+    }
+    metadata: dict = {
+        "model_dir": tmp_path,
+        "model_group": "shrub_herb",
+    }
+    if prebuilt:
+        metadata["dataset_tags"] = writer.build_dataset_tags(
+            codes, tmp_path, "shrub_herb"
+        )
+    with rasterio.open(source) as src:
+        plan = writer.prepare_output(src.profile, codes, metadata)
+    path = tmp_path / "mixed.tif"
+    with rasterio.open(path, "w", **plan["profile"]) as output:
+        writer.configure_output(
+            output, codes, plan["dataset_tags"], source.name
+        )
+    with rasterio.open(path) as ds:
+        np.testing.assert_equal(ds.count, 5)
+        np.testing.assert_equal("target_level" in ds.tags(), False)
+        np.testing.assert_equal(ds.tags()["model_group"], "shrub_herb")
+        np.testing.assert_equal(ds.tags()["model_dir"], tmp_path.as_posix())
+        np.testing.assert_equal(
+            json.loads(ds.tags()["class_mapping"]),
+            [
+                {"label": name, "code": code, "probability_band": i}
+                for i, (name, code) in enumerate(codes.items(), 1)
+            ],
+        )
+        for band, (name, code) in enumerate(codes.items(), 1):
+            np.testing.assert_equal(
+                ds.descriptions[band - 1], f"probability_{name}"
+            )
+            np.testing.assert_equal(ds.tags(band)["class_label"], name)
+            np.testing.assert_equal(ds.tags(band)["class_code"], str(code))
+        np.testing.assert_equal(ds.descriptions[-1], "predicted_class")
+        np.testing.assert_equal(
+            ds.scales, (0.0001, 0.0001, 0.0001, 0.0001, 1.0)
+        )
+
+
 def test_metadata_uses_dynamic_class_mapping(tmp_path: Path) -> None:
     """验证类别映射标签、波段数和窗口枚举."""
-    tags = writer.build_dataset_tags(CODES, tmp_path, "genus", "tree")
+    tags = writer.build_dataset_tags(CODES, tmp_path, "tree")
     profile = writer.build_output_profile(
         {"crs": None, "transform": None, "width": 7, "height": 5}, 5
     )
@@ -701,9 +752,7 @@ def run_tile(
     """使用测试替身与固定配置执行单个瓦片."""
     predictor = predictor or make_predictor()
     mapping = {"oak": 1, "background": 0, "pine": 2}
-    tags = writer.build_dataset_tags(
-        mapping, Path("model/autogluon"), "genus", "tree"
-    )
+    tags = writer.build_dataset_tags(mapping, Path("model/autogluon"), "tree")
     return mp.process_tile(
         source,
         output,
