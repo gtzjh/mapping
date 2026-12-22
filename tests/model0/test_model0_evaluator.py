@@ -99,7 +99,7 @@ def _check_matrix(
 
 
 def test_rank_counts(tmp_path: Path) -> None:
-    """Write all four matrices from one feature-only prediction."""
+    """Expand true taxa in rank matrices from a single prediction."""
     species = "Plantago lanceolata"
     classes = ["Poaceae", "Artemisia", species, "background"]
     ids = ["0001", "0002", "0003", "0004"]
@@ -122,7 +122,7 @@ def test_rank_counts(tmp_path: Path) -> None:
         },
         index=ids,
     )
-    teacher = truth.set_axis(["t1", "t2", "t3", "t4"])
+    teacher = truth.set_axis(["t1", "t2", "t3", "t4"]).iloc[::-1]
     teacher.loc["t5"] = ["Artemisia", "Asteraceae", "Artemisia", "Artemisia"]
     predictor = FakePredictor(
         pd.DataFrame(
@@ -166,42 +166,78 @@ def test_rank_counts(tmp_path: Path) -> None:
             ("background", "Artemisia"),
         ],
     )
-    for rank in ("family", "genus", "species"):
+    predicted_ranks = {
+        "family": ["Poaceae", "background", "Plantaginaceae", "Asteraceae"],
+        "genus": ["未解析", "background", "Plantago", "Artemisia"],
+        "species": ["未解析", "background", species, "未解析"],
+    }
+    for rank, predicted_rank in predicted_ranks.items():
+        matrix_path = result[f"{rank}_confusion_matrix_csv_path"]
         _check(
-            result[f"{rank}_confusion_matrix_csv_path"]
-            == output_dir / f"test_confusion_matrix_{rank}.csv",
+            matrix_path == output_dir / f"test_confusion_matrix_{rank}.csv",
             rank,
         )
-    _check_matrix(
-        result["family_confusion_matrix_csv_path"],
-        ["Asteraceae", "Plantaginaceae", "Poaceae", "未解析", "background"],
-        [
-            ("Poaceae", "Poaceae"),
-            ("Asteraceae", "background"),
-            ("Plantaginaceae", "Plantaginaceae"),
-            ("background", "Asteraceae"),
-        ],
+        row_labels = ["true_label", f"true_{rank}"]
+        matrix = pd.read_csv(matrix_path, index_col=row_labels)
+        expected = pd.DataFrame(
+            [[1, 0, 0, 0], [0, 0, 0, 1], [0, 0, 1, 0], [0, 1, 0, 0]],
+            index=pd.MultiIndex.from_arrays(
+                [classes, truth[rank]], names=row_labels
+            ),
+            columns=classes,
+        )
+        pd.testing.assert_frame_equal(
+            matrix.sort_index(), expected.sort_index()
+        )
+        _check(matrix.to_numpy().sum() == 4, "Count every sample once")
+        _check(
+            details[f"true_{rank}"].tolist() == truth[rank].tolist(),
+            "Keep original ranks for target and background",
+        )
+        _check(
+            details[f"predicted_{rank}"].tolist() == predicted_rank,
+            "Keep the predicted lineage",
+        )
+    _check(
+        result["macro_f1"] == pytest.approx(0.5),
+        "Score the original model classes",
     )
-    _check_matrix(
-        result["genus_confusion_matrix_csv_path"],
-        ["Artemisia", "Plantago", "Poa", "未解析", "background"],
-        [
-            ("Poa", "未解析"),
-            ("Artemisia", "background"),
-            ("Plantago", "Plantago"),
-            ("background", "Artemisia"),
-        ],
+
+
+def test_rank_counts_missing_background_taxa(tmp_path: Path) -> None:
+    """Count unresolved taxa and retain unused model columns."""
+    classes = ["Urtica", "Poaceae", "background"]
+    labels = ["background", "background"]
+    truth = pd.DataFrame(
+        {
+            "target": labels,
+            "family": [None, " "],
+            "genus": ["", None],
+            "species": [" ", ""],
+        }
     )
-    _check_matrix(
-        result["species_confusion_matrix_csv_path"],
-        ["Artemisia vulgaris", species, "Poa annua", "未解析", "background"],
-        [
-            ("Poa annua", "未解析"),
-            ("Artemisia vulgaris", "background"),
-            (species, species),
-            ("background", "未解析"),
-        ],
+    predictor = FakePredictor(
+        pd.DataFrame([[0.8, 0.1, 0.1], [0.1, 0.1, 0.8]], columns=classes)
     )
+    result = _evaluate(predictor, _data(labels), tmp_path, test_taxonomy=truth)
+    details = pd.read_csv(result["prediction_csv_path"])
+    for rank in ("family", "genus", "species"):
+        row_labels = ["true_label", f"true_{rank}"]
+        matrix = pd.read_csv(
+            result[f"{rank}_confusion_matrix_csv_path"], index_col=row_labels
+        )
+        expected = pd.DataFrame(
+            [[1, 0, 1]],
+            index=pd.MultiIndex.from_tuples(
+                [("background", "未解析")], names=row_labels
+            ),
+            columns=classes,
+        )
+        pd.testing.assert_frame_equal(matrix, expected)
+        _check(
+            details[f"true_{rank}"].tolist() == ["未解析", "未解析"],
+            "Keep unresolved background ranks",
+        )
 
 
 def test_top1_and_lineage(tmp_path: Path) -> None:

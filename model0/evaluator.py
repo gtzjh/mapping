@@ -9,6 +9,8 @@
 5. 空年度保留记录, support 为 0, 其余指标留空。年份仅用于分组。
 6. 保存 8 个 CSV, 分别是汇总指标表、类别指标表、预测明细、
    目标及科属种四张混淆矩阵和误分类组合。
+   科属种矩阵按真实模型类别及原始分类分组, 列为模型预测类别,
+   包含 background 样本的原始分类。
    预测明细含 ID、年份、是否正确、前 5 名类别和概率及各层级真值和预测。
    预测的层级只由教师训练行解释, 下级与不明确的上级记为未解析。
    类别不足 5 个时补 NA。误分类组合保留全部非零非对角组合,
@@ -122,7 +124,9 @@ def evaluate(
         year_values=years.loc[data.index],
         evaluation_years=normalized_years,
     )
-    tables.update(_rank_reports(tables["predictions"], truth, lookup))
+    tables.update(
+        _rank_reports(tables["predictions"], truth, lookup, class_labels)
+    )
     output_paths = _write_reports(tables, output_dir, context["split_name"])
     result = _evaluation_result(
         split_name=context["split_name"],
@@ -172,34 +176,30 @@ def _target_lineage(target: str, group: pd.DataFrame) -> dict[str, str]:
 
 
 def _rank_reports(
-    predictions: pd.DataFrame, truth: pd.DataFrame, lookup: pd.DataFrame
+    predictions: pd.DataFrame,
+    truth: pd.DataFrame,
+    lookup: pd.DataFrame,
+    class_labels: tuple[Any, ...],
 ) -> dict[str, pd.DataFrame]:
-    """Compare original test ranks to ranks of the top prediction."""
+    """Count predicted model classes for all original test ranks."""
     rows = truth.loc[predictions["id"]]
     winners = lookup.loc[predictions["predicted_label"]]
     details = predictions.copy()
     reports = {"predictions": details}
     for rank in RANKS:
         actual = (
-            rows[rank].astype("string").replace(r"^\s*$", pd.NA, regex=True)
-        )
-        actual = actual.fillna(UNRESOLVED).mask(
-            rows["target"].eq(BACKGROUND), BACKGROUND
+            rows[rank]
+            .astype("string")
+            .replace(r"^\s*$", pd.NA, regex=True)
+            .fillna(UNRESOLVED)
         )
         predicted = winners[rank]
         details[f"true_{rank}"] = actual.to_numpy()
         details[f"predicted_{rank}"] = predicted.to_numpy()
-        names = set(actual) | set(predicted)
-        labels = [
-            *sorted(names - {UNRESOLVED, BACKGROUND}),
-            UNRESOLVED,
-            BACKGROUND,
-        ]
-        reports[rank] = pd.DataFrame(
-            confusion_matrix(actual, predicted, labels=labels),
-            index=pd.Index(labels, name=f"true_{rank}"),
-            columns=pd.Index(labels, name=f"predicted_{rank}"),
-        )
+        reports[rank] = pd.crosstab(
+            [details["true_label"], details[f"true_{rank}"]],
+            details["predicted_label"],
+        ).reindex(columns=class_labels, fill_value=0)
     return reports
 
 
