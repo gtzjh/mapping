@@ -1,7 +1,9 @@
-"""模型无关 CPU 预处理、原生概率和六波段编码合同."""
+"""模型无关 CPU 预处理、原生概率和双栅格编码合同."""
 
 from collections.abc import Callable, Iterator, Sequence
 import faulthandler
+from hashlib import sha256
+from importlib import import_module
 import json
 import logging
 import os
@@ -50,6 +52,7 @@ def test_main_model_override_preserves_defaults(
     )
     np.testing.assert_equal("TASK_ID" in before, False, err_msg=repr(before))
     np.testing.assert_equal("TARGET_LEVEL" in before, False)
+    np.testing.assert_equal((before["N_DEVICES"], before["N_JOBS"]), (-1, 1))
     execute = Mock()
     monkeypatch.setenv("MODEL_PATH", "wrong/old/environment")
     monkeypatch.setattr(pipeline, "run", execute)
@@ -110,6 +113,66 @@ def test_main_years_and_output_directory_last_options_win(
     )
 
 
+def test_parallel_cli(monkeypatch: pytest.MonkeyPatch) -> None:
+    """重复并行选项采用最后一个值, 模型路径仍按完整参数解析."""
+    execute = Mock()
+    monkeypatch.setattr(pipeline, "run", execute)
+    monkeypatch.setattr(
+        sys,
+        "argv",
+        [
+            "predictor",
+            "--model-dir",
+            "models/student nn",
+            "--n-devices",
+            "-1",
+            "--n-devices",
+            "2",
+            "--n-jobs",
+            "1",
+            "--n-jobs",
+            "3",
+        ],
+    )
+    pipeline.main()
+    execute.assert_called_once_with(
+        pipeline.default_config()
+        | {
+            "MODEL_PATH": Path("models/student nn"),
+            "YEARS": None,
+            "OUTPUT_DIR": None,
+            "N_DEVICES": 2,
+            "N_JOBS": 3,
+        }
+    )
+
+
+@pytest.mark.parametrize(
+    ("option", "value"),
+    [
+        ("--n-devices", "0"),
+        ("--n-devices", "-2"),
+        ("--n-devices", "1.5"),
+        ("--n-jobs", "0"),
+        ("--n-jobs", "-1"),
+        ("--n-jobs", "1.5"),
+    ],
+)
+def test_invalid_parallel_cli(
+    monkeypatch: pytest.MonkeyPatch, option: str, value: str
+) -> None:
+    """非法设备或进程数在实际运行前触发 CLI 解析错误."""
+    execute = Mock()
+    monkeypatch.setattr(pipeline, "run", execute)
+    monkeypatch.setattr(
+        sys, "argv", ["predictor", "--model-dir", "model", option, value]
+    )
+    with pytest.raises(SystemExit) as error:
+        pipeline.main()
+    np.testing.assert_equal(error.value.code, 2)
+    execute.assert_not_called()
+
+
 @pytest.mark.parametrize(
     "extra",
     [
@@ -122,6 +185,10 @@ def test_main_years_and_output_directory_last_options_win(
             "[[2023],[2024]]",
             "--output-dir",
             "my output $;[]",
+            "--n-devices",
+            "1",
+            "--n-jobs",
+            "2",
         ],
     ],
 )
@@ -160,6 +227,10 @@ def test_shell_prediction_defaults_and_overrides(
         "sync/predictors/20261118_202735_685292/deploy/student_nn_torch",
         "--year",
         "[[2017,2018,2019,2020,2021,2022,2023,2024]]",
+        "--n-devices",
+        "-1",
+        "--n-jobs",
+        "1",
         *extra,
     ]
     np.testing.assert_equal(captured, expected)
@@ -240,9 +311,9 @@ def make_context(
         "predictor": native_model(),
         "source_contract": source_contract(),
         "encoding_contract": {
-            "dtype": "int16",
-            "nodata": -32768,
-            "scale": 10000,
+            "dtype": "uint8",
+            "nodata": 255,
+            "scale": 254,
         },
         "class_codes": CODES.copy(),
         "target_lulc": 2,
@@ -304,19 +375,80 @@ def test_native_window_keeps_model_order_and_empty_semantics(
     positions, features = processor.prepare_features(
         values[:64], values[64], 2, source_contract=source_contract()
     )
-    expected = np.full((6, 5, 7), -32768, dtype=np.int16)
+    expected = np.full((6, 5, 7), 255, dtype=np.uint8)
     for start in range(0, len(positions), 3):
         rows = slice(start, start + 3)
         frame = pd.DataFrame(features[rows], columns=NAMES)
         probs = context["predictor"].predict_proba(frame).to_numpy()
         expected.reshape(6, -1)[:-1, positions[rows]] = np.round(
-            probs.T * 10000
-        ).astype(np.int16)
+            probs.T * 254
+        ).astype(np.uint8)
         expected.reshape(6, -1)[-1, positions[rows]] = np.array(
             list(CODES.values())
         )[probs.argmax(axis=1)]
+        raw = result["encoded"].reshape(6, -1)[:-1, positions[rows]]
+        np.testing.assert_allclose(
+            raw / 254, probs.T, atol=1 / 508 + 1e-12, rtol=0
+        )
     np.testing.assert_array_equal(result["encoded"], expected)
     np.testing.assert_equal(result["valid_pixels"], len(positions))
+
+
+def test_uint8_endpoints() -> None:
+    """验证概率端点、等分和量化后的数据类型."""
+    context = make_context()
+    context["batch_size"] = 64
+    pred = context["predictor"].predict_proba
+    pred.side_effect = None
+    pred.return_value = pd.DataFrame(
+        [[1.0, 0.0, 0.0, 0.0, 0.0], [0.5, 0.5, 0.0, 0.0, 0.0]],
+        columns=LABELS,
+    )
+    values = np.ones((65, 1, 2), dtype=np.int8)
+    values[64] = 2
+    result = processor.run_window(values, context)["encoded"]
+    np.testing.assert_equal(result.dtype, np.dtype("uint8"))
+    np.testing.assert_array_equal(
+        result[:, 0].T, [[254, 0, 0, 0, 0, 1], [127, 127, 0, 0, 0, 1]]
+    )
+
+
+def test_uint8_capacity() -> None:
+    """类别码允许 254 个非背景类并保持原生顺序."""
+    outputs = import_module("predictor.outputs")
+    labels = [f"c{i}" for i in range(254)]
+    ordered = [*labels[:2], "background", *labels[2:]]
+    codes = outputs.class_codes(ordered)
+    np.testing.assert_equal(list(codes), ordered)
+    np.testing.assert_equal([codes["background"], codes["c253"]], [0, 254])
+    np.testing.assert_equal(outputs.class_codes(labels)["c253"], 254)
+    with pytest.raises(ValueError, match="254"):
+        outputs.class_codes([*labels, "overflow"])
+    with pytest.raises(ValueError, match="254"):
+        outputs.class_codes([*ordered, "overflow"])
+
+
+def test_uint8_inference_identity(tmp_path: Path) -> None:
+    """身份保留新编码合同且旧编码产生不同的推理身份."""
+    identity = pipeline.build_model_identity(tmp_path, make_context())
+    np.testing.assert_equal(
+        identity["settings"]["encoding"],
+        dict(encoding_contract(), layout="class_prob_v1"),
+    )
+    np.testing.assert_equal(json.loads(json.dumps(identity)), identity)
+    settings = dict(
+        identity["settings"],
+        encoding={"dtype": "int16", "nodata": -32768, "scale": 10000},
+    )
+    old_payload = json.dumps(
+        {"package_id": identity["package_id"], "settings": settings},
+        sort_keys=True,
+        separators=(",", ":"),
+    )
+    np.testing.assert_equal(
+        sha256(old_payload.encode()).hexdigest() == identity["inference_id"],
+        False,
+    )
 
 
 @pytest.mark.parametrize(
@@ -371,7 +503,7 @@ def test_argmax_uses_unquantized_probabilities_and_first_exact_tie() -> None:
     output = processor.run_window(values, context)["encoded"].reshape(6, -1)
     np.testing.assert_equal(output[-1, 0], 0)
     np.testing.assert_equal(output[-1, 1], 1)
-    np.testing.assert_array_equal(output[:-1, 0], 2000)
+    np.testing.assert_array_equal(output[:-1, 0], 51)
 
 
 @pytest.mark.parametrize("prebuilt", [True, False])
@@ -395,33 +527,44 @@ def test_mixed_dataset_tags(
         )
     with rasterio.open(source) as src:
         plan = writer.prepare_output(src.profile, codes, metadata)
-    path = tmp_path / "mixed.tif"
-    with rasterio.open(path, "w", **plan["profile"]) as output:
-        writer.configure_output(
-            output, codes, plan["dataset_tags"], source.name
-        )
-    with rasterio.open(path) as ds:
-        np.testing.assert_equal(ds.count, 5)
-        np.testing.assert_equal("target_level" in ds.tags(), False)
-        np.testing.assert_equal(ds.tags()["model_group"], "shrub_herb")
-        np.testing.assert_equal(ds.tags()["model_dir"], tmp_path.as_posix())
-        np.testing.assert_equal(
-            json.loads(ds.tags()["class_mapping"]),
-            [
-                {"label": name, "code": code, "probability_band": i}
-                for i, (name, code) in enumerate(codes.items(), 1)
-            ],
-        )
+    class_path, prob_path = (
+        tmp_path / "mixed_class.tif",
+        tmp_path / "mixed_prob.tif",
+    )
+    for path, profile in (
+        (class_path, plan["class_profile"]),
+        (prob_path, plan["profile"]),
+    ):
+        with rasterio.open(path, "w", **profile) as output:
+            writer.configure_output(
+                output, codes, plan["dataset_tags"], source.name
+            )
+        with rasterio.open(path) as ds:
+            np.testing.assert_equal("target_level" in ds.tags(), False)
+            np.testing.assert_equal(ds.tags()["model_group"], "shrub_herb")
+            np.testing.assert_equal(
+                ds.tags()["model_dir"], tmp_path.as_posix()
+            )
+            np.testing.assert_equal(
+                json.loads(ds.tags()["class_mapping"]),
+                [
+                    {"label": name, "code": code, "probability_band": i}
+                    for i, (name, code) in enumerate(codes.items(), 1)
+                ],
+            )
+    with rasterio.open(prob_path) as ds:
+        np.testing.assert_equal(ds.count, 4)
         for band, (name, code) in enumerate(codes.items(), 1):
             np.testing.assert_equal(
                 ds.descriptions[band - 1], f"probability_{name}"
             )
             np.testing.assert_equal(ds.tags(band)["class_label"], name)
             np.testing.assert_equal(ds.tags(band)["class_code"], str(code))
-        np.testing.assert_equal(ds.descriptions[-1], "predicted_class")
-        np.testing.assert_equal(
-            ds.scales, (0.0001, 0.0001, 0.0001, 0.0001, 1.0)
-        )
+        np.testing.assert_equal(ds.scales, (1 / 254,) * 4)
+    with rasterio.open(class_path) as ds:
+        np.testing.assert_equal(ds.count, 1)
+        np.testing.assert_equal(ds.descriptions, ("predicted_class",))
+        np.testing.assert_equal(ds.scales, (1.0,))
 
 
 def test_metadata_uses_dynamic_class_mapping(tmp_path: Path) -> None:
@@ -430,7 +573,7 @@ def test_metadata_uses_dynamic_class_mapping(tmp_path: Path) -> None:
     profile = writer.build_output_profile(
         {"crs": None, "transform": None, "width": 7, "height": 5}, 5
     )
-    np.testing.assert_equal(profile["count"], 6)
+    np.testing.assert_equal(profile["count"], 5)
     np.testing.assert_equal(
         "Populus" in tags["class_mapping"], True, err_msg=tags["class_mapping"]
     )
@@ -448,9 +591,9 @@ def feature_names() -> tuple[str, ...]:
 def encoding_contract() -> dict:
     """构造独立的本次输出编码合同."""
     return {
-        "dtype": "int16",
-        "nodata": -32768,
-        "scale": 10000,
+        "dtype": "uint8",
+        "nodata": 255,
+        "scale": 254,
         "block_size": 1024,
     }
 
@@ -753,6 +896,7 @@ def run_tile(
     predictor = predictor or make_predictor()
     mapping = {"oak": 1, "background": 0, "pine": 2}
     tags = writer.build_dataset_tags(mapping, Path("model/autogluon"), "tree")
+    tags.update(package_id="package-test", inference_id="inference-test")
     return mp.process_tile(
         source,
         output,
@@ -783,41 +927,161 @@ def test_tiff_contract_paths_and_skip(source: Path, tmp_path: Path) -> None:
         == output
     ):
         pytest.fail(f"Both years resolved to {output}")
+    with rasterio.open(source, "r+") as original:
+        lulc = original.read(65)
+        lulc[-1, -1] = 11
+        original.write(lulc, 65)
     np.testing.assert_equal(run_tile(source, output), ("written", None))
-    with rasterio.open(source) as original, rasterio.open(output) as result:
-        np.testing.assert_equal(result.count, 4)
-        np.testing.assert_equal(result.dtypes, ("int16",) * 4)
-        np.testing.assert_equal(result.nodata, -32768)
-        np.testing.assert_equal(result.scales, (0.0001, 0.0001, 0.0001, 1))
+    class_path = output.with_name("tile_class.tif")
+    prob_path = output.with_name("tile_prob.tif")
+    np.testing.assert_equal(
+        sorted(output.parent.glob("*.tif")), [class_path, prob_path]
+    )
+    with (
+        rasterio.open(source) as original,
+        rasterio.open(class_path) as classes,
+        rasterio.open(prob_path) as probabilities,
+    ):
+        np.testing.assert_equal((classes.count, probabilities.count), (1, 3))
+        np.testing.assert_equal(classes.descriptions, ("predicted_class",))
+        np.testing.assert_equal(classes.scales, (1.0,))
+        np.testing.assert_equal(probabilities.scales, (1 / 254,) * 3)
         np.testing.assert_equal(
-            result.descriptions,
-            (
-                "probability_oak",
-                "probability_background",
-                "probability_pine",
-                "predicted_class",
-            ),
+            probabilities.descriptions,
+            ("probability_oak", "probability_background", "probability_pine"),
         )
         np.testing.assert_equal(
-            (result.crs, result.transform), (original.crs, original.transform)
+            probabilities.tags(2)["class_label"], "background"
         )
-        np.testing.assert_equal(result.tags(2)["class_label"], "background")
-        np.testing.assert_equal(result.tags(2)["class_code"], "0")
-        if "source_tile_path" not in result.tags():
-            pytest.fail(f"Missing source_tile_path in {result.tags()!r}")
-        np.testing.assert_equal(
-            len(json.loads(result.tags()["class_mapping"])), 3
-        )
-        np.testing.assert_array_equal(result.read(4), 2)
+        np.testing.assert_equal(probabilities.tags(2)["class_code"], "0")
+        for result in (classes, probabilities):
+            _check_product_metadata(result, original)
+        mask = np.full((3, 5), 255, dtype=np.uint8)
+        mask[-1, -1] = 0
+        expected = np.full((4, 3, 5), 255, dtype=np.uint8)
+        expected[:, mask != 0] = np.array([51, 76, 127, 2])[:, None]
+        actual = np.concatenate((probabilities.read(), classes.read()))
+        np.testing.assert_array_equal(actual, expected)
+        np.testing.assert_array_equal(classes.dataset_mask(), mask)
+        np.testing.assert_array_equal(probabilities.dataset_mask(), mask)
     predictor = make_predictor(error=AssertionError("must skip"))
     np.testing.assert_equal(run_tile(source, output, predictor)[0], "skipped")
     np.testing.assert_equal(predictor.calls, [])
 
 
+def _check_product_metadata(
+    result: rasterio.io.DatasetReader, original: rasterio.io.DatasetReader
+) -> None:
+    """核对类别和概率图共有的栅格与模型元数据."""
+    np.testing.assert_equal(result.dtypes, ("uint8",) * result.count)
+    np.testing.assert_equal(result.nodata, 255)
+    np.testing.assert_equal(result.offsets, (0.0,) * result.count)
+    np.testing.assert_equal(result.block_shapes, [(1024, 1024)] * result.count)
+    np.testing.assert_equal(result.compression.value, "ZSTD")
+    np.testing.assert_equal(
+        (result.crs, result.transform, result.width, result.height),
+        (original.crs, original.transform, original.width, original.height),
+    )
+    tags = result.tags()
+    np.testing.assert_equal(tags["source_tile_path"], "2024/29N/tile.tif")
+    np.testing.assert_equal(tags["model_group"], "tree")
+    np.testing.assert_equal(tags["model_dir"], "model/autogluon")
+    np.testing.assert_equal(tags["package_id"], "package-test")
+    np.testing.assert_equal(tags["inference_id"], "inference-test")
+    np.testing.assert_equal(
+        tags["classification_rule"],
+        "argmax before probability quantization; "
+        "first model class wins exact ties",
+    )
+    np.testing.assert_equal(
+        json.loads(tags["class_mapping"]),
+        [
+            {"label": "oak", "code": 1, "probability_band": 1},
+            {"label": "background", "code": 0, "probability_band": 2},
+            {"label": "pine", "code": 2, "probability_band": 3},
+        ],
+    )
+
+
+def test_paired_products(source: Path, tmp_path: Path) -> None:
+    """文件名主体含点时仍准确发布两种正式栅格."""
+    dest = tmp_path / "A.01.tif"
+    np.testing.assert_equal(run_tile(source, dest), ("written", None))
+    np.testing.assert_equal(dest.exists(), False)
+    with (
+        rasterio.open(tmp_path / "A.01_class.tif") as classes,
+        rasterio.open(tmp_path / "A.01_prob.tif") as probabilities,
+    ):
+        np.testing.assert_equal(
+            (
+                classes.count,
+                probabilities.count,
+                classes.nodata,
+                probabilities.nodata,
+            ),
+            (1, 3, 255, 255),
+        )
+        np.testing.assert_equal(classes.descriptions, ("predicted_class",))
+        np.testing.assert_equal(
+            probabilities.descriptions,
+            ("probability_oak", "probability_background", "probability_pine"),
+        )
+        np.testing.assert_allclose(
+            probabilities.scales, [1 / 254] * 3, atol=1e-12, rtol=0
+        )
+        np.testing.assert_array_equal(
+            probabilities.read()[:, 0, 0], [51, 76, 127]
+        )
+        np.testing.assert_array_equal(classes.read(1), 2)
+        np.testing.assert_array_equal(
+            classes.dataset_mask(), probabilities.dataset_mask()
+        )
+
+
+@pytest.mark.parametrize("product", ["class", "prob"])
+def test_skip_when_only_one_output_exists(
+    source: Path, tmp_path: Path, product: str
+) -> None:
+    """无覆盖权限时单边正式文件即触发跳过."""
+    existing = tmp_path / f"out_{product}.tif"
+    existing.write_bytes(b"old")
+    predictor = make_predictor(error=AssertionError("must skip"))
+    np.testing.assert_equal(
+        run_tile(source, tmp_path / "out.tif", predictor)[0], "skipped"
+    )
+    np.testing.assert_equal(predictor.calls, [])
+    np.testing.assert_equal(list(tmp_path.glob("*.tif")), [existing])
+    np.testing.assert_equal(existing.read_bytes(), b"old")
+
+
+@pytest.mark.parametrize("overwrite", [False, True])
+def test_empty_tile_has_no_outputs(
+    source: Path, tmp_path: Path, overwrite: bool
+) -> None:
+    """空图不发布产品, 有覆盖权限时移除旧产品."""
+    output = tmp_path / "out.tif"
+    if overwrite:
+        (tmp_path / "out_class.tif").write_bytes(b"old class")
+        (tmp_path / "out_prob.tif").write_bytes(b"old prob")
+    with rasterio.open(source, "r+") as dataset:
+        dataset.write(np.full((3, 5), 11, dtype=np.int8), 65)
+    predictor = make_predictor(
+        error=AssertionError("empty tile must not predict")
+    )
+    np.testing.assert_equal(
+        run_tile(source, output, predictor, overwrite),
+        ("skipped", "no valid target pixels"),
+    )
+    np.testing.assert_equal(predictor.calls, [])
+    np.testing.assert_equal(list(tmp_path.glob("*.tif")), [])
+
+
 def test_source_errors_return_failed(source: Path, tmp_path: Path) -> None:
     """读取错误返回失败并清理临时文件."""
     output = tmp_path / "out.tif"
-    output.write_bytes(b"old")
+    old_class, old_prob = tmp_path / "out_class.tif", tmp_path / "out_prob.tif"
+    old_class.write_bytes(b"old class")
+    old_prob.write_bytes(b"old prob")
     status, reason = run_tile(tmp_path / "missing.tif", output, overwrite=True)
     np.testing.assert_equal(status, "failed")
     if not reason:
@@ -827,43 +1091,74 @@ def test_source_errors_return_failed(source: Path, tmp_path: Path) -> None:
     np.testing.assert_equal(
         run_tile(source, output, overwrite=True)[0], "failed"
     )
-    np.testing.assert_equal(output.read_bytes(), b"old")
+    np.testing.assert_equal(
+        (old_class.read_bytes(), old_prob.read_bytes()),
+        (b"old class", b"old prob"),
+    )
     np.testing.assert_equal(list(tmp_path.glob("*.tmp.tif")), [])
 
 
+@pytest.mark.parametrize("product", ["class", "prob"])
 def test_write_error_preserves_old_output(
-    source: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    source: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, product: str
 ) -> None:
-    """输出打开失败后保留原文件."""
+    """任一输出打开失败后保留原文件对并关闭已打开的句柄."""
     output = tmp_path / "out.tif"
-    output.write_bytes(b"old")
+    old_class, old_prob = tmp_path / "out_class.tif", tmp_path / "out_prob.tif"
+    old_class.write_bytes(b"old class")
+    old_prob.write_bytes(b"old prob")
     failure = rasterio.errors.RasterioIOError("cannot write")
-    with rasterio.open(source) as dataset:
-        opener = Mock(side_effect=[dataset, failure])
+    opened_class = Mock(spec=["close", "name"])
+    class_temp = tmp_path / "out_class.tmp.tif"
+    prob_temp = tmp_path / "out_prob.tmp.tif"
+    opened_class.name = str(class_temp)
+    if product == "prob":
+        class_temp.touch()
+    with rasterio.open(source) as original:
+        effects = (
+            [original, failure]
+            if product == "class"
+            else [original, opened_class, failure]
+        )
+        opener = Mock(side_effect=effects)
         monkeypatch.setattr(rasterio, "open", opener)
+        monkeypatch.setattr(writer, "configure_output", Mock())
         status, reason = run_tile(source, output, overwrite=True)
+        np.testing.assert_equal(original.closed, True)
+    expected = [(source,), (class_temp, "w")]
+    if product == "prob":
+        expected.append((prob_temp, "w"))
+        opened_class.close.assert_called_once_with()
     np.testing.assert_equal(
         [entry.args for entry in opener.call_args_list],
-        [(source,), (output.with_suffix(".tmp.tif"), "w")],
+        expected,
     )
     np.testing.assert_equal(status, "failed")
     if not reason:
         pytest.fail(f"Expected a failure reason, got {reason!r}")
-    np.testing.assert_equal(output.read_bytes(), b"old")
+    np.testing.assert_equal(
+        (old_class.read_bytes(), old_prob.read_bytes()),
+        (b"old class", b"old prob"),
+    )
     np.testing.assert_equal(list(tmp_path.glob("*.tmp.tif")), [])
 
 
 @pytest.mark.parametrize("failure_stage", ["write", "close"])
+@pytest.mark.parametrize("product", ["class", "prob"])
 def test_writer_failure_after_creation_cleans_temp(
     source: Path,
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
     failure_stage: str,
+    product: str,
 ) -> None:
-    """创建后的写出或关闭错误清理临时文件."""
+    """任一产品创建后的写出或关闭错误清理临时文件."""
     output = tmp_path / "out.tif"
-    output.write_bytes(b"old")
+    old_class, old_prob = tmp_path / "out_class.tif", tmp_path / "out_prob.tif"
+    old_class.write_bytes(b"old class")
+    old_prob.write_bytes(b"old prob")
     configure = writer.configure_output
+    opened: list[DatasetWriterBase] = []
 
     def configure_with_failure(
         dataset: DatasetWriterBase,
@@ -872,6 +1167,9 @@ def test_writer_failure_after_creation_cleans_temp(
         relative_source: str,
     ) -> None:
         configure(dataset, class_codes, dataset_tags, relative_source)
+        opened.append(dataset)
+        if not Path(dataset.name).name.endswith(f"_{product}.tmp.tif"):
+            return
         if failure_stage == "write":
             dataset.write = Mock(
                 side_effect=rasterio.errors.RasterioIOError("write failed")
@@ -891,7 +1189,14 @@ def test_writer_failure_after_creation_cleans_temp(
     np.testing.assert_equal(
         (status, reason), ("failed", f"{failure_stage} failed")
     )
-    np.testing.assert_equal(output.read_bytes(), b"old")
+    np.testing.assert_equal(
+        (old_class.read_bytes(), old_prob.read_bytes()),
+        (b"old class", b"old prob"),
+    )
+    np.testing.assert_equal(len(opened), 2)
+    np.testing.assert_equal(
+        [dataset.closed for dataset in opened], [True, True]
+    )
     np.testing.assert_equal(list(tmp_path.glob("*.tmp.tif")), [])
 
 
@@ -1264,6 +1569,28 @@ def test_load_model_uses_native_contract_and_class_label_order(
     load.assert_called_once()
 
 
+@pytest.mark.parametrize("background", [False, True])
+def test_load_model_respects_uint8_capacity(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, background: bool
+) -> None:
+    """真实加载入口应在写出前拒绝占用 NoData 码的类别."""
+    labels = [f"c{i}" for i in range(254)]
+    if background:
+        labels.insert(1, "background")
+    model = make_predictor(labels)
+    monkeypatch.setattr(torch.cuda, "is_available", lambda: True)
+    monkeypatch.setattr(torch.cuda, "get_device_name", lambda: "fake GPU")
+    monkeypatch.setattr(TabularPredictor, "load", Mock(return_value=model))
+    _, codes = processor.load_model(tmp_path, source_contract())
+    np.testing.assert_equal(list(codes), labels)
+    np.testing.assert_equal(codes["c253"], 254)
+    if background:
+        np.testing.assert_equal(codes["background"], 0)
+    model.class_labels.append("overflow")
+    with pytest.raises(ValueError, match="254"):
+        processor.load_model(tmp_path, source_contract())
+
+
 def _run_logged_load(
     monkeypatch: pytest.MonkeyPatch, source: Path, failure: bool
 ) -> dict:
@@ -1303,7 +1630,7 @@ def _run_logged_output_close(
 ) -> dict:
     """从真实输入运行单瓦片并记录关闭的输出句柄何时读取名称."""
     dataset = Mock(spec=["close", "write"])
-    path = "out.tmp.tif"
+    path = "out_prob.tmp.tif"
     missing = scenario == "missing_name"
     name = PropertyMock(
         return_value=path,
@@ -1320,10 +1647,17 @@ def _run_logged_output_close(
             raise primary
 
     dataset.close.side_effect = close
-    output.with_suffix(".tmp.tif").touch()
+    class_temp = output.with_name(f"{output.stem}_class.tmp.tif")
+    prob_temp = output.with_name(f"{output.stem}_prob.tmp.tif")
+    class_temp.touch()
+    prob_temp.touch()
+    class_dataset = Mock(spec=["name", "close", "write"])
+    class_dataset.name = "out_class.tmp.tif"
     monkeypatch.setattr(writer, "configure_output", Mock())
     with rasterio.open(source) as src:
-        monkeypatch.setattr(rasterio, "open", Mock(side_effect=[src, dataset]))
+        monkeypatch.setattr(
+            rasterio, "open", Mock(side_effect=[src, class_dataset, dataset])
+        )
         result = run_tile(source, output)
     expected = (
         ("failed", str(primary)) if scenario == "failed" else ("written", None)
@@ -1334,6 +1668,7 @@ def _run_logged_output_close(
     if not expected_reads:
         pytest.fail("Expected an output handle close")
     np.testing.assert_equal(name.call_count, len(expected_reads))
+    class_dataset.close.assert_called_once_with()
     return {"resource": "output", "path": "output" if missing else path}
 
 
@@ -1377,6 +1712,7 @@ def test_named_stage_fields_stay_on_the_status_line(
         if (
             "'resource': 'source'" in message
             or "'resource': 'cleanup'" in message
+            or "'path': 'out_class.tmp.tif'" in message
         ):
             continue
         observed.append((record.name, record.levelno, message))

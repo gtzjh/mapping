@@ -37,7 +37,7 @@ def test_tensor_path_matches_cpu_encoding_and_native_frames(
     actual = processor.process_gpu_window(torch.as_tensor(values), context)
     np.testing.assert_array_equal(actual["encoded"], expected)
     np.testing.assert_equal(
-        actual["valid_pixels"], np.count_nonzero(expected[-1] != -32768)
+        actual["valid_pixels"], np.count_nonzero(expected[-1] != 255)
     )
 
 
@@ -279,9 +279,9 @@ def test_tensor_encoding_preserves_unquantized_ties() -> None:
         outputs[1][:, 0, 1],
         outputs[1][:, -1, -1],
     )
-    np.testing.assert_array_equal(first, [2000, 2000, 2000, 2000, 2000, 0])
-    np.testing.assert_array_equal(tied, [2000, 2000, 2000, 2000, 2000, 1])
-    np.testing.assert_array_equal(masked, [-32768] * 6)
+    np.testing.assert_array_equal(first, [51, 51, 51, 51, 51, 0])
+    np.testing.assert_array_equal(tied, [51, 51, 51, 51, 51, 1])
+    np.testing.assert_array_equal(masked, [255] * 6)
 
 
 def install_cpu_event_timing(monkeypatch: pytest.MonkeyPatch) -> list[Mock]:
