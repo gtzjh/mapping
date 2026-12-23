@@ -1,4 +1,4 @@
-"""MX 容器可见设备、UUID 和隔离预检测试."""
+"""容器可见设备、UUID 和隔离预检测试."""
 
 import os
 import sys
@@ -15,7 +15,7 @@ from test_predictor_core import make_context
 from test_predictor_core import make_window
 import torch
 
-from predictor import mx
+from predictor import device as device_utils
 from predictor import processor
 from predictor import worker
 
@@ -38,7 +38,7 @@ def test_visible_devices_keeps_container_order(
     monkeypatch.setattr(torch.cuda, "device_count", count)
     monkeypatch.setattr(torch.cuda, "get_device_properties", properties)
 
-    devices = mx.visible_devices()
+    devices = device_utils.visible_devices()
     np.testing.assert_equal([index for index, _ in devices], list(range(4)))
     np.testing.assert_equal(devices[0], (0, "GPU-B"))
     np.testing.assert_equal(devices[2], (2, "GPU-C"))
@@ -55,18 +55,20 @@ def test_mixed_masks(monkeypatch: pytest.MonkeyPatch) -> None:
     """父级两种环境约束不受子进程绑定影响, 并拒绝错误 UUID."""
     monkeypatch.setenv("CUDA_VISIBLE_DEVICES", "6,3")
     monkeypatch.setenv("MACA_VISIBLE_DEVICES", "3,6")
-    env = mx.device_env("GPU-B")
+    env = device_utils.device_env("GPU-B")
     np.testing.assert_equal(
         [env[key] for key in ("CUDA_VISIBLE_DEVICES", "MACA_VISIBLE_DEVICES")],
         ["GPU-B"] * 2,
     )
     np.testing.assert_equal(os.environ["CUDA_VISIBLE_DEVICES"], "6,3")
     np.testing.assert_equal(os.environ["MACA_VISIBLE_DEVICES"], "3,6")
-    monkeypatch.setattr(mx, "visible_devices", lambda: [(0, "GPU-A")])
+    monkeypatch.setattr(
+        device_utils, "visible_devices", lambda: [(0, "GPU-A")]
+    )
     tensor = Mock()
     monkeypatch.setattr(torch, "tensor", tensor)
     with pytest.raises(RuntimeError, match="UUID"):
-        mx.verify_device("GPU-B")
+        device_utils.verify_device("GPU-B")
     tensor.assert_not_called()
 
 
@@ -75,11 +77,11 @@ def test_verify_requires_single_device(
     monkeypatch: pytest.MonkeyPatch, devices: list[tuple[int, str]]
 ) -> None:
     """即使目标 UUID 正确, 零卡或多卡的预检也失败."""
-    monkeypatch.setattr(mx, "visible_devices", lambda: devices)
+    monkeypatch.setattr(device_utils, "visible_devices", lambda: devices)
     tensor = Mock()
     monkeypatch.setattr(torch, "tensor", tensor)
     with pytest.raises(RuntimeError, match="one"):
-        mx.verify_device("GPU-B")
+        device_utils.verify_device("GPU-B")
     tensor.assert_not_called()
 
 
@@ -87,19 +89,21 @@ def test_verify_device_executes_float64_and_synchronizes(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     """正确绑定后在 cuda:0 实际计算平方和并同步."""
-    monkeypatch.setattr(mx, "visible_devices", lambda: [(0, "GPU-B")])
+    monkeypatch.setattr(
+        device_utils, "visible_devices", lambda: [(0, "GPU-B")]
+    )
     tensor = Mock(return_value=torch.tensor([1, 2, 3, 4], dtype=torch.float64))
     synchronize = Mock()
     monkeypatch.setattr(torch, "tensor", tensor)
     monkeypatch.setattr(torch.cuda, "synchronize", synchronize)
-    mx.verify_device("GPU-B")
+    device_utils.verify_device("GPU-B")
     tensor.assert_called_once_with(
         [1, 2, 3, 4], dtype=torch.float64, device="cuda:0"
     )
     synchronize.assert_called_once()
     tensor.return_value = torch.zeros(4, dtype=torch.float64)
     with pytest.raises(RuntimeError, match="30"):
-        mx.verify_device("GPU-B")
+        device_utils.verify_device("GPU-B")
 
 
 def test_probe_launches_independently(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -109,8 +113,8 @@ def test_probe_launches_independently(monkeypatch: pytest.MonkeyPatch) -> None:
     run = Mock(
         return_value=SimpleNamespace(returncode=0, stderr="", stdout="")
     )
-    monkeypatch.setattr(mx.subprocess, "run", run)
-    mx.probe("GPU-B")
+    monkeypatch.setattr(device_utils.subprocess, "run", run)
+    device_utils.probe("GPU-B")
     run.assert_called_once()
     np.testing.assert_equal(
         run.call_args.args[0],
@@ -133,15 +137,18 @@ def test_probe_rejects_failed_process(
             returncode=exit_code, stderr="device offline", stdout=""
         )
     )
-    monkeypatch.setattr(mx.subprocess, "run", run)
-    with pytest.raises(RuntimeError, match=f"{exit_code}.*device offline"):
-        mx.probe("GPU-B")
+    monkeypatch.setattr(device_utils.subprocess, "run", run)
+    with pytest.raises(
+        RuntimeError,
+        match=f"Device probe exited with code {exit_code}: device offline",
+    ):
+        device_utils.probe("GPU-B")
 
 
 def test_probe_entrypoint(monkeypatch: pytest.MonkeyPatch) -> None:
     """Worker CLI 真实入口调用单卡检查."""
     verify = Mock()
-    monkeypatch.setattr(mx, "verify_device", verify)
+    monkeypatch.setattr(device_utils, "verify_device", verify)
     monkeypatch.setattr(sys, "argv", ["worker", "--probe", "GPU-B"])
     worker.main()
     verify.assert_called_once_with("GPU-B")
@@ -152,7 +159,8 @@ def test_select_without_replacement(caplog: pytest.LogCaptureFixture) -> None:
     devices = list(enumerate(["GPU-A", "GPU-B", "GPU-C", "GPU-D", "GPU-E"]))
     check = Mock(side_effect=[None, RuntimeError("offline"), None, None])
     np.testing.assert_equal(
-        mx.select_devices(devices, 4, check), [devices[i] for i in (0, 2, 3)]
+        device_utils.select_devices(devices, 4, check),
+        [devices[i] for i in (0, 2, 3)],
     )
     np.testing.assert_equal(check.call_count, 4)
     check.assert_has_calls([call(d[1]) for d in devices[:4]])
@@ -161,17 +169,18 @@ def test_select_without_replacement(caplog: pytest.LogCaptureFixture) -> None:
         all(part in warning for part in ("1", "GPU-B", "offline")), True
     )
     with pytest.raises(ValueError, match="visible"):
-        mx.select_devices(devices[:3], 4, check)
+        device_utils.select_devices(devices[:3], 4, check)
     np.testing.assert_equal(check.call_count, 4)
 
     auto = Mock(side_effect=[None, RuntimeError("offline"), None, None, None])
     np.testing.assert_equal(
-        mx.select_devices(devices, -1, auto), devices[:1] + devices[2:]
+        device_utils.select_devices(devices, -1, auto),
+        devices[:1] + devices[2:],
     )
     np.testing.assert_equal(auto.call_count, 5)
     auto.assert_has_calls([call(d[1]) for d in devices])
     with pytest.raises(RuntimeError, match="No usable"):
-        mx.select_devices(
+        device_utils.select_devices(
             devices, -1, Mock(side_effect=RuntimeError("offline"))
         )
 
@@ -182,7 +191,9 @@ def test_select_missing_uuid_still_consumes_candidate(
     """无法读取 UUID 的位置不触发检查, 也不会用后面的卡补足."""
     devices = [(0, "GPU-A"), (1, ""), (2, "GPU-C")]
     check = Mock()
-    np.testing.assert_equal(mx.select_devices(devices, 2, check), devices[:1])
+    np.testing.assert_equal(
+        device_utils.select_devices(devices, 2, check), devices[:1]
+    )
     check.assert_called_once_with("GPU-A")
     np.testing.assert_equal(
         all(part in caplog.text for part in ("1", "UUID")), True
@@ -193,7 +204,7 @@ def test_select_no_visible_device() -> None:
     """有输入但容器无可见设备时明确失败, 不进行预检."""
     check = Mock()
     with pytest.raises(RuntimeError, match="No usable"):
-        mx.select_devices([], -1, check)
+        device_utils.select_devices([], -1, check)
     check.assert_not_called()
 
 
@@ -236,7 +247,7 @@ def test_empty_then_two_valid_windows(
 ) -> None:
     """空窗不探测设备, 首次真实预测验证一次且不额外预测."""
     context, register, handle = _forward_context(monkeypatch)
-    with caplog.at_level("INFO", logger=mx.__name__):
+    with caplog.at_level("INFO", logger=device_utils.__name__):
         processor.run_window(make_window("empty"), context.copy())
         register.assert_not_called()
         processor.run_window(make_window(), context.copy())
@@ -246,7 +257,10 @@ def test_empty_then_two_valid_windows(
     register.assert_called_once()
     handle.remove.assert_called_once()
     messages = [record.message for record in caplog.records]
-    np.testing.assert_equal(sum("GPU-B" in message for message in messages), 1)
+    np.testing.assert_equal(
+        [message for message in messages if "GPU-B" in message],
+        ["Device forward verified: uuid=GPU-B device=cuda:0"],
+    )
 
 
 @pytest.mark.parametrize(
@@ -272,7 +286,7 @@ def test_invalid_forward(
         output_device=output_device,
         observed=observed,
     )
-    with pytest.raises(mx.DeviceMismatch) as caught:
+    with pytest.raises(device_utils.DeviceMismatch) as caught:
         processor.run_window(make_window(), context)
     np.testing.assert_equal(processor.stops_inference(caught.value), True)
     np.testing.assert_equal(context["forward_check"]["verified"], False)

@@ -1,4 +1,4 @@
-"""容器内 MX 设备枚举、UUID 隔离与张量预检."""
+"""容器内设备枚举、UUID 隔离与张量预检."""
 
 from collections.abc import Callable
 import logging
@@ -42,9 +42,7 @@ def visible_devices() -> list[tuple[int, str]]:
         try:
             uuid = _device_uuid(index)
         except Exception as error:  # pylint: disable=broad-exception-caught
-            logger.warning(
-                "Cannot read UUID for MX device %d: %s", index, error
-            )
+            logger.warning("Cannot read UUID for device %d: %s", index, error)
             uuid = ""
         devices.append((index, uuid))
     return devices
@@ -65,9 +63,7 @@ def verify_device(uuid: str) -> None:
     """校验唯一可见卡和完整 UUID, 并执行 float64 张量运算."""
     devices = visible_devices()
     if len(devices) != 1:
-        message = (
-            f"Expected exactly one visible MX device, found {len(devices)}"
-        )
+        message = f"Expected exactly one visible device, found {len(devices)}"
         raise RuntimeError(message)
     bound_uuid = devices[0][1]
     if not bound_uuid or bound_uuid != uuid:
@@ -78,7 +74,7 @@ def verify_device(uuid: str) -> None:
     torch.cuda.synchronize("cuda:0")
     actual = total.item()
     if actual != PROBE_SUM:
-        message = f"MX tensor probe expected {PROBE_SUM}, got {actual}"
+        message = f"Device tensor probe expected {PROBE_SUM}, got {actual}"
         raise RuntimeError(message)
 
 
@@ -94,7 +90,9 @@ def probe(uuid: str) -> None:
     )
     if result.returncode:
         reason = result.stderr.strip() or result.stdout.strip()
-        message = f"MX probe exited with code {result.returncode}: {reason}"
+        message = (
+            f"Device probe exited with code {result.returncode}: {reason}"
+        )
         raise RuntimeError(message)
 
 
@@ -102,14 +100,12 @@ def _check_candidate(
     index: int, uuid: str, check: Callable[[str], None]
 ) -> bool:
     if not uuid:
-        logger.warning("Skipping MX device %d: UUID unavailable", index)
+        logger.warning("Skipping device %d: UUID unavailable", index)
         return False
     try:
         check(uuid)
     except Exception as error:  # pylint: disable=broad-exception-caught
-        logger.warning(
-            "Skipping MX device %d (UUID %r): %s", index, uuid, error
-        )
+        logger.warning("Skipping device %d (UUID %r): %s", index, uuid, error)
         return False
     return True
 
@@ -124,9 +120,7 @@ def select_devices(
         message = "n_devices must be -1 or a positive integer"
         raise ValueError(message)
     if n_devices > len(visible):
-        message = (
-            f"Requested {n_devices} MX devices, only {len(visible)} visible"
-        )
+        message = f"Requested {n_devices} devices, only {len(visible)} visible"
         raise ValueError(message)
     candidates = visible if n_devices == -1 else visible[:n_devices]
     usable = [
@@ -135,7 +129,7 @@ def select_devices(
         if _check_candidate(index, uuid, check)
     ]
     if not usable:
-        message = "No usable MX devices"
+        message = "No usable devices"
         raise RuntimeError(message)
     return usable
 
@@ -199,5 +193,5 @@ def checked_forward(state: dict, call: Callable[[], T]) -> T:
         message = f"No EmbedNet forward observed on cuda:0 ({uuid})"
         raise DeviceMismatch(message)
     state["verified"] = True
-    logger.info("MX forward verified: uuid=%s device=cuda:0", uuid)
+    logger.info("Device forward verified: uuid=%s device=cuda:0", uuid)
     return result

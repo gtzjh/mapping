@@ -28,7 +28,7 @@ from test_predictor_core import make_window
 from test_predictor_core import NAMES
 import torch
 
-from predictor import mx
+from predictor import device as device_utils
 from predictor import parallel
 from predictor import predict as pipeline
 from predictor import processor
@@ -448,12 +448,12 @@ def test_no_input_skips_loading_and_keeps_unrelated_temporary_files(
 def test_no_input_skips_parallel_start(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    """Avoid GPU discovery and loading for an unsupported selection."""
+    """Avoid GPU discovery and loading when no selected tiles exist."""
     config, load = fresh_run_config(tmp_path, monkeypatch)
-    config.update(YEARS=[2022], OUTPUT_DIR=tmp_path / "no parallel inputs")
+    config.update(YEARS=[2028], OUTPUT_DIR=tmp_path / "no parallel inputs")
     visible = Mock(side_effect=AssertionError("unexpected device discovery"))
     start = Mock(side_effect=AssertionError("unexpected worker startup"))
-    monkeypatch.setattr(mx, "visible_devices", visible)
+    monkeypatch.setattr(device_utils, "visible_devices", visible)
     monkeypatch.setattr(parallel, "start", start, raising=False)
     report = pipeline.run(config)
     np.testing.assert_equal(report["no_input_tiles"], True)
@@ -750,7 +750,7 @@ def test_run_uses_flat_settings_without_mutating_config(
     monkeypatch.setattr(pipeline, "configure_logging", configure)
     monkeypatch.setattr(processor, "prepare_runtime", runtime)
     monkeypatch.setattr(pipeline, "run_years", Mock(return_value={}))
-    monkeypatch.setattr(mx, "verify_device", Mock())
+    monkeypatch.setattr(device_utils, "verify_device", Mock())
     monkeypatch.setattr(worker, "configure_stream", Mock())
     start = Mock(side_effect=worker_options)
     close = Mock()
@@ -897,11 +897,11 @@ def fake_workers(
     monkeypatch.setattr(subprocess, "Popen", launch)
     monkeypatch.setattr(parallel, "run_batch", read_results, raising=False)
     monkeypatch.setattr(
-        mx,
+        device_utils,
         "visible_devices",
         lambda: [(0, "GPU-A"), (1, "GPU-B"), (2, "GPU-C")],
     )
-    monkeypatch.setattr(mx, "probe", Mock())
+    monkeypatch.setattr(device_utils, "probe", Mock())
     return trace, children, returned
 
 
@@ -1006,7 +1006,7 @@ def test_year_barrier_and_single_log(
     shutil.copyfile(source, extra)
     later = config["INPUT_ROOT"] / "2024/32N/tile.tif"
     root = tmp_path / "parallel prediction"
-    config.update(OUTPUT_DIR=root, N_DEVICES=-1, N_JOBS=4)
+    config.update(OUTPUT_DIR=root, N_DEVICES=-1, N_JOBS=4, YEARS=[2023, 2024])
     snapshot = deepcopy(config)
     trace, children, returned = fake_workers(
         monkeypatch, tmp_path / "second-result-received", mode
@@ -1015,7 +1015,7 @@ def test_year_barrier_and_single_log(
     monkeypatch.setattr(reader, "discover_input_tiles", discover)
 
     if mode == "fatal":
-        with pytest.raises(mx.WorkerFailure, match="17"):
+        with pytest.raises(device_utils.WorkerFailure, match="17"):
             pipeline.run(config)
     elif mode == "failed":
         with pytest.raises(RuntimeError, match="bad tile"):
@@ -1095,7 +1095,7 @@ def test_fresh_output_layout_and_selected_year(
         else destination
     )
     config.update(
-        YEARS=[2022, 2024], OUTPUT_DIR=Path(explicit) if explicit else None
+        YEARS=[2024], OUTPUT_DIR=Path(explicit) if explicit else None
     )
     before = dt.datetime.now(dt.timezone(dt.timedelta(hours=8)))
     report = run_fresh(config)
@@ -1217,7 +1217,7 @@ def test_existing_output_rejected_before_loading_or_writing(
     start = Mock(side_effect=AssertionError("unexpected worker startup"))
     visible = Mock(side_effect=AssertionError("unexpected GPU discovery"))
     monkeypatch.setattr(parallel, "start", start, raising=False)
-    monkeypatch.setattr(mx, "visible_devices", visible)
+    monkeypatch.setattr(device_utils, "visible_devices", visible)
     execute = pipeline.run if use_parallel else run_fresh
     with pytest.raises(FileExistsError):
         execute(config)
@@ -1236,28 +1236,85 @@ def test_existing_output_rejected_before_loading_or_writing(
     np.testing.assert_equal((tmp_path / ".tmp").exists(), False)
 
 
-def test_unsupported_requested_year_skips_model_and_keeps_flat_logs(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+@pytest.mark.parametrize(
+    ("requested", "expected", "outside"),
+    [
+        (None, [2022, 2023, 2024, 2025], [2023, 2025]),
+        ([2022, 2024], [2022, 2024], []),
+        (
+            [2025, 2023, 2024, 2026, 2023],
+            [2023, 2024, 2025],
+            [2023, 2025, 2026],
+        ),
+        ([2028], [], [2028]),
+    ],
+)
+def test_requested_years_and_extrapolation_warning(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    requested: list[int] | None,
+    expected: list[int],
+    outside: list[int],
 ) -> None:
-    """Keep the empty-year summary and log together."""
+    """Predict selected years and warn once about extrapolation."""
     config, load = fresh_run_config(tmp_path, monkeypatch)
-    root = tmp_path / "empty selection"
-    config.update(YEARS=[2022], OUTPUT_DIR=root)
+    root = tmp_path / "selected years"
+    (config["MODEL_PATH"] / "supported_years.json").write_text(
+        "[2022,2024]", encoding="utf-8"
+    )
+    inputs = config["INPUT_ROOT"]
+    source = inputs / "2024/32N/tile.tif"
+    for relative in (
+        "2025/32N/tile.tif",
+        "2026/33N/other.tif",
+        "2027/32N/incomplete.tmp.tif",
+    ):
+        path = inputs / relative
+        path.parent.mkdir(parents=True)
+        shutil.copyfile(source, path)
+    config.update(YEARS=requested, UTM_ZONES=["32N"], OUTPUT_DIR=root)
     report = run_fresh(config)
-    load.assert_not_called()
-    np.testing.assert_equal(bool(report["no_input_tiles"]), True)
-    np.testing.assert_equal(report["years"], [])
+    np.testing.assert_equal(load.call_count, int(bool(expected)))
+    np.testing.assert_equal(bool(report.get("no_input_tiles")), not expected)
+    np.testing.assert_equal(report["status"], "完成")
+    np.testing.assert_equal([row["year"] for row in report["years"]], expected)
+    np.testing.assert_equal(
+        [row["counts"]["written"] for row in report["years"]],
+        [1] * len(expected),
+    )
     np.testing.assert_equal((root / "log").is_file(), True)
     np.testing.assert_equal((root / ".state/run_summary.json").is_file(), True)
-    np.testing.assert_equal(list(root.rglob("*.tif")), [])
     np.testing.assert_equal(
+        {p.relative_to(root).as_posix() for p in root.rglob("*.tif")},
         {
-            p.relative_to(root).as_posix()
-            for p in root.rglob("*")
-            if p.is_dir()
+            f"{year}/32N/tile_{kind}.tif"
+            for year in expected
+            for kind in ("class", "prob")
         },
-        {".state"},
     )
+    log = (root / "log").read_text(encoding="utf-8")
+    warnings = [
+        line.partition(" thread=MainThread ")[2]
+        for line in log.splitlines()
+        if " WARNING " in line
+    ]
+    expected_warnings = []
+    if outside:
+        expected_warnings.append(
+            "Prediction years outside supported years (extrapolation): "
+            f"{outside}"
+        )
+    if not expected:
+        expected_warnings.append("No input tiles found")
+        np.testing.assert_equal(
+            {
+                p.relative_to(root).as_posix()
+                for p in root.rglob("*")
+                if p.is_dir()
+            },
+            {".state"},
+        )
+    np.testing.assert_equal(warnings, expected_warnings)
 
 
 def test_loading_failure_logs_stay_in_final_directory(
@@ -1297,7 +1354,7 @@ def test_run_cleanup_log_failure_priority(
         RAW_GPU=False,
         POST_GPU=False,
         PINNED=False,
-        YEARS=[2022] if mode == "two_cleanup_errors" else [2024],
+        YEARS=[2028] if mode == "two_cleanup_errors" else [2024],
     )
     model_error = RuntimeError(
         "CUDA error: illegal memory access"

@@ -647,7 +647,7 @@ def _check_overlap(records: list[dict], workers: list[dict]) -> dict:
 def _check_forward_log(root: Path, workers: list[dict]) -> dict:
     np.testing.assert_equal([path.name for path in root.glob("log*")], ["log"])
     lines = (root / "log").read_text(encoding="utf-8").splitlines()
-    verified = [line for line in lines if "MX forward verified:" in line]
+    verified = [line for line in lines if "Device forward verified:" in line]
     np.testing.assert_equal(len(verified), len(workers))
     counts = {}
     for worker in workers:
@@ -655,7 +655,9 @@ def _check_forward_log(root: Path, workers: list[dict]) -> dict:
             f"device={worker['device']} uuid={worker['uuid']} "
             f"job={worker['job']} pid={worker['pid']} "
         )
-        detail = f"MX forward verified: uuid={worker['uuid']} device=cuda:0"
+        detail = (
+            f"Device forward verified: uuid={worker['uuid']} device=cuda:0"
+        )
         count = sum(label in line and detail in line for line in verified)
         np.testing.assert_equal(count, 1, err_msg=label)
         counts[str(worker["pid"])] = count

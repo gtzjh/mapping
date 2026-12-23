@@ -27,7 +27,7 @@ from rasterio.windows import Window
 import torch
 from torch import Tensor
 
-from predictor import mx
+from predictor import device as device_utils
 from predictor import outputs
 
 T = TypeVar("T")
@@ -307,7 +307,7 @@ def stops_inference(error: BaseException) -> bool:
     """识别须立即终止后续推理的故障或中断."""
     return (
         not isinstance(error, Exception)
-        or isinstance(error, mx.WorkerFailure)
+        or isinstance(error, device_utils.WorkerFailure)
         or is_unrecoverable_cuda_error(error)
     )
 
@@ -421,7 +421,7 @@ def log_cuda_memory(stage: str, reset_peak: bool) -> None:
 
 def is_unrecoverable_cuda_error(error: BaseException) -> bool:
     """判断错误是否代表不可恢复的 CUDA 执行故障."""
-    return mx.is_unrecoverable_cuda_error(error)
+    return device_utils.is_unrecoverable_cuda_error(error)
 
 
 def load_model(
@@ -882,9 +882,9 @@ def predict_batch(
             context.get("predict_proba_fn")
             or context["predictor"].predict_proba
         )
-        action = partial(native, data, as_multiclass=True)
+        call = partial(native, data, as_multiclass=True)
         state = context.get("forward_check")
-        return mx.checked_forward(state, action) if state else action()
+        return device_utils.checked_forward(state, call) if state else call()
 
     result = _run_seeded(seed, lambda: stage("predict_proba", predict))
     return stage(

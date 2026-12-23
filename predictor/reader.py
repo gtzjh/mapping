@@ -1,4 +1,4 @@
-"""读取合法年度和栅格窗口并管理流水线输入队列."""
+"""发现年度栅格输入并管理流水线窗口队列."""
 
 from collections.abc import Iterable, Iterator, Sequence
 import json
@@ -27,7 +27,7 @@ logger = logging.getLogger(__name__)
 
 
 def load_supported_years(model_dir: Path) -> tuple[int, ...]:
-    """读取并排序模型元数据中的合法年份."""
+    """读取并排序模型元数据中的训练年份."""
     path = model_dir / SUPPORTED_YEARS_FILENAME
     try:
         years = json.loads(path.read_text(encoding="utf-8"))
@@ -45,7 +45,7 @@ def load_supported_years(model_dir: Path) -> tuple[int, ...]:
 def discover_input_tiles(
     input_root: Path, supported_years: Iterable[int], utm_zones: Iterable[str]
 ) -> list[Path]:
-    """按年度和路径顺序查找受支持的非临时 TIFF 文件."""
+    """按年度和路径顺序查找非临时 TIFF 文件."""
     roots = {}
     for p in sorted(input_root.iterdir()):
         num = (name := p.name).isascii() and name.isdecimal()
@@ -56,9 +56,11 @@ def discover_input_tiles(
             logger.info("Skip %s directory: %s", kind, p)
         elif p.suffix.lower() == ".tif":
             logger.info("Skip root TIFF without a year directory: %s", p)
-    logger.info("Found input years: %s", sorted(roots))
-    for year in sorted(roots.keys() - set(supported_years)):
-        logger.info("Skip unsupported year directory: %s", roots.pop(year))
+    logger.info(
+        "Found input years: %s; outside supported years: %s",
+        sorted(roots),
+        sorted(roots.keys() - set(supported_years)),
+    )
     return [
         p
         for _, root in sorted(roots.items())

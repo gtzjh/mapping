@@ -1024,8 +1024,19 @@ def _discover(config: dict, *, log_config: bool) -> tuple[Path, dict]:
         zones,
         group,
     )
+    selected_years = (
+        {int(tile.relative_to(root).parts[0]) for tile in inputs["tiles"]}
+        if years is None
+        else set(years)
+    )
+    outside = sorted(selected_years - set(inputs["supported_years"]))
+    if outside:
+        logger.warning(
+            "Prediction years outside supported years (extrapolation): %s",
+            outside,
+        )
     if not inputs["tiles"]:
-        logger.warning("No input tiles found for supported years")
+        logger.warning("No input tiles found")
     return path, inputs
 
 

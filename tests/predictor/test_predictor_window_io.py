@@ -729,10 +729,13 @@ def test_prepare_inputs_returns_selected_tiles_and_source_contract(
         "[2022, 2020, 2022]", encoding="utf-8"
     )
     root = tmp_path / "input"
-    selected = [root / "2020/33N/a.tif", root / "2022/33N/b.tif"]
+    selected = [
+        root / "2020/33N/a.tif",
+        root / "2022/33N/b.tif",
+        root / "2024/33N/untrained.tif",
+    ]
     excluded = [
         root / "2022/35N/other.tif",
-        root / "2024/33N/untrained.tif",
         root / "2022/33N/incomplete.tmp.tif",
     ]
     for path in selected + excluded:

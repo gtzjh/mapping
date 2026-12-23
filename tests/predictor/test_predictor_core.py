@@ -225,8 +225,6 @@ def test_shell_prediction_defaults_and_overrides(
         "predictor.predict",
         "--model-dir",
         "sync/predictors/20261118_202735_685292/deploy/student_nn_torch",
-        "--year",
-        "[[2017,2018,2019,2020,2021,2022,2023,2024]]",
         "--n-devices",
         "-1",
         "--n-jobs",
@@ -793,10 +791,10 @@ def test_supported_years_reader_preserves_file_errors(
         pytest.fail(f"Unexpected metadata error: {caught.value!r}")
 
 
-def test_discovery_uses_exact_year_membership_and_canonical_first_level_dirs(
+def test_discovery_keeps_all_canonical_first_level_year_dirs(
     source: Path, tmp_path: Path
 ) -> None:
-    """只从第一层标准年份目录发现合法瓦片."""
+    """发现所有第一层标准年份目录中的合法瓦片."""
     root = tmp_path / "discovery"
     contents = source.read_bytes()
     relative_paths = [
@@ -823,9 +821,12 @@ def test_discovery_uses_exact_year_membership_and_canonical_first_level_dirs(
     np.testing.assert_equal(
         reader.discover_input_tiles(root, (2022, 2020), []),
         [
+            root / "2019/29N/old.tif",
             root / "2020/29N/a.tif",
             root / "2020/29N/b.tif",
+            root / "2021/29N/gap.tif",
             root / "2022/29N/z.tif",
+            root / "2023/29N/new.tif",
         ],
     )
 
@@ -857,7 +858,13 @@ def test_discovery_numeric_year_order_utm_filter_and_temporary_exclusion(
         reader.discover_input_tiles(root, [2, 10], ["29N"]),
         [root / "2/29N/nested/a.tif", root / "10/29N/z.tif"],
     )
-    np.testing.assert_equal(reader.discover_input_tiles(root, [2020], []), [])
+    np.testing.assert_equal(
+        reader.discover_input_tiles(root, [2020], ["29N"]),
+        [root / "2/29N/nested/a.tif", root / "10/29N/z.tif"],
+    )
+    np.testing.assert_equal(
+        reader.discover_input_tiles(root, [2020], ["31N"]), []
+    )
 
 
 @pytest.mark.parametrize("zones", [[], ["29N"]])
@@ -1610,7 +1617,10 @@ def _run_logged_load(
         return_value=(model, CODES), side_effect=primary if failure else None
     )
     monkeypatch.setattr(processor, "load_model", load)
-    config = pipeline.default_config() | {"MODEL_PATH": path}
+    config = pipeline.default_config() | {
+        "MODEL_PATH": path,
+        "INPUT_ROOT": source.parents[2],
+    }
     if failure:
         with pytest.raises(OSError, match="model load failed") as caught:
             pipeline.validate_startup(config)

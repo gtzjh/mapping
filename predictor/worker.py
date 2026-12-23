@@ -16,7 +16,7 @@ from typing import TextIO
 
 import rasterio
 
-from predictor import mx
+from predictor import device as device_utils
 from predictor import predict
 from predictor import processor
 
@@ -71,14 +71,14 @@ def configure_stream(config: dict) -> None:
 def _initialize(message: dict, context: dict) -> None:
     if message.get("command") != "init":
         reason = "Expected init as the first worker command"
-        raise mx.WorkerFailure(reason)
+        raise device_utils.WorkerFailure(reason)
     config = message["config"]
     for key in ("MODEL_PATH", "INPUT_ROOT", "OUTPUT_ROOT"):
         config[key] = Path(config[key])
     configure_stream(config)
     context["stage"] = "device_binding"
     context["slot"] = slot = message["slot"]
-    mx.verify_device(slot[1])
+    device_utils.verify_device(slot[1])
     context["default_cuda_stream"] = message.get("default_cuda_stream", False)
     context["forward_check"] = {"verified": False, "uuid": slot[1]}
     inputs = {
@@ -153,11 +153,11 @@ def _serve_tiles(commands: TextIO, events: TextIO, context: dict) -> None:
                 return
             if message.get("command") != "tile":
                 reason = f"Unexpected worker command: {message.get('command')}"
-                raise mx.WorkerFailure(reason)
+                raise device_utils.WorkerFailure(reason)
             _emit(events, _process(message, context))
     context.update(stage="command", source=None)
     reason = "Worker command stream closed before stop"
-    raise mx.WorkerFailure(reason)
+    raise device_utils.WorkerFailure(reason)
 
 
 def _fatal(events: TextIO, context: dict, error: BaseException) -> None:
@@ -246,7 +246,7 @@ def _exit_released_worker() -> None:
 
 def main() -> None:
     """运行单卡预检或常驻工作进程."""
-    parser = argparse.ArgumentParser(description="MX prediction worker")
+    parser = argparse.ArgumentParser(description="GPU prediction worker")
     mode = parser.add_mutually_exclusive_group(required=True)
     mode.add_argument("--probe", metavar="UUID")
     mode.add_argument("--serve", action="store_true")
@@ -256,7 +256,7 @@ def main() -> None:
         if __name__ == "__main__":
             _exit_released_worker()
     else:
-        mx.verify_device(args.probe)
+        device_utils.verify_device(args.probe)
 
 
 if __name__ == "__main__":

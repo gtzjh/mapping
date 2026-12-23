@@ -23,7 +23,7 @@ from typing import IO, TextIO
 
 import torch
 
-from predictor import mx
+from predictor import device as device_utils
 from predictor import outputs
 from predictor import processor
 
@@ -130,7 +130,7 @@ def _launch(pool: dict, slot: tuple[int, str, int]) -> None:
         encoding="utf-8",
         errors="replace",
         bufsize=1,
-        env=mx.device_env(slot[1]),
+        env=device_utils.device_env(slot[1]),
     )
     worker = _Worker(slot, process)
     index = len(pool["workers"])
@@ -139,7 +139,7 @@ def _launch(pool: dict, slot: tuple[int, str, int]) -> None:
     pool["summary"]["worker_count"] = len(pool["workers"])
     if process.stdout is None or process.stderr is None:
         message = f"Worker output pipes unavailable: {worker.label}"
-        raise mx.WorkerFailure(message)
+        raise device_utils.WorkerFailure(message)
     events = pool["events"]
     for target, args in (
         (_read_events, (index, process.stdout, events)),
@@ -170,13 +170,17 @@ def _write(worker: _Worker, command: dict) -> None:
     stream.flush()
 
 
-def _failure(pool: dict, index: int, reason: str) -> mx.WorkerFailure:
+def _failure(
+    pool: dict, index: int, reason: str
+) -> device_utils.WorkerFailure:
     worker = pool["workers"][index]
     active = pool["active"].get(index, {})
     source = active.get("source")
     pool["failed"] = True
     pool.setdefault("failure", {"source": source, "worker": worker.metadata})
-    return mx.WorkerFailure(f"{worker.label} source={source}: {reason}")
+    return device_utils.WorkerFailure(
+        f"{worker.label} source={source}: {reason}"
+    )
 
 
 def _send(pool: dict, index: int, command: dict) -> None:
@@ -318,13 +322,15 @@ def start(config: dict, inputs: dict, max_tiles: int) -> dict:
     }
     if not max_tiles:
         return pool
-    visible = mx.visible_devices()
+    visible = device_utils.visible_devices()
     summary["visible_devices"] = len(visible)
     logger.info(
         "Requested devices=%s visible devices=%s", requested, len(visible)
     )
     try:
-        devices = mx.select_devices(visible, requested, mx.probe)
+        devices = device_utils.select_devices(
+            visible, requested, device_utils.probe
+        )
     except RuntimeError:
         summary["usable_devices"] = 0
         raise
@@ -348,7 +354,7 @@ def _start_workers(pool: dict, config: dict, inputs: dict) -> None:
     slots = pool["slots"]
     shared_cards = len({slot[1] for slot in slots}) < len(slots)
     if shared_cards:
-        logger.info("MX workers sharing a card use default CUDA streams")
+        logger.info("Workers sharing a device use default CUDA streams")
     for slot in slots:
         _launch(pool, slot)
     for index, worker in enumerate(pool["workers"]):
@@ -411,12 +417,12 @@ def run_batch(pool: dict, tasks: list[dict]) -> Iterator[dict]:
     """每槽位只运行自己的静态分片, 逐项回报年度结果."""
     if pool["failed"] or pool["closed"]:
         message = "Cannot dispatch tasks to an inactive worker pool"
-        raise mx.WorkerFailure(message)
+        raise device_utils.WorkerFailure(message)
     by_path = {Path(task["source"]): task for task in tasks}
     if len(by_path) != len(tasks):
         pool["failed"] = True
         message = "Duplicate source in worker tasks"
-        raise mx.WorkerFailure(message)
+        raise device_utils.WorkerFailure(message)
     shards: list[Iterator[dict]] = [
         iter(by_path[path] for path in paths)
         for paths in partition(list(by_path), len(pool["slots"]))
@@ -626,7 +632,7 @@ def schedule_year(
         for event in run_batch(pool, list(pending.values())):
             save_tile(event["record"], context, saved, path, report, started)
             pending.pop(event["source"])
-    except mx.WorkerFailure as error:
+    except device_utils.WorkerFailure as error:
         failure = pool.get("failure", {})
         if (task := pending.get(failure.get("source"))) is not None:
             record = task["record"]
@@ -639,7 +645,7 @@ def schedule_year(
     if pending:
         pool["failed"] = True
         message = f"Missing worker results: {sorted(pending)}"
-        raise mx.WorkerFailure(message)
+        raise device_utils.WorkerFailure(message)
 
 
 def _record_year(

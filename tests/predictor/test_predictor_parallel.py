@@ -24,7 +24,7 @@ import pytest
 from test_predictor_core import CODES
 from test_predictor_core import source_contract
 
-from predictor import mx
+from predictor import device as device_utils
 from predictor import parallel
 from predictor import predict as pipeline
 from predictor import processor
@@ -152,7 +152,7 @@ def _session(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> dict:
     verify, release, process = Mock(), Mock(), Mock()
     identity = {"package_id": "model-id", "inference_id": "inference-id"}
     identity_builder = Mock(return_value=identity)
-    monkeypatch.setattr(mx, "verify_device", verify)
+    monkeypatch.setattr(device_utils, "verify_device", verify)
     monkeypatch.setattr(pipeline, "_load_for_startup", load)
     monkeypatch.setattr(pipeline, "prepare_prediction", prepare)
     monkeypatch.setattr(pipeline, "build_model_identity", identity_builder)
@@ -357,7 +357,7 @@ def test_worker_fatal(session: dict, stage: str) -> None:
 def test_worker_command_pipe_closed(session: dict) -> None:
     """意外 EOF 作为致命协议错误报告, 并释放已准备模型."""
     events = StringIO()
-    with pytest.raises(mx.WorkerFailure, match="before stop"):
+    with pytest.raises(device_utils.WorkerFailure, match="before stop"):
         worker.serve(_commands([session["init"]]), events)
     replies = _events(events)
     np.testing.assert_equal(
@@ -412,7 +412,8 @@ import runpy
 import sys
 import time
 
-from predictor import mx, predict, processor
+from predictor import device as device_utils
+from predictor import predict, processor
 
 mode = sys.argv[1]
 cuda_released = False
@@ -444,7 +445,7 @@ def delay_interpreter_teardown():
     sys.stderr.flush()
     time.sleep(30)
 
-mx.verify_device = lambda uuid: None
+device_utils.verify_device = lambda uuid: None
 predict._load_for_startup = lambda path, contract: (StubModel(), {})
 predict._setup_model = setup_model
 predict.build_model_identity = lambda path, context: {
@@ -639,9 +640,11 @@ def _simulated_children(
 ) -> Iterator[Callable[[str, int], dict]]:
     """执行真正的 Python 子进程, 用替身命令协议排除硬件依赖."""
     monkeypatch.setattr(
-        mx, "visible_devices", Mock(return_value=[(0, "GPU-A"), (1, "GPU-B")])
+        device_utils,
+        "visible_devices",
+        Mock(return_value=[(0, "GPU-A"), (1, "GPU-B")]),
     )
-    monkeypatch.setattr(mx, "probe", Mock())
+    monkeypatch.setattr(device_utils, "probe", Mock())
     original = subprocess.Popen
     children: list[subprocess.Popen[str]] = []
 
@@ -736,7 +739,9 @@ def test_pool_stream_policy_follows_actual_slots(
     config = case["config"]
     config["N_DEVICES"] = n_devices
     devices = [(index, f"GPU-{index}") for index in range(n_devices)]
-    monkeypatch.setattr(mx, "visible_devices", Mock(return_value=devices))
+    monkeypatch.setattr(
+        device_utils, "visible_devices", Mock(return_value=devices)
+    )
     config_before = deepcopy(config)
     send = Mock(wraps=parallel._send)
     monkeypatch.setattr(parallel, "_send", send)
@@ -827,7 +832,7 @@ def test_pool_start_failure_reaps(
     case = simulated_children(mode, 1)
     summary = parallel.empty_summary(case["config"])
     case["inputs"]["parallel_summary"] = summary
-    with pytest.raises(mx.WorkerFailure, match=reason):
+    with pytest.raises(device_utils.WorkerFailure, match=reason):
         parallel.start(case["config"], case["inputs"], 2)
     np.testing.assert_equal(len(case["children"]), 2)
     np.testing.assert_equal(summary["worker_count"], 2)
@@ -848,7 +853,7 @@ def test_pool_rejects_invalid_results(
     case = simulated_children(mode, 1)
     pool = parallel.start(case["config"], case["inputs"], 4)
     try:
-        with pytest.raises(mx.WorkerFailure, match="result"):
+        with pytest.raises(device_utils.WorkerFailure, match="result"):
             list(parallel.run_batch(pool, _tasks(2023, "ABCD")))
     finally:
         parallel.close(pool)
@@ -879,7 +884,9 @@ def test_worker_exit_during_log_flood(
     running = Thread(target=execute, daemon=True)
     running.start()
     error = response.get(timeout=15)
-    np.testing.assert_equal(isinstance(error, mx.WorkerFailure), True)
+    np.testing.assert_equal(
+        isinstance(error, device_utils.WorkerFailure), True
+    )
     np.testing.assert_equal("17" in str(error), True)
     np.testing.assert_equal("device=0" in str(error), True)
     np.testing.assert_equal("pid=" in str(error), True)
@@ -920,7 +927,9 @@ def test_worker_exit_preserves_delayed_fatal_event() -> None:
     }
     running.start()
     try:
-        with pytest.raises(mx.WorkerFailure, match="original CUDA failure"):
+        with pytest.raises(
+            device_utils.WorkerFailure, match="original CUDA failure"
+        ):
             parallel._timed_event(pool)
     finally:
         release.set()
@@ -940,7 +949,7 @@ def test_worker_exit_without_pipe_event_is_bounded() -> None:
         "events": events,
         "active": {},
     }
-    with pytest.raises(mx.WorkerFailure, match="exit code=17"):
+    with pytest.raises(device_utils.WorkerFailure, match="exit code=17"):
         parallel._timed_event(pool)
     np.testing.assert_equal(events.get.call_count, 2)
     np.testing.assert_equal(
@@ -955,7 +964,9 @@ def test_pool_reports_cleanup_fatal(
     """正常结束时保留工作进程清理首因, 其余工作进程亦退出."""
     case = simulated_children("cleanup_failure", 1)
     pool = parallel.start(case["config"], case["inputs"], 2)
-    with pytest.raises(mx.WorkerFailure, match="worker cleanup failed"):
+    with pytest.raises(
+        device_utils.WorkerFailure, match="worker cleanup failed"
+    ):
         parallel.close(pool)
     np.testing.assert_equal(
         all(child.poll() is not None for child in case["children"]), True
