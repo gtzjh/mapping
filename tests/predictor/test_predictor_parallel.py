@@ -4,6 +4,7 @@
 # pylint: disable=protected-access
 
 from collections.abc import Callable, Iterator
+from copy import deepcopy
 from io import StringIO
 import json
 import logging
@@ -262,6 +263,54 @@ def test_worker_reuses_model(
     stderr = capsys.readouterr().err
     np.testing.assert_equal("project worker log" in stderr, True)
     np.testing.assert_equal("library worker log" in stderr, True)
+
+
+@pytest.mark.parametrize("shared", [False, True])
+def test_worker_stream_policy_reaches_runtime(
+    session: dict, shared: bool
+) -> None:
+    """会话内部流选项传递到真实准备流程, 并由 ready 回报."""
+    config = deepcopy(session["config"])
+    init = deepcopy(session["init"])
+    expected = pipeline._run_options(config)
+    if shared:
+        init["default_cuda_stream"] = True
+        expected["default_cuda_stream"] = True
+    events = StringIO()
+    worker.serve(_commands([init, {"command": "stop"}]), events)
+    np.testing.assert_equal(session["runtime"].call_args.args[1], expected)
+    ready = _events(events)
+    np.testing.assert_equal([row["event"] for row in ready], ["ready"])
+    np.testing.assert_equal(ready[0]["options"], expected)
+    np.testing.assert_equal(ready[0]["model_identity"], session["identity"])
+    np.testing.assert_equal(session["config"], config)
+    _check_lifecycle(session)
+
+
+def test_default_stream_keeps_model_identity(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """改变流调度不改变模型和数值推理身份."""
+    monkeypatch.setattr(processor.torch.cuda, "is_available", lambda: False)
+    model = tmp_path / "model"
+    model.mkdir()
+    (model / "weights").write_bytes(b"sample model")
+    options = pipeline._run_options(pipeline.default_config())
+    context = {
+        "source_contract": source_contract(),
+        "target_lulc": 2,
+        "window_size": 1024,
+        "batch_size": 262144,
+        "base_seed": 42,
+        "seed_protocol": "sha256-v1",
+        "class_codes": CODES,
+        "options": options,
+    }
+    expected = pipeline.build_model_identity(model, context)
+    shared = dict(context, options=options | {"default_cuda_stream": True})
+    np.testing.assert_equal(
+        pipeline.build_model_identity(model, shared), expected
+    )
 
 
 @pytest.mark.parametrize("stage", ["verify", "load", "process"])
@@ -536,6 +585,9 @@ if os.environ["CUDA_VISIBLE_DEVICES"] != uuid:
 if os.environ["MACA_VISIBLE_DEVICES"] != uuid:
     raise RuntimeError("incorrect MACA mask")
 identity = {"package_id": "model", "inference_id": "inference"}
+options = {"torch_threads": 4}
+if "default_cuda_stream" in init:
+    options["default_cuda_stream"] = init["default_cuda_stream"]
 if mode == "mismatch" and device == 1:
     identity["inference_id"] = "different"
 if mode == "startup_failure" and device == 1:
@@ -546,7 +598,7 @@ if mode == "startup_failure" and device == 1:
     sys.exit(18)
 print(json.dumps({
     "event": "ready", "pid": os.getpid(), "slot": init["slot"],
-    "model_identity": identity, "options": {"torch_threads": 4},
+    "model_identity": identity, "options": options,
 }), flush=True)
 for line in sys.stdin:
     task = json.loads(line)
@@ -657,6 +709,64 @@ def _tasks(year: int, tile_names: str) -> list[dict]:
             }
         )
     return tasks
+
+
+@pytest.mark.parametrize(
+    ("n_devices", "n_jobs", "max_tiles", "shared"),
+    [
+        (1, 1, 4, False),
+        (1, 2, 1, False),
+        (1, 2, 2, True),
+        (2, 1, 3, False),
+        (2, 2, 2, False),
+        (2, 2, 3, True),
+        (8, 4, 3, False),
+    ],
+)
+def test_pool_stream_policy_follows_actual_slots(
+    simulated_children: Callable[[str, int], dict],
+    monkeypatch: pytest.MonkeyPatch,
+    n_devices: int,
+    n_jobs: int,
+    max_tiles: int,
+    shared: bool,
+) -> None:
+    """只有实际存在同卡槽位才启用全池一致的默认流."""
+    case = simulated_children("normal", n_jobs)
+    config = case["config"]
+    config["N_DEVICES"] = n_devices
+    devices = [(index, f"GPU-{index}") for index in range(n_devices)]
+    monkeypatch.setattr(mx, "visible_devices", Mock(return_value=devices))
+    config_before = deepcopy(config)
+    send = Mock(wraps=parallel._send)
+    monkeypatch.setattr(parallel, "_send", send)
+    pool = parallel.start(config, case["inputs"], max_tiles)
+    try:
+        init = [call.args[2] for call in send.call_args_list]
+    finally:
+        parallel.close(pool)
+    expected = {"torch_threads": 4}
+    if shared:
+        expected["default_cuda_stream"] = True
+    np.testing.assert_equal(pool["options"], expected)
+    np.testing.assert_equal(
+        pool["summary"]["worker_count"],
+        min(n_devices * n_jobs, max_tiles),
+    )
+    np.testing.assert_equal(
+        pool["model_identity"]["inference_id"], "inference"
+    )
+    np.testing.assert_equal(len(init), pool["summary"]["worker_count"])
+    for message in init:
+        np.testing.assert_equal(message["command"], "init")
+        np.testing.assert_equal(message["config"], config_before)
+        np.testing.assert_equal("default_cuda_stream" in message, shared)
+        if shared:
+            np.testing.assert_equal(message["default_cuda_stream"], True)
+    np.testing.assert_equal(config, config_before)
+    np.testing.assert_equal(
+        all(child.poll() == 0 for child in case["children"]), True
+    )
 
 
 def test_pool_partitions_and_reuses_workers(

@@ -345,7 +345,11 @@ def start(config: dict, inputs: dict, max_tiles: int) -> dict:
 
 
 def _start_workers(pool: dict, config: dict, inputs: dict) -> None:
-    for slot in pool["slots"]:
+    slots = pool["slots"]
+    shared_cards = len({slot[1] for slot in slots}) < len(slots)
+    if shared_cards:
+        logger.info("MX workers sharing a card use default CUDA streams")
+    for slot in slots:
         _launch(pool, slot)
     for index, worker in enumerate(pool["workers"]):
         init = {
@@ -355,6 +359,8 @@ def _start_workers(pool: dict, config: dict, inputs: dict) -> None:
             "source_contract": inputs["source_contract"],
             "target_lulc": inputs["target_lulc"],
         }
+        if shared_cards:
+            init["default_cuda_stream"] = True
         _send(pool, index, init)
     _ready(pool)
     logger.info("Worker identities: %s", pool["summary"]["workers"])

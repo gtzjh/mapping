@@ -476,11 +476,16 @@ def prepare_runtime(source_contract: dict, options: dict) -> dict:
     gpu = options.get("raw_gpu") or options.get("post_gpu")
     device = torch.device(options.get("device", "cuda:0" if gpu else "cpu"))
     cuda = device.type == "cuda"
+    stream = (
+        torch.cuda.default_stream
+        if options.get("default_cuda_stream")
+        else torch.cuda.Stream
+    )
     return {
         "device": device,
         "source_contract": source_contract.copy(),
         "pinned": cuda and options.get("pinned", True),
-        "feature_stream": torch.cuda.Stream(device=device) if cuda else None,
+        "feature_stream": stream(device=device) if cuda else None,
         "events": [],
         "event_peak": 0,
     }

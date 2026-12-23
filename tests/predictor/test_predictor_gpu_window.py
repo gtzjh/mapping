@@ -8,14 +8,116 @@ from unittest.mock import Mock
 import weakref
 
 import numpy as np
+from numpy.typing import NDArray
 import pandas as pd
 import pytest
+from rasterio.windows import Window
 from test_predictor_core import make_context
 from test_predictor_core import make_window
 from test_predictor_core import source_contract
+from test_predictor_window_pipeline import memory_source
 import torch
 
+from predictor import predict as pipeline
 from predictor import processor
+
+
+@pytest.mark.parametrize("device", ["cpu", "cuda:0"])
+@pytest.mark.parametrize("default_cuda_stream", [False, True])
+def test_runtime_feature_stream_choice(
+    monkeypatch: pytest.MonkeyPatch, device: str, default_cuda_stream: bool
+) -> None:
+    """CPU 不创建流, 共享卡模式使用默认设备流."""
+    default, separate = Mock(), Mock()
+    use_default = Mock(return_value=default)
+    create = Mock(return_value=separate)
+    monkeypatch.setattr(torch.cuda, "default_stream", use_default)
+    monkeypatch.setattr(torch.cuda, "Stream", create)
+    options = {
+        "device": device,
+        "pinned": True,
+        "default_cuda_stream": default_cuda_stream,
+    }
+    state = processor.prepare_runtime(source_contract(), options)
+    cuda = device == "cuda:0"
+    np.testing.assert_equal(state["pinned"], cuda)
+    np.testing.assert_equal(state["events"], [])
+    np.testing.assert_equal(
+        use_default.call_count, int(cuda and default_cuda_stream)
+    )
+    np.testing.assert_equal(
+        create.call_count, int(cuda and not default_cuda_stream)
+    )
+    if not cuda:
+        np.testing.assert_equal(state["feature_stream"] is None, True)
+    else:
+        expected = default if default_cuda_stream else separate
+        np.testing.assert_equal(state["feature_stream"] is expected, True)
+
+
+@pytest.mark.parametrize("device", ["cpu", "cuda:0"])
+@pytest.mark.parametrize("default_cuda_stream", [False, True])
+def test_pipeline_transfer_stream_choice(
+    monkeypatch: pytest.MonkeyPatch, device: str, default_cuda_stream: bool
+) -> None:
+    """核对 H2D 与 D2H 流, 默认计算流及固定内存槽位."""
+    default, separate_h2d, separate_d2h = Mock(), Mock(), Mock()
+    use_default = Mock(return_value=default)
+    create = Mock(side_effect=[separate_h2d, separate_d2h])
+    compute = Mock(return_value=default)
+    monkeypatch.setattr(torch.cuda, "default_stream", use_default)
+    monkeypatch.setattr(torch.cuda, "Stream", create)
+    monkeypatch.setattr(torch.cuda, "current_stream", compute)
+    original_empty = torch.empty
+
+    def allocate(
+        size: int, *, dtype: torch.dtype, pin_memory: bool
+    ) -> torch.Tensor:
+        np.testing.assert_equal(pin_memory, True)
+        return original_empty(size, dtype=dtype)
+
+    monkeypatch.setattr(torch, "empty", allocate)
+    context = make_context(raw_gpu=True, post_gpu=True, pinned=True)
+    context.update(
+        gpu_state={"device": torch.device(device)},
+        window_size=3,
+        queue_capacity=2,
+    )
+    context["options"]["default_cuda_stream"] = default_cuda_stream
+    record: dict = {}
+    # pylint: disable-next=protected-access
+    workers, computed = pipeline._pipeline_workers(
+        Mock(width=7, height=5), context, record
+    )
+    cuda = device == "cuda:0"
+    np.testing.assert_equal(compute.call_count, int(cuda))
+    np.testing.assert_equal(
+        create.call_count, 2 * int(cuda and not default_cuda_stream)
+    )
+    if not (cuda and default_cuda_stream):
+        use_default.assert_not_called()
+    np.testing.assert_equal(record["pinned_active"], cuda)
+    np.testing.assert_equal(computed["options"]["return_device"], cuda)
+    expected = (
+        (default, default)
+        if default_cuda_stream
+        else (separate_h2d, separate_d2h)
+    )
+    if cuda:
+        np.testing.assert_equal(workers["compute_stream"] is default, True)
+        np.testing.assert_equal(workers["h2d_stream"] is expected[0], True)
+        np.testing.assert_equal(workers["d2h_stream"] is expected[1], True)
+        for name in ("input_pool", "output_pool"):
+            np.testing.assert_equal(workers[name].qsize(), 2)
+    else:
+        for key in (
+            "compute_stream",
+            "h2d_stream",
+            "d2h_stream",
+            "input_pool",
+            "output_pool",
+        ):
+            np.testing.assert_equal(workers[key] is None, True)
 
 
 @pytest.mark.parametrize("kind", ["dense", "mixed", "empty"])
@@ -64,16 +166,25 @@ def test_torch_float64_features_keep_order_and_mask(kind: str) -> None:
 @pytest.mark.skipif(
     not torch.cuda.is_available(), reason="requires a real CUDA device"
 )
-def test_real_cuda_feature_bridge_and_postprocessing() -> None:
+@pytest.mark.parametrize("default_cuda_stream", [False, True])
+def test_real_cuda_feature_bridge_and_postprocessing(
+    default_cuda_stream: bool,
+) -> None:
     """核对真实设备两次运行后的编码与缓冲独立性."""
     values, context = (
         make_window("mixed"),
         make_context(raw_gpu=True, post_gpu=True),
     )
     context["gpu_state"] = processor.prepare_runtime(
-        source_contract(), {"device": "cuda:0", "pinned": True}
+        source_contract(),
+        {
+            "device": "cuda:0",
+            "pinned": True,
+            "default_cuda_stream": default_cuda_stream,
+        },
     )
     context["options"]["pinned"] = True
+    context["options"]["default_cuda_stream"] = default_cuda_stream
     expected = processor.process_window(
         context["predictor"], values[:64], values[64], context
     )
@@ -89,8 +200,10 @@ def test_real_cuda_feature_bridge_and_postprocessing() -> None:
     not torch.cuda.is_available(), reason="requires real pinned transfers"
 )
 @pytest.mark.parametrize("raw_gpu", [False, True])
+@pytest.mark.parametrize("default_cuda_stream", [False, True])
 def test_pinned_bridge_is_ready_before_native_and_events_stay_bounded(
     raw_gpu: bool,
+    default_cuda_stream: bool,
 ) -> None:
     """重复运行固定内存桥接并核对输出与设备事件峰值."""
     values, context = (
@@ -98,8 +211,14 @@ def test_pinned_bridge_is_ready_before_native_and_events_stay_bounded(
         make_context(raw_gpu=raw_gpu, post_gpu=True, pinned=True),
     )
     state = processor.prepare_runtime(
-        source_contract(), {"device": "cuda:0", "pinned": True}
+        source_contract(),
+        {
+            "device": "cuda:0",
+            "pinned": True,
+            "default_cuda_stream": default_cuda_stream,
+        },
     )
+    context["options"]["default_cuda_stream"] = default_cuda_stream
     context["gpu_state"] = state
     context["batch_size"] = 4
     expected = processor.process_window(
@@ -115,6 +234,69 @@ def test_pinned_bridge_is_ready_before_native_and_events_stay_bounded(
         pending = len(result["device_events"])
         if pending > 8:
             pytest.fail(f"Expected at most 8 pending events, got {pending}")
+
+
+def _capture_pipeline_workers(
+    monkeypatch: pytest.MonkeyPatch, observed: dict
+) -> None:
+    """保留实际队列及事件以便收尾后检查."""
+    prepare = pipeline._pipeline_workers  # pylint: disable=protected-access
+
+    def capture(
+        source: object, context: dict, record: dict
+    ) -> tuple[dict, dict]:
+        workers, computed = prepare(source, context, record)
+        observed["workers"] = workers
+        return workers, computed
+
+    monkeypatch.setattr(pipeline, "_pipeline_workers", capture)
+
+
+@pytest.mark.skipif(
+    not torch.cuda.is_available(), reason="requires a real CUDA device"
+)
+@pytest.mark.parametrize("default_cuda_stream", [False, True])
+def test_real_cuda_pipeline_returns_slots_and_events(
+    monkeypatch: pytest.MonkeyPatch, default_cuda_stream: bool
+) -> None:
+    """多窗口固定内存复制与并行读写保持编码并完成事件及槽位回收."""
+    values = make_window("mixed")
+    context = make_context(raw_gpu=True, post_gpu=True, pinned=True)
+    context.update(window_size=3, queue_capacity=2)
+    context["options"]["default_cuda_stream"] = default_cuda_stream
+    state = processor.prepare_runtime(source_contract(), context["options"])
+    context["gpu_state"] = state
+    actual = np.full((6, 5, 7), 255, dtype=np.uint8)
+
+    def write(data: NDArray[np.uint8], *, window: Window) -> None:
+        col, row, width, height = map(int, window.flatten())
+        actual[:, row : row + height, col : col + width] = data
+
+    observed: dict = {}
+    _capture_pipeline_workers(monkeypatch, observed)
+    record: dict = {}
+    result = pipeline.run_window_pipeline(
+        memory_source(values), Mock(write=write), context, record
+    )
+    expected = processor.run_window(values, make_context())["encoded"]
+    np.testing.assert_array_equal(actual, expected)
+    np.testing.assert_equal(result["error"] is None, True)
+    np.testing.assert_equal(
+        result["valid_pixels"], np.count_nonzero(expected[-1] != 255)
+    )
+    np.testing.assert_equal(record["pinned_active"], True)
+    for stage in ("read", "compute", "write"):
+        np.testing.assert_equal(record[f"pipeline_{stage}_windows"], 6)
+    workers = observed["workers"]
+    for side in ("input", "output"):
+        np.testing.assert_equal(workers[f"{side}_pool"].qsize(), 2)
+        np.testing.assert_equal(workers.get(f"held_{side}_slot") is None, True)
+    np.testing.assert_equal(workers["cuda_events"], [])
+    np.testing.assert_equal(state["events"], [])
+    np.testing.assert_equal(set(record["cuda_timing_summary"]), {"h2d", "d2h"})
+    np.testing.assert_equal(
+        "feature_download" in record["stage_metrics"]["device_ms"], True
+    )
 
 
 @pytest.mark.parametrize("raw_gpu", [False, True])

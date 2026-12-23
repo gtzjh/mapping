@@ -79,6 +79,7 @@ def _initialize(message: dict, context: dict) -> None:
     context["stage"] = "device_binding"
     context["slot"] = slot = message["slot"]
     mx.verify_device(slot[1])
+    context["default_cuda_stream"] = message.get("default_cuda_stream", False)
     context["forward_check"] = {"verified": False, "uuid": slot[1]}
     inputs = {
         "source_contract": message["source_contract"],

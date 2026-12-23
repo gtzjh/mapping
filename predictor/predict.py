@@ -397,8 +397,13 @@ def _pipeline_workers(
         d = w["device"] = torch.device(st["device"])
         compute = torch.cuda.current_stream(d) if d.type == "cuda" else None
     if pinned := bool(compute is not None and opts.get("pinned")):
-        h2d = torch.cuda.Stream(device=d) if opts.get("raw_gpu") else None
-        d2h = torch.cuda.Stream(device=d) if opts.get("post_gpu") else None
+        stream = (
+            torch.cuda.default_stream
+            if opts.get("default_cuda_stream")
+            else torch.cuda.Stream
+        )
+        h2d = stream(device=d) if opts.get("raw_gpu") else None
+        d2h = stream(device=d) if opts.get("post_gpu") else None
     w.update(h2d_stream=h2d, compute_stream=compute, d2h_stream=d2h)
     if pinned:
         _pinned_buffers(src, w)
@@ -931,6 +936,8 @@ def _setup_model(
     )
     ctx.update(residency)
     opts = _run_options(c)
+    if ctx.get("default_cuda_stream"):
+        opts["default_cuda_stream"] = True
     torch.set_num_threads(opts["torch_threads"])
     ctx.update(
         class_codes=codes,
