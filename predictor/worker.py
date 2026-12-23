@@ -176,13 +176,10 @@ def _fatal(events: TextIO, context: dict, error: BaseException) -> None:
 
 def _release(context: dict) -> list[BaseException]:
     errors: list[BaseException] = []
-    optional = partial(predict._optional_operation, stop_on_cuda=True)
     if context.get("predictor") is not None:
-        predict._attempt(
-            partial(optional, context["predictor"].unpersist), errors
-        )
+        predict._attempt(context["predictor"].unpersist, errors)
     context.clear()
-    predict._attempt(partial(optional, predict._empty_cuda_cache), errors)
+    predict._attempt(predict._empty_cuda_cache, errors)
     predict._attempt(processor.close_logging, errors)
     return errors
 
@@ -238,6 +235,14 @@ def _serve_cli() -> None:
         sys.stdout = events
 
 
+def _exit_released_worker() -> None:
+    """仅在会话正常清理完成后结束独立解释器, 避免 MX 退出阶段阻塞."""
+    sys.stdout.flush()
+    sys.stderr.write("Worker resources released\n")
+    sys.stderr.flush()
+    os._exit(0)
+
+
 def main() -> None:
     """运行单卡预检或常驻工作进程."""
     parser = argparse.ArgumentParser(description="MX prediction worker")
@@ -247,6 +252,8 @@ def main() -> None:
     args = parser.parse_args()
     if args.serve:
         _serve_cli()
+        if __name__ == "__main__":
+            _exit_released_worker()
     else:
         mx.verify_device(args.probe)
 

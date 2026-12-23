@@ -15,6 +15,7 @@ import subprocess  # ruff: ignore[suspicious-subprocess-import]
 import sys
 from threading import Event
 from threading import Thread
+from typing import IO
 from unittest.mock import Mock
 
 import numpy as np
@@ -354,6 +355,171 @@ def test_worker_main_reserves_stdout(monkeypatch: pytest.MonkeyPatch) -> None:
     np.testing.assert_equal(
         "library console output" in stderr.getvalue(), True
     )
+
+
+CLEANUP_CLI = """
+import atexit
+import runpy
+import sys
+import time
+
+from predictor import mx, predict, processor
+
+mode = sys.argv[1]
+cuda_released = False
+
+class StubModel:
+    def unpersist(self):
+        sys.stderr.write("release: model\\n")
+        if mode == "cuda_error":
+            raise RuntimeError("CUDA error during cleanup")
+        if mode == "ordinary_error":
+            raise RuntimeError("ordinary cleanup error")
+
+def setup_model(config, context, path, inputs, codes):
+    context.update(options={"torch_threads": 4}, dataset_tags={})
+
+def release_cuda():
+    global cuda_released
+    sys.stderr.write("release: cuda cache\\n")
+    cuda_released = True
+
+close_logging = processor.close_logging
+def release_logging():
+    close_logging()
+    if cuda_released:
+        sys.stderr.write("release: logs")
+
+def delay_interpreter_teardown():
+    sys.stderr.write("\\ninterpreter teardown entered\\n")
+    sys.stderr.flush()
+    time.sleep(30)
+
+mx.verify_device = lambda uuid: None
+predict._load_for_startup = lambda path, contract: (StubModel(), {})
+predict._setup_model = setup_model
+predict.build_model_identity = lambda path, context: {
+    "package_id": "model", "inference_id": "inference",
+}
+predict._empty_cuda_cache = release_cuda
+processor.close_logging = release_logging
+if mode == "delayed_exit":
+    atexit.register(delay_interpreter_teardown)
+sys.argv = ["predictor.worker", "--serve"]
+runpy.run_module("predictor.worker", run_name="__main__")
+"""
+
+
+def _read_cli_ready(stream: IO[str]) -> dict:
+    received: Queue[str] = Queue()
+    reader = Thread(
+        target=lambda: received.put(stream.readline()), daemon=True
+    )
+    reader.start()
+    ready = received.get(timeout=30)
+    reader.join(timeout=1)
+    return json.loads(ready)
+
+
+def _start_cli(process: subprocess.Popen[str], init: dict) -> dict:
+    if process.stdin is None or process.stdout is None:
+        pytest.fail("Expected worker command and event pipes")
+    process.stdin.write(_commands([init]).getvalue())
+    process.stdin.flush()
+    ready = _read_cli_ready(process.stdout)
+    np.testing.assert_equal(ready["event"], "ready")
+    return ready
+
+
+def _stop_cli(process: subprocess.Popen[str]) -> tuple[str, bool]:
+    try:
+        trailing, _ = process.communicate(
+            _commands([{"command": "stop"}]).getvalue(), timeout=5
+        )
+    except subprocess.TimeoutExpired:
+        process.kill()
+        trailing, _ = process.communicate(timeout=5)
+        return trailing, True
+    return trailing, False
+
+
+def _run_cleanup_cli(tmp_path: Path, mode: str) -> tuple[int, list[dict], str]:
+    init = {
+        "command": "init",
+        "config": {
+            "MODEL_PATH": "model",
+            "INPUT_ROOT": "inputs",
+            "OUTPUT_ROOT": "outputs",
+        },
+        "source_contract": source_contract(),
+        "target_lulc": 2,
+        "slot": [0, "GPU-A", 0],
+    }
+    diagnostics = tmp_path / "worker-stderr.log"
+    with (
+        diagnostics.open("w", encoding="utf-8") as stream,
+        subprocess.Popen(  # ruff: ignore[subprocess-without-shell-equals-true]
+            [sys.executable, "-c", CLEANUP_CLI, mode],
+            stdin=subprocess.PIPE,
+            stdout=subprocess.PIPE,
+            stderr=stream,
+            encoding="utf-8",
+            text=True,
+        ) as process,
+    ):
+        try:
+            ready = _start_cli(process, init)
+            trailing, timed_out = _stop_cli(process)
+        finally:
+            if process.poll() is None:
+                process.kill()
+                process.wait(timeout=5)
+        code = process.returncode
+    log = diagnostics.read_text(encoding="utf-8", errors="replace")
+    if timed_out:
+        pytest.fail(f"Worker did not exit within 5s after stop:\n{log}")
+    if code is None:
+        pytest.fail("Expected worker exit code")
+    return code, [ready, *_events(StringIO(trailing))], log
+
+
+def _check_cli_release(log: str) -> None:
+    markers = ("release: model", "release: cuda cache", "release: logs")
+    positions = [log.index(marker) for marker in markers]
+    np.testing.assert_equal(positions, sorted(positions))
+    np.testing.assert_equal([log.count(marker) for marker in markers], [1] * 3)
+
+
+def test_worker_cli_exits_after_release(tmp_path: Path) -> None:
+    """完成明确释放及刷流后, 不受阻塞的解释器退出钩子影响."""
+    code, events, log = _run_cleanup_cli(tmp_path, "delayed_exit")
+    np.testing.assert_equal(code, 0)
+    np.testing.assert_equal([event["event"] for event in events], ["ready"])
+    _check_cli_release(log)
+    np.testing.assert_equal("Worker resources released" in log, True)
+    np.testing.assert_equal("interpreter teardown entered" in log, False)
+
+
+@pytest.mark.parametrize(
+    ("mode", "reason"),
+    [
+        ("cuda_error", "CUDA error during cleanup"),
+        ("ordinary_error", "ordinary cleanup error"),
+    ],
+)
+def test_worker_cli_cleanup_error_is_fatal(
+    tmp_path: Path, mode: str, reason: str
+) -> None:
+    """明确释放失败仍发送原始错误, 且不能伪报正常退出."""
+    code, events, log = _run_cleanup_cli(tmp_path, mode)
+    np.testing.assert_equal(code != 0, True)
+    np.testing.assert_equal(
+        [event["event"] for event in events], ["ready", "fatal"]
+    )
+    np.testing.assert_equal(events[-1]["stage"], "cleanup")
+    np.testing.assert_equal(events[-1]["error"], reason)
+    _check_cli_release(log)
+    np.testing.assert_equal("Worker resources released" in log, False)
 
 
 FAKE_WORKER = """
