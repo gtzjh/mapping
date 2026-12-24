@@ -7,4 +7,12 @@ EXCLUDE_TAXON=(
     "Pinus sylvestris"
     "Salix cinerea"
     "Juniperus communis"
+    "Crataegus monogyna"
+    "Prunus padus"
+    "Ilex aquifolium"
+    "Frangula alnus"
+    "Sambucus nigra"
+    "Populus tremula"
+    "Salix caprea"
+    "Carpinus betulus"
 )
