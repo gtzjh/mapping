@@ -7,9 +7,9 @@
 export MAPPING_NUM_CPUS="${MAPPING_NUM_CPUS:--1}"
 
 # 每次加载时统一使用云端共享的 Hugging Face Hub 缓存目录。
-HF_CACHE_ROOT="/cpfs01/projects-HDD/cfff-ef56444dc2d8_HDD/zjh_25110740047/.cache/huggingface"
+HF_CACHE_ROOT="/inspire/store/project/fdu-zjh-zhangjiang/public/.cache/huggingface/hub"
 export HF_ENDPOINT=https://hf-mirror.com
-export HF_HOME="$HF_CACHE_ROOT" HF_HUB_CACHE="$HF_CACHE_ROOT/hub"
+export HF_HOME="$HF_CACHE_ROOT" HF_HUB_CACHE="$HF_CACHE_ROOT"
 export HF_ASSETS_CACHE="$HF_CACHE_ROOT/assets"
 export HF_HUB_DOWNLOAD_TIMEOUT=120 HF_HUB_ETAG_TIMEOUT=30 HF_HUB_VERBOSITY=info
 export HF_HUB_DISABLE_TELEMETRY=1 DO_NOT_TRACK=1
