@@ -11,7 +11,7 @@ run_dir="sync/predictors/$(date '+%Y%m%d_%H%M%S_%6N')"
 mkdir -p -- "$run_dir"
 
 # 数据清洗和空间切分。距离单位为米，最后一折留给学生验证。
-# 清单已按每种至少 100 条记录筛选。排除名单留空，其他乔木全部保留为 background。
+# 清单已按样本量筛选。排除名单留空，其他乔木全部保留为 background。
 python -m datapreparation.data_clean \
     --run-dir "$run_dir" \
     --random-state 42 \
