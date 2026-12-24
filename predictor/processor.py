@@ -27,6 +27,9 @@ from rasterio.windows import Window
 import torch
 from torch import Tensor
 
+from predictor import device as device_utils
+from predictor import outputs
+
 T = TypeVar("T")
 R = TypeVar("R")
 AUTOGLUON_VERBOSITY = 4
@@ -302,8 +305,10 @@ def merge_stage_metrics(target: dict, metrics: dict) -> None:
 
 def stops_inference(error: BaseException) -> bool:
     """识别须立即终止后续推理的故障或中断."""
-    return not isinstance(error, Exception) or is_unrecoverable_cuda_error(
-        error
+    return (
+        not isinstance(error, Exception)
+        or isinstance(error, device_utils.WorkerFailure)
+        or is_unrecoverable_cuda_error(error)
     )
 
 
@@ -416,15 +421,7 @@ def log_cuda_memory(stage: str, reset_peak: bool) -> None:
 
 def is_unrecoverable_cuda_error(error: BaseException) -> bool:
     """判断错误是否代表不可恢复的 CUDA 执行故障."""
-    oom = torch.cuda.OutOfMemoryError
-    markers = (
-        "cuda error|device-side assert|illegal memory access|"
-        "cublas_status_execution_failed|cudnn_status_execution_failed"
-    )
-    fatal = isinstance(error, RuntimeError) and not isinstance(error, oom)
-    return fatal and any(
-        value in str(error).lower() for value in markers.split("|")
-    )
+    return device_utils.is_unrecoverable_cuda_error(error)
 
 
 def load_model(
@@ -454,12 +451,7 @@ def load_model(
     )
     _need(valid, "类别必须包含至少两个非空字符串标签", ValueError)
     _need(len(set(labels)) == len(labels), "类别标签必须唯一", ValueError)
-    maximum = len(labels) - ("background" in labels)
-    capacity = np.iinfo(np.int16).max
-    _need(maximum <= capacity, "Class codes exceed int16 capacity", ValueError)
-    ids = iter(range(1, len(labels) + 1))
-    codes = {name: 0 if name == "background" else next(ids) for name in labels}
-    return predictor, codes
+    return predictor, outputs.class_codes(labels)
 
 
 def _run_seeded(seed: int, action: Callable[[], T]) -> T:
@@ -484,11 +476,16 @@ def prepare_runtime(source_contract: dict, options: dict) -> dict:
     gpu = options.get("raw_gpu") or options.get("post_gpu")
     device = torch.device(options.get("device", "cuda:0" if gpu else "cpu"))
     cuda = device.type == "cuda"
+    stream = (
+        torch.cuda.default_stream
+        if options.get("default_cuda_stream")
+        else torch.cuda.Stream
+    )
     return {
         "device": device,
         "source_contract": source_contract.copy(),
         "pinned": cuda and options.get("pinned", True),
-        "feature_stream": torch.cuda.Stream(device=device) if cuda else None,
+        "feature_stream": stream(device=device) if cuda else None,
         "events": [],
         "event_peak": 0,
     }
@@ -885,7 +882,9 @@ def predict_batch(
             context.get("predict_proba_fn")
             or context["predictor"].predict_proba
         )
-        return native(data, as_multiclass=True)
+        call = partial(native, data, as_multiclass=True)
+        state = context.get("forward_check")
+        return device_utils.checked_forward(state, call) if state else call()
 
     result = _run_seeded(seed, lambda: stage("predict_proba", predict))
     return stage(

@@ -1,4 +1,4 @@
-"""按年份处理 HDD 栅格, 身份恢复、窗口推理、原子发布和阶段计时."""
+"""按年份处理 HDD 栅格, 身份恢复、窗口推理、成对发布和阶段计时."""
 
 import argparse
 from collections.abc import Callable
@@ -6,9 +6,6 @@ from concurrent.futures import Future
 from concurrent.futures import ThreadPoolExecutor
 import datetime as dt
 from functools import partial
-from hashlib import file_digest
-from hashlib import sha256
-from importlib.metadata import version
 import json
 import logging
 from pathlib import Path
@@ -32,6 +29,8 @@ from predictor import close_logging
 from predictor import configure_logging
 from predictor import diagnostic_stage
 from predictor import logger as stage_log
+from predictor import outputs
+from predictor import parallel
 from predictor import processor
 from predictor import reader
 from predictor import take
@@ -68,6 +67,7 @@ READ_WINDOW_SIZE = 1024
 PREDICTION_BATCH_SIZE = 262144
 PERSIST_MAX_MEMORY = 0.4
 BASE_SEED = 42
+N_DEVICES, N_JOBS = -1, 1
 
 
 def default_config() -> dict:
@@ -81,78 +81,14 @@ def default_config() -> dict:
         "PREDICTION_BATCH_SIZE": PREDICTION_BATCH_SIZE,
         "PERSIST_MAX_MEMORY": PERSIST_MAX_MEMORY,
         "BASE_SEED": BASE_SEED,
+        "N_DEVICES": N_DEVICES,
+        "N_JOBS": N_JOBS,
     }
-
-
-def _hash_file(path: Path) -> str:
-    with path.open("rb") as stream:
-        return file_digest(stream, "sha256").hexdigest()
-
-
-def _json_digest(value: dict) -> str:
-    payload = json.dumps(value, sort_keys=True, separators=(",", ":"))
-    return sha256(payload.encode()).hexdigest()
 
 
 def build_model_identity(model_path: Path, context: dict) -> dict:
-    """按部署内容及影响数值的配置形成互相隔离的输出身份."""
-    files = {
-        item.relative_to(model_path).as_posix(): _hash_file(item)
-        for item in sorted(model_path.rglob("*"))
-        if item.is_file()
-    }
-    package = _json_digest(files)
-    keys = [
-        "source_contract",
-        "target_lulc",
-        "window_size",
-        "batch_size",
-        "base_seed",
-        "seed_protocol",
-        "class_codes",
-    ]
-    settings: dict = {key: context.get(key) for key in keys}
-    settings["labels"] = list(context["class_codes"])
-    settings["encoding"] = {"dtype": "int16", "nodata": -32768, "scale": 10000}
-    options = context.get("options") or {}
-    settings["backend"] = {
-        key: options.get(key, False) for key in ("raw_gpu", "post_gpu")
-    }
-    settings["torch"] = {
-        "threads": torch.get_num_threads(),
-        "tf32": torch.backends.cuda.matmul.allow_tf32,
-        "cudnn_tf32": torch.backends.cudnn.allow_tf32,
-        "deterministic": torch.are_deterministic_algorithms_enabled(),
-        "matmul_precision": torch.get_float32_matmul_precision(),
-    }
-    versions = {"python": python_version()}
-    settings["versions"] = versions
-
-    def add_version(name: str) -> None:
-        versions[name] = version(name)
-
-    def add_gpu() -> None:
-        settings["gpu"] = {
-            "name": torch.cuda.get_device_name(),
-            "cuda": torch.version.cuda,
-            "capability": torch.cuda.get_device_capability(),
-        }
-
-    for name in ("autogluon.tabular", "torch", "numpy", "pandas", "rasterio"):
-        _optional_operation(partial(add_version, name), stop_on_cuda=False)
-    if torch.cuda.is_available():
-        _optional_operation(add_gpu, stop_on_cuda=False)
-    settings["implementation"] = {
-        item.name: _hash_file(item)
-        for item in sorted(Path(__file__).parent.glob("*.py"))
-    }
-    inference_id = _json_digest({"package_id": package, "settings": settings})
-    return {
-        "package_id": package,
-        "inference_id": inference_id,
-        "source_files_sha256": files,
-        "settings": json.loads(json.dumps(settings)),
-    }
+    """按部署内容及推理配置形成工作进程共有的输出身份."""
+    return parallel.model_identity(model_path, context, _optional_operation)
 
 
 def completion_matches(
@@ -163,13 +99,7 @@ def completion_matches(
         return False
     if record.get("model_identity") != model_identity:
         return False
-    if record.get("status") == "written":
-        return output_path.is_file()
-    return (
-        record.get("status") == "empty"
-        and record.get("valid_pixels") == 0
-        and not output_path.exists()
-    )
+    return outputs.completion_matches(record, output_path)
 
 
 def _drain_pipeline_events(workers: dict) -> None:
@@ -248,29 +178,6 @@ def _save_record(
         raise selected
 
 
-def _annual(
-    report: dict,
-    c: dict,
-    path: Path,
-    clock: str,
-    work: Callable[[float], None],
-) -> dict:
-    started, failure = time.monotonic(), None
-    try:
-        work(started)
-        report["status"] = "完成但有错误" if report["errors"] else "完成"
-    except BaseException as error:
-        failure = error
-        report["status"] = "中断"
-        if "year" in report:
-            report["error"] = str(error)
-        raise
-    finally:
-        report[clock] = time.monotonic() - started
-        _save_record(path, report, c["task_dir"], failure)
-    return report
-
-
 def run_year(
     year: int, tiles: list[Path], context: dict, state_dir: Path
 ) -> dict:
@@ -279,29 +186,34 @@ def run_year(
     r["counts"] = dict.fromkeys(("written", "empty", "resumed", "failed"), 0)
     context["active_year_summary"] = r
 
-    def process(start: float) -> None:
-        path = state_dir / "completion.json"
-        saved = json.loads(path.read_text("utf-8")) if path.exists() else {}
-        r["queue_enqueued_monotonic"] = time.monotonic()
-        for tile in sorted(tiles):
-            _record_tile(tile, context, saved, path, r, start)
-
-    return _annual(
-        r, context, state_dir / "summary.json", "year_total_seconds", process
+    process = partial(
+        parallel.schedule_year,
+        tiles,
+        context,
+        state_dir / "completion.json",
+        r,
+        _record_tile,
+        _save_tile,
+    )
+    return parallel.annual(
+        r,
+        context,
+        state_dir / "summary.json",
+        "year_total_seconds",
+        process,
+        _save_record,
     )
 
 
-def _record_tile(
-    tile: Path, c: dict, saved: dict, path: Path, report: dict, start: float
-) -> None:
-    began, queued = time.monotonic(), report["queue_enqueued_monotonic"]
+def _tile_record(tile: Path, context: dict, queued: float) -> dict:
+    """构造主进程拥有的整图记录."""
+    c, began = context, time.monotonic()
     output = relative_output_path(
         tile, c["input_root"], c["output_root"], c["run_timestamp"]
     )
-    source = str(tile)
-    rec: dict = {
-        "source": source,
-        "output": str(output),
+    return {
+        "source": str(tile),
+        **outputs.record_paths(output),
         "input_identity": None,
         "processing_started_monotonic": began,
         "valid_pixels": 0,
@@ -310,90 +222,93 @@ def _record_tile(
         "queue_wait_seconds": began - queued,
     }
 
-    def outcome() -> tuple[str, str | None]:
-        identity = rec["input_identity"] = source_identity(
-            tile, c["input_root"]
-        )
-        previous = saved.get(source) or {}
-        if completion_matches(previous, identity, c["model_identity"], output):
-            return "resumed", None
-        settings = dict(c, overwrite=True)
-        result = process_tile_with_record(tile, output, settings, record=rec)
-        if result == ("skipped", "no valid target pixels"):
-            return "empty", result[1]
-        return result
 
-    def publish(failure: BaseException | None) -> None:
-        status = rec["status"]
-        if status == "resumed":
-            report["counts"][status] += 1
-            report["files"].append({"source": source, "status": status})
-            return
-        rec["processing_until_return_seconds"] = time.monotonic() - began
-        report["counts"][status] += 1
-        saved[source] = rec
-        report["files"].append(rec)
-        if status == "failed":
-            report["errors"].append({"source": source, "error": rec["error"]})
-        if status == "written" and FIRST_PUBLISHED not in c:
-            c[FIRST_PUBLISHED] = published = rec["published_monotonic"]
+def _save_tile(
+    record: dict,
+    context: dict,
+    saved: dict,
+    path: Path,
+    report: dict,
+    start: float,
+) -> None:
+    """汇总并保存由本地或子进程完成的整图状态."""
+    rec, c = record, context
+    source, status = rec["source"], rec["status"]
+    report["counts"][status] += 1
+    if status == "resumed":
+        report["files"].append({"source": source, "status": status})
+        return
+    rec.setdefault(
+        "processing_until_return_seconds",
+        time.monotonic() - rec["processing_started_monotonic"],
+    )
+    saved[source] = rec
+    report["files"].append(rec)
+    if status == "failed":
+        report["errors"].append({"source": source, "error": rec["error"]})
+    if status == "written":
+        published = rec["published_monotonic"]
+        if published < c.get(FIRST_PUBLISHED, float("inf")):
+            c[FIRST_PUBLISHED] = published
             c["first_process_to_publication_seconds"] = published - c.get(
                 "process_started_monotonic", start
             )
-        _save_record(path, saved, c["task_dir"], failure)
+    primary = sys.exc_info()[1]
+    if primary is not None and not processor.stops_inference(primary):
+        primary = None
+    _save_record(path, dict(sorted(saved.items())), c["task_dir"], primary)
 
-    failure = None
+
+def _record_tile(
+    tile: Path, c: dict, saved: dict, path: Path, report: dict, start: float
+) -> dict | None:
+    rec = _tile_record(tile, c, report["queue_enqueued_monotonic"])
+    pending: dict | None = None
     try:
-        rec["status"], rec["error"] = outcome()
+        pending = _route_tile(tile, c, saved, rec, report["year"])
     except BaseException as error:
         _quiet(partial(logger.exception, "Tile failed: %s", tile))
         rec.update(status="failed", error=str(error))
         if not processor.stops_inference(error):
-            return
-        failure = error
+            return None
         raise
     finally:
-        publish(failure)
+        if pending is None:
+            _save_tile(rec, c, saved, path, report, start)
+    return pending
+
+
+def _route_tile(
+    tile: Path, c: dict, saved: dict, rec: dict, year: int
+) -> dict | None:
+    output = Path(rec["output"])
+    identity = rec["input_identity"] = source_identity(tile, c["input_root"])
+    previous = saved.get(rec["source"]) or {}
+    if completion_matches(previous, identity, c["model_identity"], output):
+        rec["status"] = "resumed"
+        return None
+    if c.get("pool") is not None:
+        return {
+            "command": "tile",
+            "year": year,
+            "source": rec["source"],
+            "dest": str(output),
+            "record": rec,
+        }
+    status, detail = process_tile_with_record(
+        tile, output, dict(c, overwrite=True), record=rec
+    )
+    if (status, detail) == ("skipped", "no valid target pixels"):
+        status = "empty"
+    rec.update(status=status, error=detail)
+    return None
 
 
 def run_years(tiles: list[Path], context: dict, state_dir: Path) -> dict:
     """按年份处理影像并汇总可恢复错误."""
-    r = context.get("run_report", {"years": [], "errors": []})
-    r["status"] = "运行中"
-
-    def process(_start: float) -> None:
-        groups: dict[int, list[Path]] = {}
-        for tile in tiles:
-            year = int(tile.relative_to(context["input_root"]).parts[0])
-            groups.setdefault(year, []).append(tile)
-        for year, paths in sorted(groups.items()):
-            _record_year(year, paths, context, state_dir / str(year), r)
-
-    return _annual(
-        r,
-        context,
-        state_dir / "run_summary.json",
-        "years_total_seconds",
-        process,
+    return parallel.report_years(
+        tiles, context, state_dir, run_year, _save_record
     )
-
-
-def _record_year(
-    year: int, tiles: list[Path], c: dict, path: Path, r: dict
-) -> None:
-    try:
-        result = run_year(year, tiles, c, path)
-    except BaseException as error:
-        active = c.get("active_year_summary")
-        if active and active["year"] == year:
-            r["years"].append(active)
-        r["errors"].append({"year": year, "error": str(error)})
-        if not processor.stops_inference(error):
-            return
-        raise
-    r["years"].append(result)
-    if result["errors"]:
-        r["errors"].append({"year": year, "errors": result["errors"]})
 
 
 def _runtime_args() -> dict:
@@ -404,7 +319,19 @@ def _runtime_args() -> dict:
     )
     parser.add_argument("--year", dest="YEAR", type=json.loads)
     parser.add_argument("--output-dir", dest="OUTPUT_DIR", type=Path)
+    parser.add_argument(
+        "--n-devices", dest="N_DEVICES", type=int, default=argparse.SUPPRESS
+    )
+    parser.add_argument(
+        "--n-jobs", dest="N_JOBS", type=int, default=argparse.SUPPRESS
+    )
     args = vars(parser.parse_args())
+    try:
+        parallel.validate_counts(
+            args.get("N_DEVICES", N_DEVICES), args.get("N_JOBS", N_JOBS)
+        )
+    except ValueError as error:
+        parser.error(str(error))
     years = args.pop("YEAR")
     return args | {"YEARS": set().union(*years) if years is not None else None}
 
@@ -470,8 +397,13 @@ def _pipeline_workers(
         d = w["device"] = torch.device(st["device"])
         compute = torch.cuda.current_stream(d) if d.type == "cuda" else None
     if pinned := bool(compute is not None and opts.get("pinned")):
-        h2d = torch.cuda.Stream(device=d) if opts.get("raw_gpu") else None
-        d2h = torch.cuda.Stream(device=d) if opts.get("post_gpu") else None
+        stream = (
+            torch.cuda.default_stream
+            if opts.get("default_cuda_stream")
+            else torch.cuda.Stream
+        )
+        h2d = stream(device=d) if opts.get("raw_gpu") else None
+        d2h = stream(device=d) if opts.get("post_gpu") else None
     w.update(h2d_stream=h2d, compute_stream=compute, d2h_stream=d2h)
     if pinned:
         _pinned_buffers(src, w)
@@ -744,7 +676,7 @@ def _serial_window(
     processor.merge_stage_metrics(r.setdefault("stage_metrics", {}), metrics)
     c["stage"] = "write"
     with diagnostic_stage("write") as write:
-        writer.write_window(out, result["encoded"], window)
+        writer.write_encoded(out, result["encoded"], window, c)
     c["stage"] = None
     elapsed = time.perf_counter() - tick
     summary = {
@@ -761,7 +693,7 @@ def _execute_tile(
     tile: Path, dest: Path, c: dict, handles: list, *, r: dict
 ) -> tuple[str, str | BaseException | None]:
     c["source_relative"] = tile.relative_to(c["input_root"]).as_posix()
-    opts, tmp = c["options"] or {}, dest.with_suffix(".tmp.tif")
+    opts = c["options"] or {}
     kw = {}
     if "decode_threads" in opts:
         kw["NUM_THREADS"] = str(opts["decode_threads"])
@@ -775,7 +707,7 @@ def _execute_tile(
     _quiet(partial(logger.info, "Tile profile: %s", src.profile))
     validate_source(src)
     dest.parent.mkdir(parents=True, exist_ok=True)
-    out = _open_output(tmp, src, c, handles)
+    out = _open_output(dest, src, c, handles)
     c["stage"] = None
     if opts.get("pipeline"):
         result = run_window_pipeline(src, out, c, r)
@@ -791,15 +723,14 @@ def _execute_tile(
         r["close_seconds"] = r.get("close_seconds", 0.0) + _close(*handles[-1])
         handles.pop()
     if not r["valid_pixels"]:
-        for path in (tmp, dest) if c["overwrite"] else (tmp,):
-            path.unlink(missing_ok=True)
+        outputs.discard_empty(dest, c["overwrite"])
         r.update(
             status="empty", error=None, completed_monotonic=time.monotonic()
         )
         return "skipped", "no valid target pixels"
 
     def publish() -> None:
-        tmp.replace(dest)
+        outputs.publish(dest, c["overwrite"])
         published = r["published_monotonic"] = time.monotonic()
         r.update(status="written", error=None)
         r["processing_to_publication_seconds"] = (
@@ -813,27 +744,32 @@ def _execute_tile(
 def _open_output(
     path: Path, source: DatasetReaderBase, c: dict, handles: list
 ) -> DatasetWriterBase:
-    metadata = {"dataset_tags": c["dataset_tags"]}
-
-    def create() -> tuple[DatasetWriterBase, dict]:
-        codes = c["class_codes"]
-        plan = writer.prepare_output(source.profile, codes, metadata)
+    plan = writer.prepare_output(source.profile, c["class_codes"], c)
+    c["encoding_contract"] = dict(plan["encoding_contract"])
+    datasets = {}
+    for key, temporary in zip(
+        ("class_profile", "profile"),
+        outputs.temporary_paths(path),
+        strict=True,
+    ):
+        profile = plan[key]
         if options := c["options"]:
             writer.set_output_write_options(
-                plan["profile"],
+                profile,
                 zstd_level=options.get("zstd_level", 9),
                 write_threads=options.get("write_threads", 1),
             )
-        c["encoding_contract"] = dict(plan["encoding_contract"])
-        output = rasterio.open(path, "w", **plan["profile"])
-        handles.append(("output", output))
-        return output, plan
-
-    (output, plan), _ = _file_operation("output_open", path, None, create)
-    writer.configure_output(
-        output, c["class_codes"], plan["dataset_tags"], c["source_relative"]
-    )
-    return output
+        create = partial(outputs.open_product, temporary, profile, handles)
+        output, _ = _file_operation("output_open", temporary, None, create)
+        writer.configure_output(
+            output,
+            c["class_codes"],
+            plan["dataset_tags"],
+            c["source_relative"],
+        )
+        datasets[key] = output
+    c["class_dataset"] = datasets["class_profile"]
+    return datasets["profile"]
 
 
 def _finish_tile(
@@ -852,7 +788,8 @@ def _finish_tile(
         errors.clear()
     for _, dataset in reversed(handles):
         _attempt(partial(_close, "cleanup", dataset), errors)
-    _attempt(partial(_unlink_temporary, dest.with_suffix(".tmp.tif")), errors)
+    for temporary in outputs.temporary_paths(dest):
+        _attempt(partial(_unlink_temporary, temporary), errors)
     selected = processor.select_failure(primary, errors)
     if selected is not None and selected is not primary:
         record.update(status="failed", error=str(selected))
@@ -872,10 +809,10 @@ def process_tile_with_record(
     """在调用者的记录中保存读取、发布和失败信息."""
     tile, dest, r = tile_path, output_path, record
     c = dict.fromkeys(("predict_proba_fn", "gpu_state", "options")) | context
-    r.update(source=str(tile), output=str(dest), valid_pixels=0)
+    r.update(source=str(tile), valid_pixels=0, **outputs.record_paths(dest))
     r.setdefault("processing_started_monotonic", time.monotonic())
     _quiet(lambda: logger.info("Tile begin: input=%s output=%s", tile, dest))
-    if not c["overwrite"] and dest.exists():
+    if not c["overwrite"] and outputs.pair_exists(dest):
         r.update(status="skipped", error="output already exists")
         return "skipped", r["error"]
     handles: list[tuple[str, DatasetReaderBase | DatasetWriterBase]] = []
@@ -937,23 +874,43 @@ def _start_run(c: dict, ctx: dict, r: dict, started: float) -> None:
     """准备本次运行及其输入、模型和年度任务."""
     task = _task_directory()
     ctx["task_dir"], r["temporary_directory"] = task, str(task)
-    path, inputs, ctx["predictor"], codes = _prepare_startup(
-        c, log_config=True
-    )
+    path, inputs = _discover(c, log_config=True)
     tiles = inputs["tiles"]
     if not tiles:
         r.update(status="完成", no_input_tiles=True)
+        r["parallel"] = parallel.empty_summary(c)
         logger.info("Prediction completed successfully; no input tiles")
         return
     ctx["run_report"] = r
-    _setup_model(c, ctx, path, inputs, codes)
-    ctx["stage"], tick = "model_identity", time.monotonic()
-    identity = build_model_identity(path, ctx)
-    r["model_identity"] = ctx["model_identity"] = identity
-    tags = {key: identity[key] for key in ("package_id", "inference_id")}
-    ctx["dataset_tags"].update(tags)
+    if c.get("RAW_GPU") is False and c.get("POST_GPU") is False:
+        ctx["predictor"], codes = _load_for_startup(
+            path, inputs["source_contract"]
+        )
+        _setup_model(c, ctx, path, inputs, codes)
+        ctx["stage"], tick = "model_identity", time.monotonic()
+        ctx["model_identity"] = identity = build_model_identity(path, ctx)
+        ctx["dataset_tags"].update(
+            {key: identity[key] for key in ("package_id", "inference_id")}
+        )
+        r["model_identity_seconds"] = time.monotonic() - tick
+    else:
+        ctx["stage"], tick = "worker_startup", time.monotonic()
+        groups = parallel.group_years(tiles, c["INPUT_ROOT"])
+        r["parallel"] = inputs["parallel_summary"] = parallel.empty_summary(c)
+        pool = ctx["pool"] = parallel.start(
+            c, inputs, max(map(len, groups.values()))
+        )
+        ctx.update(
+            input_root=c["INPUT_ROOT"],
+            output_root=c["OUTPUT_ROOT"],
+            run_timestamp="",
+            model_identity=pool["model_identity"],
+            options=pool["options"],
+        )
+        r["parallel"] = pool["summary"]
+        r["worker_startup_seconds"] = time.monotonic() - tick
     r.update(
-        model_identity_seconds=time.monotonic() - tick,
+        model_identity=ctx["model_identity"],
         options=ctx["options"].copy(),
         initialization_seconds=time.monotonic() - started,
     )
@@ -979,6 +936,8 @@ def _setup_model(
     )
     ctx.update(residency)
     opts = _run_options(c)
+    if ctx.get("default_cuda_stream"):
+        opts["default_cuda_stream"] = True
     torch.set_num_threads(opts["torch_threads"])
     ctx.update(
         class_codes=codes,
@@ -1031,7 +990,7 @@ def _load_for_startup(
     )[0]
 
 
-def _prepare_startup(config: dict, *, log_config: bool) -> tuple:
+def _discover(config: dict, *, log_config: bool) -> tuple[Path, dict]:
     path = Path(config["MODEL_PATH"])
     settings = config if log_config else {}
     configure_logging(
@@ -1065,8 +1024,25 @@ def _prepare_startup(config: dict, *, log_config: bool) -> tuple:
         zones,
         group,
     )
+    selected_years = (
+        {int(tile.relative_to(root).parts[0]) for tile in inputs["tiles"]}
+        if years is None
+        else set(years)
+    )
+    outside = sorted(selected_years - set(inputs["supported_years"]))
+    if outside:
+        logger.warning(
+            "Prediction years outside supported years (extrapolation): %s",
+            outside,
+        )
     if not inputs["tiles"]:
-        logger.warning("No input tiles found for supported years")
+        logger.warning("No input tiles found")
+    return path, inputs
+
+
+def _prepare_startup(config: dict, *, log_config: bool) -> tuple:
+    path, inputs = _discover(config, log_config=log_config)
+    if not inputs["tiles"]:
         return path, inputs, None, {}
     return path, inputs, *_load_for_startup(path, inputs["source_contract"])
 
@@ -1080,6 +1056,9 @@ def validate_startup(config: dict) -> tuple:
 def run(config: dict) -> dict:
     """从本函数入口开始计时并执行推理."""
     started, c = time.monotonic(), dict(config)
+    c.setdefault("N_DEVICES", N_DEVICES)
+    c.setdefault("N_JOBS", N_JOBS)
+    parallel.validate_counts(c["N_DEVICES"], c["N_JOBS"])
     c["TASK_ID"] = dt.datetime.now(LOCAL_TIMEZONE).strftime("%Y%m%d-%H%M%S-%f")
     c["OUTPUT_ROOT"] = Path(
         c.get("OUTPUT_DIR") or Path(c["OUTPUT_ROOT"]) / c["TASK_ID"]
@@ -1146,9 +1125,17 @@ def _finish_run(
             ctx["predictor"].unpersist()
 
     release = partial(_optional_operation, stop_on_cuda=True)
-    _attempt(partial(release, unpersist), errors)
+    if (pool := ctx.get("pool")) is not None:
+        _attempt(partial(parallel.close, pool), errors)
+        if errors:
+            report["status"] = "中断"
+            report["errors"].append(
+                {"stage": "worker_cleanup", "error": str(errors[0])}
+            )
+    else:
+        _attempt(partial(release, unpersist), errors)
+        _attempt(partial(release, _empty_cuda_cache), errors)
     ctx.clear()
-    _attempt(partial(release, _empty_cuda_cache), errors)
     report["total_process_clock_origin"] = RUN_CLOCK_ORIGIN
     report["total_process_seconds"] = time.monotonic() - started
     state = c["OUTPUT_ROOT"] / ".state/run_summary.json"

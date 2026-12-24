@@ -1,23 +1,23 @@
 """配置输出栅格元数据并在线程中写出处理完成的窗口."""
 
 from collections.abc import Sequence
-import json
 import logging
 from pathlib import Path
 import time
 from typing import TypeAlias
 
+import numpy as np
+from numpy.typing import NDArray
 from rasterio.io import DatasetWriterBase
 from rasterio.windows import Window
 
 import predictor as shared
+from predictor import outputs
+from predictor.outputs import OUTPUT_BLOCK_SIZE
+from predictor.outputs import OUTPUT_DTYPE
+from predictor.outputs import OUTPUT_NODATA
 
 Win: TypeAlias = Window | Sequence[slice | Sequence[int | float | None]]
-OUTPUT_DTYPE, OUTPUT_NODATA, OUTPUT_BLOCK_SIZE = "int16", -32768, 1024
-PROBABILITY_SCALE_FACTOR = 10000
-RULE = (
-    "argmax before probability quantization; first model class wins exact ties"
-)
 _WRITE_BEGIN = (
     "Stage begin: image_write source_relative=%s window_index=%s geometry=%s"
 )
@@ -33,18 +33,7 @@ def build_dataset_tags(
     class_codes: dict, model_dir: Path, model_group: str
 ) -> dict[str, str]:
     """返回记录类别编码、概率缩放和模型来源的栅格标签."""
-    rows = [
-        {"label": label, "code": code, "probability_band": band}
-        for band, (label, code) in enumerate(class_codes.items(), 1)
-    ]
-    return {
-        "model_group": model_group,
-        "model_dir": model_dir.as_posix(),
-        "classification_rule": RULE,
-        "class_mapping": json.dumps(rows, ensure_ascii=False),
-        "probability_scale_factor": str(PROBABILITY_SCALE_FACTOR),
-        "probability_valid_range": f"0 {PROBABILITY_SCALE_FACTOR}",
-    }
+    return outputs.dataset_tags(class_codes, model_dir, model_group)
 
 
 def build_output_profile(source_profile: dict, class_count: int) -> dict:
@@ -55,7 +44,7 @@ def build_output_profile(source_profile: dict, class_count: int) -> dict:
         "dtype": OUTPUT_DTYPE,
         "nodata": OUTPUT_NODATA,
         "tiled": True,
-        "count": class_count + 1,
+        "count": class_count,
         "compress": "zstd",
         "predictor": 2,
         "BIGTIFF": "IF_SAFER",
@@ -78,13 +67,9 @@ def configure_output(
     relative_source: str,
 ) -> None:
     """设置输出波段说明、缩放、来源和类别标签."""
-    names = (f"probability_{label}" for label in class_codes)
-    dataset.descriptions = (*names, "predicted_class")
-    dataset.scales = (1 / PROBABILITY_SCALE_FACTOR,) * len(class_codes) + (1,)
-    dataset.offsets = (0,) * (len(class_codes) + 1)
-    dataset.update_tags(**dataset_tags, source_tile_path=relative_source)
-    for band, (label, code) in enumerate(class_codes.items(), 1):
-        dataset.update_tags(band, class_label=label, class_code=str(code))
+    outputs.configure_bands(
+        dataset, class_codes, dataset_tags, relative_source
+    )
 
 
 def prepare_output(
@@ -99,15 +84,12 @@ def prepare_output(
             model_metadata["model_dir"],
             model_metadata["model_group"],
         )
+    profile = build_output_profile(source_profile, len(class_codes))
     return {
-        "profile": build_output_profile(source_profile, len(class_codes)),
+        "profile": profile,
+        "class_profile": dict(profile, count=1),
         "dataset_tags": tags,
-        "encoding_contract": {
-            "dtype": OUTPUT_DTYPE,
-            "nodata": OUTPUT_NODATA,
-            "scale": PROBABILITY_SCALE_FACTOR,
-            "block_size": OUTPUT_BLOCK_SIZE,
-        },
+        "encoding_contract": outputs.encoding_contract(),
     }
 
 
@@ -118,6 +100,20 @@ def write_window(
     dataset.write(values, window=window)
 
 
+def write_encoded(
+    output: DatasetWriterBase,
+    values: NDArray[np.generic],
+    window: Win,
+    context: dict,
+) -> None:
+    """将同一窗口的类别与概率写入各自的数据集."""
+    if (classes := context.get("class_dataset")) is None:
+        write_window(output, values, window)
+    else:
+        write_window(classes, values[-1:], window)
+        write_window(output, values[:-1], window)
+
+
 def _write_job(output: DatasetWriterBase, job: dict, context: dict) -> None:
     if (event := job.get("ready_event")) is not None:
         event.synchronize()
@@ -125,7 +121,7 @@ def _write_job(output: DatasetWriterBase, job: dict, context: dict) -> None:
     source = context.get("source_relative")
     index, window = job["index"], job["window"]
     logger.info(_WRITE_BEGIN, source, index, tuple(window.flatten()))
-    write_window(output, job["array"], window)
+    write_encoded(output, job["array"], window, context)
     context["write_seconds"] += (t1 := time.monotonic()) - t0
     context["write_windows"] += 1
     source = context.get("source_relative")

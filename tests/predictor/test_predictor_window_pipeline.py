@@ -1,5 +1,6 @@
 """有界窗口流水线与串行结果、错误清理的独立比较."""
 
+from pathlib import Path
 from queue import Queue
 from threading import Event
 from types import SimpleNamespace
@@ -8,10 +9,13 @@ from unittest.mock import Mock
 import numpy as np
 import pandas as pd
 import pytest
+import rasterio
+from rasterio.transform import from_origin
 
 from predictor import predict as pipeline
 from predictor import processor
 from predictor import reader
+from predictor import writer
 
 NAMES = tuple(f"A{i:02d}" for i in range(64))
 
@@ -58,9 +62,9 @@ def make_context(**options):
         "predictor": native_model(),
         "source_contract": source_contract(),
         "encoding_contract": {
-            "dtype": "int16",
-            "nodata": -32768,
-            "scale": 10000,
+            "dtype": "uint8",
+            "nodata": 255,
+            "scale": 254,
         },
         "class_codes": CODES.copy(),
         "target_lulc": 2,
@@ -125,18 +129,36 @@ def pipeline_context():
 
 
 @pytest.mark.parametrize("kind", ["dense", "mixed", "empty"])
-def test_pipeline_matches_serial_pixels_order_and_counts(kind):
+def test_pipeline_matches_serial_pixels_order_and_counts(
+    kind: str, tmp_path: Path
+) -> None:
+    """Compare both five-class rasters with serial output."""
     values, context = make_window(kind), pipeline_context()
-    actual = np.full((6, 5, 7), -32768, dtype=np.int16)
-
-    def write(data, *, window):
-        col, row, width, height = map(int, window.flatten())
-        actual[:, row : row + height, col : col + width] = data
-
-    result = pipeline.run_window_pipeline(
-        memory_source(values), SimpleNamespace(write=write), context, {}
-    )
-    expected = np.full_like(actual, -32768)
+    grid = {
+        "width": 7,
+        "height": 5,
+        "crs": "EPSG:32632",
+        "transform": from_origin(500000, 6000000, 10, 10),
+    }
+    tags = writer.build_dataset_tags(CODES, tmp_path / "model", "tree")
+    plan = writer.prepare_output(grid, CODES, {"dataset_tags": tags})
+    prob_path = tmp_path / "tile_prob.tif"
+    class_path = tmp_path / "tile_class.tif"
+    with (
+        rasterio.open(prob_path, "w", **plan["profile"]) as probabilities,
+        rasterio.open(class_path, "w", **plan["class_profile"]) as classes,
+    ):
+        writer.configure_output(
+            probabilities, CODES, tags, context["source_relative"]
+        )
+        writer.configure_output(
+            classes, CODES, tags, context["source_relative"]
+        )
+        context["class_dataset"] = classes
+        result = pipeline.run_window_pipeline(
+            memory_source(values), probabilities, context, {}
+        )
+    expected = np.full((6, 5, 7), 255, dtype=np.uint8)
     for index, window in enumerate(reader.read_windows(7, 5, 3), 1):
         col, row, width, height = map(int, window.flatten())
         call = dict(
@@ -149,9 +171,43 @@ def test_pipeline_matches_serial_pixels_order_and_counts(kind):
                 values[:, row : row + height, col : col + width], call
             )["encoded"]
         )
-    np.testing.assert_array_equal(actual, expected)
-    assert result["error"] is None
-    assert result["valid_pixels"] == np.count_nonzero(expected[-1] != -32768)
+    _check_pipeline_products(prob_path, class_path, grid, expected)
+    np.testing.assert_equal(result["error"] is None, True)
+    np.testing.assert_equal(
+        result["valid_pixels"], np.count_nonzero(expected[-1] != 255)
+    )
+
+
+def _check_pipeline_products(
+    prob_path: Path, class_path: Path, grid: dict, expected: np.ndarray
+) -> None:
+    """Compare each output window and both spatial masks."""
+    with (
+        rasterio.open(prob_path) as probabilities,
+        rasterio.open(class_path) as classes,
+    ):
+        np.testing.assert_equal((probabilities.count, classes.count), (5, 1))
+        np.testing.assert_equal(probabilities.transform, grid["transform"])
+        np.testing.assert_equal(classes.transform, grid["transform"])
+        np.testing.assert_equal(probabilities.crs, classes.crs)
+        np.testing.assert_array_equal(
+            probabilities.dataset_mask(), classes.dataset_mask()
+        )
+        np.testing.assert_array_equal(
+            probabilities.dataset_mask(),
+            (expected[-1] != 255).astype(np.uint8) * 255,
+        )
+        for window in reader.read_windows(7, 5, 3):
+            col, row, width, height = map(int, window.flatten())
+            actual = np.concatenate(
+                (
+                    probabilities.read(window=window),
+                    classes.read(window=window),
+                )
+            )
+            np.testing.assert_array_equal(
+                actual, expected[:, row : row + height, col : col + width]
+            )
 
 
 @pytest.mark.parametrize("stage", ["read", "predict", "write"])
@@ -196,13 +252,14 @@ def test_input_slot_is_not_reused_before_compute_returns():
         context,
         {},
     )
-    assert result["error"] is None and snapshots
+    np.testing.assert_equal(result["error"] is None, True)
+    np.testing.assert_equal(bool(snapshots), True)
     assert pool.qsize() == 1
 
 
 def test_stage_output_cpu_does_not_consume_pinned_slot():
     workers = {"output_pool": Queue(1), "stop": Event()}
-    data = np.ones((6, 2, 2), dtype=np.int16)
+    data = np.ones((6, 2, 2), dtype=np.uint8)
     item = {"index": 1, "window": next(reader.read_windows(2, 2, 2))}
     result = pipeline.stage_pipeline_output({"encoded": data}, item, workers)
     assert result["array"] is data

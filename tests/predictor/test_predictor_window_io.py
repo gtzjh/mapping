@@ -125,7 +125,9 @@ def _forward_read_windows(
             {
                 "index": item["index"],
                 "window": item["window"],
-                "array": item["array"][:5].astype(np.int16),
+                "array": (item["array"][:6].astype(np.int16) + 128).astype(
+                    np.uint8
+                ),
                 "slot": None,
             },
             timeout=1,
@@ -139,7 +141,8 @@ def test_real_tiff_queue_preserves_pixels_order_and_boundary_windows(
     """Round-trip all six windows through the I/O queues."""
     values = values_fixture()
     source_path = tmp_path / "source.tif"
-    temporary = tmp_path / "output.tmp.tif"
+    class_path = tmp_path / "output_class.tmp.tif"
+    prob_path = tmp_path / "output_prob.tmp.tif"
     write_input_tile(
         source_path, values, "EPSG:32633", from_origin(500000, 6000000, 10, 10)
     )
@@ -148,9 +151,14 @@ def test_real_tiff_queue_preserves_pixels_order_and_boundary_windows(
     seen: list[tuple[int, tuple[float, ...]]] = []
     with rasterio.open(source_path) as source:
         reader.validate_source(source)
-        with rasterio.open(
-            temporary, "w", **writer.build_output_profile(source.profile, 4)
-        ) as output:
+        profile = writer.build_output_profile(source.profile, 5)
+        with (
+            rasterio.open(prob_path, "w", **profile) as output,
+            rasterio.open(
+                class_path, "w", **(profile | {"count": 1})
+            ) as classes,
+        ):
+            write_state["class_dataset"] = classes
             reading = launch(reader.feed_windows, source, read_state)
             writing = launch(writer.consume_windows, output, write_state)
 
@@ -162,6 +170,7 @@ def test_real_tiff_queue_preserves_pixels_order_and_boundary_windows(
                 np.testing.assert_equal(writing.is_alive(), False)
                 np.testing.assert_equal(source.closed, False)
                 np.testing.assert_equal(output.closed, False)
+                np.testing.assert_equal(classes.closed, False)
 
             try:
                 run_scenario()
@@ -187,11 +196,29 @@ def test_real_tiff_queue_preserves_pixels_order_and_boundary_windows(
     np.testing.assert_equal(write_state["write_windows"], 6)
     np.testing.assert_equal(read_state["read_done"].is_set(), True)
     np.testing.assert_equal(write_state["write_done"].is_set(), True)
-    np.testing.assert_equal(temporary.is_file(), True)
-    np.testing.assert_equal((tmp_path / "output.tif").exists(), False)
-    with rasterio.open(temporary) as output:
+    _check_queue_tiffs(class_path, prob_path, values)
+
+
+def _check_queue_tiffs(
+    class_path: Path, prob_path: Path, values: NDArray[np.int8]
+) -> None:
+    """Verify both temporary rasters written by the queues."""
+    np.testing.assert_equal(class_path.is_file(), True)
+    np.testing.assert_equal(prob_path.is_file(), True)
+    np.testing.assert_equal(
+        (class_path.parent / "output_class.tif").exists(), False
+    )
+    np.testing.assert_equal(
+        (prob_path.parent / "output_prob.tif").exists(), False
+    )
+    with (
+        rasterio.open(prob_path) as output,
+        rasterio.open(class_path) as classes,
+    ):
+        np.testing.assert_equal((output.count, classes.count), (5, 1))
         np.testing.assert_array_equal(
-            output.read(), values[:5].astype(np.int16)
+            np.concatenate((output.read(), classes.read())),
+            (values[:6].astype(np.int16) + 128).astype(np.uint8),
         )
 
 
@@ -399,7 +426,7 @@ def _gated_output(
 ) -> SimpleNamespace:
     """Enforce slot ownership throughout the write operation."""
 
-    def write(array: NDArray[np.int16], *, window: Window) -> None:
+    def write(array: NDArray[np.uint8], *, window: Window) -> None:
         if not ready.is_set():
             message = "Write began before the ready event"
             raise AssertionError(message)
@@ -423,20 +450,17 @@ def _gated_output(
 def test_output_slot_returns_only_after_ready_event_and_completed_write() -> (
     None
 ):
-    """Hold the slot through transfer completion and writing."""
+    """Hold the slot through transfer completion and both writes."""
     state = write_context()
     state["output_pool"] = Queue(maxsize=1)
     slot: dict = {
-        "array": np.ones(5 * 2 * 3, dtype=np.int16),
+        "array": np.ones(5 * 2 * 3, dtype=np.uint8),
         "slot": 0,
         "tensor": None,
     }
-    wait_started, ready, write_started, finish_write = (
-        Event(),
-        Event(),
-        Event(),
-        Event(),
-    )
+    wait_started, ready = Event(), Event()
+    class_started, finish_class = Event(), Event()
+    prob_started, finish_prob = Event(), Event()
 
     def synchronize() -> None:
         wait_started.set()
@@ -454,17 +478,27 @@ def test_output_slot_returns_only_after_ready_event_and_completed_write() -> (
         }
     )
     state["write_queue"].put(None)
-    output = _gated_output(slot, ready, write_started, finish_write)
+    state["class_dataset"] = _gated_output(
+        slot, ready, class_started, finish_class
+    )
+    output = _gated_output(slot, ready, prob_started, finish_prob)
     thread = launch(writer.consume_windows, output, state)
 
     def run_scenario() -> None:
         np.testing.assert_equal(wait_started.wait(timeout=1), True)
         np.testing.assert_equal(state["output_pool"].empty(), True)
-        np.testing.assert_equal(write_started.is_set(), False)
+        np.testing.assert_equal(
+            (class_started.is_set(), prob_started.is_set()), (False, False)
+        )
         ready.set()
-        np.testing.assert_equal(write_started.wait(timeout=1), True)
-        np.testing.assert_equal(state["output_pool"].empty(), True)
-        finish_write.set()
+        for started, finished in (
+            (class_started, finish_class),
+            (prob_started, finish_prob),
+        ):
+            np.testing.assert_equal(started.wait(timeout=1), True)
+            np.testing.assert_equal(state["output_pool"].empty(), True)
+            np.testing.assert_equal(state["write_windows"], 0)
+            finished.set()
         np.testing.assert_equal(state["write_done"].wait(timeout=1), True)
         thread.join(timeout=1)
         np.testing.assert_equal(thread.is_alive(), False)
@@ -481,7 +515,8 @@ def test_output_slot_returns_only_after_ready_event_and_completed_write() -> (
         run_scenario()
     finally:
         ready.set()
-        finish_write.set()
+        finish_class.set()
+        finish_prob.set()
         state["stop"].set()
         thread.join(timeout=2)
 
@@ -523,13 +558,13 @@ def test_writer_failure_sets_stop_and_unblocks_backpressured_producer() -> (
     payload = {
         "index": 1,
         "window": Window(0, 0, 1, 1),
-        "array": np.ones((5, 1, 1), dtype=np.int16),
+        "array": np.ones((5, 1, 1), dtype=np.uint8),
         "slot": None,
     }
     state["write_queue"].put(payload)
     state["write_queue"].put(payload)
 
-    def write(array: NDArray[np.int16], *, window: Window) -> None:
+    def write(array: NDArray[np.uint8], *, window: Window) -> None:
         calls.append((array, window))
         entered.set()
         if not release.wait(timeout=2):
@@ -585,7 +620,7 @@ def test_writer_error_returns_output_slot_and_preserves_exception(
     state = write_context()
     state["output_pool"] = Queue(maxsize=1)
     slot: dict = {
-        "array": np.ones(5, dtype=np.int16),
+        "array": np.ones(5, dtype=np.uint8),
         "slot": 0,
         "tensor": None,
     }
@@ -631,6 +666,41 @@ def test_writer_error_returns_output_slot_and_preserves_exception(
     np.testing.assert_equal(state["write_windows"], 0)
 
 
+def test_second_write_failure_returns_slot_without_counting_window() -> None:
+    """A failure after the class write must not complete the window."""
+    state = write_context()
+    pool: Queue[dict] = Queue(1)
+    values = np.arange(8, dtype=np.uint8).reshape(4, 1, 2)
+    slot = {"array": values, "slot": 0}
+    error = OSError("probability write failed")
+    classes = SimpleNamespace(write=Mock())
+    probabilities = SimpleNamespace(write=Mock(side_effect=error))
+    state.update(output_pool=pool, class_dataset=classes)
+    window = Window(1, 2, 2, 1)
+    state["write_queue"].put(
+        {"slot": slot, "array": values, "window": window, "index": 1}
+    )
+    state["write_queue"].put(None)
+
+    writer.consume_windows(probabilities, state)
+
+    classes.write.assert_called_once()
+    probabilities.write.assert_called_once()
+    for output, expected in (
+        (classes, values[-1:]),
+        (probabilities, values[:-1]),
+    ):
+        np.testing.assert_array_equal(output.write.call_args.args[0], expected)
+        np.testing.assert_equal(
+            output.write.call_args.kwargs["window"], window
+        )
+    np.testing.assert_equal(state["write_error"] is error, True)
+    np.testing.assert_equal(state["stop"].is_set(), True)
+    np.testing.assert_equal(state["write_done"].is_set(), True)
+    np.testing.assert_equal(state["write_windows"], 0)
+    np.testing.assert_equal(pool.get_nowait() is slot, True)
+
+
 def test_writer_stop_unblocks_empty_queue_without_write_or_close() -> None:
     """Stop an idle writer without taking ownership of its dataset."""
     state = write_context()
@@ -659,10 +729,13 @@ def test_prepare_inputs_returns_selected_tiles_and_source_contract(
         "[2022, 2020, 2022]", encoding="utf-8"
     )
     root = tmp_path / "input"
-    selected = [root / "2020/33N/a.tif", root / "2022/33N/b.tif"]
+    selected = [
+        root / "2020/33N/a.tif",
+        root / "2022/33N/b.tif",
+        root / "2024/33N/untrained.tif",
+    ]
     excluded = [
         root / "2022/35N/other.tif",
-        root / "2024/33N/untrained.tif",
         root / "2022/33N/incomplete.tmp.tif",
     ]
     for path in selected + excluded:
@@ -749,8 +822,8 @@ def test_prepare_output_copies_tags_and_returns_encoding_contract(
                 {"label": "background", "code": 0, "probability_band": 2},
             ]
         ),
-        "probability_scale_factor": "10000",
-        "probability_valid_range": "0 10000",
+        "probability_scale_factor": "254",
+        "probability_valid_range": "0 254",
     }
     metadata: dict = {"model_dir": model, "model_group": "tree"}
     fallback = writer.prepare_output(source_profile, class_codes, metadata)
@@ -780,23 +853,29 @@ def test_prepare_output_copies_tags_and_returns_encoding_contract(
     profile = result["profile"]
     np.testing.assert_equal(profile["width"], 5)
     np.testing.assert_equal(profile["height"], 4)
-    np.testing.assert_equal(profile["count"], 3)
-    np.testing.assert_equal(profile["dtype"], "int16")
-    np.testing.assert_equal(profile["nodata"], -32768)
+    np.testing.assert_equal(profile["count"], 2)
+    class_profile = result["class_profile"]
+    np.testing.assert_equal(class_profile, profile | {"count": 1})
+    np.testing.assert_equal(profile["dtype"], "uint8")
+    np.testing.assert_equal(profile["nodata"], 255)
     np.testing.assert_equal(profile["crs"], source_profile["crs"])
     np.testing.assert_equal(profile["transform"], source_profile["transform"])
     encoding = result["encoding_contract"]
-    np.testing.assert_equal(encoding["dtype"], "int16")
-    np.testing.assert_equal(encoding["nodata"], -32768)
-    np.testing.assert_equal(encoding["scale"], 10000)
+    np.testing.assert_equal(encoding["dtype"], "uint8")
+    np.testing.assert_equal(encoding["nodata"], 255)
+    np.testing.assert_equal(encoding["scale"], 254)
     np.testing.assert_equal(encoding["block_size"], 1024)
 
     np.testing.assert_equal(
         {"zstd_level", "num_threads"}.intersection(profile), set()
     )
-    _check_written_tags(
-        tmp_path / "tagged.tif", profile, class_codes, result["dataset_tags"]
-    )
+    for name, product_profile in (("prob", profile), ("class", class_profile)):
+        _check_written_tags(
+            tmp_path / f"tagged_{name}.tif",
+            product_profile,
+            class_codes,
+            result["dataset_tags"],
+        )
 
 
 def _check_written_tags(
@@ -817,14 +896,28 @@ def _check_written_tags(
             actual_tags["source_tile_path"], "2024/32N/test.tif"
         )
         np.testing.assert_equal(
-            output.descriptions,
-            ("probability_Alnus", "probability_background", "predicted_class"),
+            actual_tags["class_mapping"], tags["class_mapping"]
         )
-        np.testing.assert_equal(output.scales, (0.0001, 0.0001, 1.0))
-        np.testing.assert_equal(output.offsets, (0.0, 0.0, 0.0))
-        for band, (label, code) in enumerate(class_codes.items(), 1):
-            np.testing.assert_equal(output.tags(band)["class_label"], label)
-            np.testing.assert_equal(output.tags(band)["class_code"], str(code))
+        np.testing.assert_equal(
+            actual_tags["classification_rule"], tags["classification_rule"]
+        )
+        np.testing.assert_equal(output.offsets, (0.0,) * output.count)
+        if output.count == 1:
+            np.testing.assert_equal(output.descriptions, ("predicted_class",))
+            np.testing.assert_equal(output.scales, (1.0,))
+        else:
+            np.testing.assert_equal(
+                output.descriptions,
+                ("probability_Alnus", "probability_background"),
+            )
+            np.testing.assert_equal(output.scales, (1 / 254, 1 / 254))
+            for band, (label, code) in enumerate(class_codes.items(), 1):
+                np.testing.assert_equal(
+                    output.tags(band)["class_label"], label
+                )
+                np.testing.assert_equal(
+                    output.tags(band)["class_code"], str(code)
+                )
 
 
 def test_write_window_changes_only_the_requested_pixels(
@@ -832,8 +925,8 @@ def test_write_window_changes_only_the_requested_pixels(
 ) -> None:
     """Write one subwindow without changing surrounding pixels."""
     output_path = tmp_path / "window_output.tif"
-    initial = np.full((3, 4, 5), -32768, dtype=np.int16)
-    values = np.arange(12, dtype=np.int16).reshape(3, 2, 2)
+    initial = np.full((3, 4, 5), 255, dtype=np.uint8)
+    values = np.arange(12, dtype=np.uint8).reshape(3, 2, 2)
     with rasterio.open(
         output_path,
         "w",
@@ -841,8 +934,8 @@ def test_write_window_changes_only_the_requested_pixels(
         width=5,
         height=4,
         count=3,
-        dtype="int16",
-        nodata=-32768,
+        dtype="uint8",
+        nodata=255,
         crs="EPSG:32633",
         transform=from_origin(500000, 6000000, 10, 10),
     ) as dataset:
@@ -874,7 +967,7 @@ def test_writer_summary_reports_completed_and_total_windows(
             {
                 "index": index,
                 "window": Window(0, 0, 2, 2),
-                "array": np.ones((6, 2, 2), dtype=np.int16),
+                "array": np.ones((6, 2, 2), dtype=np.uint8),
             }
         )
     state["write_queue"].put(None)
@@ -1021,21 +1114,27 @@ def test_output_creation_options_are_explicit(
         "dataset_tags": {},
     }
     with rasterio.open(source_path) as source:
-        opener = Mock(side_effect=[source, OSError("stop at output open")])
+        first_output = Mock(count=1)
+        opener = Mock(
+            side_effect=[source, first_output, OSError("stop at output open")]
+        )
         monkeypatch.setattr(rasterio, "open", opener)
         outcome = pipeline.process_tile(source_path, output_path, context)
     np.testing.assert_equal(outcome, ("failed", "stop at output open"))
-    np.testing.assert_equal(opener.call_count, 2)
-    request = opener.call_args
-    np.testing.assert_equal(
-        request.args, (output_path.with_suffix(".tmp.tif"), "w")
-    )
-    actual = {
-        key: request.kwargs[key]
-        for key in ("zstd_level", "num_threads")
-        if key in request.kwargs
-    }
-    np.testing.assert_equal(actual, expected)
+    np.testing.assert_equal(opener.call_count, 3)
+    first_output.close.assert_called_once()
+    for request, product, count in zip(
+        opener.call_args_list[1:], ("class", "prob"), (1, 2), strict=True
+    ):
+        destination = output_path.with_name(f"out_{product}.tmp.tif")
+        np.testing.assert_equal(request.args, (destination, "w"))
+        np.testing.assert_equal(request.kwargs["count"], count)
+        actual = {
+            key: request.kwargs[key]
+            for key in ("zstd_level", "num_threads")
+            if key in request.kwargs
+        }
+        np.testing.assert_equal(actual, expected)
 
 
 def _wait_for_pipeline_event(event: Event, description: str) -> None:
@@ -1273,7 +1372,7 @@ def test_worker_error_and_resource_cleanup_after_successful_write() -> None:
     pool = Mock(spec=Queue)
     pool.put_nowait.side_effect = error
     state["output_pool"] = pool
-    slot = {"array": np.ones((3, 1, 1), dtype=np.int16)}
+    slot = {"array": np.ones((3, 1, 1), dtype=np.uint8)}
     window = Window(0, 0, 1, 1)
     state["write_queue"].put(
         {"slot": slot, "array": slot["array"], "index": 1, "window": window}
