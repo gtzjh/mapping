@@ -15,4 +15,12 @@ EXCLUDE_TAXON=(
     "Acer pseudoplatanus"
     "Prunus padus"
     "Salix aurita"
+    "Salix caprea"
+    "Sambucus nigra"
+    "Ilex aquifolium"
+    "Prunus spinosa"
+    "Acer platanoides"
+    "Acer campestre"
+    "Euonymus europaeus"
+    "Castanea sativa"
 )
