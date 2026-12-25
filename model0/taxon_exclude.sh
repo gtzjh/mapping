@@ -9,4 +9,10 @@ EXCLUDE_TAXON=(
     "Salix cinerea"
     "Fagus sylvatica"
     "Populus tremula"
+    "Juniperus communis"
+    "Frangula alnus"
+    "Crataegus monogyna"
+    "Acer pseudoplatanus"
+    "Prunus padus"
+    "Salix aurita"
 )
