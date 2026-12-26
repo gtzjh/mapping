@@ -20,7 +20,7 @@ python -m datapreparation.data_clean \
     --random-state 42 \
     --year 2017 2018 2019 2020 2021 2022 2023 2024 \
     --lifeform tree \
-    --target-taxon Alnus Betula Corylus Quercus \
+    --target-taxon Alnus Betula Corylus \
     --exclude-taxon "${EXCLUDE_TAXON[@]}" \
     --keep-ratio 0.001 \
     --bounding-box '{"lon_min":-10.0,"lon_max":40.0,"lat_min":35.0,"lat_max":70.0}' \
